@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo } from 'react';
-import { imageRequestHeadersForUrl } from '@/platform/media/imageRequestSource';
+import { imageRequestHeadersForUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import {
   ForumContentVideo,
@@ -12,10 +12,7 @@ import { useTopicAudioControl } from './TopicAudioSession';
 import { linkDiagnosticRefs } from '@/platform/diagnostics/diagnosticPolicy';
 import { ManagedTopicMediaImage } from './ManagedTopicMediaImage';
 
-export function ManagedTopicContentVideo({
-  poster,
-  ...props
-}: ForumContentMediaProps & { contentType?: 'hls'; poster?: string }) {
+export function ManagedTopicContentVideo({ poster, ...props }: ForumContentMediaProps & { poster?: string }) {
   const { admission } = useMediaAdmission('video', props);
   return (
     <ForumContentVideo
@@ -47,7 +44,7 @@ export function ManagedTopicContentAudio({ boundarySpacing, theme, ...source }: 
 
 function useMediaAdmission(
   kind: 'audio' | 'video',
-  { src, mediaContext, nodeSeekMediaUserAgent, referrerPolicy }: ForumContentMediaSource
+  { contentType, src, mediaContext, nodeSeekMediaUserAgent, referrerPolicy }: ForumContentMediaSource
 ) {
   const requestIdentity = useMemo(() => {
     const headers = imageRequestHeadersForUrl(src, {
@@ -55,8 +52,8 @@ function useMediaAdmission(
       nodeSeekUserAgent: nodeSeekMediaUserAgent,
       referrerPolicy
     });
-    return `${kind}:${mediaContext.sessionIdentity}:${src}:referrer:${headers?.Referer || 'none'}`;
-  }, [kind, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src]);
+    return `${kind}:${contentType ?? 'auto'}:${mediaContext.sessionIdentity}:${src}:referrer:${mediaReferrerIdentity(headers)}`;
+  }, [contentType, kind, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src]);
   useLayoutEffect(() => {
     linkDiagnosticRefs('media', [src, requestIdentity]);
   }, [requestIdentity, src]);

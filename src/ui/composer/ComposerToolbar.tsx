@@ -135,12 +135,12 @@ function toolbarLayout({
         active: builder === 'yaohuo-face' || Boolean(face)
       },
       { ...emoji, label: '正文表情', text: yaohuoReply ? '表情' : '表情包' },
-      { ...image, text: yaohuoReply ? '图片' : undefined, active: builder === 'yaohuo-image' },
+      { ...image, text: '图片', active: builder === 'yaohuo-image' },
       {
         action: 'upload-video',
         label: '视频',
         icon: Video,
-        text: yaohuoReply ? '视频' : undefined,
+        text: '视频',
         active: builder === 'yaohuo-video'
       }
     );
@@ -157,11 +157,19 @@ function toolbarLayout({
       action: 'format',
       label: 'UBB 工具',
       icon: Type,
-      text: yaohuoReply ? 'UBB' : undefined,
+      text: yaohuoReply ? 'UBB' : '格式',
       active: builder === 'yaohuo-tools'
     });
     if (topic)
-      buttons.push({ action: 'toggle-mode', label: rich ? '切换到源码' : '切换到可视化', icon: CodeXml }, focusEditor);
+      buttons.push(
+        {
+          action: 'toggle-mode',
+          label: rich ? '切换到源码' : '切换到可视化',
+          text: rich ? '源码' : '富文本',
+          icon: CodeXml
+        },
+        { ...focusEditor, text: '键盘' }
+      );
   } else if (topic) {
     buttons.push(
       image,
@@ -231,6 +239,7 @@ export function ComposerToolbar({
     [site, intentKind, state, yaohuoFace, hasAttachment]
   );
   const fixedRow = topic && site !== 'yaohuo';
+  const yaohuoTopic = topic && site === 'yaohuo';
   const closeMenu = useCallback(() => {
     requestGeneration.current += 1;
     setMenu(null);
@@ -321,7 +330,8 @@ export function ComposerToolbar({
         style={[
           styles.button,
           fixedRow && styles.topicButton,
-          yaohuoReply && styles.yaohuoReplyButton,
+          (yaohuoReply || yaohuoTopic) && styles.yaohuoButton,
+          yaohuoTopic && styles.yaohuoTopicButton,
           active && styles.selected,
           blocked && !busy && styles.disabled
         ]}
@@ -341,7 +351,7 @@ export function ComposerToolbar({
         {text ? (
           <Text
             numberOfLines={1}
-            style={[styles.text, yaohuoReply && styles.yaohuoReplyLabel, active && styles.selectedText]}
+            style={[styles.text, (yaohuoReply || yaohuoTopic) && styles.yaohuoLabel, active && styles.selectedText]}
           >
             {text}
           </Text>
@@ -385,7 +395,11 @@ export function ComposerToolbar({
             keyboardShouldPersistTaps="always"
             keyboardDismissMode="none"
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={[styles.row, yaohuoReply && styles.yaohuoReplyRow]}
+            contentContainerStyle={[
+              styles.row,
+              yaohuoReply && styles.yaohuoReplyRow,
+              yaohuoTopic && styles.yaohuoTopicRow
+            ]}
           >
             {renderedButtons}
           </ScrollView>

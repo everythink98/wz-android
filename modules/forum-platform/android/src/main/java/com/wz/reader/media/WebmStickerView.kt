@@ -83,7 +83,7 @@ private fun stickerRequest(source: ReadableMap): Request? {
   return try {
     Request.Builder().url(url).apply {
       for (name in listOf("Accept", "Accept-Language", "Referer", "User-Agent",
-        FORUM_MEDIA_IDENTITY_HEADER, FORUM_MEDIA_SOURCE_HEADER)) {
+        FORUM_MEDIA_IDENTITY_HEADER, FORUM_MEDIA_SOURCE_HEADER, FORUM_MEDIA_REFERRER_POLICY_HEADER)) {
         if (headers.hasKey(name)) headers.getString(name)?.let { header(name, it) }
       }
     }.build()

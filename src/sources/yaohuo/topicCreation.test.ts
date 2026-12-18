@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { withCapturedDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { emptyTopicDraft, type CreateTopicInput, type YaohuoTopicKind } from '@/domain/forum/topicComposer';
 import { uploadTransportFromInit } from '@/platform/network/request';
 import { createYaohuoTopic, loadYaohuoTopicCreationContext } from './topicCreation';
@@ -42,11 +43,15 @@ function input(kind: YaohuoTopicKind = 'normal'): CreateTopicInput {
   };
 }
 function form(kind: YaohuoTopicKind, action = `/bbs/${paths[kind]}.aspx`, categoryId = '213') {
-  return `<form method="post" action="${action}" ${kind === 'files' ? 'enctype="multipart/form-data"' : ''}>
+  return `<form name="f" method="post" action="${action}" data-submit-guard="true" ${kind === 'files' ? 'enctype="multipart/form-data"' : ''}>
+    <input type="hidden" name="__CSRFToken" value="fresh-token" />
     <input name="action" type="hidden" value="gomod"><input name="classid" type="hidden" value="${categoryId}">
-    <input name="siteid" type="hidden" value="1000"><input name="__CSRFToken" type="hidden" value="fresh-token"><input name="request_id" type="hidden" value="request-once">
-    <input name="freerule1" type="hidden" value="0"><input name="book_title" minlength="5" maxlength="50"><textarea name="book_content" minlength="15"></textarea>
-    ${kind === 'files' ? '<input type="file" accept=".zip,.png" multiple>' : ''}<button type="submit" name="g">发布</button></form>`;
+    <input name="siteid" type="hidden" value="1000">
+    <input name="book_title" minlength="5" maxlength="25" required><textarea name="book_content" minlength="15" required></textarea>
+    ${kind === 'normal' ? '<input type="number" name="sendmoney" min="1000" maxlength="8">' : '<input type="hidden" name="page" value="">'}
+    ${kind === 'gift' || kind === 'poll' ? '<input name="freerule1" type="hidden" value="0"><input name="freemoney" type="number"><input name="freerule2" type="number">' : ''}
+    ${kind === 'files' ? '<input name="request_id" type="hidden" value="request-once"><input type="file" accept=".zip,.png" multiple>' : ''}
+    <button type="submit" name="g" id="submitBtn">发表新帖</button></form>`;
 }
 
 describe('Yaohuo topic creation', () => {
@@ -98,7 +103,7 @@ describe('Yaohuo topic creation', () => {
       kinds: ['normal', 'gift', 'poll', 'resources', 'files'],
       allowedFileExtensions: ['zip', 'png'],
       titleMin: 5,
-      titleMax: 50,
+      titleMax: 25,
       bodyMin: 15
     });
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname + new URL(url).search)).toEqual([
@@ -107,6 +112,54 @@ describe('Yaohuo topic creation', () => {
       '/bbs/book_view_addurl.aspx?classid=177&num=1',
       '/bbs/book_view_addfile.aspx?classid=177'
     ]);
+  });
+
+  it('submits the normal form as sent by SubmitGuard, with the current board and exact UTF-8 UBB text', async () => {
+    const data = input();
+    if (data.draft.source !== 'yaohuo') throw new Error('Expected Yaohuo');
+    data.draft.reward = '';
+    data.body = '中文 & + = % 😊\n[b]正文加粗[/b]\r\n第二行';
+    const fetcher = vi.fn(
+      async (_url: string, init?: RequestInit) =>
+        new Response(init?.method === 'GET' ? form('normal') : '<div class="tip">发表成功！</div>')
+    );
+    await createYaohuoTopic({ input: data, fetcher, userAgent: 'test' });
+    const [url, request] = fetcher.mock.calls[1]!;
+    expect(url).toBe('https://www.yaohuo.me/bbs/book_view_add.aspx');
+    expect(request).toMatchObject({
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        origin: 'https://www.yaohuo.me',
+        referer: url + '?classid=213',
+        'content-type': 'application/x-www-form-urlencoded'
+      }
+    });
+    expect([...new URLSearchParams(String(request?.body))]).toEqual([
+      ['__CSRFToken', 'fresh-token'],
+      ['action', 'gomod'],
+      ['classid', '213'],
+      ['siteid', '1000'],
+      ['book_title', '合法发帖标题'],
+      ['book_content', '中文 & + = % 😊\r\n[b]正文加粗[/b]\r\n第二行'],
+      ['sendmoney', '']
+    ]);
+  });
+
+  it('does not dispatch a publication with a missing or ambiguous form identity', async () => {
+    for (const html of [
+      form('normal').replace('fresh-token', ''),
+      form('normal').replace('name="action"', 'disabled name="action"'),
+      form('normal').replace('</form>', '<input type="hidden" name="classid" value="777"></form>'),
+      form('normal', '/bbs/book_view_add.aspx?classid=777'),
+      form('files').replace('request-once', '')
+    ]) {
+      const fetcher = vi.fn(async () => new Response(html));
+      await expect(
+        createYaohuoTopic({ input: input(html.includes('addfile') ? 'files' : 'normal'), fetcher, userAgent: 'test' })
+      ).rejects.toThrow('表单');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
   });
 
   it.each(['normal', 'gift', 'poll', 'resources'] as const)(
@@ -127,6 +180,7 @@ describe('Yaohuo topic creation', () => {
       expect(url).toBe(`https://www.yaohuo.me/bbs/${paths[kind]}.aspx`);
       expect(uploadTransportFromInit(init)).toBeUndefined();
       const fields = new URLSearchParams(String(init?.body));
+      expect(fields.has('g')).toBe(false);
       expect(fields.get('__CSRFToken')).toBe('fresh-token');
       expect(fields.get('book_content')).toContain('\r\n');
       expect(fields.get('classid')).toBe('213');
@@ -150,6 +204,20 @@ describe('Yaohuo topic creation', () => {
       }
     }
   );
+
+  it('keeps both optional gift inputs empty on a poll without a gift', async () => {
+    const data = input('poll');
+    if (data.draft.source !== 'yaohuo') throw new Error('Expected Yaohuo');
+    data.draft.poll.giftEnabled = false;
+    const fetcher = vi.fn(
+      async (_url: string, init?: RequestInit) =>
+        new Response(init?.method === 'GET' ? form('poll') : '<div class="tip">发表成功！</div>')
+    );
+    await createYaohuoTopic({ input: data, fetcher, userAgent: 'test' });
+    const fields = new URLSearchParams(String(fetcher.mock.calls[1]![1]?.body));
+    expect(fields.get('freemoney')).toBe('');
+    expect(fields.get('freerule2')).toBe('');
+  });
 
   it('uploads files only with final multipart publication and preserves per-file descriptions', async () => {
     const fetcher = vi.fn(
@@ -186,6 +254,108 @@ describe('Yaohuo topic creation', () => {
       async (_url: string, init?: RequestInit) => new Response(init?.method === 'GET' ? form('normal') : html)
     );
     expect(await createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty('status', status);
+  });
+
+  it('opens the posted topic from the standalone tea house receipt without confusing the draft notice with success', async () => {
+    const data = input();
+    data.draft.categoryId = '177';
+    const receipt = `<head><title>发表新主题</title><meta http-equiv="refresh"></head><body>
+      <div class="newMessage"></div><div class="upload-container">
+      <a href="/">首页</a> <a href="/bbslist-177.html">妖火茶馆</a> 发表新主题
+      <div>草稿保存成功!</div><div>发表主题成功！</div><div>获得妖晶:30、经验:1</div>
+      <a href="/bbs-123.html">进入主题</a> <a href="/">返回首页</a></div><script>window.example = "secret-value"</script></body>`;
+    const submit = async (html: string) => {
+      const fetcher = vi.fn(
+        async (_url: string, init?: RequestInit) =>
+          new Response(init?.method === 'GET' ? form('normal', undefined, '177') : html)
+      );
+      const result = await createYaohuoTopic({ input: data, userAgent: 'test', fetcher });
+      expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
+      return result;
+    };
+    const events = await withCapturedDiagnosticEvents(async () => {
+      expect(await submit(receipt)).toMatchObject({
+        status: 'posted',
+        topic: {
+          id: '123',
+          source: 'yaohuo',
+          categoryId: '177',
+          title: data.draft.title,
+          url: 'https://www.yaohuo.me/bbs-123.html'
+        }
+      });
+      expect((await submit(receipt.replace('发表主题成功！', ''))).status).toBe('unknown');
+    });
+    expect(events.filter((e) => e.phase === 'finish')).toMatchObject([
+      {
+        operation: 'createTopic',
+        source: 'yaohuo',
+        status: 200,
+        receiptStatus: 'posted',
+        hasTip: false,
+        hasTopicEntry: true
+      },
+      {
+        operation: 'createTopic',
+        source: 'yaohuo',
+        status: 200,
+        receiptStatus: 'unknown',
+        hasTip: false,
+        hasTopicEntry: true
+      }
+    ]);
+    expect(JSON.stringify(events)).not.toMatch(
+      /secret-value|bbs-123|合法发帖标题|合法正文|获得妖晶|fresh-token|进入主题/
+    );
+    for (const page of [
+      receipt.replace('发表主题成功！', '发表主题失败！'),
+      receipt.replace('发表主题成功！', '<script>发表主题成功！</script>'),
+      receipt.replace('/bbs-123.html', 'https://example.org/bbs-123.html'),
+      receipt.replace('进入主题</a>', '进入主题</a><a href="/bbs-321.html">进入主题</a>'),
+      receipt.replace('upload-container', 'bbscontent'),
+      receipt.replace('发表主题成功！', '发表主题成功！但发生错误'),
+      receipt.replace('进入主题', '其他帖子'),
+      receipt + form('normal', undefined, '177')
+    ])
+      expect((await submit(page)).status).toBe('unknown');
+  });
+
+  it('recognizes the tea house form validation notice on a 200 response without trusting hints inside the form', async () => {
+    const data = input();
+    data.draft.categoryId = '177';
+    const current = form('normal', undefined, '177');
+    const notice = '标题最少5字，内容最少15字！';
+    const tip = `<div class="tip"><b>${notice}</b></div>`;
+    const post = async (receipt: string) => {
+      const fetcher = vi.fn(
+        async (_url: string, init?: RequestInit) => new Response(init?.method === 'GET' ? current : receipt)
+      );
+      return createYaohuoTopic({ input: data, fetcher, userAgent: 'test' });
+    };
+    expect(await post(`<div class="upload-container">${tip}<div class="content">${current}</div></div>`)).toEqual({
+      status: 'rejected',
+      message: notice
+    });
+    expect(await post(current.replace('</form>', tip + '</form>'))).toHaveProperty('status', 'unknown');
+    const other = form('normal');
+    expect(await post(`<div class="upload-container">${tip}<div class="content">${other}</div></div>`)).toHaveProperty(
+      'status',
+      'unknown'
+    );
+  });
+
+  it('keeps a short standalone notice for manual review without trusting arbitrary page or post text', async () => {
+    const notice = '操作状态待确认';
+    const tip = `<div class="tip"><b>${notice}</b></div>`;
+    for (const html of [tip, `<div class="bbscontent">${tip}</div>`, `<p>${notice}</p>`]) {
+      const fetcher = vi.fn(
+        async (_url: string, init?: RequestInit) => new Response(init?.method === 'GET' ? form('normal') : html)
+      );
+      const result = await createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' });
+      expect(result.status).toBe('unknown');
+      expect(result.message.includes(notice)).toBe(html === tip);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
   });
 
   it.each([400, 401, 403, 408, 409, 422, 500])(

@@ -253,7 +253,6 @@ export function MoreAccountPanel({
               loginButtonLabel={needsAccountCheck ? primaryLabel : undefined}
               profile={linuxDoLevelProfile}
               styles={screenStyles}
-              theme={theme}
               onOpenLogin={primaryCommand ? () => void runtime.center.command(primaryCommand) : undefined}
               onRefresh={() => void refreshLinuxDoLevel()}
             />

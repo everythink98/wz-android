@@ -1,7 +1,11 @@
 // @vitest-environment node
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 async function runFixture(
   failures: {
@@ -9,6 +13,7 @@ async function runFixture(
     ime?: { error: unknown };
     animation?: { error: unknown };
     persist?: { error: unknown };
+    build?: boolean;
   } = {}
 ) {
   const originalArgv = process.argv;
@@ -24,7 +29,7 @@ async function runFixture(
   let artifact: { sourceHash: string; apkHash: string; buildId: string } | undefined;
   let report: { results: { error?: string }[] } | undefined;
   let animation = '1';
-  const exec = vi.fn((_command: string, args: readonly string[]) => {
+  const exec = vi.fn((_command: string, args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (_command.endsWith('aapt2') || _command.endsWith('aapt2.exe'))
       return "package: name='com.wz.reader' versionCode='42' versionName='fixture'";
     const command = args.slice(2).join(' ');
@@ -46,7 +51,7 @@ async function runFixture(
     if (command.includes('run-as')) return '{}';
     return '';
   });
-  const agent = vi.fn((args: readonly string[]) => {
+  const agent = vi.fn((args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (args[0] === 'close' && failures.close) throw failures.close.error;
     return '';
   });
@@ -55,7 +60,8 @@ async function runFixture(
   vi.doMock('node:fs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('node:fs')>()),
     mkdirSync: vi.fn(),
-    readdirSync: () => [],
+    readdirSync: (directory: string, options?: { withFileTypes?: boolean }) =>
+      !options?.withFileTypes && directory.endsWith('patches') ? ['fixture.patch'] : [],
     readFileSync: (file: string, encoding?: string) =>
       file === `${apk}.json` ? JSON.stringify(artifact) : encoding ? bytes.toString() : bytes,
     writeFileSync: (file: string, value: string) => {
@@ -66,6 +72,9 @@ async function runFixture(
     }
   }));
   vi.doMock('../../scripts/agent-device-runtime.mjs', () => ({ runAgentDevice: agent }));
+  vi.doMock('../../scripts/device-proof-build.mjs', () => ({
+    buildDeviceProof: () => ({ apk, buildId: 'fixture-build' })
+  }));
   vi.doMock('../../scripts/device-apk-signer.mjs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../scripts/device-apk-signer.mjs')>()),
     findApkSignerJar: () => 'fixture-signer',
@@ -91,8 +100,7 @@ async function runFixture(
       'emulator-fixture',
       '--output',
       path.resolve('.codex-tmp/composer-lifecycle-output'),
-      '--apk',
-      apk,
+      ...(failures.build ? ['--build'] : ['--apk', apk]),
       '--cases',
       scenario.id
     ];
@@ -108,11 +116,30 @@ async function runFixture(
     vi.doUnmock('node:child_process');
     vi.doUnmock('node:fs');
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
+    vi.doUnmock('../../scripts/device-proof-build.mjs');
     vi.doUnmock('../../scripts/device-apk-signer.mjs');
     vi.resetModules();
   }
   return { outcome, exec, agent, animation, report, exitCode, launchFailure };
 }
+
+it('keeps signing inputs out of the composer build, inspection and device commands (RELEASE-01)', async () => {
+  vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
+  vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
+  vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+  vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+  const { exec, agent, outcome } = await runFixture({ build: true });
+  expect(outcome.kind).toBe('passed');
+  expect(exec.mock.calls.map(([command]) => command)).toEqual(expect.arrayContaining(['adb', 'git', process.execPath]));
+  expect(agent).toHaveBeenCalledOnce();
+  for (const options of [...exec.mock.calls.map((call) => call[2]), ...agent.mock.calls.map((call) => call[1])]) {
+    const env = options?.env ?? process.env;
+    expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
+    expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
+    expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
+    expect(env.JAVA_OPTS).toBe('-Xmx1g');
+  }
+});
 
 it('restores window animation even when restoring the real IME fails', async () => {
   const failure = new Error('IME restoration failed');

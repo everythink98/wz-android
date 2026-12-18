@@ -4,7 +4,7 @@ import { Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-nat
 import { WebView } from 'react-native-webview';
 import type { CustomBlockRenderer } from 'react-native-render-html';
 import type { ReaderSettings } from '@/domain/reader/readerData';
-import { imageRequestHeadersForUrl } from '@/platform/media/imageRequestSource';
+import { imageRequestHeadersForUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
 import { inlineForumImageDisplaySize } from '@/platform/media/inlineMedia';
 import { nsEmbedFromUrl, shouldAllowBilibiliWebViewNavigation } from '@/domain/forum/videoEmbeds';
 import { type ReaderTheme } from '@/ui/theme/tokens';
@@ -18,6 +18,7 @@ import {
 import { createHtmlRendererStyles } from './htmlStyles';
 import { useContentBoundarySpacing } from './TopicContentPresentation';
 import { FORUM_AUDIO_TAG, FORUM_LINK_CARD_TAG, FORUM_VIDEO_STICKER_TAG, FORUM_VIDEO_TAG } from '@/domain/forum/html';
+import { forumExpressionLabel } from '@/domain/forum/forumContentMedia';
 import { isNodeSeekHost } from '@/domain/forum/sourceCatalog';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
@@ -200,6 +201,7 @@ function ForumVideoStickerDocument({
 }
 
 function ForumVideoSticker({
+  accessibilityLabel,
   fallbackSrc,
   loadingColor,
   mediaContext,
@@ -209,6 +211,7 @@ function ForumVideoSticker({
   src,
   videoStyle
 }: {
+  accessibilityLabel: string;
   fallbackSrc: string;
   loadingColor: string;
   mediaContext: ForumMediaRequestContext;
@@ -226,12 +229,19 @@ function ForumVideoSticker({
     const headers = videoStickerRequestHeaders(src, mediaContext, nodeSeekUserAgent, referrerPolicy);
     return headers ? { uri: src, headers } : undefined;
   }, [mediaContext, nodeSeekUserAgent, referrerPolicy, src]);
-  const requestIdentity = `video-sticker:${mediaSessionIdentity}:${src}:referrer:${source?.headers.Referer || 'none'}`;
+  const requestIdentity = `video-sticker:${mediaSessionIdentity}:${src}:referrer:${mediaReferrerIdentity(source?.headers)}`;
   return (
-    <View pointerEvents="none" style={videoStyle}>
+    <View
+      accessible
+      accessibilityLabel={accessibilityLabel}
+      accessibilityRole="image"
+      pointerEvents="none"
+      style={videoStyle}
+    >
       {fallbackSrc ? (
         <ManagedTopicMediaImage
           contentFit="contain"
+          decorative
           kind="sticker"
           mediaContext={mediaContext}
           nodeSeekMediaUserAgent={nodeSeekUserAgent}
@@ -369,6 +379,7 @@ export function createContentMediaRenderers({
     const attributes = props.tnode.attributes || {};
     const src = attributes.src || '';
     const fallbackSrc = attributes['data-fallback-src'] || '';
+    const label = forumExpressionLabel(attributes.alt, attributes.title);
     const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
     const contentWidth = useForumContentWidth();
     const size = inlineForumImageDisplaySize(attributes, settings.fontScale, contentWidth);
@@ -376,6 +387,7 @@ export function createContentMediaRenderers({
     if (!src || !isVideoStickerUrl(src)) {
       return (
         <ManagedTopicMediaImage
+          accessibilityLabel={label}
           contentFit="contain"
           kind="sticker"
           mediaContext={mediaContext}
@@ -389,6 +401,7 @@ export function createContentMediaRenderers({
     return (
       <ForumVideoSticker
         key={`${mediaSessionIdentity}:${src}`}
+        accessibilityLabel={label}
         fallbackSrc={fallbackSrc}
         loadingColor={theme.primary}
         mediaContext={mediaContext}
@@ -410,6 +423,7 @@ export function createContentMediaRenderers({
       const key = `${mediaSessionIdentity}:${src}`;
       const media = {
         boundarySpacing,
+        contentType: attributes['data-stream-type'] === 'hls' ? ('hls' as const) : undefined,
         mediaContext,
         nodeSeekMediaUserAgent,
         referrerPolicy: normalizeMediaReferrerPolicy(attributes.referrerpolicy),
@@ -417,14 +431,7 @@ export function createContentMediaRenderers({
         theme
       };
       if (kind === 'audio') return <ManagedTopicContentAudio key={key} {...media} />;
-      return (
-        <ManagedTopicContentVideo
-          key={key}
-          {...media}
-          poster={attributes.poster}
-          contentType={attributes['data-stream-type'] === 'hls' ? 'hls' : undefined}
-        />
-      );
+      return <ManagedTopicContentVideo key={key} {...media} poster={attributes.poster} />;
     };
   }
 

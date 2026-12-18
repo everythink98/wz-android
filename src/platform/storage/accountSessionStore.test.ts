@@ -26,17 +26,19 @@ vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
 const asyncStorage = AsyncStorage as typeof AsyncStorage & { __store: Map<string, string> };
 
 describe('account session store', () => {
-  it('retains a pending logout across a later handoff marker and restore', async () => {
-    await saveAccountSessionSnapshot({
-      site: 'linuxdo',
+  async function startHandoff(pending: Pick<AccountSessionSnapshot, 'logoutPending'> = {}) {
+    const snapshot = testAccountSnapshot('linuxdo', 'confirmed', {
       status: 'logged-in',
-      identityTrust: 'confirmed',
-      cookieSummary: [],
-      isVerifying: false,
       currentUser: testForumUser('linuxdo', '7', 'alice'),
-      logoutPending: true
+      ...pending
     });
+    await saveAccountSessionSnapshot(snapshot);
     await markAccountSessionHandoffPending('linuxdo');
+    return snapshot;
+  }
+
+  it('retains a pending logout across a later handoff marker and restore', async () => {
+    await startHandoff({ logoutPending: true });
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
       handoffPending: true,
       logoutPending: true
@@ -44,16 +46,7 @@ describe('account session store', () => {
   });
 
   it('retains the saved identity and pending handoff across ordinary account saves until current completion', async () => {
-    const snapshot: AccountSessionSnapshot = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      cookieSummary: [],
-      isVerifying: false,
-      identityTrust: 'confirmed',
-      currentUser: testForumUser('linuxdo', '7', 'alice')
-    };
-    await saveAccountSessionSnapshot(snapshot);
-    await markAccountSessionHandoffPending('linuxdo');
+    const snapshot = await startHandoff();
     await saveAccountSessionSnapshot(snapshot);
     await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
       handoffPending: true,
@@ -70,16 +63,7 @@ describe('account session store', () => {
   });
 
   it('preserves a pending handoff when completion is superseded during its storage read', async () => {
-    const snapshot: AccountSessionSnapshot = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      cookieSummary: [],
-      isVerifying: false,
-      identityTrust: 'confirmed',
-      currentUser: testForumUser('linuxdo', '7', 'alice')
-    };
-    await saveAccountSessionSnapshot(snapshot);
-    await markAccountSessionHandoffPending('linuxdo');
+    const snapshot = await startHandoff();
     const stored = await AsyncStorage.getItem('account-session.v1.linuxdo');
     const entered = Promise.withResolvers<void>();
     const read = Promise.withResolvers<string | null>();

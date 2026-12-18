@@ -7,6 +7,7 @@ import {
   type QueryKey
 } from '@tanstack/react-query';
 import { useCallback, useSyncExternalStore } from 'react';
+import type { SearchSort } from '@/domain/forum/feed';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { SourceSearchFilter } from '@/domain/forum/searchFilters';
 import { isSessionSource, type DiscourseSource, type NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -66,24 +67,24 @@ export function linuxDoPollCapabilitiesQuery(
 const writeReceiptRootKey = ['forum-write-receipts'] as const;
 const writeReceiptSourceKey = (source: Source) => [...writeReceiptRootKey, source] as const;
 
+type ReceiptOwner = { identityKey: string; sessionEpoch: number };
+export type WriteReceiptTarget = ReceiptOwner & { targetKey: string };
+
 export const forumWriteReceiptKeys = {
   source: writeReceiptSourceKey,
-  topicActions: (source: AccountDataSource, scope: { identityKey: string; sessionEpoch: number; topicKey: string }) =>
+  notificationRead: (source: NotificationSource, scope: WriteReceiptTarget) =>
+    [...writeReceiptSourceKey(source), 'notification-read', scope] as const,
+  topicActions: (source: AccountDataSource, scope: ReceiptOwner & { topicKey: string }) =>
     [...writeReceiptSourceKey(source), 'topic-actions', scope] as const,
-  replySubmission: (
-    source: AccountDataSource,
-    scope: { identityKey: string; sessionEpoch: number; targetKey: string },
-    fingerprint: string
-  ) => [...writeReceiptSourceKey(source), 'reply-submission', scope, fingerprint] as const,
-  replyChange: (source: AccountDataSource, scope: { identityKey: string; sessionEpoch: number; actionKey: string }) =>
+  replySubmission: (source: AccountDataSource, scope: WriteReceiptTarget, fingerprint: string) =>
+    [...writeReceiptSourceKey(source), 'reply-submission', scope, fingerprint] as const,
+  replyChange: (source: AccountDataSource, scope: ReceiptOwner & { actionKey: string }) =>
     [...writeReceiptSourceKey(source), 'reply-change', scope] as const,
-  uploadUncertain: (
-    source: AccountDataSource,
-    scope: { identityKey: string; sessionEpoch: number; targetKey: string }
-  ) => [...writeReceiptSourceKey(source), 'upload-uncertain', scope] as const,
-  nodeSeekPoll: (scope: { identityKey: string; sessionEpoch: number; pollId: string; kind: 'vote' | 'lock' }) =>
+  uploadUncertain: (source: AccountDataSource, scope: WriteReceiptTarget) =>
+    [...writeReceiptSourceKey(source), 'upload-uncertain', scope] as const,
+  nodeSeekPoll: (scope: ReceiptOwner & { pollId: string; kind: 'vote' | 'lock' }) =>
     [...writeReceiptSourceKey('nodeseek'), 'poll', scope] as const,
-  discoursePolicy: (account?: { identityKey: string; sessionEpoch: number }) =>
+  discoursePolicy: (account?: ReceiptOwner) =>
     [
       ...writeReceiptSourceKey('linuxdo'),
       'policy',
@@ -183,7 +184,7 @@ type SearchKeyOptions = ReadScope & {
   filter?: SourceSearchFilter;
   lane: 'pages' | 'preview';
   query: string;
-  sort: string;
+  sort: SearchSort;
 };
 type SearchCandidateScope = ReadScope & { categoryId?: string };
 type TopicScope = ReadScope & { topicId: string };

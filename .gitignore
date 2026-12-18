@@ -15,6 +15,7 @@ modules/*/android/build/
 .claude/
 .codex-tmp/
 /android/
+/dist/android/
 /dev/android-baseline-profile/build/
 **/__pycache__/
 memory/

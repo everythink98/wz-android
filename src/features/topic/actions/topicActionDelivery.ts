@@ -1,6 +1,9 @@
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
-import { type Fetcher, isDefinitiveHttpRejection, type RequestDispatchState } from '@/platform/network/request';
+import type { Fetcher, RequestDispatchState } from '@/platform/network/request';
+import { explicitWriteRejection, isRawUnauthorized, isWriteRejected } from '@/platform/network/writeOutcome';
+import { isLinuxDoCloudflareError } from '@/sources/errors';
+import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
 import type { ReplyWriteReceipt } from '@/sources/replyReceipt';
 
 export type TopicWriteDelivery = { dispatchState: RequestDispatchState; status?: number };
@@ -11,7 +14,7 @@ export class HandledMutationError extends Error {
     readonly outcome: 'blocked' | 'canceled' | 'failure' | 'stale',
     readonly reason: ReturnType<typeof normalizeDiagnosticReason>,
     readonly serverConfirmed = false,
-    readonly serverRejected = false
+    readonly serverRejected?: boolean
   ) {
     super(message);
   }
@@ -28,8 +31,13 @@ export function mutationFailure(error: unknown, outcome: HandledMutationError['o
 }
 
 export function siteActionFailure(error: unknown) {
-  const rejected = Boolean(error && typeof error === 'object' && 'serverRejected' in error && error.serverRejected);
-  return new HandledMutationError(errorMessage(error), 'failure', normalizeDiagnosticReason(error), false, rejected);
+  return new HandledMutationError(
+    errorMessage(error),
+    'failure',
+    normalizeDiagnosticReason(error),
+    false,
+    explicitWriteRejection(error)
+  );
 }
 
 export function observeWriteDelivery(fetcher: Fetcher, delivery?: TopicWriteDelivery, method?: string): Fetcher {
@@ -43,24 +51,22 @@ export function observeWriteDelivery(fetcher: Fetcher, delivery?: TopicWriteDeli
 
 export function writeDeliveryOutcome(delivery: TopicWriteDelivery, error: unknown) {
   if (error instanceof HandledMutationError && error.serverConfirmed) return 'confirmed';
-  if (
-    !delivery.dispatchState.mayHaveSent ||
-    isRawUnauthorized(error) ||
-    (error instanceof HandledMutationError && error.serverRejected) ||
-    isDefinitiveHttpRejection(delivery.status)
-  )
-    return 'failed';
-  return 'uncertain';
+  if (!delivery.dispatchState.mayHaveSent) return 'failed';
+  // A challenge page says nothing about the outcome of a dispatched forum action.
+  if (isLinuxDoCloudflareError(error)) return 'uncertain';
+  return isWriteRejected(error, delivery.status) ? 'failed' : 'uncertain';
+}
+
+export function unconfirmedWriteFailure(error: unknown, message: string) {
+  // The outer mutation owns account expiry and verification, even if the write needs reconciliation.
+  if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error)) return error;
+  return new HandledMutationError(message, 'failure', 'unconfirmed');
 }
 
 export function assertReplyChangeReceipt(receipt: ReplyWriteReceipt) {
   if (receipt.kind === 'rejected')
     throw new HandledMutationError(receipt.message, 'failure', 'invalid_response', false, true);
   if (receipt.kind !== 'confirmed') throw new HandledMutationError(receipt.message, 'failure', 'unconfirmed');
-}
-
-export function isRawUnauthorized(error: unknown) {
-  return Boolean(error && typeof error === 'object' && (error as { reason?: unknown }).reason === 'http-401');
 }
 
 export function isLoginRequiredError(error: unknown) {

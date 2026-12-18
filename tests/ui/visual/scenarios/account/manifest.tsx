@@ -199,7 +199,7 @@ function createLinuxDoLevelProfile(): LinuxDoLevelProfile {
 }
 
 function LinuxDoLevelScenario() {
-  const { styles, theme } = useReaderThemeStyles(createMoreScreenStyles);
+  const { styles } = useReaderThemeStyles(createMoreScreenStyles);
   const sessions = createLoggedInSessions();
   return (
     <LinuxDoLevelPanel
@@ -209,7 +209,6 @@ function LinuxDoLevelScenario() {
       profile={createLinuxDoLevelProfile()}
       siteSession={sessions.linuxdo}
       styles={styles}
-      theme={theme}
       onOpenLogin={noop}
       onRefresh={noop}
     />

@@ -6,7 +6,8 @@ import { TChildrenRenderer, type CustomBlockRenderer, type TNode } from 'react-n
 import {
   FORUM_INLINE_MEDIA_LINE_TAG,
   FORUM_STICKER_ROW_TAG,
-  FORUM_STICKER_TAG
+  FORUM_STICKER_TAG,
+  forumExpressionLabel
 } from '@/domain/forum/forumContentMedia';
 import { inlineForumImageDisplaySize } from '@/platform/media/inlineMedia';
 import { imageSourceFromUrl, normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
@@ -49,7 +50,7 @@ export function createForumStickerRenderers({
     const attributes = props.tnode.attributes || {};
     const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
     const src = attributes.src || '';
-    const label = attributes.alt || attributes.title || '';
+    const label = forumExpressionLabel(attributes.alt, attributes.title);
     const contentWidth = useForumContentWidth();
     const normalizedSrc = normalizeImagePreviewUrl(src).trim();
     const source = imageSourceFromUrl(src, {
@@ -77,7 +78,7 @@ export function createForumStickerRenderers({
       return <Text style={textStyle}>{label}</Text>;
     }
     const imageProps: ForumStickerImageRenderProps = {
-      accessibilityLabel: label || '表情',
+      accessibilityLabel: label,
       onLoad: (event) => {
         const dimensions = { height: event.source.height, width: event.source.width };
         if (

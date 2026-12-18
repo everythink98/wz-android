@@ -1,12 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { prepareRequestToSend, RequestTimeoutError, type Fetcher } from '@/platform/network/request';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../../tests/helpers/uploadReceipt';
-import {
-  MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
-  normalizeYaohuoVideoAsset,
-  uploadYaohuoReplyImage,
-  uploadYaohuoVideo
-} from './imageUpload';
+import { MAX_YAOHUO_VIDEO_UPLOAD_BYTES, uploadYaohuoReplyImage, uploadYaohuoVideo } from './imageUpload';
 
 const file = { uri: 'file:///video.mp4', name: 'video.mp4', mimeType: 'video/mp4', size: 100 };
 const image = { ...file, uri: 'file:///photo.png', name: 'photo.png', mimeType: 'image/png' };
@@ -35,12 +30,15 @@ describe('妖火图床回执', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it.each([{ name: 'mp4' }, { uri: '   ' }])(
-    'rejects a video with missing extension or URI before opening the transport (%j)',
-    (values) => {
-      expect(() => normalizeYaohuoVideoAsset({ ...file, ...values })).toThrow();
-    }
-  );
+  it.each([
+    [{ name: 'mp4' }, '请选择受支持的视频文件'],
+    [{ uri: '   ' }, '视频文件为空或无法读取'],
+    [{ size: MAX_YAOHUO_VIDEO_UPLOAD_BYTES + 1 }, '50 MiB']
+  ] as const)('rejects invalid video %j before sending', async (values, reason) => {
+    const fetcher = vi.fn<Fetcher>();
+    await expect(uploadYaohuoVideo({ file: { ...file, ...values }, fetcher })).rejects.toThrow(reason);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 
   it.each([{ success: false }, { ok: false }])(
     'recognizes an explicit rejection from the media bed even when the response includes a URL (%j)',
@@ -150,9 +148,6 @@ describe('妖火图床回执', () => {
       return mockUploadReceipt(Response.json({ data: direct }), url);
     });
     await expect(uploadYaohuoVideo({ file, fetcher })).resolves.toBe(direct);
-    await expect(
-      uploadYaohuoVideo({ file: { ...file, size: MAX_YAOHUO_VIDEO_UPLOAD_BYTES + 1 }, fetcher })
-    ).rejects.toThrow('50 MiB');
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([

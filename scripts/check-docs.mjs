@@ -11,6 +11,9 @@ const optionalRepositoryPaths = new Set([
   'android/app/build/outputs/apk/release',
   'android/app/build/outputs/apk/release/app-arm64-v8a-release.apk',
   'android/app/build/outputs/apk/release/app-x86_64-smoke-dev.apk',
+  'dist/android',
+  'dist/android/smoke/app-x86_64-smoke-dev.apk',
+  'dist/android/smoke/app-arm64-v8a-smoke-dev.apk',
   'node_modules/expo-file-system/android/build/test-results/testDebugUnitTest',
   'node_modules/react-native/ReactAndroid/build/test-results/testDebugUnitTest',
   'release-manifest.json'

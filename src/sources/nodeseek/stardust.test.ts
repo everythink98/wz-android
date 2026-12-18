@@ -78,6 +78,104 @@ describe('NodeSeek composer write protocols', () => {
     ]);
   });
 
+  it.each([
+    { kind: 'empty', record: {} },
+    { kind: 'missing amount', record: { id: 9, peer_id: 7 } },
+    { kind: 'invalid amount', record: { id: 9, peer_id: 7, diff: 'NaN' } },
+    { kind: 'negative amount', record: { id: 9, peer_id: 7, diff: -2 } },
+    { kind: 'wrong payer', record: { id: 9, peer_id: 8, diff: 5 } },
+    { kind: 'wrong receiver', record: { id: 9, member_id: 99, peer_id: 7, ref_id: 1001, diff: 5 } },
+    { kind: 'wrong reference', record: { id: 9, member_id: 42, peer_id: 7, ref_id: 999, diff: 5 } }
+  ])('does not mark an account paid from a $kind record (WRITE-03)', async ({ record }) => {
+    const options = {
+      receive: { ...receipt, oneTime: true },
+      userAgent: 'test-agent',
+      fetcher: async (input: string) =>
+        Response.json({
+          success: true,
+          records: new URL(input).searchParams.has('peer_id') ? [record] : [{ id: 10, peer_id: 8, diff: 5 }],
+          exist_more: false
+        })
+    };
+    await expect(fetchNodeSeekStardustPaymentPage({ ...options, peerId: '7' })).rejects.toThrow(
+      'NodeSeek Stardust 返回内容格式不正确'
+    );
+    await expect(fetchNodeSeekStardustStatus({ ...options, currentMemberId: '7' })).resolves.toMatchObject({
+      closed: true,
+      paid: null,
+      paymentCount: 1,
+      totalAmount: 5
+    });
+  });
+
+  it.each(['overall', 'peer'])(
+    'preserves verified rows on a mixed %s page without claiming it is complete (WRITE-03)',
+    async (list) => {
+      const valid = { id: 9, member_id: 42, ref_id: 1001, peer_id: 7, diff: 5 };
+      const payments: boolean[] = [];
+      const page = await fetchNodeSeekStardustPaymentPage({
+        receive: { ...receipt, receiverMemberId: '042', oneTime: true },
+        userAgent: 'test-agent',
+        peerId: list === 'peer' ? '7' : undefined,
+        onPayment: () => payments.push(true),
+        fetcher: async () =>
+          Response.json({
+            success: true,
+            records: [{}, valid, { ...valid, id: 8, member_id: 99 }, { ...valid, id: 7, ref_id: 999 }],
+            exist_more: false
+          })
+      });
+      expect(payments).toEqual([true]);
+      expect(page.continuation.kind).toBe('unavailable');
+      expect(page.records).toEqual([{ id: 9, payerId: 7, amount: 5, createdAt: '' }]);
+      expect(summarizeNodeSeekStardustPaymentPages([page]).totals).toEqual({
+        participantCount: 1,
+        paymentCount: 1,
+        totalAmount: 5,
+        partial: true
+      });
+    }
+  );
+
+  it('retains a verified payer record without presenting it as the overall list when that list is invalid', async () => {
+    const status = await fetchNodeSeekStardustStatus({
+      receive: { ...receipt, oneTime: true },
+      currentMemberId: '7',
+      userAgent: 'test-agent',
+      fetcher: async (input) =>
+        Response.json({
+          success: true,
+          records: new URL(input).searchParams.has('peer_id') ? [{ id: 9, peer_id: 7, diff: 5 }] : [{}],
+          exist_more: false
+        })
+    });
+    expect(status).toMatchObject({ paid: true, closed: true, partial: true });
+    expect(status.pages).toBeUndefined();
+  });
+
+  it('recovers the payer from verified overall records if the filtered query is offline', async () => {
+    const status = await fetchNodeSeekStardustStatus({
+      receive: receipt,
+      currentMemberId: '7',
+      userAgent: 'test-agent',
+      fetcher: async (input) => {
+        if (new URL(input).searchParams.has('peer_id')) throw new Error('offline');
+        return Response.json({ success: true, records: [{ id: 9, peer_id: 7, diff: 5 }], exist_more: false });
+      }
+    });
+    expect(status).toMatchObject({ paid: true, closed: false, paymentCount: 1, totalAmount: 5 });
+  });
+
+  it('does not close a one-time request on an empty payment record (WRITE-03)', async () => {
+    await expect(
+      fetchNodeSeekStardustStatus({
+        receive: { ...receipt, oneTime: true },
+        userAgent: 'test-agent',
+        fetcher: async () => Response.json({ success: true, records: [{}], exist_more: false })
+      })
+    ).rejects.toThrow('NodeSeek Stardust 返回内容格式不正确');
+  });
+
   it('marks incomplete payment totals when a continuation is unavailable', async () => {
     for (const cursor of [undefined, 90]) {
       let requests = 0;
@@ -97,7 +195,7 @@ describe('NodeSeek composer write protocols', () => {
         closed: false,
         partial: true
       });
-      expect(result.firstPage?.continuation).toEqual(
+      expect(result.pages?.[0]?.continuation).toEqual(
         cursor ? { kind: 'next', beforeId: cursor } : { kind: 'unavailable' }
       );
       expect(requests).toBe(1);
@@ -207,7 +305,7 @@ describe('NodeSeek composer write protocols', () => {
       records: diffs.map((diff) => ({ diff })),
       exist_more: false
     });
-    await expect(status(records(3, -2, '5'), records(5), false)).resolves.toMatchObject({
+    await expect(status(records(3, 0, '5'), records(5), false)).resolves.toMatchObject({
       participantCount: null,
       paymentCount: 3,
       totalAmount: 8,

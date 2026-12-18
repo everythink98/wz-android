@@ -910,6 +910,106 @@ describe('Android topic content splitting', () => {
     ]);
   });
 
+  it.each(['opening', 'reply', 'quoted-reply', 'accepted-answer', 'signature'] as const)(
+    'preserves authored breaks and inline formatting across different emoji (%s)',
+    (role) => {
+      const emoji = (index: number) => `<img class="emoji" src="https://img.example/${index}.png" alt=":${index}:">`;
+      const run = Array.from({ length: 9 }, (_, i) => emoji(i)).join('');
+      const html = `<p>前<strong>${run}</strong>后<br>下一行</p>`;
+      const { rows } = compilePost('v2ex', role, html);
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ type: 'richText', networkMediaCount: 9 });
+      expect(selectionToken(rows[0]!).owners).toMatchObject([
+        { text: '前后\n下一行', tape: Array.from({ length: 9 }, (_, i) => ({ at: 1, text: `:${i}:` })) }
+      ]);
+      const [row] = renderedContentRows({ rows });
+      expect(parseHtml(row!.html).querySelectorAll('strong forum-inline-image')).toHaveLength(9);
+      expect(forumContentRowPlainText(row!)).toBe('前:0::1::2::3::4::5::6::7::8:后\n下一行');
+    }
+  );
+
+  it('labels only uncaptioned emoji and preserves authored alternatives and ordinary inline pictures', () => {
+    const { rows } = compilePost(
+      'linuxdo',
+      'reply',
+      '<p>前<img src="https://img.example/emoji/a.png" alt=" " title=" ">' +
+        '<img src="https://img.example/b.png" role="emoji">' +
+        '<img src="https://img.example/c.png" class="emoji" alt="笑" title="微笑">' +
+        '<img src="https://img.example/d.png" class="emoji" title="眨眼">' +
+        '<img src="https://img.example/e.png" class="embedded_image" width="16" height="16">后</p>'
+    );
+    expect(selectionToken(rows[0]!).owners).toMatchObject([
+      { text: '前后', tape: ['表情', '表情', '笑', '眨眼', ''].map((text) => ({ at: 1, text })) }
+    ]);
+    expect(forumContentRowPlainText(rows[0]!)).toBe('前表情表情笑眨眼后');
+  });
+
+  it('keeps emoji with adjacent text when previewable images exhaust a row', () => {
+    const emoji = '<img src="https://img.example/emoji/joy.png" alt=":joy:">';
+    const pictures = Array.from({ length: 5 }, (_, i) => `https://img.example/${i}.webp`);
+    const markup = pictures.map((url) => `<img src="${url}">`);
+    const html = `<p>${markup.slice(0, 4).join('')}前${emoji.repeat(6)}后${markup[4]}</p>`;
+    const plan = compilePost('nodeseek', 'reply', html);
+
+    expect(plan.rows.map((row) => row.networkMediaCount)).toEqual([10, 1]);
+    expect(selectedTexts(plan.rows)).toEqual(['前后']);
+    expect(plan.previewImages.map((image) => image.source)).toEqual(pictures);
+  });
+
+  it.each([
+    ['dense paragraph', '前', 41, true],
+    ['long paragraph', '前'.repeat(13_000), 1, true],
+    ['unwrapped text', '前'.repeat(2_300), 5, false]
+  ] as const)('keeps the text and its attachments in one selectable owner for %s', (_, prefix, count, wrapped) => {
+    const emoji = '<img class="emoji" src="https://img.example/sob.png" alt=":sob:">';
+    const content = prefix + emoji.repeat(count) + '后';
+    const { rows } = compilePost('linuxdo', 'reply', wrapped ? `<p>${content}</p>` : content);
+    expect(rows.map((row) => row.networkMediaCount)).toEqual([count]);
+    expect(forumContentRowPlainText(rows[0]!)).toBe(prefix + ':sob:'.repeat(count) + '后');
+  });
+
+  it('bounds large emoji runs by markup size and keeps every attachment in order', () => {
+    const urls = Array.from({ length: 1000 }, (_, i) => `https://img.example/emoji/${i}.png`);
+    const html = `<p>${urls.map((url) => `<img src="${url}" alt=":joy:">`).join('')}</p>`;
+    const rows = renderedContentRows(compilePost('linuxdo', 'reply', html));
+
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((row) => row.networkMediaCount <= 80 && row.html.length <= 16_384)).toBe(true);
+    expect(rows.flatMap(imageUrlsInPlannedRow)).toEqual(urls);
+    expect(rows.reduce((count, row) => count + row.networkMediaCount, 0)).toBe(urls.length);
+  });
+
+  it('keeps a run of emoji in a disclosure title and table cell without replacing either with a notice', () => {
+    const emoji = '<img class="emoji" src="https://img.example/sob.png" alt=":sob:" width="20" height="20">';
+    const run = emoji.repeat(6);
+    const html = `<details><summary>标题${run}</summary><table><tr><td>内容${run}</td></tr></table></details>`;
+    const { rows } = compilePost('linuxdo', 'reply', html);
+    const [title, table] = rows;
+    if (title?.type !== 'disclosureHeader' || table?.type !== 'table') throw new Error('Missing disclosure or table');
+    expect(parseHtml(title.titleHtml).querySelectorAll('forum-inline-image')).toHaveLength(6);
+    expect(title.networkMediaCount).toBe(6);
+    expect(forumContentRowPlainText(title)).toBe('标题' + ':sob:'.repeat(6));
+    expect(JSON.parse(title.selectionToken).owners[0]).toMatchObject({
+      text: '标题',
+      tape: Array.from({ length: 6 }, () => ({ at: 2, text: ':sob:' }))
+    });
+    expect(parseHtml(table.html).querySelectorAll('td forum-inline-image')).toHaveLength(6);
+    expect(table.networkMediaCount).toBe(6);
+  });
+
+  it('keeps a linked emoji in the disclosure heading without embedding another action', () => {
+    const emoji = '<img class="emoji" src="https://img.example/sob.png" alt=":sob:" width="20" height="20">';
+    const title = `&lt;正文&gt;<a href="https://example.com/"><strong>前${emoji}后</strong></a>`;
+    const { rows } = compilePost('linuxdo', 'reply', `<details><summary>${title}</summary><p>内容</p></details>`);
+    const header = rows[0];
+    if (header?.type !== 'disclosureHeader') throw new Error('Missing disclosure heading');
+    const rendered = parseHtml(header.titleHtml);
+    expect(rendered.querySelectorAll('a')).toHaveLength(0);
+    expect(rendered.querySelectorAll('forum-inline-image')).toHaveLength(1);
+    expect(forumContentRowPlainText(header)).toBe('<正文>前:sob:后');
+  });
+
   it('keeps same-line image runs in bounded rich-text rows', () => {
     const urls = Array.from({ length: 9 }, (_, index) => `https://img.example/${index}.webp`);
     const pure = compilePost(
@@ -1436,29 +1536,31 @@ describe('Android topic content splitting', () => {
   });
 
   it.each([
-    { label: 'sticker', wrapper: 'forum-sticker-row', tag: 'forum-sticker', attrs: '', size: '' },
+    { label: 'sticker', wrapper: 'forum-sticker-row', tag: 'forum-sticker', attrs: '', size: '', perRow: [4, 4, 1] },
     {
       label: 'emoji',
       wrapper: 'forum-inline-media-line',
       tag: 'forum-inline-image',
       attrs: ' class="emoji"',
-      size: ' width="20" height="20"'
+      size: ' width="20" height="20"',
+      perRow: [9]
     }
-  ])('budgets every $tag source without charging text-only labels', ({ label, wrapper, tag, attrs, size }) => {
+  ])('counts every $tag source without charging text-only labels', ({ label, wrapper, tag, attrs, size, perRow }) => {
     const urls = Array.from({ length: 9 }, (_, i) => `https://img.example/${label}-${i}.webp`);
     const media = urls.map(
       (src, i) => `<${tag}${attrs}${size} src="${src}" alt="${label}-${i}">${label}-${i}</${tag}>`
     );
     const html = `<${wrapper}>${media.join('')}<${tag}${attrs} alt="local-emoji">local-emoji</${tag}></${wrapper}>`;
-    const rows = planForumContent(html).rows.map((row) => parseHtml(row.html));
+    const planned = renderedContentRows(compilePost('nodeseek', 'opening', html));
+    const rows = planned.map((row) => parseHtml(row.html));
     const sources = rows.map((root) =>
       root
         .querySelectorAll(tag)
         .map((node) => node.getAttribute('src'))
         .filter(Boolean)
     );
-    expect(rows).toHaveLength(3);
-    expect(sources.every((row) => row.length <= 4)).toBe(true);
+    expect(sources.map((row) => row.length)).toEqual(perRow);
+    expect(planned.map((row) => row.networkMediaCount)).toEqual(perRow);
     expect(sources.flat()).toEqual(urls);
     expect(rows.map((row) => row.text).join('')).toContain('local-emoji');
   });
@@ -1550,7 +1652,7 @@ describe('Android topic content splitting', () => {
         {
           tape: [
             { at: 5, text: '笑' },
-            { at: 6, text: '' }
+            { at: 6, text: '表情' }
           ],
           text: 'A\ud83d\ude00e\u0301B',
           trailing: [{ kind: 'separator', text: '\n' }]
@@ -1671,6 +1773,32 @@ describe('Android topic content splitting', () => {
     expect(owners[0]?.trailing).toContainEqual({ kind: 'separator', text: '\n' });
   });
 
+  it.each(['opening', 'reply'] as const)(
+    'keeps image lines and authored blank lines when copying %s content',
+    (role) => {
+      const image =
+        '<span><a href="https://img.example/a.png"><img alt="图" src="https://img.example/a.png"></a></span>';
+      for (const lines of [1, 2, 3]) {
+        const breaks = '<br>\n'.repeat(lines);
+        const html = `<p>前文${breaks}${image}${breaks}${image}${breaks}后文</p>`;
+        const { rows } = compilePost('nodeseek', role, html);
+        expect(rows.map(forumContentRowPlainText).join('\n')).toBe(
+          ['前文', '图', '图', '后文'].join('\n'.repeat(lines))
+        );
+      }
+    }
+  );
+
+  it('keeps the break between formatted text and a block image outside the native text offsets', () => {
+    const { rows } = compilePost(
+      'v2ex',
+      'reply',
+      '<p><strong>标题<br></strong><img alt="图" src="https://img.example/a.png"><br>说明</p>'
+    );
+    expect(forumContentRowPlainText(rows[0])).toBe('标题\n图\n说明');
+    expect(selectionToken(rows[0]).owners.map((owner) => owner.text)).toEqual(['标题', '说明']);
+  });
+
   it('matches RNRH owner boundaries around block and opaque media', () => {
     const blockImageRows = compilePost(
       'nodeseek',
@@ -1693,13 +1821,17 @@ describe('Android topic content splitting', () => {
     expect(blockImage).toMatchObject({
       owners: [
         {
-          tape: [{ at: 'before\n'.length, text: '插图' }],
-          text: 'before\n',
-          trailing: []
+          tape: [],
+          text: 'before',
+          trailing: [
+            { kind: 'separator', text: '\n' },
+            { kind: 'media', text: '插图' },
+            { kind: 'separator', text: '\n' }
+          ]
         },
         {
           tape: [],
-          text: '\nafter',
+          text: 'after',
           trailing: [{ kind: 'separator', text: '\n' }]
         }
       ],

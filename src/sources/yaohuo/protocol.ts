@@ -1,21 +1,9 @@
-import { isYaohuoContentHost } from '@/domain/forum/topicLinkIdentity.cjs';
+import { isYaohuoLoginUrl, isYaohuoRequestDestination, YAOHUO_LOGIN_FORM } from '@/domain/session/yaohuoLogin';
 import { absoluteUrl, elementText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
 export const YAOHUO_BASE_URL: string = sourceCatalog.yaohuo.baseUrl;
-export const YAOHUO_LOGIN_URL = `${YAOHUO_BASE_URL}/waplogin.aspx?siteid=1000`;
-
-export function isYaohuoLoginUrl(value: string, baseUrl?: string) {
-  try {
-    const actual = new URL(value, baseUrl);
-    const expected = new URL(YAOHUO_LOGIN_URL);
-    if (!isYaohuoRequestUrl(actual.href) || actual.pathname.toLowerCase() !== expected.pathname) return false;
-    const siteIds = [...actual.searchParams].filter(([name]) => name.toLowerCase() === 'siteid');
-    return siteIds.length === 1 && siteIds[0]?.[1] === expected.searchParams.get('siteid');
-  } catch {
-    return false;
-  }
-}
+export const YAOHUO_LOGIN_URL: string = YAOHUO_LOGIN_FORM.loginUrl;
 
 export function isYaohuoLoginRedirect(response: Response, requestUrl: string) {
   const location = response.headers.get('location');
@@ -37,8 +25,7 @@ function normalizeYaohuoUrl(url: URL) {
 function parseYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
   try {
     const parsed = new URL(url, baseUrl);
-    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password) return;
-    return isYaohuoContentHost(parsed.hostname) ? parsed : undefined;
+    return isYaohuoRequestDestination(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }

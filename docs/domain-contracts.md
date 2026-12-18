@@ -18,8 +18,10 @@
 - **LD 士多**的商品、店铺、评价、结算和订单由独立原生路由呈现。入口受 linux.do 来源开关约束，帖子链接仅解析浏览目的地。授权须由本人确认，按当前论坛数字 UID 验证士多身份，收银台另核对 LDC 身份。士多授权失效只断开士多，离开商城或切号即撤销旧页面的请求权限并移除私有查询。
 - **士多账号核对**。LDC、红包或士多授权页关闭后，士多等待 Cookie 交接和论坛账号核对结束，再恢复已有连接。阅读验证接管这些页面时，等待范围包括验证页关闭后的交接。交接失败或因停用来源而中断时，隐藏原账号内容、移除士多私有查询并提供账号核对入口。重试期间保持受限，确认仍是原账号后再恢复原页面。
 - **士多连接中断**。应用退后台时取消尚未挂载的连接页，保留已挂载的授权页。打开主题等其他页面盖住士多时，取消未完成的连接，已建立的连接继续按原有效期判断。授权在离开期间到期，返回士多时再提示。换号或其他验证页接管导致连接或恢复被取消时，保留原有账号提示，不额外报错或弹出连接面板。用户可手动重连，这次取消不记作主动选择「先逛逛」。
-- **士多搜索**。从商品搜索发起论坛登录后，可按原词继续搜索。用户清空或更换已提交的搜索词后，后续登录不得再提交旧词。
+- **士多搜索**。访客从商品搜索发起论坛登录，可将当前目录的搜索词交给首次确认的账号一次。账号重新核对后，只有提交搜索的原账号可以恢复该词。清空、改搜或切换账号后不得再提交旧词。
 - **士多交易**以服务端报价和订单回查为准。确认时重新核价，金额或选券变化须再次确认。先按账号记录订单意图与提交标识，再单次发送。回执不明只查原单，明确重试复用原提交标识。用户选择移除待核对记录时，须按原标识再次查无订单才可移除。本机记录损坏或无法读取时暂停新下单，仍可查看和管理服务端已核实归属的订单。
+- **订单账本升级与回退**。首次读取时按账号迁移旧版 SecureStore 的加密记录，沿用原提交标识。待核对期间，旧存储项保留新版加密账本的引用，原版 1.3.181 读到引用会暂停该账号下单。旧版偏好读取为空时，只有文件不存在或确认为空表才可新建订单。提交前确认没有待恢复的旧副本并同步所在目录。Android 备份与设备迁移同时排除 SecureStore 和它的恢复副本。
+- **保留数据的回退构建**须包含新版账本读取和冲突检查。旧偏好被还原、引用丢失时，账本读取器会重建引用。原版 1.3.181 无法自行读取独立账本。清空待核对记录后移除引用，回退期间新增的旧版记录在下次升级时重新导入。新旧记录冲突时保留两份密文并暂停下单。
 - **收银台**仅在原账号、原订单页面仍有效且 WebView 已挂载时跨前后台保留。收银台关闭或回跳后，在前台重新读取原单判断支付结果。交付内容仅保留在活动详情页，用户主动展开或复制。退后台会中止尚未完成的付款准备并收起交付内容。验收见 [LIVE-STORE](../tests/live/agent-live.md)。
 - **妖火图片自动选源**：用同源、无文件的 `OPTIONS` 回执确认图床允许上传。主图床的检查未确认上传能力或发出后遇到网络故障时，检查备用图床。认证、限流、安全验证和回执来源异常会终止本次操作。每次自动选源最多发出一次图片上传请求。
 - **上传结果核对**：发帖、编帖的待核对记录随 SQLite 草稿保存。主题和私信回复的锁仅存于同账号、同会话的进程内，linux.do 私信两种入口按原站会话 ID 共用该锁。妖火图片可在人工核对后手动改选备用图床。视频仅用于发帖、编帖和主题回复，妖火私信保留原生输入和 2000 字上限。
@@ -33,9 +35,14 @@
 
 - **视频加载与全屏交接**。当前播放器绑定的原生显示区域有了有效宽高，才加载视频。列表行完成布局可能早于这个时点。尺寸变化和全屏往返不重复加载同一来源。进入全屏时先保留可见画面，再发出全屏事件。只有同一播放器的同一视频能沿用这幅画面。全屏期间回收列表行不会中断播放，退出后若原行已回收就释放播放器。播放出错、切换视频或目标视图移除时，立即撤下交接画面。
 
+- **播放缓存**。音频和视频都保留来源声明的 HLS 类型。论坛播放器按 Media3 的请求用途分流。HLS 主清单、子清单、密钥请求以及 DASH 清单请求绕过媒体磁盘缓存，即使同一地址已作为普通文件或分片缓存。Media3 可以复用内存中的密钥。普通文件和分片遵守响应缓存策略，HTTP 200 的 HTML 页面不写入播放缓存。升级播放器时用实际 HLS 和动态 DASH 播放源复验。
+
 - **Android 上传**。带 `withUploadTransport` 标记的请求由 XHR 发送。实际发送后交给上传停滞和等待响应计时器。原生层消费并移除内部的 `X-WZ-Upload-Single-Shot` 标记，`OneShotRequestBody` 和 `SingleShotUploadNetworkGuard` 共同限制请求只发送一次。跳转本身不能确认附件或帖子已创建。
 
 - **回复重发确认**。主题回复和私信发送后若回执不明，进程内按站点、账号、登录会话、目标和发送内容的摘要保留记录。退出再进入仍需核对，linux.do 同一私信的主题页和消息页共用记录。收到成功回执后清除记录。
+- **通知已读**。同一账号、登录会话和阅读目标共用回执。已发出但未确认的请求在退出重入后仍需手动重试。会话内新到的消息按消息标识单独判断，私信的可见楼层和阅读时长只由当前页面采集。
+- **星尘付款**。同一付款账号、收款人和 `refId` 在进程内共用待核对记录和一次性付款回执，回收卡片后仍然有效。按全部记录判断收款是否关闭，单独核对本人是否付款。即使收款项允许多次付款，回执未知后也须重新读取全部付款记录并由用户确认已核对。核对动作只解除本次限制，不代表确认到账，也不发起新付款。
+- **论坛搜索**。停用已提交查询所选的单站来源时，保留输入文字并撤销该次提交。向其他来源搜索需要用户重新提交。重试 SOV2EX 的同一超时页时，按相同查询、筛选、排序和页面保留已有命中并去重，单站与聚合预览分别处理。保留新响应的字段和相对顺序。仅在旧结果出现的帖子按创建时间并入，按相关性排序时追加到新结果之后。重新提交后，尚未完成的后续页只在再次读到相同页面时合并。
 
 - **未知 != 0 / 1 楼 / 现在**：缺失时间/计数/楼层/状态保未知，保留显式 `0`。
 - **登录与挑战**：`logged-in` 须来自权威当前用户接口（禁凭 Cookie/缓存 userId/公开页推断）；NodeSeek 无 `/api/account/getInfo?readme=1`；LDC 用数字 UID 匹配；NodeSeek `verified` 为游客 CF 通行证（`isLoggedIn=false`）；`unknown` 禁清 Cookie 或覆写已确认身份。CF 挑战凭协议头/挑战 DOM（`cf-mitigated: challenge`），普通 `403`/`429`/`404` 非挑战。
@@ -49,6 +56,7 @@
 
 - 2026-12-16 核对 linux.do 的[新话题事件](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/app/models/topic_tracking_state.rb)与[横幅加载逻辑](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/frontend/discourse/app/models/topic-list.ts#L357-L388)。原站一次提交 34 个话题 ID 时只返回 30 条，随即清除该次提示。客户端「最新」保留 `order=created&ascending=false`，只统计 MessageBus 的 `/new` 频道中的 `new_topic`。[分类列表包含子分类](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/lib/topic_query.rb#L852-L867)，新帖提示按相同范围筛选。游客匿名长轮询，登录后只向已核对的 `https://ping.ldstatic.com` 发送站点提供的共享会话头。
 - 新帖订阅最多保留 60 个候选。消息只能证明发过帖。回到前台或在前台收到消息后，客户端按当前身份和分类用 `topic_ids` 查询实际可见的帖子，排除已在列表里的帖子。若成功返回不足 30 条且仍缺少 ID，分别等待 600 ms、1,500 ms 后只复查缺少的 ID，最多两次。站点的[网盘资源分类](https://linux.do/t/topic/870439)默认不进入首页信息流，游客也可能收到这类消息，不按分类编号硬编码例外。
+- 订阅受阻后，用户完成验证或当前列表成功重新读取首屏可恢复订阅。自动重读与手动刷新按同一规则判断。翻页、本地插入和验证前已经开始的旧请求都不能解除新出现的阻断。
 - 横幅只计入已经确认可见、下一次点击能插入的帖子，每批最多 30 条。点数字横幅直接按创建时间把该批并入已加载的各页，不再请求同一批。分页游标和置顶顺序不变。满一页后其他候选留到下一批检查。检查失败显示重试入口，遇到验证由用户点击后打开，不把待验证条数显示为可读条数。预查和已确认的帖子只属于原账号、原分类和原列表。退到后台只续听消息。
 - 读者向下浏览时，推迟添加新帖横幅，避免挪动当前内容。滑回顶部时同时采纳滚动、拖动结束和惯性滚动结束的位置。Android 快速滑动可能跳过最后一次普通滚动回调，不能只根据中途的位置断定列表仍未到顶。
 - 2026-12-17 核实了 [Discourse 的分类静音设置](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/app/serializers/current_user_serializer.rb#L339-L345)和[指定分类的例外](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/lib/topic_query.rb#L1034-L1076)。同一测试账号能收到静音分类新帖消息，按 ID 查询「全部」返回空列表，指定该分类时能查到。登录订阅从 `/latest` 的 `currentUser` 读取 `muted_category_ids` 和 `indirectly_muted_category_ids`。跳过静音分类消息仍推进频道位置，直接查看该分类时保留提示。
@@ -57,6 +65,12 @@
 - 刷新第一页成功后，旧列表保存的续订游标失效，正常长轮询继续运行。重新连接时收到的积压消息按新列表的时间边界筛选，实时到达的延迟发布帖仍保留。点击验证入口后若再次要求验证，保留原批次，每次用户完成验证后只恢复一次仍有效的只读请求。
 - 2026-12-16 核对 [linux.do 表情目录](https://linux.do/emojis.json)，名称中包含 `piñata`、`türkiye` 等带重音字母的词。支持肤色的表情提供 `tonable: true` 和基础图片地址。按 [Discourse 的图片路径规则](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/frontend/discourse/pretty-text/emoji.ts#L257-L266)，`:+1:t3:` 对应的 [`+1/3.png`](https://linux.do/images/emoji/twemoji/+1/3.png?v=16) 已在目标站确认可读。
 
+- 2026-12-18 核对[妖火茶馆普通帖表单](https://www.yaohuo.me/bbs/book_view_add.aspx?classid=177)。原站向 `/bbs/book_view_add.aspx` 提交 URL 编码的 `__CSRFToken`、`action`、`classid`、`siteid`、`book_title`、`book_content` 和 `sendmoney`。未设悬赏时保留空值。[SubmitGuard](https://www.yaohuo.me/NetCSS/JS/Shared/SubmitGuard.js?v=20260405025954) 在浏览器收集字段前禁用提交按钮，表单不含 `g`。当时标题限 5–25 字，正文至少 15 字。一次空表单校验收到 HTTP 200，原站在同版块表单上方的 `.tip` 提示字数不足。同日普通帖发布成功也返回 HTTP 200，结果页没有 `.tip`，有「发表主题成功！」和「进入主题」链接。页面还含草稿保存提示，不能凭「成功」二字判断结果。回执未知时从 App 内「我的帖子」核对，用户确认已发布后只处理对应提交版本。
+- 2026-12-18 核对妖火茶馆、悬赏问答本人的主帖修改表单。两者都向 `/bbs/book_view_mod.aspx` 提交 `book_title`、`book_content`、`additionalReward`、`action`、`id`、`classid`、`siteid`、`lpage` 和当次编辑令牌。未追加悬赏时保留空值。茶馆普通帖保存成功页显示「修改帖子成功！」和「返回主题」，链接指向原帖。其他类型的专用设置仍由原站管理。
+- 2026-12-18 只读核对妖火本人主帖的 `Book_View_admin.aspx`。楼主操作区的结束、删除链接分别指向 `/bbs/book_view_end.aspx` 和 `/bbs/book_view_del.aspx`，均为 GET，带 `action=go`、`id`、`siteid`、`classid` 和 `lpage`，结束另带 `tops=2`。App 先核对主帖、楼主、版块及操作链接，用户在「更多操作」确认后才访问目标。删除按用户提供的「温馨提示／已删除」完整结果页识别，结束回读原帖核对结束标记。未知结果不重发。
+- 2026-12-18 在 Android App 内核对妖火主帖编辑。原站的「请输入密码」表单向同一地址提交 URL 编码的 `needpassword`。验证成功返回 HTTP 302、同目标的 `pwdStatus=success` 跳转和一项带有效期的验证 Cookie。丢弃更新后跟随跳转仍会回到密码页。App 核对当前登录会话及跳转目标，等待 Android CookieManager 接收更新后才读取原站指定的下一页。原生编辑器直接使用经核对的目标表单，已实测载入原帖标题和正文，未保存。禁止拼接或重放验证地址，也不得借此改写登录身份。删除和结束均先在 App 内确认，只在原站返回目标密码表单时要求密码。真站已核对管理页入口和原生确认框，未执行删除或结束，直接完成与密码分支使用隔离回执验证。
+- 2026-12-18 核对妖火主题页和楼层回复表单。两处的 [QuickReplyAjax.js](https://www.yaohuo.me/NetCSS/JS/Shared/QuickReplyAjax.js) 都用表单编码 POST 到 `/bbs/book_re.aspx?format=json&siteid=…&classid=…&id=…`，保留当次验证字段和 `g=快速回复`。主题回复用 `view=book_view`，楼层回复用 `view=book_re`，另带 `reply`、`touserid` 和表单选定的 `sendmsg2`。`sendmsg` 单独控制通知楼主。App 真站普通回复一次收到 HTTP 200 和 JSON，`ok=true`、`status=OK`、`message=回复成功`、`displayMode=reply`。[QuickReplyDom.js](https://www.yaohuo.me/NetCSS/JS/Shared/QuickReplyDom.js) 使用的 `reply.id` 和 `reply.floor` 都是数字，`reply.anchorId` 为 `floor-楼层号`。App 用回复 ID 和楼层回读定位，网络日志只记状态和结构，不记录回复正文、HTML 或验证字段。定向回复只核对表单和脚本，等待审核分支只核对脚本，均未实际发送。
+- 2026-12-18 只读核对妖火楼层页和 [ReplyDelete.js](https://www.yaohuo.me/NetCSS/JS/BookView/ReplyDelete.js?v=20261107023242)。删除自己的回复时，原站按 `window.replyDeleteConfig` 中的两倍单价提示扣费，表单编码 POST 到 `/bbs/book_re_del.aspx?format=json`，携带 `action=godel`、`__CSRFToken`、`id`、`reid`、`siteid`、`classid`、`lpage`、`page`，省略管理选项 `sub`。App 在确认后读取目标楼层页，核对本人、费用和附件数。原站脚本不提交密码。App 仅发送一次删除 POST，只有 JSON 回执的 `ok` 为布尔值 `true` 才移除回复。遇到跳转或回执不明时保留回复，不访问旧删除链接或重发。真站已查看扣费确认框并取消，未执行删除。
 - 2026-12-08 从 App「我的」进入已登录的妖火原站。附件发帖和附件回复表单分别向 `book_view_addfile.aspx` 和 `book_re_addfile.aspx` 提交 multipart POST，文件与说明字段为 `book_file` 和 `book_file_info`。真实发布后的回执及跳转仍待现场确认。
 - 同次核对中，妖火五类 `UbbEmoji/cat-*.json` 目录均可不带 Cookie 读取。`/bbs/usersuggest.aspx` 带会话返回用户列表，未带会话返回 HTTP 401 和「请先登录」。原站图片脚本先选 `tc.qdqqd.com`，再选 `aapi.helioho.st`。App 按前述单次上传约定先检查图床能力。
 - 同次核对中，linux.do 的 `/latest` 预载 `siteSettings` 返回了图片上限 `max_image_size_kb`（当时为 4096）与 `authorized_extensions`。`/site.json` 未返回该上限。客户端按当前会话读取设置。该站部署版本的 `/uploads.json` 对文件校验失败返回 HTTP 422 和 `errors` 数组，客户端保留其中的原因。单独的状态码无法确认上传结果。[对应版本的上传控制器](https://github.com/discourse/discourse/blob/95c67cb0c644be53a4d78d76deca59f6f3471967/app/controllers/uploads_controller.rb)
@@ -67,6 +81,10 @@
 - **V2EX / SOV2EX**：用户页 `#replyN` 为总回复数非楼层（回复 ID 为 `#r_<id>`）；SOV2EX 深度上限 1,000（≤50/次），`timed_out: true` 保留命中并供同页重试。
 
 ## 5. 测试、真机与发布
+
+- **正式交付**。以 `npm run release:android` 成功输出的本次目录为准。Gradle 在独立目录构建 arm64 APK。冒烟设备使用 x86_64 时，同一次组装额外生成该架构的 APK。脚本按 `versionCode` 和诊断构建标识 `buildId` 在 `dist/android` 下创建目录，通过同一次目录更名交付已验证的 arm64 APK 和 `release-manifest.json`。清单、应用和本机符号归档使用同一 `buildId`。
+- **本机冒烟**。开发签名包单独保留在生成目录外，最后更新，更新失败时撤回本次交付和符号归档。`npm run smoke:android` 默认读取 `dist/android/smoke/app-x86_64-smoke-dev.apk`。使用 arm64 冒烟包或普通本地构建时，显式传入 `dist/android/smoke/app-arm64-v8a-smoke-dev.apk` 或本地 `app-release.apk` 的路径。
+- **构建环境**。设备验证和发布流程共用环境过滤规则，移除继承的入口、Metro 覆盖项和发布签名变量，包括对应的 Gradle 项目属性环境变量。含有这些覆盖项的 JVM 参数变量整项移除，避免启动日志打印敏感值。正式组装时仅注入已核验的签名配置。
 
 - **存储验证隔离**。只有带私有验证标记的构建才能使用验证库。通过 Room 已有连接核对旧版 AsyncStorage 的实际路径，核对失败时停止写入。不要再用 `expo-sqlite` 打开同一个文件。两份 SQLite 无法共享文件锁记录，关闭一方可能删除另一方仍在使用的 WAL 和 SHM 文件。见 [SQLite 的说明](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application)和 [Expo 在 iOS 上的同类案例](https://github.com/beebeeb-io/mobile/pull/185)。
 

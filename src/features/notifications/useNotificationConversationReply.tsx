@@ -27,7 +27,8 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { errorMessage } from '@/platform/network/errors';
-import { isDefinitiveHttpRejection, RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
+import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
+import { isWriteRejected } from '@/platform/network/writeOutcome';
 import {
   forumQueryKeys,
   forumWriteReceiptKeys,
@@ -308,12 +309,8 @@ export function useNotificationConversationReply({
             );
           })
           .catch((error) => {
-            const rejected =
-              isRecord(error) &&
-              (error.serverRejected === true ||
-                error.reason === 'http-401' ||
-                (error.serverRejected !== false && isDefinitiveHttpRejection(error.status)));
-            const uncertain = dispatchState.mayHaveSent && !rejected;
+            const uncertain =
+              dispatchState.mayHaveSent && !isWriteRejected(error, isRecord(error) ? error.status : undefined);
             settle(uncertain ? 'uncertain' : 'failed');
             if (!reply.owns(controller)) return;
             if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')

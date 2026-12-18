@@ -1067,53 +1067,75 @@ describe('notification reply route', () => {
   });
 
   it.each([
+    { status: 200, unconfirmed: true, echo: true },
+    { status: 401, unconfirmed: true, echo: true },
+    { status: 401, unconfirmed: false },
+    { status: 404, unconfirmed: true, echo: true },
+    { status: 422, unconfirmed: true, echo: true },
+    { status: 422, unconfirmed: false },
     { status: 403, unconfirmed: false },
     { status: 408, unconfirmed: true },
     { status: 409, unconfirmed: true },
     { status: 503, unconfirmed: true }
-  ])('retries a LinuxDo private reply according to the HTTP $status receipt', async ({ status, unconfirmed }) => {
-    focusManager.setFocused(true);
-    const item = replyConversation('linuxdo', 'pm:9');
-    let posts = 0;
-    const fetcher: Fetcher = async (url, init) => {
-      const request = prepareRequestToSend(init);
-      if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
-      if (url === 'https://linux.do/t/9.json')
-        return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
-      expect(url).toBe('https://linux.do/posts.json');
-      expect(request?.method).toBe('POST');
-      posts++;
-      return posts === 1 ? new Response('{"errors":["发送请求返回异常"]}', { status }) : new Response('{"id":20}');
-    };
-    const { gateway } = createLinuxDoTestGateway(item, fetcher, {
-      sourceAllowed: (source) => source === 'linuxdo',
-      userAgent: 'fixture'
-    });
-    const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
-    try {
-      await openReplyEditor(view, '回复私信', '待发送私信');
-      await fireEvent.press(view.getByLabelText('测试发送私信'));
-      await waitFor(() => expect(view.getByText(/发送请求返回异常/)).toBeTruthy());
-      expect(posts).toBe(1);
-      expect(Boolean(view.queryByText(/发送结果未确认/))).toBe(unconfirmed);
-      await fireEvent.press(view.getByLabelText('测试发送私信'));
-      if (unconfirmed) {
+  ])(
+    'retries a LinuxDo private reply according to the HTTP $status receipt (unconfirmed=$unconfirmed, NOTIFY-02)',
+    async ({ status, unconfirmed, echo }) => {
+      focusManager.setFocused(true);
+      const item = replyConversation('linuxdo', 'pm:9');
+      let posts = 0;
+      const fetcher: Fetcher = async (url, init) => {
+        const request = prepareRequestToSend(init);
+        if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
+        if (url === 'https://linux.do/t/9.json')
+          return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
+        expect(url).toBe('https://linux.do/posts.json');
+        expect(request?.method).toBe('POST');
+        posts++;
+        return posts === 1
+          ? Response.json(
+              { errors: ['发送请求返回异常'], ...(echo && { post: { id: 20, topic_id: 9, post_number: 2 } }) },
+              { status }
+            )
+          : Response.json({ id: 20 });
+      };
+      const { gateway } = createLinuxDoTestGateway(item, fetcher, {
+        sourceAllowed: (source) => source === 'linuxdo',
+        userAgent: 'fixture'
+      });
+      const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
+      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
+      const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+      try {
+        await openReplyEditor(view, '回复私信', '待发送私信');
+        await fireEvent.press(view.getByLabelText('测试发送私信'));
+        await waitFor(() =>
+          expect(view.getByText(/发送请求返回异常|登录状态暂时无法确认|未确认发送成功/)).toBeTruthy()
+        );
         expect(posts).toBe(1);
-        expect(alert).toHaveBeenCalledWith('私信可能已发送', expect.any(String), expect.any(Array), expect.any(Object));
-      } else {
-        await waitFor(() => expect(posts).toBe(2));
-        expect(alert).not.toHaveBeenCalled();
+        expect(view.getByLabelText('私信回复内容').props.value).toBe('待发送私信');
+        expect(Boolean(view.queryByText(/发送结果未确认|未确认发送成功/))).toBe(unconfirmed);
+        await fireEvent.press(view.getByLabelText('测试发送私信'));
+        if (unconfirmed) {
+          expect(posts).toBe(1);
+          expect(alert).toHaveBeenCalledWith(
+            '私信可能已发送',
+            expect.any(String),
+            expect.any(Array),
+            expect.any(Object)
+          );
+        } else {
+          await waitFor(() => expect(posts).toBe(2));
+          expect(alert).not.toHaveBeenCalled();
+        }
+      } finally {
+        await view.unmount();
+        alert.mockRestore();
+        focusManager.setFocused(undefined);
+        appQueryClient.clear();
       }
-    } finally {
-      await view.unmount();
-      alert.mockRestore();
-      focusManager.setFocused(undefined);
-      appQueryClient.clear();
     }
-  });
+  );
 
   it('uploads Yaohuo private-message images through gateway.uploadReplyImage and preserves draft on cancel or error', async () => {
     mockGetDocumentAsync

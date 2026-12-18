@@ -3,8 +3,10 @@ import { StoreError } from '@/domain/store/store';
 import { createStoreOrders } from './storeOrders';
 import type { StoreRequest } from './storeRequest';
 
-const storage = await vi.hoisted(async () => (await import('../../../tests/helpers/storageMocks')).memorySecureStore());
-vi.mock('expo-secure-store', () => storage);
+const storage = await vi.hoisted(async () =>
+  (await import('../../../tests/helpers/storageMocks')).memoryOrderJournal()
+);
+vi.mock('expo', () => storage);
 vi.mock('@/platform/android/secureRandom', () => ({
   nativeSecureRandomHex: vi.fn(async () => crypto.randomUUID().replaceAll('-', ''))
 }));
@@ -43,7 +45,7 @@ function setup(reply: StoreRequest, uid = '11') {
 }
 
 beforeEach(() => {
-  storage.__store.clear();
+  storage.records.clear();
   vi.clearAllMocks();
 });
 
@@ -122,7 +124,7 @@ describe('LD 士多报价和订单恢复', () => {
       expect(options?.private).toBe(true);
       calls.push(path);
       if (path === '/orders') {
-        expect(storage.__store.size).toBe(1);
+        expect(storage.records.size).toBe(1);
         throw unconfirmed;
       }
       if (path === detailPath) return { order: detail };
@@ -241,7 +243,7 @@ describe('LD 士多报价和订单恢复', () => {
       request.mockResolvedValueOnce(found);
       expect(await gateway.retryOrder(input)).toMatchObject({ state: 'created' });
       expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
-      storage.__store.clear();
+      storage.records.clear();
     }
   });
 
@@ -277,7 +279,7 @@ describe('LD 士多报价和订单恢复', () => {
     await expect(gateway.cancelOrder(created.orderNo)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
     await expect(gateway.refreshOrder(created.orderNo)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
     expect(request.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
-    expect(storage.setItemAsync).not.toHaveBeenCalled();
+    expect(storage.replace).not.toHaveBeenCalled();
   });
 
   it('blocks invalid inputs, storage failure, and duplicate submissions, but releases definite rejections', async () => {
@@ -296,11 +298,49 @@ describe('LD 士多报价和订单恢复', () => {
       await expect(gateway.submitOrder({ ...input, ...patch })).rejects.toThrow();
     }
     expect(request).not.toHaveBeenCalled();
-    storage.setItemAsync.mockRejectedValueOnce(new Error('unavailable'));
+    storage.replace.mockRejectedValueOnce(new Error('unavailable'));
     await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
     expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(0);
     await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_PRICE_CHANGED' });
     expect(await gateway.pendingOrders()).toEqual([]);
+  });
+
+  it('does not send a new submission if the encrypted journal cannot be read or synced to disk', async () => {
+    const { gateway, request } = setup(async () => {
+      throw unconfirmed;
+    });
+    storage.read.mockRejectedValueOnce(new Error('decryption failed'));
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    storage.replace.mockRejectedValueOnce(new Error('sync failed'));
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(0);
+    expect(storage.records.size).toBe(0);
+  });
+
+  it('preserves the original submission after a failure between replacing the journal and syncing its directory', async () => {
+    const { gateway, request } = setup(async (path) => (path === '/orders' ? created : missing));
+    storage.replace.mockImplementationOnce(async (uid, _expected, next) => {
+      storage.records.set(uid, next);
+      throw new Error('directory sync failed');
+    });
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    const restored = createStoreOrders(request, '11');
+    // A durable file alone does not grant a retry while the v1 handoff is incomplete.
+    storage.read.mockRejectedValueOnce(new Error('order journal handoff failed'));
+    await expect(restored.retryOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    expect(request.mock.calls.some(([path]) => path === '/orders' || path.startsWith('/order-submissions/'))).toBe(
+      false
+    );
+    expect(await restored.recoverOrder(input.productId)).toEqual({ state: 'missing', intent: input });
+    await expect(restored.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+    expect(request.mock.calls.some(([path]) => path === '/orders')).toBe(false);
+    expect(await restored.retryOrder(input)).toEqual({ state: 'created', orderNo: created.orderNo });
+    const lookups = request.mock.calls.filter(([path]) => path.startsWith('/order-submissions/'));
+    const posts = request.mock.calls.filter(([path]) => path === '/orders');
+    expect(posts).toHaveLength(1);
+    expect(lookups.map(([path]) => path)).toEqual(
+      Array(2).fill('/order-submissions/' + posts[0][1]?.body?.submissionToken)
+    );
   });
 });
 
@@ -312,8 +352,8 @@ describe('LD 士多买家订单', () => {
       return { order: detail };
     });
     await gateway.submitOrder(input);
-    const [key] = storage.__store.keys();
-    storage.__store.set(key, '[{}]');
+    const [key] = storage.records.keys();
+    storage.records.set(key, '[{}]');
     expect(await gateway.order(created.orderNo)).toMatchObject({ orderNo: created.orderNo });
     expect(await gateway.paymentUrl(created.orderNo, undefined, 20)).toBe(detail.paymentUrl);
     await gateway.refreshOrder(created.orderNo);
@@ -324,7 +364,7 @@ describe('LD 士多买家订单', () => {
       '/orders/E2E_ORDER_31/refresh',
       '/orders/E2E_ORDER_31/cancel'
     ]);
-    expect(storage.__store.get(key)).toBe('[{}]');
+    expect(storage.records.get(key)).toBe('[{}]');
   });
 
   it('returns the delivered detail if journal cleanup fails and retries cleanup on the next read', async () => {
@@ -332,7 +372,7 @@ describe('LD 士多买家订单', () => {
       path === '/orders' ? created : { order: { ...detail, status: 'delivered', deliveryContent: '示例内容' } }
     );
     await gateway.submitOrder(input);
-    storage.deleteItemAsync.mockRejectedValueOnce(new Error('unavailable'));
+    storage.replace.mockRejectedValueOnce(new Error('unavailable'));
     expect((await gateway.order(created.orderNo)).deliveryContent).toBe('示例内容');
     expect(await gateway.pendingOrders()).toEqual([input]);
     await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
@@ -382,7 +422,7 @@ describe('LD 士多买家订单', () => {
     await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_OWNER_MISMATCH' });
     request.mockResolvedValueOnce({ order: { ...delivered, orderNo: 'OTHER' } });
     await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
-    expect(storage.setItemAsync).not.toHaveBeenCalled();
+    expect(storage.replace).not.toHaveBeenCalled();
   });
 
   it('treats pending initialization as read-only and keeps the same order until payment is resolved', async () => {

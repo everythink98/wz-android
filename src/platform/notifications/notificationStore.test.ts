@@ -335,10 +335,8 @@ describe('notification delivery state', () => {
     const later = '2026-08-03T00:01:00.000Z';
     state.globalEnabled = true;
     state.sources.nodeseek = {
+      ...advanceNotificationDelivery(undefined, scope.identityKey, ['a', 'b']).state,
       intentEnabled: true,
-      identityKey: scope.identityKey,
-      baselineReady: true,
-      deliveredIds: ['a', 'b'],
       lastSuccessAt,
       unreadCount: 2
     };
@@ -392,6 +390,42 @@ describe('notification delivery state', () => {
     expect(next.state.deliveredIds).toHaveLength(200);
     expect(advanceNotificationDelivery(next.state, 'nodeseek:7', ['c', 'a']).newIds).toEqual([]);
   });
+
+  it.each(['at-me', 'reply-to-me'])(
+    'upgrades legacy %s delivery rows without replaying existing notifications',
+    (group) => {
+      const identityKey = 'nodeseek:7';
+      const old = {
+        identityKey,
+        intentEnabled: true,
+        baselineReady: true,
+        deliveredIds: [group + ':12', group + ':98']
+      };
+      const current = group + ':row:12:102:3';
+      const unrelated = group + ':row:13:105:';
+      const otherDelivery = group + ':row:12:103:';
+      const collision = group + ':row:98:108:';
+      for (const scan of [
+        [collision, group + ':98'],
+        [group + ':98', collision]
+      ]) {
+        expect(advanceNotificationDelivery(old, identityKey, scan).newIds).toEqual([collision]);
+      }
+      const upgraded = advanceNotificationDelivery(old, identityKey, [
+        current,
+        otherDelivery,
+        unrelated,
+        group + ':98'
+      ]);
+      expect(upgraded.newIds).toEqual([otherDelivery, unrelated]);
+      const saved = normalizeNotificationState({ sources: { nodeseek: upgraded.state } }).sources.nodeseek;
+      const next = group + ':row:12:102:4';
+      const distinct = group + ':row:98:108:';
+      expect(
+        advanceNotificationDelivery(saved, identityKey, [next, current, unrelated, distinct, group + ':12']).newIds
+      ).toEqual([next, distinct, group + ':12']);
+    }
+  );
 
   it('retains the first 200 distinct valid IDs when normalizing a ledger with duplicates and invalid entries', () => {
     const ids = Array.from({ length: 210 }, (_, index) => 'reply:' + index);

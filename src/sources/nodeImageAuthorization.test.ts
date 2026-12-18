@@ -182,13 +182,41 @@ describe('NodeImage authorization flow', () => {
     expect(nextNodeImageAuthPhase('nodeimage-verify', 'nodeimage-api-key')).toBeNull();
   });
 
+  const runtime = {
+    identityKey: 'nodeseek:42',
+    identityTrust: 'confirmed' as const,
+    sessionEpoch: 3
+  };
+
+  function createBridge(state?: NodeImageAuthState) {
+    const flow = createFlow(state);
+    const connectTarget = { postMessage: vi.fn() };
+    const effects = {
+      complete: vi.fn(async () => undefined),
+      connectTarget,
+      fail: vi.fn(),
+      mark: vi.fn(),
+      mountCurrentPhase: vi.fn()
+    };
+    const receive = (data: string, sourceUrl = 'https://www.nodeimage.com') =>
+      processNodeImageAuthMessage(flow, { data, sourceUrl }, runtime, 7, effects);
+    const send = (type: string, data: Record<string, unknown> = {}) =>
+      receive(JSON.stringify({ ...data, documentUrl: 'https://www.nodeimage.com/', nonce: flow.nonce, type }));
+    const sendConnect = (type: string, data: Record<string, unknown> = {}) =>
+      receive(
+        JSON.stringify({
+          ...data,
+          documentUrl: 'https://www.nodeseek.com/connect?target=NodeImage',
+          nonce: flow.nonce,
+          type
+        }),
+        'https://www.nodeseek.com'
+      );
+    return { flow, effects, connectTarget, receive, send, sendConnect };
+  }
+
   it('rejects late messages after owner, epoch, generation, or terminal changes', () => {
     const flow = createFlow();
-    const runtime = {
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed' as const,
-      sessionEpoch: 3
-    };
 
     expect(nodeImageAuthFlowCanAcceptMessage(flow, runtime, 7)).toBe(true);
     expect(nodeImageAuthFlowCanAcceptMessage(flow, { ...runtime, identityKey: 'nodeseek:99' }, 7)).toBe(false);
@@ -219,20 +247,10 @@ describe('NodeImage authorization flow', () => {
   });
 
   it('never starts Connect without both valid bridge proofs', async () => {
-    const flow = createFlow({ phase: 'nodeseek-cauth', connect: 'awaiting-ready' });
-    const connectTarget = { postMessage: vi.fn() };
-    const effects = {
-      complete: vi.fn(),
-      connectTarget,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn()
-    };
-    const runtime = {
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed',
-      sessionEpoch: 3
-    };
+    const { flow, connectTarget, effects, receive } = createBridge({
+      phase: 'nodeseek-cauth',
+      connect: 'awaiting-ready'
+    });
     const invalidEvidence = [
       ['https://www.nodeseek.com', ''],
       ['https://nodeseek.com', 'https://www.nodeseek.com/connect?target=NodeImage'],
@@ -241,20 +259,7 @@ describe('NodeImage authorization flow', () => {
     ];
 
     for (const [sourceUrl, documentUrl] of invalidEvidence) {
-      await processNodeImageAuthMessage(
-        flow,
-        {
-          data: JSON.stringify({
-            documentUrl,
-            nonce: flow.nonce,
-            type: 'nodeimage-connect-ready'
-          }),
-          sourceUrl
-        },
-        runtime,
-        7,
-        effects
-      );
+      await receive(JSON.stringify({ documentUrl, nonce: flow.nonce, type: 'nodeimage-connect-ready' }), sourceUrl);
     }
 
     expect(flow.state).toEqual({ phase: 'nodeseek-cauth', connect: 'awaiting-ready' });
@@ -262,76 +267,18 @@ describe('NodeImage authorization flow', () => {
   });
 
   it('completes an existing NodeImage session without Connect and settles once', async () => {
-    const flow = createFlow();
-    const connectTarget = { postMessage: vi.fn() };
-    const effects = {
-      complete: vi.fn(async () => undefined),
-      connectTarget,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn()
-    };
-    const message = {
-      data: JSON.stringify({
-        api_key: 'session-key',
-        nodeSeekUserId: '42',
-        documentUrl: 'https://www.nodeimage.com/',
-        nonce: flow.nonce,
-        type: 'nodeimage-session-key'
-      }),
-      sourceUrl: 'https://www.nodeimage.com'
-    };
-    const runtime = {
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed',
-      sessionEpoch: 3
-    };
-
-    await processNodeImageAuthMessage(
-      flow,
-      {
-        data: '{',
-        sourceUrl: 'https://www.nodeimage.com'
-      },
-      runtime,
-      7,
-      effects
-    );
-    await processNodeImageAuthMessage(
-      flow,
-      {
-        data: 'null',
-        sourceUrl: 'https://www.nodeimage.com'
-      },
-      runtime,
-      7,
-      effects
-    );
-    await processNodeImageAuthMessage(
-      flow,
-      {
-        data: '[]',
-        sourceUrl: 'https://www.nodeimage.com'
-      },
-      runtime,
-      7,
-      effects
-    );
-    await processNodeImageAuthMessage(
-      flow,
-      {
-        data: JSON.stringify({
-          api_key: 'untrusted-key',
-          type: 'nodeimage-session-key'
-        }),
-        sourceUrl: 'https://www.nodeimage.com'
-      },
-      runtime,
-      7,
-      effects
-    );
-    await processNodeImageAuthMessage(flow, message, runtime, 7, effects);
-    await processNodeImageAuthMessage(flow, message, runtime, 7, effects);
+    const { flow, connectTarget, effects, receive, send } = createBridge();
+    for (const data of [
+      '{',
+      'null',
+      '[]',
+      JSON.stringify({ api_key: 'untrusted-key', type: 'nodeimage-session-key' })
+    ]) {
+      await receive(data);
+    }
+    const session = { api_key: 'session-key', nodeSeekUserId: '42' };
+    await send('nodeimage-session-key', session);
+    await send('nodeimage-session-key', session);
 
     expect(effects.complete).toHaveBeenCalledTimes(1);
     expect(effects.complete).toHaveBeenCalledWith('session-key');
@@ -355,7 +302,6 @@ describe('NodeImage authorization flow', () => {
         mountCurrentPhase: vi.fn(),
         requestReconnect: vi.fn(() => consent.promise)
       };
-      const runtime = { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 };
       const message = {
         sourceUrl: 'https://www.nodeimage.com',
         data: JSON.stringify({
@@ -398,7 +344,7 @@ describe('NodeImage authorization flow', () => {
           apiKey: 'sample'
         })
       },
-      { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 },
+      runtime,
       7,
       effects
     );
@@ -407,44 +353,11 @@ describe('NodeImage authorization flow', () => {
   });
 
   it('drives one Connect through verify, then ignores every late result', async () => {
-    const flow = createFlow();
-    const connectTarget = { postMessage: vi.fn() };
-    const effects = {
-      complete: vi.fn(async () => undefined),
-      connectTarget,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn()
-    };
-    const runtime = {
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed',
-      sessionEpoch: 3
-    };
-    const send = (type: string, data: Record<string, unknown> = {}) =>
-      processNodeImageAuthMessage(
-        flow,
-        {
-          data: JSON.stringify({
-            ...data,
-            documentUrl:
-              flow.state.phase === 'nodeseek-cauth'
-                ? 'https://www.nodeseek.com/connect?target=NodeImage'
-                : 'https://www.nodeimage.com/',
-            nonce: flow.nonce,
-            type
-          }),
-          sourceUrl: flow.state.phase === 'nodeseek-cauth' ? 'https://www.nodeseek.com' : 'https://www.nodeimage.com'
-        },
-        runtime,
-        7,
-        effects
-      );
-
+    const { flow, connectTarget, effects, send, sendConnect } = createBridge();
     await send('nodeimage-session-expired', { status: 401 });
-    await send('nodeimage-connect-ready');
-    await send('nodeimage-connect-ready');
-    await send('nodeimage-auth-data', {
+    await sendConnect('nodeimage-connect-ready');
+    await sendConnect('nodeimage-connect-ready');
+    await sendConnect('nodeimage-auth-data', {
       data: 'auth-data',
       sign: 'auth-sign',
       wtf: 'auth-wtf'
@@ -474,36 +387,7 @@ describe('NodeImage authorization flow', () => {
   });
 
   it('terminates an unknown session result before a late expired message', async () => {
-    const flow = createFlow();
-    const connectTarget = { postMessage: vi.fn() };
-    const effects = {
-      complete: vi.fn(async () => undefined),
-      connectTarget,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn()
-    };
-    const runtime = {
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed',
-      sessionEpoch: 3
-    };
-    const send = (type: string, data: Record<string, unknown> = {}) =>
-      processNodeImageAuthMessage(
-        flow,
-        {
-          data: JSON.stringify({
-            ...data,
-            documentUrl: 'https://www.nodeimage.com/',
-            nonce: flow.nonce,
-            type
-          }),
-          sourceUrl: 'https://www.nodeimage.com'
-        },
-        runtime,
-        7,
-        effects
-      );
+    const { flow, connectTarget, effects, send } = createBridge();
 
     await send('nodeimage-session-expired', { status: 403 });
     await send('nodeimage-session-expired', { status: 401 });
@@ -516,61 +400,45 @@ describe('NodeImage authorization flow', () => {
   });
 
   it('requires explicit UID on session reuse and verifies case-insensitive username after fresh Connect (#9)', async () => {
-    const runtime = { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 };
-    const makeEffects = () => ({
-      complete: vi.fn(async () => undefined),
-      connectTarget: null,
-      fail: vi.fn(),
-      mark: vi.fn(),
-      mountCurrentPhase: vi.fn(),
-      requestReconnect: vi.fn(async () => false)
-    });
+    async function submitKey(
+      flow: NodeImageAuthFlow,
+      type: 'nodeimage-session-key' | 'nodeimage-api-key',
+      data: Record<string, unknown>
+    ) {
+      const effects = {
+        complete: vi.fn(async () => undefined),
+        connectTarget: null,
+        fail: vi.fn(),
+        mark: vi.fn(),
+        mountCurrentPhase: vi.fn(),
+        requestReconnect: vi.fn(async () => false)
+      };
+      await processNodeImageAuthMessage(
+        flow,
+        {
+          sourceUrl: 'https://www.nodeimage.com',
+          data: JSON.stringify({ type, documentUrl: 'https://www.nodeimage.com/', nonce: flow.nonce, ...data })
+        },
+        runtime,
+        7,
+        effects
+      );
+      return effects;
+    }
 
-    const sessionFlow: NodeImageAuthFlow = {
-      ...createFlow(),
-      owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
-    };
-    const sessionEffects = makeEffects();
-    await processNodeImageAuthMessage(
-      sessionFlow,
-      {
-        sourceUrl: 'https://www.nodeimage.com',
-        data: JSON.stringify({
-          type: 'nodeimage-session-key',
-          documentUrl: 'https://www.nodeimage.com/',
-          nonce: sessionFlow.nonce,
-          apiKey: 'status-session-key',
-          nodeSeekUsername: 'Alice'
-        })
-      },
-      runtime,
-      7,
-      sessionEffects
-    );
+    const owner = { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' };
+    const verification = () => createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } });
+    const sessionEffects = await submitKey({ ...createFlow(), owner }, 'nodeimage-session-key', {
+      apiKey: 'status-session-key',
+      nodeSeekUsername: 'Alice'
+    });
     expect(sessionEffects.complete).not.toHaveBeenCalled();
     expectCalledOnce({ requestReconnect: sessionEffects.requestReconnect, fail: sessionEffects.fail });
 
-    const verifyFlow: NodeImageAuthFlow = {
-      ...createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } }),
-      owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
-    };
-    const verifyEffects = makeEffects();
-    await processNodeImageAuthMessage(
-      verifyFlow,
-      {
-        sourceUrl: 'https://www.nodeimage.com',
-        data: JSON.stringify({
-          type: 'nodeimage-api-key',
-          documentUrl: 'https://www.nodeimage.com/',
-          nonce: verifyFlow.nonce,
-          apiKey: 'status-verified-key',
-          nodeSeekUsername: 'ALICE'
-        })
-      },
-      runtime,
-      7,
-      verifyEffects
-    );
+    const verifyEffects = await submitKey({ ...verification(), owner }, 'nodeimage-api-key', {
+      apiKey: 'status-verified-key',
+      nodeSeekUsername: 'ALICE'
+    });
     expect(verifyEffects.complete).toHaveBeenCalledWith('status-verified-key');
     expect(verifyEffects.fail).not.toHaveBeenCalled();
 
@@ -579,48 +447,15 @@ describe('NodeImage authorization flow', () => {
       { apiKey: 'conflict-uid-key', nodeSeekUserId: '99', nodeSeekUsername: 'alice' },
       { apiKey: 'conflict-name-key', nodeSeekUserId: '42', nodeSeekUsername: 'bob' }
     ]) {
-      const badFlow: NodeImageAuthFlow = {
-        ...createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } }),
-        owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
-      };
-      const badEffects = makeEffects();
-      await processNodeImageAuthMessage(
-        badFlow,
-        {
-          sourceUrl: 'https://www.nodeimage.com',
-          data: JSON.stringify({
-            type: 'nodeimage-api-key',
-            documentUrl: 'https://www.nodeimage.com/',
-            nonce: badFlow.nonce,
-            ...badPayload
-          })
-        },
-        runtime,
-        7,
-        badEffects
-      );
+      const badEffects = await submitKey({ ...verification(), owner }, 'nodeimage-api-key', badPayload);
       expect(badEffects.complete).not.toHaveBeenCalled();
       expect(badEffects.fail).toHaveBeenCalledTimes(1);
     }
 
-    const noOwnerNameFlow = createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } });
-    const noOwnerNameEffects = makeEffects();
-    await processNodeImageAuthMessage(
-      noOwnerNameFlow,
-      {
-        sourceUrl: 'https://www.nodeimage.com',
-        data: JSON.stringify({
-          type: 'nodeimage-api-key',
-          documentUrl: 'https://www.nodeimage.com/',
-          nonce: noOwnerNameFlow.nonce,
-          apiKey: 'missing-owner-username-key',
-          nodeSeekUsername: 'alice'
-        })
-      },
-      runtime,
-      7,
-      noOwnerNameEffects
-    );
+    const noOwnerNameEffects = await submitKey(verification(), 'nodeimage-api-key', {
+      apiKey: 'missing-owner-username-key',
+      nodeSeekUsername: 'alice'
+    });
     expect(noOwnerNameEffects.complete).not.toHaveBeenCalled();
     expect(noOwnerNameEffects.fail).toHaveBeenCalledTimes(1);
   });

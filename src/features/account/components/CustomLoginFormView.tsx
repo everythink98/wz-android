@@ -31,7 +31,7 @@ import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { CaptchaOnlyWebView, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
 import type { CustomLoginController } from '../useCustomLoginController';
-import { LoginField, LoginFields, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
+import { dismissAnd, LoginField, LoginFields, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 import { createCustomLoginFormViewStyles } from '../loginStyles';
 
 const REMOUNT_ERROR_REASONS = new Set<CaptchaOnlyErrorReason>([
@@ -63,13 +63,6 @@ function LiveNotice({ notice, testID, children }: { notice: AuthNotice; testID?:
       <AuthNoticeBox notice={notice}>{children}</AuthNoticeBox>
     </View>
   );
-}
-
-function dismissAnd(action: () => void) {
-  return () => {
-    Keyboard.dismiss();
-    action();
-  };
 }
 
 type LoginForm = Pick<
@@ -174,7 +167,8 @@ export function CustomLoginFormView({
           <AppButton
             testID="browser-otp-reopen"
             label="重新打开浏览器"
-            disabled={form.proxyEnabled || Boolean(browserBlockMessage)}
+            loading={state.substage === 'reopening'}
+            disabled={state.substage === 'reopening' || form.proxyEnabled || Boolean(browserBlockMessage)}
             icon={ExternalLink}
             variant="primary"
             size="lg"
@@ -218,6 +212,7 @@ export function CustomLoginFormView({
   const primaryLabel = getCustomLoginPrimaryButtonLabel(state);
   const canPressSubmit =
     !isBusy &&
+    !form.credentialFillBusy &&
     !webViewBlockMessage &&
     canSubmitCustomLoginForm(state) &&
     accountValue.trim().length > 0 &&

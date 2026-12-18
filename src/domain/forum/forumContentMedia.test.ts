@@ -293,22 +293,21 @@ describe('forum content media normalization', () => {
     expect(normalizeForumContentMediaHtml(html)).not.toContain('<img class="emoji"');
   });
 
-  it('renders standalone V2EX emoji through the inline image path', () => {
-    const html =
-      '<p><img src="https://www.v2ex.com/static/img/emoji/smile.png" alt=":smile:" width="20" height="20"></p>';
+  it.each([
+    [
+      'V2EX',
+      '<p><img src="https://www.v2ex.com/static/img/emoji/smile.png" alt=":smile:" width="20" height="20"></p>',
+      '<forum-inline-image'
+    ],
+    [
+      'linux.do',
+      '<p><img class="emoji" src="https://linux.do/images/emoji/twemoji/grinning_face.png" alt=":grinning_face:" width="20" height="20"></p>',
+      '<forum-inline-image class="emoji"'
+    ]
+  ])('renders a standalone %s emoji inline', (_site, html, tag) => {
     const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain('<forum-inline-image');
+    expect(result).toContain(tag);
     expectExcludes(result, '<forum-sticker-row>', '<img');
-  });
-
-  it('renders standalone linux.do emoji through the inline image path', () => {
-    const html =
-      '<p><img class="emoji" src="https://linux.do/images/emoji/twemoji/grinning_face.png" alt=":grinning_face:" width="20" height="20"></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain('<forum-inline-image class="emoji"');
-    expectExcludes(result, '<forum-sticker-row>', '<img class="emoji"');
   });
 
   it('keeps linux.do topic and reply emoji on the inline image path', () => {
@@ -321,24 +320,13 @@ describe('forum content media normalization', () => {
     expect(result).not.toContain('<img');
   });
 
-  it('renders Yaohuo face images through the inline image path', () => {
-    const html =
-      '<p>红包可能不一样 <img data-forum-bounded-inline-image="true" src="https://yaohuo.me/bbs/face/淡定.gif" class="ubbimg" alt="淡定"></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
+  it.each(['红包可能不一样 ', ''])('keeps Yaohuo faces inline after %j', (prefix) => {
+    const result = normalizeForumContentMediaHtml(
+      `<p>${prefix}<img data-forum-bounded-inline-image="true" src="https://yaohuo.me/bbs/face/淡定.gif" class="ubbimg" alt="淡定"></p>`
+    );
     expect(result).toContain('<forum-inline-image data-forum-bounded-inline-image="true"');
     expect(result).toContain('src="https://yaohuo.me/bbs/face/淡定.gif" class="ubbimg"');
-    expect(result).not.toContain('<img src="https://yaohuo.me/bbs/face/淡定.gif"');
-  });
-
-  it('does not treat standalone Yaohuo face images as sticker rows', () => {
-    const html =
-      '<p><img data-forum-bounded-inline-image="true" src="https://yaohuo.me/bbs/face/淡定.gif" class="ubbimg" alt="淡定"></p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain('<forum-inline-image data-forum-bounded-inline-image="true"');
-    expect(result).toContain('src="https://yaohuo.me/bbs/face/淡定.gif" class="ubbimg"');
-    expect(result).not.toContain('<forum-sticker-row>');
+    expectExcludes(result, '<forum-sticker-row>', '<img');
   });
 
   it('keeps small text-mixed NodeSeek stickers inline', () => {
@@ -381,30 +369,24 @@ describe('forum content media normalization', () => {
 
     expect(result).toContain('<forum-inline-media-line>应该可以类比成公交车和出租车 <forum-sticker class="sticker"');
     expect(result).toContain('src="https://www.nodeseek.com/static/image/sticker/xhj/001.png"');
-    expect(result).toContain('</forum-inline-media-line><p>公交车便宜，但是路程不是直达，会绕路</p>');
+    const paragraphs = parseHtml(result).querySelectorAll('p');
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0].childNodes.at(-1)?.text).toBe('公交车便宜，但是路程不是直达，会绕路');
     expect(result).not.toContain('<forum-sticker-row>');
   });
 
-  it('preserves text order around a text-mixed no-dimension NodeSeek emoji sticker', () => {
-    const html =
-      '<p>公交车便宜 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35"> 出租车直达</p>';
-    const result = normalizeForumContentMediaHtml(html);
-
+  it.each([
+    ['emoji/35.png', 'emoji35'],
+    ['unknown/01.png', 'unknown01']
+  ])('preserves text order around a dimensionless NodeSeek sticker from %s', (path, alt) => {
+    const src = `https://www.nodeseek.com/static/image/sticker/${path}`;
+    const result = normalizeForumContentMediaHtml(
+      `<p>公交车便宜 <img class="sticker" src="${src}" alt="${alt}"> 出租车直达</p>`
+    );
     expect(result).toContain(
-      '<forum-inline-media-line>公交车便宜 <forum-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35">emoji35</forum-sticker> 出租车直达</forum-inline-media-line>'
+      `<forum-inline-media-line>公交车便宜 <forum-sticker class="sticker" src="${src}" alt="${alt}">${alt}</forum-sticker> 出租车直达</forum-inline-media-line>`
     );
     expectExcludes(result, '<forum-inline-image class="sticker"', '<forum-sticker-row>');
-  });
-
-  it('keeps unknown no-dimension NodeSeek sticker packs inline instead of guessing a large layout', () => {
-    const html =
-      '<p>公交车便宜 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/unknown/01.png" alt="unknown01"> 出租车直达</p>';
-    const result = normalizeForumContentMediaHtml(html);
-
-    expect(result).toContain('<forum-inline-media-line>公交车便宜 <forum-sticker class="sticker"');
-    expect(result).toContain('src="https://www.nodeseek.com/static/image/sticker/unknown/01.png"');
-    expect(result).toContain('出租车直达</forum-inline-media-line>');
-    expect(result).not.toContain('<forum-sticker-row>');
   });
 
   it('preserves text before a line break when a later text line contains a no-dimension NodeSeek sticker', () => {

@@ -59,9 +59,10 @@ class ForumPlatformPackageTest {
     val promise = Promise::class.java
     requireBridge(NetworkProxyModule::class.java, "readManagedCookieHeader", string, promise)
     requireBridge(NetworkProxyModule::class.java, "clearManagedLoginCookies", string, map, promise)
-    requireBridge(SvgRendererModule::class.java, "renderPoster", string, string, timeout, promise)
-    requireBridge(SvgRendererModule::class.java, "fetchSvgDocument", string, map, timeout, promise)
-    requireBridge(SvgRendererModule::class.java, "fetchAvatarSvgDocument", string, map, timeout, promise)
+    requireBridge(SvgRendererModule::class.java, "renderPoster", string, string, timeout, string, promise)
+    requireBridge(SvgRendererModule::class.java, "fetchSvgDocument", string, map, timeout, string, promise)
+    requireBridge(SvgRendererModule::class.java, "fetchAvatarSvgDocument", string, map, timeout, string, promise)
+    requireBridge(SvgRendererModule::class.java, "cancelSvgRequest", string)
   }
 
   @Test

@@ -13,21 +13,25 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
-const require = createRequire(import.meta.url);
+const nodeRequire = createRequire(import.meta.url);
 const hash = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
-export function archiveDiagnosticSymbols({ rootDir, androidDir, apkPaths, gitSha, requireMapping = true }) {
-  const { buildId } = JSON.parse(readFileSync(path.join(androidDir, 'diagnostic-build.json'), 'utf8'));
+export function diagnosticSymbolDirectory(rootDir, buildId) {
   if (!/^[a-f0-9]{32}$/.test(buildId)) throw new Error('Invalid diagnostic build identity.');
-  const sourceMap = path.join(androidDir, 'app/build/generated/sourcemaps/react/release/index.android.bundle.map');
-  const mapping = path.join(androidDir, 'app/build/outputs/mapping/release/mapping.txt');
+  return path.join(rootDir, 'diagnostic-symbols', buildId);
+}
+
+export function archiveDiagnosticSymbols({ rootDir, appBuildDir, buildId, apkPaths, gitSha, requireMapping = true }) {
+  const directory = diagnosticSymbolDirectory(rootDir, buildId);
+  const sourceMap = path.join(appBuildDir, 'generated/sourcemaps/react/release/index.android.bundle.map');
+  const mapping = path.join(appBuildDir, 'outputs/mapping/release/mapping.txt');
   const hasMapping = existsSync(mapping);
   if (!existsSync(sourceMap) || (requireMapping && !hasMapping)) {
     throw new Error('Matching release symbols are missing.');
   }
-  const archives = path.join(rootDir, 'diagnostic-symbols');
-  const directory = path.join(archives, buildId);
+  const archives = path.dirname(directory);
   mkdirSync(archives, { recursive: true });
   const staging = mkdtempSync(path.join(archives, `.${buildId}-`));
   try {
@@ -70,7 +74,7 @@ export function symbolicateDiagnosticEvent(event, directory) {
   const sourceMap = path.join(directory, 'index.android.bundle.map');
   if (hash(sourceMap) !== manifest.sourceMapSha256) throw new Error('Diagnostic source map checksum mismatch.');
   if (typeof event.stack !== 'string') throw new Error('Diagnostic event has no stack.');
-  const { SourceMapConsumer } = require('source-map');
+  const { SourceMapConsumer } = nodeRequire('source-map');
   const consumer = new SourceMapConsumer(JSON.parse(readFileSync(sourceMap, 'utf8')));
   try {
     return event.stack
@@ -132,6 +136,7 @@ export function retraceNativeDiagnosticEvent(event, directory, options = {}) {
     {
       input: `${event.stack}\n`,
       encoding: 'utf8',
+      env: unsignedReleaseChildEnv(process.env, {}),
       timeout: 30000,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true

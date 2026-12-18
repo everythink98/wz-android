@@ -202,12 +202,17 @@ describe('linux.do new topics', () => {
   );
 
   it.each([
-    { replay: [], position: 80, ids: [] },
-    { replay: [{ channel: '/__status', data: { '/new': 80 } }], position: 80, ids: [] },
-    { replay: [event(75, 12, 11, 'new_post')], position: 80, ids: [] },
-    { replay: [event(81, 13)], position: 81, ids: ['13'] },
-    { replay: [event(81, 13), { channel: '/__status', data: { '/new': 80 } }], position: 81, ids: ['13'] }
-  ])('commits the handshake through an incomplete replay ($position, $ids)', async ({ replay, position, ids }) => {
+    { label: 'empty', replay: [], position: 80, ids: [] },
+    { label: 'status only', replay: [{ channel: '/__status', data: { '/new': 80 } }], position: 80, ids: [] },
+    { label: 'older post', replay: [event(75, 12, 11, 'new_post')], position: 80, ids: [] },
+    { label: 'new topic', replay: [event(81, 13)], position: 81, ids: ['13'] },
+    {
+      label: 'new topic then stale status',
+      replay: [event(81, 13), { channel: '/__status', data: { '/new': 80 } }],
+      position: 81,
+      ids: ['13']
+    }
+  ])('commits the handshake through an incomplete replay ($label)', async ({ replay, position, ids }) => {
     vi.useFakeTimers();
     const controller = new AbortController();
     const onTopics = vi.fn();

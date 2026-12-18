@@ -3,12 +3,16 @@ import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { isRecord } from '@/domain/forum/html';
 import type { RepliesResponse, Reply, TopicDetail } from '@/domain/forum/models';
 import type { NotificationDetail } from '@/domain/notifications/models';
+import type { RequestDispatchState } from '@/platform/network/request';
+import { isWriteRejected } from '@/platform/network/writeOutcome';
 import { forumWriteReceiptKeys } from './serverState';
 
 type PolicyAccount = { identityKey: string; sessionEpoch: number };
 type PolicyReceipt = Pick<DiscoursePostPolicy, 'postId' | 'version' | 'accepted'>;
 type PolicyRecord =
-  { phase: 'awaiting-readback'; receipt: PolicyReceipt } | { phase: 'observed'; policy: DiscoursePostPolicy };
+  | { phase: 'sending'; receipt: PolicyReceipt; operation: symbol }
+  | { phase: 'awaiting-readback' | 'unconfirmed'; receipt: PolicyReceipt }
+  | { phase: 'observed'; policy: DiscoursePostPolicy };
 type PolicyState = Readonly<Record<string, PolicyRecord>>;
 const emptyPolicyState: PolicyState = {};
 
@@ -25,7 +29,7 @@ export function useDiscoursePolicyState(account?: PolicyAccount) {
 export function selectDiscoursePolicyWriteBlock(state: PolicyState | undefined, policy: DiscoursePostPolicy) {
   const current = state?.[policy.postId];
   if (!current) return undefined;
-  if (current.phase === 'awaiting-readback') return current.receipt;
+  if (current.phase !== 'observed') return current.receipt;
   const observed = current.policy;
   return observed.version !== policy.version ||
     observed.accepted !== policy.accepted ||
@@ -53,6 +57,52 @@ export function recordDiscoursePolicyReceipt(client: QueryClient, account: Polic
   }));
 }
 
+/** Topic and notification writes share one reservation, including the CSRF preflight. */
+export async function submitDiscoursePolicy(
+  client: QueryClient,
+  account: PolicyAccount,
+  policy: DiscoursePostPolicy,
+  accepted: boolean,
+  send: (assertOwner: () => void, dispatch: RequestDispatchState) => Promise<{ confirmed: boolean; message?: string }>
+) {
+  const key = forumWriteReceiptKeys.discoursePolicy(account);
+  const { postId, version } = policy;
+  const previous = client.getQueryData<PolicyState>(key);
+  if (selectDiscoursePolicyWriteBlock(previous, policy)) throw new Error('公告状态已变化，请刷新后重试');
+  const receipt = { postId, version, accepted };
+  const operation = Symbol('policy');
+  const owns = () => {
+    const current = client.getQueryData<PolicyState>(key)?.[postId];
+    return current?.phase === 'sending' && current.operation === operation;
+  };
+  const assertOwner = () => {
+    if (!owns()) throw new Error('公告状态已变化，请刷新后重试');
+  };
+  client.setQueryData<PolicyState>(key, { ...previous, [postId]: { phase: 'sending', receipt, operation } });
+  const dispatch = { mayHaveSent: false };
+  let outcome: 'confirmed' | 'unconfirmed' | 'rejected' = 'rejected';
+  try {
+    const result = await send(assertOwner, dispatch);
+    outcome = result.confirmed ? 'confirmed' : 'unconfirmed';
+    return result;
+  } catch (error) {
+    if (dispatch.mayHaveSent && !isWriteRejected(error)) outcome = 'unconfirmed';
+    throw error;
+  } finally {
+    if (owns()) {
+      if (outcome === 'confirmed') recordDiscoursePolicyReceipt(client, account, receipt);
+      else
+        client.setQueryData<PolicyState>(key, (state) => {
+          const next = { ...state };
+          if (outcome === 'unconfirmed') next[postId] = { phase: 'unconfirmed', receipt };
+          else if (previous?.[postId]) next[postId] = previous[postId];
+          else delete next[postId];
+          return next;
+        });
+    }
+  }
+}
+
 export function captureDiscoursePolicyRead(
   client: QueryClient,
   account: PolicyAccount,
@@ -65,6 +115,8 @@ export function captureDiscoursePolicyRead(
     const policy = item.policy;
     if (!policy) return item;
     const current = client.getQueryData<PolicyState>(queryKey)?.[policy.postId];
+    // A read started during a write cannot reconcile a result that has not yet arrived.
+    if (current?.phase === 'sending') return item;
     if (current !== atStart?.[policy.postId]) {
       if (current?.phase !== 'observed') return item;
       // Both the visible query and other entry caches must respect the newer readback.

@@ -336,7 +336,9 @@ const HTML_BLOCK_TEXT_ELEMENTS = {
   style: true
 };
 
-const sourceBlockTextElements = { ...HTML_BLOCK_TEXT_ELEMENTS, pre: true, textarea: true };
+const interactiveBlockTextElements = { ...HTML_BLOCK_TEXT_ELEMENTS, textarea: true };
+const interactiveBlockTags = new Set(Object.keys(interactiveBlockTextElements));
+const sourceBlockTextElements = { ...interactiveBlockTextElements, pre: true };
 const sourceBlockTags = new Set(Object.keys(sourceBlockTextElements));
 const contentBlockTags = new Set(Object.keys(HTML_BLOCK_TEXT_ELEMENTS));
 
@@ -390,6 +392,12 @@ function parseForumDocument(
     for (const child of node.childNodes) pending.push(child);
   }
   return root;
+}
+
+// Source extraction preserves code samples verbatim. Browser forms and active
+// scripts, however, remain elements inside preformatted markup.
+export function parseInteractiveHtml(value: unknown) {
+  return parseForumDocument(value, interactiveBlockTextElements, interactiveBlockTags);
 }
 
 export function parseHtml(value: unknown) {

@@ -14,6 +14,7 @@ import {
 } from '@/domain/forum/html';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
+  isV2exCalendarDate,
   V2EX_BASE_URL as BASE_URL,
   safeV2exTopicUrl as safeTopicUrl,
   v2exMemberUrl as memberUrl,
@@ -57,13 +58,7 @@ function v2exMemberActivityDate(value: string | undefined) {
   const full = value?.match(/\b(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})(?:\s*日|\b)(.*)$/);
   if (!full) return '';
   const [, year, month, day, tail] = full;
-  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
-  if (
-    calendar.getUTCFullYear() !== Number(year) ||
-    calendar.getUTCMonth() + 1 !== Number(month) ||
-    calendar.getUTCDate() !== Number(day)
-  )
-    return '';
+  if (!isV2exCalendarDate(year, month, day)) return '';
   const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
   return toIsoString(`${date}${tail || ' 00:00:00'}`, '+08:00');
 }

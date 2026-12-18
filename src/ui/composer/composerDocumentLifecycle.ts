@@ -20,12 +20,14 @@ type InstalledDocument = Omit<DocumentInit, 'payload'> & {
   confirmedRequestId?: string;
   revision: number;
 };
-type Phase = 'empty' | 'loading' | 'loading-retained' | 'timed-out' | 'timed-out-retained' | 'ready' | 'gone';
+type Phase =
+  'empty' | 'loading' | 'loading-retained' | 'timed-out' | 'timed-out-retained' | 'ready' | 'submitted' | 'gone';
 export type ComposerDocumentEvent =
   | 'mode-loading'
   | 'mode-loaded'
   | 'web-loaded'
   | 'ready'
+  | 'submitted'
   | 'initialization-timeout'
   | 'renderer-gone'
   | Reload
@@ -77,7 +79,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
       return snapshot;
     },
     get hasDocument() {
-      return installed !== null;
+      return installed !== null && phase !== 'submitted';
     },
     get epoch() {
       return epoch;
@@ -134,6 +136,11 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
             break;
           case 'ready':
             phase = 'ready';
+            break;
+          case 'submitted':
+            // Retire the sent document before an in-flight autosave can restore it.
+            epoch++;
+            phase = 'submitted';
             break;
           case 'initialization-timeout':
             if (phase === 'loading') phase = 'timed-out';

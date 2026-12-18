@@ -1,7 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { sha256Hex } from '@/domain/network/sha256';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { forumWriteReceiptKeys } from './serverState';
+import { forumWriteReceiptKeys, type WriteReceiptTarget } from './serverState';
 
 type Receipt = { phase: 'sending' | 'uncertain' };
 type Outcome = 'confirmed' | 'uncertain' | 'failed';
@@ -10,7 +10,7 @@ type PayloadField = string | number | boolean | undefined | readonly PayloadFiel
 export function prepareForumReplySubmission(
   client: QueryClient,
   source: SessionSite,
-  scope: { identityKey: string; sessionEpoch: number; targetKey: string },
+  scope: WriteReceiptTarget,
   content: string,
   options?: readonly PayloadField[]
 ) {

@@ -178,6 +178,56 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
     await expect(loadPendingLinuxDoOtpAuth(1_700_000_000_000 + 1_000)).resolves.toEqual(started.pending);
   });
 
+  it.each(['read', 'remove', 'key', 'both'] as const)(
+    'retires the browser attempt even when cancel cleanup fails (%s)',
+    async (failure) => {
+      const { adapter, keys } = createFakeCryptoAdapter();
+      const { attemptId, keyAlias, nonce } = await startLinuxDoBrowserOtpAuth({
+        initialBaseline: BASELINE_A,
+        crypto: adapter,
+        attemptId: 'cancel-' + failure,
+        generateRandomHex: async () => 'nonce-cancel-1234567890abcdef'
+      });
+      const callback = makeCallbackUrl({ nonce, key: VALID_API_KEY }, VALID_OTP);
+      if (failure === 'read') vi.mocked(AsyncStorage.getItem).mockRejectedValueOnce(new Error('read failed'));
+      if (failure === 'remove' || failure === 'both') {
+        vi.mocked(AsyncStorage.removeItem).mockRejectedValueOnce(new Error('remove failed'));
+      }
+      if (failure === 'key' || failure === 'both') {
+        vi.mocked(adapter.deleteKeyAlias).mockRejectedValueOnce(new Error('delete failed'));
+      }
+      const canceled = cancelLinuxDoBrowserOtpAuth(attemptId, { crypto: adapter });
+      if (failure === 'both') await expect(canceled).rejects.toThrow('浏览器授权');
+      else await canceled;
+      expect(adapter.deleteKeyAlias).toHaveBeenCalledWith(keyAlias);
+      if (failure === 'read' || failure === 'remove') expect(keys.has(keyAlias)).toBe(false);
+      await expect(claimDiscourseAuthRedirectCallback(callback, { crypto: adapter })).resolves.toMatchObject({
+        status: 'ignored'
+      });
+      expect(adapter.decryptCallback).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not claim a canceled authorization if storage fails while the callback is being decrypted', async () => {
+    const { adapter } = createFakeCryptoAdapter();
+    const { attemptId, nonce } = await startLinuxDoBrowserOtpAuth({
+      initialBaseline: BASELINE_A,
+      crypto: adapter,
+      attemptId: 'cancel-during-decryption',
+      generateRandomHex: async () => 'nonce-cancel-1234567890abcdef'
+    });
+    const decrypted = Promise.withResolvers<{ payloadJson: string; otp: string }>();
+    vi.mocked(adapter.decryptCallback).mockReturnValueOnce(decrypted.promise);
+    const claim = claimDiscourseAuthRedirectCallback(makeCallbackUrl({ nonce, key: VALID_API_KEY }, VALID_OTP), {
+      crypto: adapter
+    });
+    await vi.waitFor(() => expect(adapter.decryptCallback).toHaveBeenCalledTimes(1));
+    vi.mocked(AsyncStorage.removeItem).mockRejectedValueOnce(new Error('remove failed'));
+    await cancelLinuxDoBrowserOtpAuth(attemptId, { crypto: adapter });
+    decrypted.resolve({ payloadJson: JSON.stringify({ key: VALID_API_KEY, nonce }), otp: VALID_OTP });
+    await expect(claim).resolves.toEqual({ status: 'ignored', reason: 'claim-lost' });
+  });
+
   it('cleans up the newly generated keyAlias when persisting pending auth fails', async () => {
     const { adapter, keys } = createFakeCryptoAdapter();
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('disk full'));

@@ -225,8 +225,7 @@ export function TopicSubmissionFixture({
   epoch = 0,
   active = true,
   routeActive = active,
-  reopenAfterSuccess = false,
-  releaseOnEditedSnapshot = false
+  reopenAfterSuccess = false
 }: {
   source?: SessionSite;
   entry?: Exclude<ComposerEntry, 'message'>;
@@ -237,7 +236,6 @@ export function TopicSubmissionFixture({
   active?: boolean;
   routeActive?: boolean;
   reopenAfterSuccess?: boolean;
-  releaseOnEditedSnapshot?: boolean;
 }) {
   const { styles, theme } = useReaderThemeStyles(createTopicStyles);
   const queryClient = useQueryClient();
@@ -393,16 +391,7 @@ export function TopicSubmissionFixture({
         onRemoveReplyFile={commands.composer.removeFile}
         onPickReplyFiles={source === 'yaohuo' ? actions.pickReplyFiles : undefined}
         onReplyNotifyAuthorChange={commands.composer.changeNotifyAuthor}
-        onReplySnapshot={(snapshot) => {
-          commands.composer.changeSnapshot(snapshot);
-          if (
-            releaseOnEditedSnapshot &&
-            transport.hold &&
-            transport.requests.length === 1 &&
-            snapshot.markdown !== (JSON.parse(transport.requests[0]!.body) as { content: string }).content
-          )
-            transport.release();
-        }}
+        onReplySnapshot={commands.composer.changeSnapshot}
         onSubmitReply={actions.submitReply}
         onUploadReplyImage={actions.uploadReplyImageMarkup}
         onUploadReplyVideo={source === 'yaohuo' ? actions.uploadReplyVideoMarkup : undefined}

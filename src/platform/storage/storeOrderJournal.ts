@@ -1,4 +1,4 @@
-import * as SecureStore from 'expo-secure-store';
+import { requireNativeModule } from 'expo';
 import { isStoreOrderIntent, isStoreOrderNo, type StoreOrderIntent } from '@/domain/store/commerce';
 import { StoreError } from '@/domain/store/store';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
@@ -10,7 +10,13 @@ export interface PendingStoreOrder {
   orderNo?: string;
 }
 
-// One encrypted value per buyer keeps the list and the per-product lock atomic.
+type OrderStorage = {
+  read(uid: string): Promise<string | null>;
+  replace(uid: string, expected: string | null, next: string): Promise<void>;
+};
+
+// Serialize local edits. Native storage also checks the snapshot before
+// replacing it, so overlapping runtimes cannot lose a buyer's pending order.
 const journal = createKeyedSerialRunner<string>();
 
 function validEntry(entry: unknown): entry is PendingStoreOrder {
@@ -24,8 +30,7 @@ function validEntry(entry: unknown): entry is PendingStoreOrder {
   );
 }
 
-async function read(key: string): Promise<PendingStoreOrder[]> {
-  const raw = await SecureStore.getItemAsync(key);
+function parseJournal(raw: string | null): PendingStoreOrder[] {
   if (raw === null) return [];
   const orders: unknown = JSON.parse(raw);
   if (
@@ -39,12 +44,14 @@ async function read(key: string): Promise<PendingStoreOrder[]> {
   throw new StoreError('待核对订单记录异常，已阻止重复下单。', 'ORDER_JOURNAL_INVALID');
 }
 
-function accessJournal<T>(uid: string, operation: (key: string, orders: PendingStoreOrder[]) => Promise<T>) {
+type Commit = (orders: PendingStoreOrder[]) => Promise<void>;
+function accessJournal<T>(uid: string, operation: (orders: PendingStoreOrder[], commit: Commit) => T | Promise<T>) {
   return journal.run(uid, async () => {
     if (!/^[1-9]\d*$/.test(uid)) throw new StoreError('请先连接 LD 士多。', 'AUTH_REQUIRED');
-    const key = 'linuxdo-store-orders-v1.' + uid;
     try {
-      return await operation(key, await read(key));
+      const storage = requireNativeModule<OrderStorage>('StoreOrderJournal');
+      const raw = await storage.read(uid);
+      return await operation(parseJournal(raw), (orders) => storage.replace(uid, raw, JSON.stringify(orders)));
     } catch (error) {
       if (error instanceof StoreError) throw error;
       throw new StoreError('无法读写待核对订单，请稍后重试。', 'ORDER_JOURNAL_UNAVAILABLE');
@@ -53,12 +60,12 @@ function accessJournal<T>(uid: string, operation: (key: string, orders: PendingS
 }
 
 export function pendingStoreOrders(uid: string) {
-  return accessJournal(uid, async (_, orders) => orders);
+  return accessJournal(uid, (orders) => orders);
 }
 
 export function reserveStoreOrder(uid: string, input: StoreOrderIntent) {
   const { productId, quantity, expectedAmount, couponClaimId } = input;
-  return accessJournal(uid, async (key, orders) => {
+  return accessJournal(uid, async (orders, commit) => {
     if (orders.some((entry) => entry.intent.productId === productId)) {
       throw new StoreError('这件商品还有一笔订单需要核对。', 'ORDER_UNRESOLVED');
     }
@@ -67,29 +74,28 @@ export function reserveStoreOrder(uid: string, input: StoreOrderIntent) {
       submissionToken: 'ord_' + (await nativeSecureRandomHex(16))
     };
     if (!validEntry(entry)) throw new StoreError('请重新确认订单。', 'INVALID_ORDER');
-    await SecureStore.setItemAsync(key, JSON.stringify([...orders, entry]));
+    await commit([...orders, entry]);
     return entry;
   });
 }
 
 // Keep the lock until the buyer has reached the authoritative order detail.
 export function bindStoreOrder(uid: string, pending: PendingStoreOrder, orderNo: string) {
-  return accessJournal(uid, async (key, orders) => {
+  return accessJournal(uid, async (orders, commit) => {
     const entry = orders.find((record) => record.submissionToken === pending.submissionToken);
     if (!entry || !isStoreOrderNo(orderNo) || (entry.orderNo && entry.orderNo !== orderNo))
       throw new StoreError('订单记录已变化，请重新核对。', 'ORDER_CHANGED');
     entry.orderNo = orderNo;
-    await SecureStore.setItemAsync(key, JSON.stringify(orders));
+    await commit(orders);
   });
 }
 
 export function resolveStoreOrder(uid: string, match: { orderNo: string } | { submissionToken: string }) {
-  return accessJournal(uid, async (key, orders) => {
+  return accessJournal(uid, async (orders, commit) => {
     const rest = orders.filter((entry) =>
       'orderNo' in match ? entry.orderNo !== match.orderNo : entry.submissionToken !== match.submissionToken
     );
     if (rest.length === orders.length) return;
-    if (rest.length) await SecureStore.setItemAsync(key, JSON.stringify(rest));
-    else await SecureStore.deleteItemAsync(key);
+    await commit(rest);
   });
 }

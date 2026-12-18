@@ -214,7 +214,6 @@ function levelPanelProps(
     siteSession: session('linuxdo', 'logged-in'),
     profile: levelProfile,
     styles,
-    theme,
     onOpenLogin: jest.fn(),
     onRefresh: jest.fn(),
     ...overrides

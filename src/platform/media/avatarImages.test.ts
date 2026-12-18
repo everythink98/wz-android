@@ -393,6 +393,42 @@ describe('Android remote avatar images', () => {
     await expect(reading).resolves.toBeNull();
   });
 
+  it('keeps the shared native avatar read for other consumers and cancels it on final exit', async () => {
+    const uri = 'https://www.nodeseek.com/avatar/62008.png';
+    const fetcher = vi.fn(async () => new Response(null, { headers: { 'content-type': 'image/svg+xml' } }));
+    const reset = setDefaultAvatarFetcher(fetcher);
+    const pending = Promise.withResolvers<null>();
+    const next = '<svg><desc>new</desc></svg>';
+    const native = vi
+      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ base64: Buffer.from(next).toString('base64') });
+    const first = new AbortController();
+    const second = new AbortController();
+    const read = (signal?: AbortSignal) =>
+      loadRemoteAvatarSvgText(uri, fetcher, { mediaContext: nodeSeekMediaContext, signal });
+    try {
+      const a = read(first.signal);
+      const b = read(second.signal);
+      await vi.waitFor(() => expect(native).toHaveBeenCalledTimes(1));
+      const work = native.mock.calls[0][3];
+      first.abort();
+      await expect(a).resolves.toBeNull();
+      expect(work.aborted).toBe(false);
+      second.abort();
+      await expect(b).resolves.toBeNull();
+      expect(work.aborted).toBe(true);
+      await expect(read()).resolves.toBe(next);
+      pending.resolve(null);
+      await expect(read()).resolves.toBe(next);
+      expect(native).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve(null);
+      native.mockRestore();
+      reset();
+    }
+  });
+
   it('settles canceled SVG avatar probes without throwing', async () => {
     const controller = new AbortController();
     const fetcher = vi.fn(

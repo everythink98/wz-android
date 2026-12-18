@@ -215,13 +215,26 @@ function portableAvatar(value: unknown, source: Source) {
   }
 }
 
-function accessRequirementSummary(value?: AccessRequirement, topic?: Topic) {
-  if (!value || !['login', 'level', 'permission'].includes(value.type) || !value.label) {
-    return undefined;
-  }
+function storedAccessRequirement(value?: AccessRequirement): AccessRequirement | undefined {
+  if (!value || !['login', 'level', 'permission'].includes(value.type)) return undefined;
+  const label = cleanOptionalLabelString(value.label);
+  if (!label) return undefined;
   const detail = typeof value.detail === 'string' ? value.detail : undefined;
+  return label === value.label && detail === value.detail ? value : { type: value.type, label, detail };
+}
+
+function repairStoredTopicAccess(topic: Topic): Topic {
+  if (!topic?.accessRequirement) return topic;
+  const accessRequirement = storedAccessRequirement(topic.accessRequirement);
+  return accessRequirement === topic.accessRequirement ? topic : { ...topic, accessRequirement };
+}
+
+function accessRequirementSummary(topic: Topic) {
+  const value = storedAccessRequirement(topic.accessRequirement);
+  if (!value) return undefined;
+  const { detail } = value;
   const isOldNodeSeekInsideInference =
-    topic?.source === 'nodeseek' &&
+    topic.source === 'nodeseek' &&
     (String(topic.categoryId || '')
       .trim()
       .toLowerCase() === 'inside' ||
@@ -244,7 +257,7 @@ function accessRequirementSummary(value?: AccessRequirement, topic?: Topic) {
 }
 
 export function topicSummary(topic: Topic): Topic {
-  const accessRequirement = accessRequirementSummary(topic.accessRequirement, topic);
+  const accessRequirement = accessRequirementSummary(topic);
   return {
     source: topic.source,
     ...(topic.isSummaryPlaceholder === true ? { isSummaryPlaceholder: true } : {}),
@@ -530,11 +543,17 @@ function normalizeRecordMap(
       continue;
     }
     if (mode !== 'sanitize') {
-      const count = record.visitCount;
+      // Earlier versions incremented MAX_SAFE_INTEGER once, then stopped advancing at 2^53.
+      const count =
+        mode === 'migration' && record.visitCount === Number.MAX_SAFE_INTEGER + 1
+          ? Number.MAX_SAFE_INTEGER
+          : record.visitCount;
       if (key !== topicKey(record.topic) || (count !== undefined && (!Number.isSafeInteger(count) || count < 0)))
         throw new Error('本机主题记录无法完整迁移，未修改原资料。');
       if (mode === 'migration') {
-        next[key] = record;
+        const topic = repairStoredTopicAccess(record.topic);
+        next[key] =
+          topic === record.topic && count === record.visitCount ? record : { ...record, topic, visitCount: count };
         continue;
       }
     }
@@ -574,7 +593,11 @@ function normalizeFollowedUsers(
     if (mode !== 'sanitize') {
       if (key !== userKey(record.user)) throw new Error('本机关注记录无法完整迁移，未修改原资料。');
       if (mode === 'migration') {
-        next[key] = withoutPrivateFollowedTopics(record, privateKeys);
+        const clean = withoutPrivateFollowedTopics(record, privateKeys);
+        const topics = clean.user.topics;
+        next[key] = topics?.some((topic) => topic?.accessRequirement)
+          ? { ...clean, user: { ...clean.user, topics: topics.map(repairStoredTopicAccess) } }
+          : clean;
         continue;
       }
     }

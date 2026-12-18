@@ -1,5 +1,6 @@
 import { isRecord, recordText } from '@/domain/forum/html';
-import { discourseDisplayName } from '@/sources/discourse/model';
+import { discourseActionResponseMessage, discourseWriteEvidence } from '@/sources/discourse/actionRequest';
+import { discourseCreatedOpeningPost, discourseDisplayName } from '@/sources/discourse/model';
 import { parseLinuxDoRecord } from './preloadedData';
 import type {
   CreateTopicInput,
@@ -11,14 +12,14 @@ import type {
 } from '@/domain/forum/topicComposer';
 import type { Fetcher } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { runLinuxDoAction } from './actionClient';
+import { isLinuxDoActionRejection, runLinuxDoAction } from './actionClient';
 import { linuxDoUploadByteLimit, linuxDoUploadExtensions, loadLinuxDoComposerRules } from './pollCapabilities';
 import { LINUXDO_BASE_URL } from './protocol';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal; expectedIdentityKey?: string };
-type TopicCreationReceiptPolicy = 'ordinary-errors' | 'uncertain-response';
 
 function positive(value: unknown, fallback: number) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return fallback;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
@@ -147,33 +148,13 @@ export async function createLinuxDoTopic({
   if (draft.source !== 'linuxdo' || !draft.title.trim() || !body.trim() || !/^\d+$/.test(draft.categoryId))
     throw new Error('linux.do 发帖内容或版块不正确');
   let data: unknown;
-  const submission: { receiptPolicy: TopicCreationReceiptPolicy; postStarted: boolean } = {
-    receiptPolicy: 'ordinary-errors',
-    postStarted: false
-  };
+  let postStarted = false;
   try {
     data = await runLinuxDoAction({
       ...options,
-      fetcher: async (url, init) => {
-        if (init?.method === 'POST') submission.postStarted = true;
-        const response = await options.fetcher(url, init);
-        if (init?.method === 'POST' && [408, 409].includes(response.status)) {
-          const payload: unknown = await response
-            .clone()
-            .json()
-            .catch(() => null);
-          submission.receiptPolicy =
-            !isRecord(payload) ||
-            !(
-              payload.success === false ||
-              (typeof payload.error === 'string' && payload.error.trim()) ||
-              (Array.isArray(payload.errors) &&
-                payload.errors.some((error) => typeof error === 'string' && error.trim()))
-            )
-              ? 'uncertain-response'
-              : 'ordinary-errors';
-        }
-        return response;
+      fetcher: (url, init) => {
+        if (init?.method === 'POST') postStarted = true;
+        return options.fetcher(url, init);
       },
       request: {
         path: '/posts',
@@ -192,7 +173,7 @@ export async function createLinuxDoTopic({
     });
   } catch (error) {
     if (error instanceof LinuxDoCloudflareError) {
-      const uncertain = submission.postStarted && error.status !== 403;
+      const uncertain = postStarted && error.status !== 403;
       return {
         status: uncertain ? 'unknown' : 'rejected',
         message: uncertain ? `${error.message}；发布结果未知，请到原站核对` : error.message,
@@ -200,40 +181,35 @@ export async function createLinuxDoTopic({
       };
     }
     if (
-      !submission.postStarted &&
+      !postStarted &&
       error instanceof Error &&
       (error.message === 'linux.do 返回内容格式不正确' || error.message === 'linux.do CSRF 信息不完整')
     )
       return { status: 'rejected', message: 'linux.do 发帖预检失败，请刷新后重试' };
-    if (submission.receiptPolicy === 'uncertain-response')
-      return { status: 'unknown', message: 'linux.do 未确认是否已发布，请到原站核对，勿直接重发' };
-    if (isRecord(error) && typeof error.status === 'number' && error.status >= 400 && error.status < 500)
+    if (isRecord(error) && typeof error.status === 'number' && error.status >= 400 && error.status < 500) {
+      if (postStarted && !isLinuxDoActionRejection(error))
+        return { status: 'unknown', message: 'linux.do 未确认是否已发布，请到原站核对，勿直接重发' };
       return { status: 'rejected', message: error instanceof Error ? error.message : 'linux.do 拒绝了发帖请求' };
+    }
     if (error instanceof Error && error.message === 'linux.do 返回内容格式不正确')
       return { status: 'unknown', message: 'linux.do 返回了无法确认的结果，请到原站核对' };
     throw error;
   }
   if (!isRecord(data)) return { status: 'unknown', message: 'linux.do 返回了无法确认的结果，请到原站核对' };
-  if (data.success === false || data.error || (Array.isArray(data.errors) ? data.errors.length > 0 : data.errors))
-    return {
-      status: 'rejected',
-      message:
-        typeof data.error === 'string'
-          ? data.error
-          : Array.isArray(data.errors)
-            ? data.errors.join('；')
-            : typeof data.message === 'string'
-              ? data.message
-              : 'linux.do 拒绝了发帖请求'
-    };
+  const opening = discourseCreatedOpeningPost(data);
+  const evidence = discourseWriteEvidence(data, opening ? 'applied' : undefined);
+  // PostsController returns 422 for a failed nested post. A 2xx response
+  // containing only error text is not proof that the post was rejected.
+  if (evidence === 'unknown' || evidence === 'errors' || (opening && data.action === 'enqueued'))
+    return { status: 'unknown', message: 'linux.do 返回了无法确认的结果，请到原站核对' };
+  if (evidence === 'rejected')
+    return { status: 'rejected', message: discourseActionResponseMessage(data, 'linux.do 拒绝了发帖请求') };
   if (data.action === 'enqueued')
     return data.success === true
       ? { status: 'enqueued', message: '帖子已提交，正在等待审核' }
       : { status: 'unknown', message: 'linux.do 未确认审核提交，请到原站核对' };
-  const post = parseLinuxDoRecord(data.post ?? data);
-  const topicId = positive(post.topic_id, 0);
-  if (!topicId || !positive(post.id, 0) || post.post_number !== 1)
-    return { status: 'unknown', message: 'linux.do 未返回新话题凭据，请到原站核对' };
+  if (!opening) return { status: 'unknown', message: 'linux.do 未返回新话题凭据，请到原站核对' };
+  const { topicId, post } = opening;
   const username = recordText(post, 'username');
   return {
     status: 'posted',

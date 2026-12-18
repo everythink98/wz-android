@@ -83,6 +83,7 @@ export function useAccountCredentialController({
     (owner: AbortSignal) => !owner.aborted && lifetimeRef.current.signal === owner,
     []
   );
+  const isNativeFillPending = useCallback((site: CredentialSite) => nativeFillSiteRef.current === site, []);
   const clearNativeFillIfCurrent = useCallback((site: CredentialSite, generation: number) => {
     if (nativeFillGenerationRef.current === generation && nativeFillSiteRef.current === site) {
       nativeFillSiteRef.current = null;
@@ -161,7 +162,7 @@ export function useAccountCredentialController({
   const fillNativeForm = useCallback(
     async (
       site: CredentialSite,
-      onFill: (account: string, secret: string) => void,
+      onFill: (account: string, secret: string, generation: number) => void,
       isCurrent?: () => boolean
     ): Promise<boolean> => {
       const owner = lifetimeRef.current.signal;
@@ -194,12 +195,9 @@ export function useAccountCredentialController({
           return false;
         }
         markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'loaded' });
-        // Pass (account, secret) positionally so no file outside this controller ever accesses .password.
-        // Filling populates the native form inputs only and NEVER auto-submits.
-        onFill(credential.account, credential.password);
+        onFill(credential.account, credential.password, generation);
         markDiagnosticStage(trace, 'apply', { site, state: 'success' });
         finishDiagnosticTrace(trace, 'success', { site });
-        notifyRef.current('已填入保存的登录信息，请完成验证后手动登录。');
         return true;
       } catch (error) {
         if (!stillActive()) {
@@ -567,6 +565,7 @@ export function useAccountCredentialController({
     finishCredentialFillForLoginFailure,
     handleAccountCenterCommand,
     handleCredentialLoginFormMessage,
+    isNativeFillPending,
     nativeFillPendingSite,
     openAccountLogin,
     pendingCredentialFillSite,

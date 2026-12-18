@@ -144,6 +144,7 @@ export function TopicComposerScreen({
   onBack,
   onOpenAccount,
   onCheckAccount,
+  onOpenMyTopics,
   onOpenOriginal,
   onManageSources
 }: {
@@ -156,6 +157,7 @@ export function TopicComposerScreen({
   onBack: () => void;
   onOpenAccount: TopicComposerRouteRuntimeValue['openAccount'];
   onCheckAccount: TopicComposerRouteRuntimeValue['checkAccount'];
+  onOpenMyTopics: (identityKey: string) => void;
   onOpenOriginal: (url: string) => void;
   onManageSources: () => void;
 }) {
@@ -273,7 +275,8 @@ export function TopicComposerScreen({
   const freshTagResult = tagSearch.rulesCurrent ? tagSearch.result : undefined;
   const allowed = (field: keyof NonNullable<typeof c.editContext>['permissions']) =>
     !c.editing || (!c.replacementDocument && c.editContext?.permissions[field] === true);
-  const titleEditable = !c.busy && !c.traveling && allowed('title');
+  const yaohuo = draft?.source === 'yaohuo';
+  const titleEditable = !c.busy && !c.traveling && !(yaohuo && preview) && allowed('title');
   const bodyReadOnly = c.busy || c.traveling || preview || !allowed('body');
   useEffect(() => {
     if (titleEditing || !active || !appFocused || panel !== null || bodyReadOnly || editorObscured)
@@ -336,6 +339,9 @@ export function TopicComposerScreen({
   const attachmentErrorPanel = useCommittedRef<'images' | 'attachments'>(errorPanel);
   const settingsSummary = topicSettingsSummary(draft, c.editing);
   const unresolved = isUnresolvedSubmission(c.attempt);
+  const checkMyTopics = yaohuo && !c.editing && unresolved;
+  const checkYaohuoEdit = yaohuo && c.editing && unresolved;
+  const publishNotice = (checkMyTopics || checkYaohuoEdit) && !c.busy ? c.attempt?.result?.message : undefined;
   const hasPanelAccess = () =>
     (!routeFocus || routeFocus.isFocused()) &&
     panelFlow.presentation === presentation &&
@@ -367,6 +373,9 @@ export function TopicComposerScreen({
     } finally {
       panelFlow.finished(request);
     }
+  };
+  const reviewLatest = async () => {
+    if (hasPanelAccess() && (await c.reviewLatest())) await openPanel('latest');
   };
   const pickPanelAttachment = async (kind: 'attachment' | 'yaohuo-file') => {
     if (!hasPanelAccess()) return;
@@ -403,8 +412,10 @@ export function TopicComposerScreen({
   }, [uploading, panelFlow, publishPanels]);
   useEffect(() => {
     if (editorObscured || (routeFocus && !routeFocus.isFocused())) return;
-    if (c.errors.title) titleRef.current?.focus();
-    else if (c.errors.categoryId) presentPanel('categories');
+    if (c.errors.title) {
+      setPreview(false);
+      titleRef.current?.focus();
+    } else if (c.errors.categoryId) presentPanel('categories');
     else if (c.errors.tags) presentPanel('tags');
     else if (c.errors.attachments) presentPanel(attachmentErrorPanel.current);
     else if (c.errors.body || (draft?.source === 'nodeseek' && c.errors.poll)) {
@@ -455,31 +466,35 @@ export function TopicComposerScreen({
     attachments: mediaTitle,
     images: imageHistoryLabel
   };
-  const footerActions = (
+  const footerActions = yaohuo ? undefined : (
     <View style={styles.tools}>
-      {draft?.source !== 'yaohuo' ? (
-        <IconButton
-          icon={preview ? Pencil : Eye}
-          iconOnly
-          iconSize={21}
-          label={preview ? '继续编辑' : '预览'}
-          disabled={c.busy || attachmentBusy}
-          onPress={togglePreview}
-        />
-      ) : null}
+      <IconButton
+        icon={preview ? Pencil : Eye}
+        iconOnly
+        iconSize={21}
+        label={preview ? '继续编辑' : '预览'}
+        disabled={c.busy || attachmentBusy}
+        onPress={togglePreview}
+      />
     </View>
   );
+  const accountName = c.session?.currentUser?.username || c.session?.statusLabel || '选择发帖账号';
+  const saveStatus = uploading ? '上传中…' : c.saveStatus;
   const siteIdentity = (
-    <View style={styles.siteIdentity}>
-      <View style={styles.siteName}>
-        <Text numberOfLines={1} style={styles.heading}>
+    <View style={[styles.siteIdentity, yaohuo && styles.yaohuoIdentity]}>
+      <View style={[styles.siteName, yaohuo && styles.yaohuoSiteName]}>
+        <Text numberOfLines={1} style={[styles.heading, yaohuo && styles.yaohuoHeading]}>
           {c.source ? sourceCatalog[c.source].label : '发帖'}
         </Text>
         {!c.editing ? <ChevronDown color={theme.ink} size={15} accessible={false} /> : null}
+        {yaohuo ? (
+          <Text numberOfLines={1} style={styles.muted}>
+            {accountName}
+          </Text>
+        ) : null}
       </View>
       <Text numberOfLines={1} style={styles.muted}>
-        {c.session?.currentUser?.username || c.session?.statusLabel || '选择发帖账号'}
-        {draft ? ` · ${uploading ? '上传中…' : c.saveStatus}` : ''}
+        {yaohuo ? saveStatus : draft ? `${accountName} · ${saveStatus}` : accountName}
       </Text>
     </View>
   );
@@ -574,12 +589,19 @@ export function TopicComposerScreen({
         accessibilityHint={tags ? tagsHint : undefined}
         accessibilityState={{ disabled, busy: rulesLoading }}
         disabled={disabled}
-        style={[styles.metadataControl, disabled && styles.disabled]}
+        style={[
+          yaohuo ? styles.settingsControl : styles.metadataControl,
+          yaohuo && styles.yaohuoControl,
+          disabled && styles.disabled
+        ]}
         onPress={() => {
           if (allowed(field)) openPanel(tags ? 'tags' : 'categories');
         }}
       >
-        <Text numberOfLines={1} style={tags && !count ? styles.muted : styles.text}>
+        <Text
+          numberOfLines={1}
+          style={[tags && !count ? styles.muted : styles.text, yaohuo && styles.settingsLabel, yaohuo && styles.flex]}
+        >
           {rulesLoading ? (tags ? '加载标签…' : '加载版块…') : text}
         </Text>
         {rulesLoading ? (
@@ -590,6 +612,82 @@ export function TopicComposerScreen({
       </Pressable>
     );
   }
+
+  const metadataBar = draft ? (
+    <View style={[styles.metadataBar, yaohuo && styles.yaohuoBar]}>
+      {yaohuo && !metadataCollapsed && !c.editing ? metadataButton('categoryId') : null}
+      {metadataCollapsed ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="查看标题与标签"
+          accessibilityHint={draft.title || '查看标题、版块和标签'}
+          hitSlop={TOUCH_HIT_SLOP}
+          style={styles.metadataSummary}
+          onPress={() => {
+            if (!titleEditable) {
+              setTitleMetadataExpanded(true);
+              return;
+            }
+            setTitleEditing(true);
+            requestAnimationFrame(() => titleRef.current?.focus());
+          }}
+        >
+          <Text numberOfLines={1} style={[draft.title.trim() ? styles.text : styles.muted, styles.flex]}>
+            {draft.title.trim() || '标题'}
+          </Text>
+          <ChevronDown size={14} color={theme.muted} />
+        </Pressable>
+      ) : null}
+      {!c.editing || draft.source === 'nodeseek' || allowed('additionalReward') ? (
+        <Pressable
+          testID="composer-settings-trigger"
+          accessibilityRole="button"
+          accessibilityLabel="帖子设置"
+          accessibilityHint={settingsSummary}
+          accessibilityState={{ disabled: c.busy || !context, busy: rulesLoading }}
+          disabled={c.busy || !context}
+          hitSlop={TOUCH_HIT_SLOP}
+          style={[
+            styles.settingsControl,
+            yaohuo && styles.yaohuoControl,
+            metadataCollapsed && styles.settingsControlCompact,
+            (c.busy || !context) && styles.disabled
+          ]}
+          onPress={() => openPanel('options')}
+        >
+          <Text numberOfLines={1} style={[styles.text, styles.settingsLabel, !metadataCollapsed && styles.flex]}>
+            {rulesLoading ? '读取规则中' : settingsSummary}
+          </Text>
+          <ChevronRight size={16} color={theme.muted} />
+        </Pressable>
+      ) : null}
+      <Pressable
+        testID="composer-more-trigger"
+        accessibilityRole="button"
+        accessibilityLabel="附件与草稿"
+        accessibilityState={{ disabled: c.busy }}
+        disabled={c.busy}
+        accessibilityHint="管理图片、附件和本机草稿"
+        hitSlop={TOUCH_HIT_SLOP}
+        style={[
+          styles.settingsControl,
+          yaohuo && styles.yaohuoControl,
+          metadataCollapsed && styles.settingsControlCompact,
+          c.busy && styles.disabled
+        ]}
+        onPress={() => openPanel('more')}
+      >
+        <View style={[styles.attachmentLabelRow, !metadataCollapsed && styles.flex]}>
+          {yaohuo ? <Paperclip size={16} color={theme.muted} /> : null}
+          <Text numberOfLines={1} style={[styles.text, styles.settingsLabel]}>
+            {yaohuo ? '附件' : '附件与草稿'}
+          </Text>
+          {draft.attachments.length ? <Text style={styles.attachmentCount}>{draft.attachments.length}</Text> : null}
+        </View>
+        <ChevronRight size={16} color={theme.muted} />
+      </Pressable>
+    </View>
+  ) : null;
 
   return (
     <NavigationBackdropProvider>
@@ -628,7 +726,7 @@ export function TopicComposerScreen({
                 disabled={c.busy}
               />
               {c.editing ? (
-                <View style={styles.siteButton}>{siteIdentity}</View>
+                <View style={[styles.siteButton, yaohuo && styles.yaohuoSite]}>{siteIdentity}</View>
               ) : (
                 <Pressable
                   accessibilityRole="button"
@@ -640,12 +738,22 @@ export function TopicComposerScreen({
                   }
                   accessibilityState={{ disabled: c.busy, expanded: panel === 'sites' }}
                   disabled={c.busy}
-                  style={styles.siteButton}
+                  style={[styles.siteButton, yaohuo && styles.yaohuoSite]}
                   onPress={() => openPanel('sites')}
                 >
                   {siteIdentity}
                 </Pressable>
               )}
+              {yaohuo ? (
+                <AppButton
+                  label={preview ? '编辑' : '预览'}
+                  accessibilityLabel={preview ? '继续编辑' : '预览'}
+                  variant="ghost"
+                  style={actionTarget}
+                  disabled={c.busy || c.traveling || attachmentBusy || !editorEnabled || editorObscured}
+                  onPress={togglePreview}
+                />
+              ) : null}
               <AppButton
                 backdrop={<NavigationGlass accent={!submitDisabled || c.busy} sampleBackdrop={false} />}
                 minWidth={c.editing ? 84 : 68}
@@ -661,34 +769,36 @@ export function TopicComposerScreen({
               />
             </View>
             <View style={styles.flex} testID="composer-glass-content">
-              {c.error ? (
+              {c.error && c.error !== publishNotice ? (
                 <View style={[styles.banner, styles.spread]}>
                   <Text accessibilityRole="alert" style={[styles.error, styles.flex]}>
                     {c.error}
                   </Text>
-                  {c.editing && !c.busy ? (
-                    <AppButton
-                      compact
-                      label="核对原站最新内容"
-                      onPress={() => {
-                        void c.reviewLatest().then((value) => {
-                          if (value) openPanel('latest');
-                        });
-                      }}
-                    />
+                  {c.editing && !c.busy && !checkYaohuoEdit ? (
+                    <AppButton compact label="核对原站最新内容" onPress={() => void reviewLatest()} />
                   ) : null}
                 </View>
               ) : null}
               {unresolved && !c.busy ? (
                 <View style={styles.banner}>
-                  <Text style={styles.error}>
-                    {c.editing ? '上次保存结果尚未确认，请先到原站核对。' : '上次发布结果尚未确认，请先到原站核对。'}
+                  <Text accessibilityRole="alert" style={styles.error}>
+                    {checkMyTopics
+                      ? publishNotice?.replace(/请先?到原站核对[^。]*。?$/, '请在「我的帖子」中核对。') ||
+                        '请在「我的帖子」中核对发布结果。'
+                      : checkYaohuoEdit
+                        ? '上次保存结果尚未确认，请核对最新内容，避免重复追加悬赏。'
+                        : c.editing
+                          ? '上次保存结果尚未确认，请先到原站核对。'
+                          : '上次发布结果尚未确认，请先到原站核对。'}
                   </Text>
                   <View style={styles.row}>
                     <AppButton
-                      label="到原站核对"
+                      label={checkMyTopics ? '我的帖子' : checkYaohuoEdit ? '核对最新内容' : '到原站核对'}
+                      variant={checkMyTopics || checkYaohuoEdit ? 'primary' : 'default'}
                       onPress={() => {
                         if (!c.source || !hasPanelAccess()) return;
+                        if (checkMyTopics && c.attempt) return onOpenMyTopics(c.attempt.identityKey);
+                        if (checkYaohuoEdit) return void reviewLatest();
                         onOpenOriginal(
                           draft?.edit
                             ? canonicalTopicUrl(draft.source, draft.edit.topicId)
@@ -696,8 +806,11 @@ export function TopicComposerScreen({
                         );
                       }}
                     />
+                    {checkMyTopics && c.attempt?.status === 'unknown' ? (
+                      <AppButton label="已发布" onPress={() => void c.acknowledgeUnknown('posted')} />
+                    ) : null}
                     <AppButton
-                      label={c.editing ? '已核对，未保存' : '已核对，未发布'}
+                      label={c.editing ? '已核对，未保存' : checkMyTopics ? '未发布' : '已核对，未发布'}
                       onPress={() => void c.acknowledgeUnknown()}
                     />
                   </View>
@@ -713,6 +826,7 @@ export function TopicComposerScreen({
                     accessibilityElementsHidden={editorObscured}
                     importantForAccessibility={editorObscured ? 'no-hide-descendants' : 'auto'}
                   >
+                    {yaohuo ? metadataBar : null}
                     <ScrollView
                       overScrollMode="never"
                       style={[styles.metaViewport, metadataCollapsed && styles.metaCollapsed]}
@@ -731,35 +845,46 @@ export function TopicComposerScreen({
                           />
                         </View>
                       ) : null}
-                      <ScrollView
-                        overScrollMode="never"
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        contentContainerStyle={styles.metadataRow}
-                        keyboardShouldPersistTaps="handled"
-                      >
-                        {!c.editing || draft.source === 'linuxdo' ? metadataButton('categoryId') : null}
-                        {draft.source === 'linuxdo' ? metadataButton('tags') : null}
-                      </ScrollView>
+                      {!yaohuo ? (
+                        <ScrollView
+                          overScrollMode="never"
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          contentContainerStyle={styles.metadataRow}
+                          keyboardShouldPersistTaps="handled"
+                        >
+                          {!c.editing || draft.source === 'linuxdo' ? metadataButton('categoryId') : null}
+                          {draft.source === 'linuxdo' ? metadataButton('tags') : null}
+                        </ScrollView>
+                      ) : null}
                       {!c.editing &&
                       draft.source === 'nodeseek' &&
                       draft.categoryId === 'inside' &&
                       context?.source === 'nodeseek' ? (
                         <Text style={styles.muted}>内版发布费用：{context.insideFee} 鸡腿</Text>
                       ) : null}
-                      <TextInput
-                        ref={titleRef}
-                        accessibilityLabel="帖子标题"
-                        placeholder="标题"
-                        placeholderTextColor={theme.muted}
-                        value={draft.title}
-                        onChangeText={(title) => c.change((value) => ({ ...value, title }))}
-                        onFocus={() => setTitleEditing(true)}
-                        onBlur={() => setTitleEditing(false)}
-                        editable={titleEditable}
-                        multiline
-                        style={[styles.title, draft.source === 'yaohuo' && styles.yaohuoTitle]}
-                      />
+                      <View style={yaohuo ? styles.yaohuoTitleRow : undefined}>
+                        <TextInput
+                          ref={titleRef}
+                          accessibilityLabel="帖子标题"
+                          placeholder={yaohuo && context?.titleMin ? `标题（至少 ${context.titleMin} 字）` : '标题'}
+                          placeholderTextColor={theme.muted}
+                          value={draft.title}
+                          onChangeText={(title) => c.change((value) => ({ ...value, title }))}
+                          onFocus={() => setTitleEditing(true)}
+                          onBlur={() => setTitleEditing(false)}
+                          editable={titleEditable}
+                          multiline
+                          style={[styles.title, draft.source === 'yaohuo' && styles.yaohuoTitle]}
+                        />
+                        {yaohuo && context?.titleMax && !preview ? (
+                          <Text
+                            style={[styles.titleCount, draft.title.trim().length > context.titleMax && styles.error]}
+                          >
+                            {draft.title.trim().length}/{context.titleMax}
+                          </Text>
+                        ) : null}
+                      </View>
                       {c.errors.title ? <Text style={styles.error}>{c.errors.title}</Text> : null}
                       {[categoryError, rankError, tagsError].filter(Boolean).map((error) => (
                         <Text key={error} accessibilityLiveRegion="polite" style={styles.error}>
@@ -791,83 +916,7 @@ export function TopicComposerScreen({
                         </View>
                       ) : null}
                     </ScrollView>
-                    <View style={styles.metadataBar}>
-                      {metadataCollapsed ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="查看标题与标签"
-                          accessibilityHint={draft.title || '查看标题、版块和标签'}
-                          hitSlop={TOUCH_HIT_SLOP}
-                          style={styles.metadataSummary}
-                          onPress={() => {
-                            if (!titleEditable) {
-                              setTitleMetadataExpanded(true);
-                              return;
-                            }
-                            setTitleEditing(true);
-                            requestAnimationFrame(() => titleRef.current?.focus());
-                          }}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={[draft.title.trim() ? styles.text : styles.muted, styles.flex]}
-                          >
-                            {draft.title.trim() || '标题'}
-                          </Text>
-                          <ChevronDown size={14} color={theme.muted} />
-                        </Pressable>
-                      ) : null}
-                      {!c.editing || draft.source === 'nodeseek' || allowed('additionalReward') ? (
-                        <Pressable
-                          testID="composer-settings-trigger"
-                          accessibilityRole="button"
-                          accessibilityLabel="帖子设置"
-                          accessibilityHint={settingsSummary}
-                          accessibilityState={{ disabled: c.busy || !context, busy: rulesLoading }}
-                          disabled={c.busy || !context}
-                          hitSlop={TOUCH_HIT_SLOP}
-                          style={[
-                            styles.settingsControl,
-                            metadataCollapsed && styles.settingsControlCompact,
-                            (c.busy || !context) && styles.disabled
-                          ]}
-                          onPress={() => openPanel('options')}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.text, styles.settingsLabel, !metadataCollapsed && styles.flex]}
-                          >
-                            {rulesLoading ? '读取规则中' : settingsSummary}
-                          </Text>
-                          <ChevronRight size={16} color={theme.muted} />
-                        </Pressable>
-                      ) : null}
-                      <Pressable
-                        testID="composer-more-trigger"
-                        accessibilityRole="button"
-                        accessibilityLabel="附件与草稿"
-                        accessibilityState={{ disabled: c.busy }}
-                        disabled={c.busy}
-                        accessibilityHint="管理图片、附件和本机草稿"
-                        hitSlop={TOUCH_HIT_SLOP}
-                        style={[
-                          styles.settingsControl,
-                          metadataCollapsed && styles.settingsControlCompact,
-                          c.busy && styles.disabled
-                        ]}
-                        onPress={() => openPanel('more')}
-                      >
-                        <View style={[styles.attachmentLabelRow, !metadataCollapsed && styles.flex]}>
-                          <Text numberOfLines={1} style={[styles.text, styles.settingsLabel]}>
-                            附件与草稿
-                          </Text>
-                          {draft.attachments.length ? (
-                            <Text style={styles.attachmentCount}>{draft.attachments.length}</Text>
-                          ) : null}
-                        </View>
-                        <ChevronRight size={16} color={theme.muted} />
-                      </Pressable>
-                    </View>
+                    {!yaohuo ? metadataBar : null}
                     {c.saveStatus.startsWith('保存失败') ? (
                       <View style={styles.saveLine}>
                         <Text accessibilityLiveRegion="polite" style={styles.error}>
@@ -931,6 +980,7 @@ export function TopicComposerScreen({
                           content={c.replacementDocument?.draft.body ?? draft.body}
                           initialMode={c.replacementDocument?.draft.mode ?? draft.mode}
                           readOnly={bodyReadOnly}
+                          preview={yaohuo && preview}
                           replacementDocument={c.replacementDocument}
                           focusSignal={bodyFocusSignal}
                           intent={

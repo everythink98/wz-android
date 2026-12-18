@@ -15,6 +15,7 @@ import {
   verifyNativeTestReports
 } from './native-test-plan.mjs';
 import { selectConnectedProofDevice } from './isolated-proof-avd.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,11 +37,11 @@ const gradleArgs = [
   '--rerun',
   '--no-daemon'
 ];
-const childEnvironment = { ...process.env };
+const childEnvironment = unsignedReleaseChildEnv(process.env, {});
 let verifyDevice;
 
 if (mode === 'instrumented') {
-  const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8' });
+  const adb = (...args) => execFileSync('adb', args, { encoding: 'utf8', env: childEnvironment });
   const device = selectConnectedProofDevice(
     adb('devices'),
     (serial) => adb('-s', serial, 'emu', 'avd', 'name'),

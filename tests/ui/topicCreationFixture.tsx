@@ -277,7 +277,7 @@ export function TopicCreationFixture({
             ...emptyTopicDraft(site, identity),
             title: topicProofTitle(site),
             body: topicProofBody(site),
-            categoryId: site === 'nodeseek' ? 'tech' : site === 'linuxdo' ? '4' : '213'
+            categoryId: site === 'nodeseek' ? 'tech' : site === 'linuxdo' ? '4' : '177'
           };
           if (draft.source === 'yaohuo' && kind === 'ubb-roundtrip') {
             const video = '[movie]https://proof.invalid/a.mp4|https://proof.invalid/cover.png[/movie]';

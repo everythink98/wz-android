@@ -34,6 +34,7 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
               : isCloudflareChallengeResponse({
                   status: response.status,
                   headers: response.headers,
+                  url: response.url || url.href,
                   bodyText: html.slice(0, 65536)
                 });
         }

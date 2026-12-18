@@ -1,12 +1,12 @@
 import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChallenge';
 import type { HTMLElement } from 'node-html-parser';
 import type { UserIdentity } from '@/domain/forum/models';
+import { isYaohuoLoginFormHtml } from '@/domain/session/yaohuoLogin';
 import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import {
   YAOHUO_BASE_URL as BASE_URL,
   YAOHUO_LOGIN_URL,
   isYaohuoLoginRedirect,
-  isYaohuoLoginUrl,
   requireYaohuoRequestUrl,
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   yaohuoUserUrl as userUrl
@@ -17,16 +17,6 @@ function hasYaohuoContentSurface(html: string) {
   return (
     /class=["'][^"']*\b(?:bbscontent|listdata|line1|line2)\b/i.test(html) ||
     /href=["'][^"']*(?:\/bbs-|book_view)/i.test(html)
-  );
-}
-
-function isYaohuoLoginFormHtml(html: string, responseUrl = '') {
-  if (!isYaohuoLoginUrl(responseUrl)) return false;
-  const form = parseHtml(html).querySelector('form[name="login"]');
-  return (
-    String(form?.getAttribute('method') || '').toLowerCase() === 'post' &&
-    Boolean(form?.querySelector('#logname[name="logname"]')) &&
-    Boolean(form?.querySelector('#password[name="logpass"]'))
   );
 }
 
@@ -72,15 +62,8 @@ export function ensureYaohuoHtmlLoggedIn(html: string, responseUrl = '') {
   }
 }
 
-export function checkYaohuoChallenge(response: Response, body: string) {
-  // A successful sign-in document may contain an ordinary Turnstile widget.
-  if (
-    isCloudflareChallengeResponse({
-      status: response.status,
-      headers: response.headers,
-      bodyText: response.ok ? undefined : body
-    })
-  ) {
+export function checkYaohuoChallenge(response: Response, body: string, url = response.url) {
+  if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: body, url })) {
     throw Object.assign(new Error('妖火需要完成网站验证'), {
       source: 'yaohuo',
       reason: 'cloudflare',
@@ -97,7 +80,7 @@ export async function readYaohuoJsonResponse(
   const responseUrl = requireYaohuoRequestUrl(response.url || url);
   if (isYaohuoLoginRedirect(response, url)) throw yaohuoLoginRequiredError();
   const body = await response.text();
-  checkYaohuoChallenge(response, body);
+  checkYaohuoChallenge(response, body, responseUrl);
   let data: unknown;
   try {
     data = JSON.parse(body);

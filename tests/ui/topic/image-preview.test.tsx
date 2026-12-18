@@ -749,7 +749,7 @@ describe('Image preview', () => {
       configurable: true,
       enumerable: svgRendererDescriptor?.enumerable ?? true,
       writable: true,
-      value: { fetchSvgDocument: mockFetchSvgDocument, renderPoster: mockRenderSvgPoster }
+      value: { fetchSvgDocument: mockFetchSvgDocument, renderPoster: mockRenderSvgPoster, cancelSvgRequest: jest.fn() }
     });
   });
   afterEach(() => {
@@ -2072,7 +2072,11 @@ describe('Image preview', () => {
           resolveNativeDocument = resolve;
         })
     );
-    NativeModules.SvgRendererModule = { fetchSvgDocument, renderPoster: mockRenderSvgPoster };
+    NativeModules.SvgRendererModule = {
+      fetchSvgDocument,
+      renderPoster: mockRenderSvgPoster,
+      cancelSvgRequest: jest.fn()
+    };
     const { modal } = createPreviewHost([previewItem(imageUrl), ...previewItems(3, 'preview-window')]);
     const view = await render(modal(0));
 

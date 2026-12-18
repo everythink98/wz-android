@@ -84,14 +84,19 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
       }
       if (url.origin === 'https://www.yaohuo.me') {
         if (url.pathname === '/wapindex.aspx' && url.searchParams.get('classid') === '206')
-          return new Response('<title>快速发帖</title><a href="/bbs/book_view_add.aspx?classid=213">悬赏问答</a>');
-        if (yaohuoPaths.includes(url.pathname) && url.searchParams.get('classid') === '213')
-          return new Response(`<form method="post" action="${url.pathname}" ${url.pathname.endsWith('addfile.aspx') ? 'enctype="multipart/form-data"' : ''}>
-          <input type="hidden" name="action" value="gomod"><input type="hidden" name="classid" value="213">
-          <input type="hidden" name="__CSRFToken" value="synthetic-only"><input type="hidden" name="request_id" value="proof-only">
-          <input type="hidden" name="freerule1" value="0"><input name="book_title" minlength="5" maxlength="50"><textarea name="book_content" minlength="15"></textarea>
-          ${url.pathname.endsWith('addfile.aspx') ? '<input name="book_file" type="file" accept=".txt,.zip,.png" multiple>' : ''}
-          <button name="g" type="submit">发布</button></form>${yaohuoPaths.map((path) => `<a href="${path}?classid=213">类型</a>`).join('')}`);
+          return new Response(
+            '<title>快速发帖</title><a href="/bbs/book_view_add.aspx?classid=177">妖火茶馆</a><a href="/bbs/book_view_add.aspx?classid=213">悬赏问答</a>'
+          );
+        const classId = url.searchParams.get('classid');
+        if (yaohuoPaths.includes(url.pathname) && (classId === '177' || classId === '213'))
+          return new Response(`<form method="post" action="${url.pathname}" data-submit-guard="true" ${url.pathname.endsWith('addfile.aspx') ? 'enctype="multipart/form-data"' : ''}>
+          <input type="hidden" name="action" value="gomod"><input type="hidden" name="classid" value="${classId}">
+          <input type="hidden" name="siteid" value="1000"><input type="hidden" name="__CSRFToken" value="synthetic-only">
+          <input name="book_title" minlength="5" maxlength="25"><textarea name="book_content" minlength="15"></textarea>
+          ${url.pathname.endsWith('_add.aspx') ? '<input type="number" name="sendmoney" min="1000">' : '<input type="hidden" name="page" value="">'}
+          ${/_(?:sendmoney|addvote)\.aspx$/.test(url.pathname) ? '<input type="hidden" name="freerule1" value="0">' : ''}
+          ${url.pathname.endsWith('addfile.aspx') ? '<input type="hidden" name="request_id" value="proof-only"><input name="book_file" type="file" accept=".txt,.zip,.png" multiple>' : ''}
+          <button name="g" type="submit" id="submitBtn">发布</button></form>${yaohuoPaths.map((path) => `<a href="${path}?classid=${classId}">类型</a>`).join('')}`);
       }
     }
     const source =

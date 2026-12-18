@@ -219,7 +219,7 @@ internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): S
     cause = cause?.cause
   }
   return when {
-    error is java.net.SocketTimeoutException || error is java.io.InterruptedIOException && error.message == "timeout" -> "timeout"
+    error.isImageNetworkTimeout() -> "timeout"
     canceled -> "canceled"
     error is javax.net.ssl.SSLException -> "tls_error"
     error is java.net.UnknownHostException -> "dns_error"

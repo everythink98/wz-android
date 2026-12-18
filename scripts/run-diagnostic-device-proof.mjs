@@ -1,4 +1,5 @@
 import { runProofCleanup } from './proof-cleanup.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
 import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
@@ -147,9 +148,12 @@ async function waitFor(label, read, accept, timeout = 30000) {
 
 export async function runDiagnosticDeviceProof() {
   const android = path.join(root, 'android');
+  const env = unsignedReleaseChildEnv(process.env, {});
+  const buildEnv = { ...env, NODE_ENV: 'production' };
   // Two channels of four 2 MiB segments plus crash metadata can expand sixfold in JSON.
   const execute = (args) =>
     execFileSync('adb', args, {
+      env,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 60000,
@@ -184,7 +188,7 @@ export async function runDiagnosticDeviceProof() {
       [...args, '-PreactNativeArchitectures=x86_64', '--max-workers=4', '--no-daemon'],
       {
         cwd: android,
-        env: { ...process.env, NODE_ENV: 'production' },
+        env: buildEnv,
         shell: process.platform === 'win32',
         stdio: 'inherit'
       }
@@ -216,20 +220,12 @@ export async function runDiagnosticDeviceProof() {
     const proofApk = path.join(fixture, 'diagnostic-proof-release.apk');
     copyFileSync(productionApk, proofApk);
     // Archive this proof APK's actual R8 mapping and Hermes map under its independent build identity.
-    const symbolInput = path.join(fixture, 'symbols-input');
-    for (const artifact of [
-      'app/build/generated/sourcemaps/react/release/index.android.bundle.map',
-      'app/build/outputs/mapping/release/mapping.txt'
-    ]) {
-      mkdirSync(path.dirname(path.join(symbolInput, artifact)), { recursive: true });
-      copyFileSync(path.join(android, artifact), path.join(symbolInput, artifact));
-    }
-    writeFileSync(path.join(symbolInput, 'diagnostic-build.json'), JSON.stringify({ buildId: contents.buildId }));
     const { directory } = archiveDiagnosticSymbols({
       rootDir: fixture,
-      androidDir: symbolInput,
+      appBuildDir: path.join(android, 'app', 'build'),
+      buildId: contents.buildId,
       apkPaths: [proofApk],
-      gitSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
+      gitSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', env }).trim()
     });
     symbols = JSON.parse(readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
     proofInstallation = installDeviceApk({
@@ -305,6 +301,7 @@ export async function runDiagnosticDeviceProof() {
           if (restorePolicy !== 'unchanged') {
             const composer = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:composer'], {
               cwd: root,
+              env: buildEnv,
               shell: process.platform === 'win32',
               stdio: 'inherit'
             });

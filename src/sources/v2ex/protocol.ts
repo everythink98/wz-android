@@ -6,6 +6,15 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 export const V2EX_BASE_URL: string = sourceCatalog.v2ex.baseUrl;
 export const SOV2EX_URL = 'https://www.sov2ex.com';
 
+export function isV2exCalendarDate(year: string, month: string, day: string) {
+  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  return (
+    calendar.getUTCFullYear() === Number(year) &&
+    calendar.getUTCMonth() + 1 === Number(month) &&
+    calendar.getUTCDate() === Number(day)
+  );
+}
+
 export function safeV2exTopicUrl(id: string, raw?: unknown) {
   const fallback = `${V2EX_BASE_URL}/t/${id}`;
   const url = parseUrl(raw, V2EX_BASE_URL);

@@ -355,6 +355,7 @@ class TopicAudioSession {
     try {
       const source = await forumMediaPlayerSourceFromUrl(run.descriptor.src, {
         kind: 'audio',
+        contentType: run.descriptor.contentType,
         mediaContext: run.descriptor.mediaContext,
         nodeSeekUserAgent: run.descriptor.nodeSeekMediaUserAgent,
         referrerPolicy: run.descriptor.referrerPolicy,
@@ -545,6 +546,7 @@ export function TopicAudioSessionProvider({
 
 export function useTopicAudioControl({
   admission,
+  contentType,
   id,
   mediaContext,
   nodeSeekMediaUserAgent,
@@ -562,10 +564,20 @@ export function useTopicAudioControl({
       session.attach(
         id,
         admission.attachmentKey,
-        { mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src },
+        { contentType, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src },
         admission
       ),
-    [admission, admission.attachmentKey, id, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, session, src]
+    [
+      admission,
+      admission.attachmentKey,
+      contentType,
+      id,
+      mediaContext,
+      nodeSeekMediaUserAgent,
+      referrerPolicy,
+      session,
+      src
+    ]
   );
   return useMemo(
     () => ({

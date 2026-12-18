@@ -29,7 +29,7 @@ import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
-import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
+import { EmptyText, LoadingState, NoContentSourcesState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
@@ -665,11 +665,7 @@ export const LibraryScreen = memo(function LibraryScreen({
           {error ? (
             <RecoverableEmptyState message="本机资料加载失败" actionLabel="重试" onAction={onRetry} />
           ) : enabledSources.length === 0 ? (
-            <RecoverableEmptyState
-              message="尚未启用内容源"
-              actionLabel="管理内容源"
-              onAction={onManageContentSources}
-            />
+            <NoContentSourcesState actionLabel="管理内容源" onManage={onManageContentSources} />
           ) : sourceFilter !== 'all' || categoryFilter !== 'all' ? (
             <RecoverableEmptyState
               message="当前筛选下没有记录"

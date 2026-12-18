@@ -7,6 +7,7 @@ import { decodeLooseBase64, decodeResponseUtf8 } from '@/platform/network/respon
 import { isNodeSeekHost } from '@/domain/forum/sourceCatalog';
 import { fetchBoundedSvgDocument } from './svgPosterRenderer';
 import { MAX_AVATAR_SVG_BYTES } from './svgPosterRendererResult';
+import { SharedSvgRequest } from './sharedSvgRequest';
 
 type AvatarFetcher = (input: string, init?: RequestInit) => Promise<Response>;
 type AvatarLoadOptions = {
@@ -16,7 +17,7 @@ type AvatarLoadOptions = {
 const RETRY_LATER_AVATAR_RESULT = { text: null, cacheable: false };
 const AVATAR_SVG_TEXT_CACHE_LIMIT = 200;
 const AVATAR_SVG_TIMEOUT_MS = 4000;
-const avatarSvgTextCache = new LRUCache<string, Promise<string | null>>({ max: AVATAR_SVG_TEXT_CACHE_LIMIT });
+const avatarSvgTextCache = new LRUCache<string, SharedSvgRequest<string | null>>({ max: AVATAR_SVG_TEXT_CACHE_LIMIT });
 let defaultAvatarFetcher: AvatarFetcher = fetch;
 
 export function setDefaultAvatarFetcher(fetcher: AvatarFetcher) {
@@ -34,11 +35,12 @@ export async function loadRemoteAvatarSvgText(
   options: AvatarLoadOptions
 ): Promise<string | null> {
   const clean = normalizeImagePreviewUrl(uri);
-  if (!isNodeSeekAvatarUrl(clean)) {
+  if (options.signal?.aborted || !isNodeSeekAvatarUrl(clean)) {
     return null;
   }
-  const read = () => cachedAvatarSvg(clean, fetcher, options.mediaContext, fetcher === defaultAvatarFetcher);
-  return options.signal ? withAbortableTimeout(read, { signal: options.signal }).catch(() => null) : read();
+  return cachedAvatarSvg(clean, fetcher, options.mediaContext, fetcher === defaultAvatarFetcher).subscribe(
+    options.signal
+  );
 }
 
 function cachedAvatarSvg(uri: string, fetcher: AvatarFetcher, mediaContext: ForumMediaRequestContext, native: boolean) {
@@ -47,23 +49,27 @@ function cachedAvatarSvg(uri: string, fetcher: AvatarFetcher, mediaContext: Foru
   if (cached) {
     return cached;
   }
-  const request = Promise.resolve()
-    .then(() => {
-      const deadline = performance.now() + AVATAR_SVG_TIMEOUT_MS;
-      return withAbortableTimeout(
-        (signal) => loadRemoteAvatarSvgTextUncached(uri, fetcher, mediaContext, signal, deadline, native),
-        { timeoutMs: AVATAR_SVG_TIMEOUT_MS }
-      );
-    })
-    .then(({ text, cacheable }) => {
-      if (!cacheable && avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
-      return text;
-    })
-    .catch(() => {
-      if (avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
-      return null;
-    });
+  const remove = () => {
+    if (avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
+  };
+  const controller = new AbortController();
+  const deadline = performance.now() + AVATAR_SVG_TIMEOUT_MS;
+  const request = new SharedSvgRequest<string | null>(
+    () => {
+      remove();
+      controller.abort();
+    },
+    () => null
+  );
   avatarSvgTextCache.set(cacheKey, request);
+  void request.run(async () => {
+    const { text, cacheable } = await withAbortableTimeout(
+      (signal) => loadRemoteAvatarSvgTextUncached(uri, fetcher, mediaContext, signal, deadline, native),
+      { signal: controller.signal, timeoutMs: AVATAR_SVG_TIMEOUT_MS }
+    ).catch(() => RETRY_LATER_AVATAR_RESULT);
+    if (!cacheable) remove();
+    return text;
+  });
   return request;
 }
 
@@ -107,7 +113,7 @@ async function loadRemoteAvatarSvgTextUncached(
   if (native) {
     const remaining = deadline - performance.now();
     if (remaining <= 0 || signal.aborted) return RETRY_LATER_AVATAR_RESULT;
-    const document = await fetchBoundedSvgDocument(uri, requestHeaders, remaining, 'avatar');
+    const document = await fetchBoundedSvgDocument(uri, requestHeaders, remaining, signal, 'avatar');
     if (document !== undefined) {
       const bytes = document ? decodeLooseBase64(document.base64) : null;
       return avatarSvgText(bytes, cacheable && !document?.noStore);

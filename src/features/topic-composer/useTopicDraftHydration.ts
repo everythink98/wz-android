@@ -1,4 +1,5 @@
 import { captureTopicDraftInput } from '@/domain/forum/topicDraftSchema';
+import { YaohuoEditPasswordRequired, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import { sameDraftItems } from '@/domain/forum/structuredComposer';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -27,7 +28,7 @@ type Run = { key: string; request: HydrationRequest; controller: AbortController
 type State = { key: string; request: HydrationRequest } & (
   | { phase: 'waiting' | 'requested' | 'ready' }
   | { phase: 'running'; run: Run }
-  | { phase: 'failed' }
+  | { phase: 'failed'; editPassword?: { page: YaohuoTopicPage; sessionEpoch: number } }
   | { phase: 'verification-required'; message: string }
   | { phase: 'verification-requested' | 'verification-reading'; message: string; controller: AbortController }
 );
@@ -98,6 +99,26 @@ export function useTopicDraftHydration(input: {
     setSnapshot(value);
   }, []);
   const request = snapshot.request;
+  const resumeVerifiedEdit = (context: TopicEditContext) => {
+    const state = current.current;
+    if (
+      state.phase !== 'failed' ||
+      state.key !== key ||
+      keyRef.current !== key ||
+      state.request !== request ||
+      !state.editPassword ||
+      state.editPassword.sessionEpoch !== inputRef.current.sessionEpoch ||
+      context.source !== 'yaohuo' ||
+      context.identityKey !== identityKey ||
+      context.topicId !== editTopicId
+    )
+      return;
+    publish({
+      phase: 'requested',
+      key,
+      request: { verifiedEdit: { key, sessionEpoch: state.editPassword.sessionEpoch, context } }
+    });
+  };
   const retry = useCallback(() => {
     const state = current.current;
     if (
@@ -273,6 +294,15 @@ export function useTopicDraftHydration(input: {
       if (owns()) publish({ phase: 'ready', key, request });
     })().catch((cause) => {
       if (!owns()) return;
+      if (source === 'yaohuo' && cause instanceof YaohuoEditPasswordRequired && cause.page.topicId === editTopicId) {
+        publish({
+          phase: 'failed',
+          key,
+          request,
+          editPassword: { page: cause.page, sessionEpoch: inputRef.current.sessionEpoch }
+        });
+        return;
+      }
       publish(
         editTopicId && sourceErrorFromUnknown(source, cause).kind === 'verification-required'
           ? { phase: 'verification-required', key, request, message: errorMessage(cause) }
@@ -293,6 +323,11 @@ export function useTopicDraftHydration(input: {
       snapshot.phase === 'requested' ||
       snapshot.phase === 'running',
     retry,
+    resumeVerifiedEdit,
+    editPasswordPage:
+      snapshot.key === key && snapshot.phase === 'failed' && snapshot.editPassword?.sessionEpoch === input.sessionEpoch
+        ? snapshot.editPassword.page
+        : undefined,
     recoverInitialEditRead:
       snapshot.key === key && (snapshot.phase === 'verification-required' || editVerificationAttempt(snapshot))
         ? recoverInitialEditRead

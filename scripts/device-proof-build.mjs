@@ -98,12 +98,12 @@ export function buildDeviceProof(root, { name, entryFile, scheme, allowLoopbackC
     ],
     {
       cwd: android,
-      env: unsignedReleaseChildEnv(process.env, {
-        NODE_ENV: 'production',
+      env: {
+        ...unsignedReleaseChildEnv(process.env, { NODE_ENV: 'production' }),
         ...(config.privateStorage
           ? { EXPO_OVERRIDE_METRO_CONFIG: path.join(root, 'dev/reader-storage-proof/metro.config.cjs') }
           : {})
-      }),
+      },
       stdio: 'inherit',
       windowsHide: true
     }

@@ -97,59 +97,7 @@ describe('withPickedAttachmentCopies', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('cancels on 5s foreground timeout and deletes only DocumentPicker UUID cache copies', async () => {
-    vi.useFakeTimers();
-    const controller = new AbortController();
-    focusManager.setFocused(false);
-    const unsubscribeSpies = spyOnFocusUnsubscribe();
-    const pick = vi.mocked(DocumentPicker.getDocumentAsync);
-    pick.mockResolvedValue({
-      canceled: false,
-      assets: [copiedAsset, outOfScopeAsset, nonUuidCacheAsset]
-    });
-    const consume = vi.fn();
-    const result = withPickedAttachmentCopies({ type: 'image/*', maxBytes: 1024, signal: controller.signal }, consume);
-    await Promise.all([expect(result).rejects.toBeInstanceOf(RequestCanceledError), vi.advanceTimersByTimeAsync(5000)]);
-    expect(pick).toHaveBeenCalledTimes(1);
-    expect(consume).not.toHaveBeenCalled();
-    expect(unsubscribeSpies).toHaveLength(1);
-    expect(unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledWith(copiedAsset.uri);
-    expect(fsMock.files.has(copiedAsset.uri)).toBe(false);
-    expect(fsMock.files.has(outOfScopeAsset.uri)).toBe(true);
-    expect(fsMock.files.has(nonUuidCacheAsset.uri)).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('cancels mid-wait on signal.abort() and cleans up cache copies, listener, and timer', async () => {
-    vi.useFakeTimers();
-    const controller = new AbortController();
-    focusManager.setFocused(false);
-    const unsubscribeSpies = spyOnFocusUnsubscribe();
-    const pick = vi.mocked(DocumentPicker.getDocumentAsync);
-    pick.mockResolvedValue({
-      canceled: false,
-      assets: [copiedAsset, outOfScopeAsset, nonUuidCacheAsset]
-    });
-    const consume = vi.fn();
-    const result = withPickedAttachmentCopies({ type: 'image/*', maxBytes: 1024, signal: controller.signal }, consume);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(vi.getTimerCount()).toBe(1);
-    controller.abort();
-    await expect(result).rejects.toBeInstanceOf(RequestCanceledError);
-    expect(consume).not.toHaveBeenCalled();
-    expect(unsubscribeSpies).toHaveLength(1);
-    expect(unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledWith(copiedAsset.uri);
-    expect(fsMock.files.has(copiedAsset.uri)).toBe(false);
-    expect(fsMock.files.has(outOfScopeAsset.uri)).toBe(true);
-    expect(fsMock.files.has(nonUuidCacheAsset.uri)).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('resumes on foreground within 5s, keeps cache copy during consume, then cleans up', async () => {
+  function pickInBackground() {
     vi.useFakeTimers();
     const controller = new AbortController();
     focusManager.setFocused(false);
@@ -166,19 +114,42 @@ describe('withPickedAttachmentCopies', () => {
       return 'uploaded';
     });
     const result = withPickedAttachmentCopies({ type: 'image/*', maxBytes: 1024, signal: controller.signal }, consume);
+    function expectCleanup() {
+      expect(pick).toHaveBeenCalledTimes(1);
+      expect(unsubscribeSpies).toHaveLength(1);
+      expect(unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+      expect(fsMock.delete).toHaveBeenCalledTimes(1);
+      expect(fsMock.delete).toHaveBeenCalledWith(copiedAsset.uri);
+      expect(fsMock.files.has(copiedAsset.uri)).toBe(false);
+      expect(fsMock.files.has(outOfScopeAsset.uri)).toBe(true);
+      expect(fsMock.files.has(nonUuidCacheAsset.uri)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+    return { controller, consume, result, expectCleanup };
+  }
+
+  it.each(['timeout', 'abort'])('cancels the foreground wait on %s and deletes only picker copies', async (reason) => {
+    const { controller, consume, result, expectCleanup } = pickInBackground();
+    const canceled = expect(result).rejects.toBeInstanceOf(RequestCanceledError);
+    if (reason === 'timeout') await vi.advanceTimersByTimeAsync(5000);
+    else {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+    }
+    await canceled;
+    expect(consume).not.toHaveBeenCalled();
+    expectCleanup();
+  });
+
+  it('resumes on foreground within 5s, keeps cache copy during consume, then cleans up', async () => {
+    const { result, consume, expectCleanup } = pickInBackground();
     await vi.advanceTimersByTimeAsync(500);
     expect(vi.getTimerCount()).toBe(1);
     focusManager.setFocused(true);
     await expect(result).resolves.toBe('uploaded');
     expect(consume).toHaveBeenCalledTimes(1);
-    expect(unsubscribeSpies).toHaveLength(1);
-    expect(unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledTimes(1);
-    expect(fsMock.delete).toHaveBeenCalledWith(copiedAsset.uri);
-    expect(fsMock.files.has(copiedAsset.uri)).toBe(false);
-    expect(fsMock.files.has(outOfScopeAsset.uri)).toBe(true);
-    expect(fsMock.files.has(nonUuidCacheAsset.uri)).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
+    expectCleanup();
   });
 
   it('deletes cache copies without masking consume errors when cleanup throws', async () => {

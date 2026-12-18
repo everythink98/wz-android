@@ -7,6 +7,7 @@ import { highlightHtml } from '@/ui/text/highlight';
 import type { Reply } from '@/domain/forum/models';
 import {
   compileForumContent,
+  forumContentRowPlainText,
   prepareForumContentHtml,
   prepareSanitizedForumContent,
   requirePreparedForumContent
@@ -30,6 +31,28 @@ function previewCatalog(
 }
 
 describe('topic content rendering contracts', () => {
+  it.each(['reply', 'opening'] as const)('keeps the five Discourse emoji in one %s paragraph (TOPIC-01/03)', (role) => {
+    // linux.do /t/topic/3381279/4 has one trailing space and five adjacent copies of the same image.
+    const text = '把这个chat和work合并了 ';
+    const emoji =
+      '<img src="https://cdn.ldstatic.com/images/emoji/twemoji/sob.png?v=16" title=":sob:" class="emoji" alt=":sob:" width="20" height="20">';
+    const prepared = prepareLinuxDoContent(`<p>${text}${emoji.repeat(5)}</p>`, [], { role }).preparedContent;
+    const { rows, previewImages } = prepared.contentPlan;
+
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    if (row?.type !== 'richText') throw new Error('Expected one paragraph');
+    const paragraph = parseForumContentHtml(row.html).querySelector('p')!;
+    expect(paragraph.querySelectorAll('forum-inline-image')).toHaveLength(5);
+    expect(paragraph.querySelectorAll('br')).toHaveLength(0);
+    expect(row.networkMediaCount).toBe(5);
+    expect(previewImages).toEqual([]);
+    expect(JSON.parse(row.selectionToken).owners).toMatchObject([
+      { text, tape: Array(5).fill({ at: text.length, text: ':sob:' }) }
+    ]);
+    expect(compileForumContent({ source: 'linuxdo', role, html: prepared.contentHtml }).rows).toEqual(rows);
+  });
+
   it.each(casePairs(['opening', 'reply'], ['first', 'after text']))(
     'keeps a %s lightbox %s without adding an empty paragraph',
     (role, position) => {
@@ -85,7 +108,11 @@ describe('topic content rendering contracts', () => {
       expect(singleBreak.contentPlan.previewImages).toEqual(adjacent.contentPlan.previewImages);
       expect(singleBreak.contentPlan.previewImages).toHaveLength(2);
 
-      for (const separator of ['<br><br>', '<br id="image-break">', '<p>配图说明</p><br>']) {
+      const separated = prepare(markup('<br><br>'));
+      expect(separated.contentHtml).toContain('<br><br>');
+      expect(separated.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\n\nsecond');
+      expect(singleBreak.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\nsecond');
+      for (const separator of ['<br id="image-break">', '<p>配图说明</p><br>']) {
         const rendered = prepare(markup(separator)).contentPlan.rows.flatMap((row) =>
           'html' in row ? [row.html] : []
         );
@@ -110,15 +137,24 @@ describe('topic content rendering contracts', () => {
         role,
         source
       });
-      return parseForumContentHtml(
-        prepared.contentPlan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('')
-      );
+      const rows = prepared.contentPlan.rows;
+      return {
+        source: parseForumContentHtml(prepared.contentHtml),
+        rendered: parseForumContentHtml(rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('')),
+        copy: rows.map(forumContentRowPlainText).join('\n')
+      };
     };
     const adjacent = render('<br>');
-    expect(adjacent.querySelectorAll('img').map((element) => element.getAttribute('alt'))).toEqual(['first', 'second']);
-    expect(adjacent.querySelectorAll('br')).toHaveLength(0);
-    expect(render('<br><br>').querySelectorAll('br')).toHaveLength(2);
-    expect(render('说明文字<br>').querySelectorAll('br')).toHaveLength(1);
+    expect(adjacent.rendered.querySelectorAll('img').map((element) => element.getAttribute('alt'))).toEqual([
+      'first',
+      'second'
+    ]);
+    expect(adjacent.rendered.querySelectorAll('br')).toHaveLength(0);
+    expect(adjacent.copy).toBe('first\nsecond');
+    const separated = render('<br><br>');
+    expect(separated.source.querySelectorAll('br')).toHaveLength(2);
+    expect(separated.copy).toBe('first\n\nsecond');
+    expect(render('说明文字<br>').rendered.querySelectorAll('br')).toHaveLength(1);
   });
 
   it.each(['opening', 'reply'] as const)('preserves authored paragraph spacing and breaks in %s content', (role) => {

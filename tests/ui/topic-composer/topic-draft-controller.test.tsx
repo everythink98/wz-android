@@ -1630,6 +1630,35 @@ describe('topic draft lifecycle', () => {
     }
   );
 
+  it.each(['queued', 'failed', 'unknown'] as const)(
+    'restores the %s attachment for retry when its pre-upload save fails',
+    async (status) => {
+      const saved = storedDraft();
+      saved.attachments = [
+        attachment(saved, 'file-one', { status, error: status === 'queued' ? undefined : '原有提示' })
+      ];
+      const upload = jest.fn(() => response('{"url":"https://img.invalid/one.gif"}'));
+      const hook = await setup(saved, nodeImageRuntime(upload));
+      const send = () => {
+        if (status === 'unknown') mockAlertPress('已核对，重新上传', { once: true });
+        return actAndWait(() => hook.result.current.uploadFiles(hook.result.current.draft!.attachments, false));
+      };
+      mockDiskFailure = true;
+      try {
+        await send();
+      } finally {
+        mockDiskFailure = false;
+      }
+      expect(upload).not.toHaveBeenCalled();
+      expect(hook.result.current.draft?.attachments).toEqual(saved.attachments);
+      await send();
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect((await loadTopicDraft(saved.source, saved.identityKey))?.attachments[0]).toMatchObject({
+        status: 'uploaded'
+      });
+    }
+  );
+
   it('starts one transient placeholder per file before HTTP and durably records each link before replacing it', async () => {
     const begin = Promise.withResolvers<string>();
     const firstUpload = Promise.withResolvers<Response>();

@@ -1,7 +1,9 @@
 import { centered } from '@/ui/theme/layout';
 import { ActivityIndicator } from 'react-native-paper';
+import { RotateCw } from 'lucide-react-native';
 import { createContext, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  DeviceEventEmitter,
   Image as NativeImage,
   PixelRatio,
   Platform,
@@ -36,9 +38,9 @@ import {
   type OpenImagePreview
 } from '@/platform/media/imagePreviewCatalog';
 import {
-  FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE,
   INLINE_FORUM_IMAGE_TAG,
-  isBoundedInlineForumImage
+  isBoundedInlineForumImage,
+  parseForumImageDimension
 } from '@/domain/forum/forumContentMedia';
 import { inlineForumImageAlignmentStyle, inlineForumImageAttachmentSize } from '@/platform/media/inlineMedia';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
@@ -48,7 +50,7 @@ import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { LinuxDoPacketCover, LinuxDoPacketViewer, useLinuxDoPacketRevision } from '@/ui/content/LinuxDoPacketCover';
 import type { HtmlRenderers } from './types';
 import { createHtmlRendererStyles } from './htmlStyles';
-import { useContentBoundarySpacing, useContentImageMaxHeight } from './TopicContentPresentation';
+import { useContentImageSpacing, useContentImageMaxHeight } from './TopicContentPresentation';
 import {
   cachedCompatibleSvgArtifactForIdentity,
   compatibleImageRequestIdentity,
@@ -116,6 +118,26 @@ function useImageSourceAttempt(source: ImageURISource, attemptId: string) {
 }
 
 type ImageLease = ReturnType<typeof useTopicBodyMediaLease>;
+
+// The session + trace identify one native transfer, including retries of the same URL.
+// A header can size its own frame, but only a successful decode may populate the shared cache.
+function useImageHeaderDimensions(request: ReturnType<typeof useImageLoadDiagnostics>['nativeRequest']) {
+  const [dimensions, setDimensions] = useRecyclingState<CachedImageDimensions | undefined>(undefined, [request]);
+  useLayoutEffect(() => {
+    if (!request) return;
+    const subscription = DeviceEventEmitter.addListener(
+      'forumImageDimensions',
+      ({ sessionId, traceId, height, width }) => {
+        if (sessionId !== request.sessionId || traceId !== request.traceId) return;
+        if (Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0) {
+          setDimensions((previous) => previous ?? { height, width });
+        }
+      }
+    );
+    return () => subscription.remove();
+  }, [request, setDimensions]);
+  return dimensions;
+}
 
 function useBodyImageAttempt({
   lease,
@@ -245,8 +267,6 @@ type PreviewImageBlockProps = {
   originalUri: string;
   src: string;
 };
-
-const STANDALONE_IMAGE_SPACING = { marginBottom: 8, marginTop: 6 } as const;
 
 type FailedOriginalImage = { identity: string; revision: number };
 
@@ -399,6 +419,8 @@ function imageFrameBox(backgroundColor: string, borderColor: string): ViewStyle 
   };
 }
 
+const IMAGE_CONTROL_HEIGHT = 48;
+
 function usePreviewImageLayout(
   {
     alignment,
@@ -410,10 +432,10 @@ function usePreviewImageLayout(
     imageSource,
     maxHeight
   }: PreviewImageBlockProps,
-  dimensions?: CachedImageDimensions
+  dimensions: CachedImageDimensions | undefined
 ) {
   const contentWidth = Math.max(1, availableWidth);
-  const naturalDimensions = dimensions || { width: contentWidth, height: Math.round(contentWidth * 0.75) };
+  const naturalDimensions = dimensions || { width: contentWidth, height: IMAGE_CONTROL_HEIGHT };
   const { height: _height, width: _width, ...naturalImageStyle } = StyleSheet.flatten(imageProps.style) || {};
   const imageState = useIMGElementStateWithCache({
     ...imageProps,
@@ -501,10 +523,18 @@ function AdmittedPreviewImageBlock({
   const attemptedImageSource = useImageSourceAttempt(activeImageSource, bodyMediaLease.attemptId);
   const activeLoadedImage = loadedImage?.imageLoadIdentity === imageLoadIdentity ? loadedImage : null;
   const measuredDimensions = activeLoadedImage?.dimensions || cachedImageDisplayDimensions(cacheKey);
+  const knownSize = measuredDimensions || displaySize;
+  const header = useImageHeaderDimensions(
+    knownSize || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
+  );
   const { imageState, sharedContainerStyle, imageStateFrameStyle, naturalDimensions } = usePreviewImageLayout(
     props,
-    measuredDimensions || displaySize
+    knownSize || header
   );
+  // Changing the Android Glide target mid-transfer starts a second request. Only the
+  // clipping frame follows the header until the decoder has finished with this source.
+  const loadingTarget =
+    !knownSize && !activeLoadedImage ? { width: props.contentWidth, height: props.contentWidth } : undefined;
   const handleImageLoad = useCallback(
     (event: ImageLoadEventData) => {
       if (!isCurrent(displayedIdentity.current === imageLoadIdentity)) return;
@@ -568,7 +598,7 @@ function AdmittedPreviewImageBlock({
           priority="normal"
           recyclingKey={imageVisualIdentity}
           source={attemptedImageSource}
-          style={[imageState.dimensions, imageState.type === 'success' ? imageState.imageStyle : null]}
+          style={[imageState.dimensions, imageState.type === 'success' ? imageState.imageStyle : null, loadingTarget]}
           onDisplay={handleImageDisplay}
           onError={handleImageError}
           onLoad={handleImageLoad}
@@ -751,14 +781,17 @@ function useInlineImage(source: ImageURISource) {
     [requestIdentity]
   );
   const measure = useCallback(
-    (event: ImageLoadEvent) => {
+    (event: ImageLoadEvent, header?: CachedImageDimensions) => {
       const source = event.nativeEvent?.source;
       const width = Number(source?.width);
       const height = Number(source?.height);
       if (!(width > 0 && height > 0)) return;
       const measured = { height, width };
       rememberImageDisplayDimensions(cacheKey, measured);
-      setDimensions((current) => (current?.height === height && current.width === width ? current : measured));
+      setDimensions(
+        (current) => (current?.height === height && current.width === width ? current : measured),
+        header?.width === width && header.height === height
+      );
     },
     [cacheKey, setDimensions]
   );
@@ -794,15 +827,15 @@ function inlineImageProps(
 function ManagedSemanticInlineForumImage({
   attributes,
   contentWidth,
-  fallbackTextStyle,
   lineHeight,
+  retryColor,
   scale,
   source
 }: {
   attributes: Record<string, string | undefined>;
   contentWidth: number;
-  fallbackTextStyle: StyleProp<TextStyle>;
   lineHeight?: number;
+  retryColor: string;
   scale: number;
   source: ImageURISource;
 }) {
@@ -815,27 +848,9 @@ function ManagedSemanticInlineForumImage({
     [requestIdentity, source]
   );
   const diagnostic = useImageLoadDiagnostics(nativeSource, lease.attemptId, 'fresco', lease.admitted);
-  if (lease.failure) {
-    return (
-      <Text
-        accessibilityLabel="图片加载失败，点按重试"
-        accessibilityRole="button"
-        style={fallbackTextStyle}
-        onPress={(event) => {
-          event.stopPropagation?.();
-          lease.retry();
-        }}
-      >
-        图片加载失败，点按重试
-      </Text>
-    );
-  }
-  const attachmentSize = inlineForumImageAttachmentSize(
-    attributes,
-    scale,
-    contentWidth,
-    naturalDimensions || undefined
-  );
+  const bounded = isBoundedInlineForumImage(attributes);
+  const header = useImageHeaderDimensions(bounded && !naturalDimensions ? diagnostic.nativeRequest : undefined);
+  const attachmentSize = inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || header);
   const image = inlineImageProps(
     lease,
     diagnostic.source,
@@ -843,7 +858,7 @@ function ManagedSemanticInlineForumImage({
     () => currentRequest.current === eventIdentity,
     (event) => {
       diagnostic.displayed();
-      if (isBoundedInlineForumImage(attributes)) measure(event);
+      if (bounded) measure(event, header);
       lease.settle('displayed');
     },
     (event) => {
@@ -852,9 +867,31 @@ function ManagedSemanticInlineForumImage({
     }
   );
   const attachmentStyle = [attachmentSize, inlineForumImageAlignmentStyle(attributes, scale, lineHeight)];
+  const label = attributes.alt?.trim() || attributes.title?.trim();
   return (
     <View style={attachmentStyle} testID="topic-inline-image-attachment">
-      <NativeImage {...image} key={lease.attachmentKey} style={attachmentSize} />
+      {lease.failure ? (
+        <Pressable
+          accessibilityLabel="图片加载失败，点按重试"
+          accessibilityRole="button"
+          style={[StyleSheet.absoluteFill, centered]}
+          onPress={(event) => {
+            event.stopPropagation?.();
+            lease.retry();
+          }}
+        >
+          <RotateCw color={retryColor} size={Math.min(20, attachmentSize.width, attachmentSize.height)} />
+        </Pressable>
+      ) : (
+        <NativeImage
+          {...image}
+          key={lease.attachmentKey}
+          accessible={Boolean(label)}
+          accessibilityLabel={label}
+          accessibilityRole="image"
+          style={attachmentSize}
+        />
+      )}
     </View>
   );
 }
@@ -901,9 +938,17 @@ function ManagedMixedForumImage({
     [activeSource, requestIdentity]
   );
   const contentWidth = Math.max(1, availableContentWidth);
-  const dimensions = inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || undefined);
   const imageDisplayed = displayedImageIdentity === imageVisualIdentity;
   const loadFailed = failed || Boolean(lease.failure);
+  const width = parseForumImageDimension(attributes.width || '');
+  const height = parseForumImageDimension(attributes.height || '');
+  const header = useImageHeaderDimensions(
+    naturalDimensions || (width && height) || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
+  );
+  const dimensions =
+    lease.failure && !naturalDimensions && !width && !height
+      ? { width: Math.floor(contentWidth), height: IMAGE_CONTROL_HEIGHT * Math.max(1, scale) }
+      : inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || header);
   const original = useOriginalImageUpgrade(requestIdentity, originalSource, imageDisplayed);
   const frameStyle = [
     imageFrameBox(frameBackgroundColor, frameBorderColor),
@@ -951,7 +996,7 @@ function ManagedMixedForumImage({
           isCurrent,
           (event) => {
             diagnostic.displayed();
-            measure(event);
+            measure(event, header);
             setDisplayedImageIdentity(imageVisualIdentity, true);
             if (settle()) lease.settle('displayed');
           },
@@ -1022,8 +1067,8 @@ export function createPreviewRenderers({
     <ManagedSemanticInlineForumImage
       attributes={attributes}
       contentWidth={contentWidth}
-      fallbackTextStyle={htmlRendererStyles.inlineForumImageText}
       lineHeight={htmlBaseStyle.lineHeight}
+      retryColor={theme.primary}
       scale={settings.fontScale}
       source={source}
     />
@@ -1035,17 +1080,11 @@ export function createPreviewRenderers({
   }
   const PreviewImageRenderer: CustomBlockRenderer = (props) => {
     const hasDestinationLink = useContext(PictureDestinationContext);
-    const continuationSpacing = useContentBoundarySpacing(props.tnode);
+    const boundarySpacing = useContentImageSpacing(props.tnode);
     const maxHeight = useContentImageMaxHeight();
     const contentWidth = useForumContentWidth();
     const imageProps = useIMGElementProps(props);
     const attributes = props.tnode.attributes;
-    const boundarySpacing =
-      maxHeight !== undefined
-        ? { marginBottom: 0, marginTop: 0 }
-        : attributes[FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE] === 'standalone'
-          ? STANDALONE_IMAGE_SPACING
-          : continuationSpacing;
     const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
     const inlineSrc = attributes.src || (typeof imageProps.source.uri === 'string' ? imageProps.source.uri : '');
     const image = useSelectedImage(attributes, contentWidth);

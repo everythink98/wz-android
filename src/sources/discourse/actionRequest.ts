@@ -1,20 +1,23 @@
 import { appendFileToFormData, type NormalizedReplyImageAsset } from '@/sources/imageUpload';
 import { isRecord } from '@/domain/forum/html';
+import { discoursePostId } from './model';
+
+// PostsController can return either a post or a nested result. Check identity
+// independently of success/errors so a conflicting receipt remains visible.
+export function discourseCreatedReplyId(data: Record<string, unknown>, topicId: string) {
+  const post = data.post === undefined ? data : data.post;
+  if (!isRecord(post)) return;
+  if (post.topic_id !== undefined && String(discoursePostId(post.topic_id)) !== topicId) return;
+  if (post.post_number !== undefined && (discoursePostId(post.post_number) ?? 0) <= 1) return;
+  return discoursePostId(post.id);
+}
 
 export function discourseCreatedReplyTarget(data: unknown, topicId: string) {
-  if (!isRecord(data) || data.action === 'enqueued' || data.success === false) return undefined;
+  if (!isRecord(data) || data.action === 'enqueued') return;
   const post = isRecord(data.post) ? data.post : data;
-  if (
-    String(post.topic_id) !== topicId ||
-    typeof post.id !== 'number' ||
-    !Number.isSafeInteger(post.id) ||
-    post.id <= 0 ||
-    typeof post.post_number !== 'number' ||
-    !Number.isSafeInteger(post.post_number) ||
-    post.post_number <= 1
-  )
-    return undefined;
-  return { commentId: post.id, floor: post.post_number };
+  if (post.topic_id === undefined || typeof post.id !== 'number' || typeof post.post_number !== 'number') return;
+  const commentId = discourseCreatedReplyId(data, topicId);
+  if (commentId && discourseWriteEvidence(data, 'applied') === 'success') return { commentId, floor: post.post_number };
 }
 
 export interface DiscourseActionRequest {
@@ -22,6 +25,8 @@ export interface DiscourseActionRequest {
   method: 'GET' | 'POST' | 'DELETE' | 'PUT';
   headers: Record<string, string>;
   body?: string | FormData;
+  /** Local receipt scope. Only headers and body are sent to the forum. */
+  replyTopicId?: string;
 }
 
 export type DiscourseAction =
@@ -68,6 +73,33 @@ export type DiscourseAction =
       file: NormalizedReplyImageAsset;
       privateMessage?: boolean;
     };
+
+function declaresFailure(data: Record<string, unknown>) {
+  return data.success === false || data.failed === 'FAILED';
+}
+
+export function discourseActionRejected(data: Record<string, unknown>) {
+  return (
+    declaresFailure(data) ||
+    (typeof data.error === 'string' && Boolean(data.error.trim())) ||
+    (Array.isArray(data.errors) && data.errors.some((error) => typeof error === 'string' && error.trim()))
+  );
+}
+
+// A serialized topic or post can be a receipt without a success flag. Error
+// text alone does not establish whether a failed transport delivered a write.
+export function discourseWriteEvidence(data: unknown, receipt?: 'applied' | 'unchanged') {
+  if (!isRecord(data)) return 'unknown';
+  const success = data.success === true || data.success === 'OK';
+  const hasErrors = Boolean(data.error || (Array.isArray(data.errors) ? data.errors.length : data.errors));
+  // Unexpected flag values cannot authorize clearing a draft or repeating a write.
+  if (data.failed !== undefined && data.failed !== 'FAILED') return 'unknown';
+  if (!success && data.success !== undefined && data.success !== false) return 'unknown';
+  if (success || receipt === 'applied') return declaresFailure(data) || hasErrors ? 'unknown' : 'success';
+  if (declaresFailure(data)) return 'rejected';
+  if (discourseActionRejected(data)) return receipt === 'unchanged' ? 'rejected' : 'errors';
+  return hasErrors ? 'unknown' : 'unmarked';
+}
 
 export function discourseActionResponseMessage(data: Record<string, unknown>, fallback: string) {
   if (typeof data.error === 'string' && data.error.trim()) return data.error.trim();
@@ -197,14 +229,15 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
       ? formRequest('POST', '/post_actions', new URLSearchParams({ id: postId, post_action_type_id: '2' }))
       : deleteRequest(`/post_actions/${postId}?post_action_type_id=2`);
   }
+  const replyTopicId = positiveInteger(action.topicId, '主题 id');
   const params = new URLSearchParams({
-    topic_id: positiveInteger(action.topicId, '主题 id'),
+    topic_id: replyTopicId,
     raw: requiredText(action.content, '请输入回复内容')
   });
   if (action.replyToPostNumber !== undefined) {
     params.set('reply_to_post_number', positiveInteger(action.replyToPostNumber, '楼层'));
   }
-  return formRequest('POST', '/posts.json', params);
+  return { ...formRequest('POST', '/posts.json', params), replyTopicId };
 }
 
 function uploadMarkdownUrl(markdown: string) {

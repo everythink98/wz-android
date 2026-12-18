@@ -3,6 +3,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
 import { getReplies, getReply, getTopic } from '@/sources/sourceRead';
+import {
+  completeWindowCursor,
+  firstReplyData,
+  mergedReplyPages,
+  nextReplyPage,
+  previousReplyPage,
+  type ReplyPage
+} from '@/features/topic/model/replyPagination';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import {
@@ -70,6 +78,23 @@ function topicResponse(
     ...extra,
     post_stream: { ...(stream ? { stream } : {}), posts }
   });
+}
+
+function indexedTopic(stream: number[], embedded: number[], anchor?: number[]) {
+  const post = (id: number) => streamPost({ id, floor: id - 99 }, 'author', `<p>${id}</p>`);
+  const fill = vi.fn((ids: string[]) => jsonResponse({ post_stream: { posts: ids.map((id) => post(Number(id))) } }));
+  const fetcher = async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname === '/t/42/posts.json') return fill(url.searchParams.getAll('post_ids[]'));
+    const ids = anchor && url.pathname === '/t/42/5.json' ? anchor : embedded;
+    return topicResponse(42, 'Topic', stream, ids.map(post));
+  };
+  return { input: { source: 'linuxdo' as const, id: '42', fetcher }, fill };
+}
+
+async function loadReplyPage(input: Parameters<typeof getReplies>[0]): Promise<ReplyPage> {
+  const page = await getReplies(input);
+  return { ...page, requestedPage: page.currentPage!, requestedOffset: page.currentOffset! };
 }
 
 function topicListResponse(
@@ -244,7 +269,7 @@ describe('Android local sources', () => {
     ]);
   });
 
-  it('advances the linux.do topic seed by consumed source rows', async () => {
+  it('stops the linux.do topic cursor at the first missing post identity', async () => {
     const topic = await getTopic({
       source: 'linuxdo',
       id: '42',
@@ -268,8 +293,398 @@ describe('Android local sources', () => {
     });
 
     expect(topic.replies.map(({ commentId }) => commentId)).toEqual([2, 4]);
-    expect(topic).toMatchObject({ replyCompleteness: 'partial', replyNextOffset: 3 });
+    expect(topic).toMatchObject({ replyCompleteness: 'partial', replyNextOffset: 1 });
   });
+
+  it.each([
+    { size: 31, gap: 101, unavailable: false },
+    { size: 31, gap: 102, unavailable: false },
+    { size: 31, gap: 101, unavailable: true },
+    { size: 31, gap: 102, unavailable: true },
+    { size: 3, gap: 102, unavailable: true }
+  ])(
+    'preserves stream order through real linux.do page projection ($size replies, missing $gap, failed first read $unavailable, TOPIC-03)',
+    async ({ size, gap, unavailable }) => {
+      const stream = Array.from({ length: size + 1 }, (_, i) => 100 + i);
+      const embedded = stream.filter((id) => id !== gap);
+      const { input, fill } = indexedTopic(stream, embedded);
+      if (unavailable) fill.mockReturnValueOnce(new Response('', { status: 503 }));
+      const detail = await getTopic(input);
+      const data = firstReplyData(detail, 'oldest')!;
+      expect(mergedReplyPages(data).map((item) => item.commentId)).toEqual(
+        unavailable ? embedded.slice(1) : stream.slice(1, 31)
+      );
+      if (unavailable) expect(detail.replyCompleteness).toBe('partial');
+      else expect(detail).toMatchObject({ replyCompleteness: 'complete', replyHasMore: true, replyNextOffset: 30 });
+      const offsets: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const position = nextReplyPage(data.pages.at(-1)!, data.pages);
+        if (!position) break;
+        offsets.push(position.offset!);
+        data.pages.push(await loadReplyPage({ ...input, order: 'oldest', position }));
+        data.pageParams.push(position);
+      }
+      expect(mergedReplyPages(data).map((item) => item.commentId)).toEqual(stream.slice(1));
+      expect(offsets.length).toBeLessThanOrEqual(2);
+      expect(fill.mock.calls.map(([ids]) => ids)).toEqual(
+        unavailable ? [[String(gap)], [String(gap)]] : [[String(gap)]]
+      );
+    }
+  );
+
+  it.each([false, true])(
+    'retains the linux.do preview through failed and empty reads until a complete window arrives (changed topic: %s, TOPIC-03)',
+    async (changed) => {
+      const first = streamPost({ id: 101, floor: 2 }, 'author', '<p>retained text</p>');
+      delete first.post_number;
+      let read = 0;
+      const fetcher = async (input: string) => {
+        if (new URL(input).pathname === '/t/42/posts.json') {
+          read++;
+          if (read === 1) return new Response('', { status: 503 });
+          return jsonResponse({ post_stream: { posts: read === 2 ? [] : [{ ...first, post_number: 2 }] } });
+        }
+        const opening = streamPost({ id: 100, floor: 1 }, 'author', '<p>opening</p>');
+        const later = streamPost({ id: 102, floor: 3 }, 'author', '<p>later reply</p>');
+        if (changed && read === 1)
+          return topicResponse(42, 'Topic', [100, 101, 102], [opening, { ...first, post_number: 2 }]);
+        if (changed && read === 2) return topicResponse(42, 'Topic', [100, 102], [opening, later]);
+        return topicResponse(42, 'Topic', [100, 101, 102], [opening, first, later]);
+      };
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const detail = await getTopic(input);
+      expect(detail.replyCompleteness).toBe('partial');
+      expect(detail.replies.map((item) => item.commentId)).toEqual([101, 102]);
+      expect(detail.replies[0].floor).toBeUndefined();
+      expect(detail.replies[0].contentHtml).toContain('retained text');
+      const data = firstReplyData(detail, 'oldest')!;
+      const load = async () => {
+        const position = nextReplyPage(data.pages.at(-1)!, data.pages)!;
+        data.pages.push(await loadReplyPage({ ...input, order: 'oldest', position }));
+        data.pageParams.push(position);
+      };
+      await expect(load()).rejects.toThrow('回复窗口不完整');
+      expect(mergedReplyPages(data).map((row) => row.commentId)).toEqual([101, 102]);
+      await load();
+      expect(mergedReplyPages(data).map((row) => row.floor)).toEqual(changed ? [3] : [2, 3]);
+      expect(nextReplyPage(data.pages.at(-1)!, data.pages)).toBeUndefined();
+      expect(read).toBe(changed ? 2 : 3);
+    }
+  );
+
+  it.each([
+    { ids: [100, 101, 103], stream: [100, 101, 102, 103], visible: [101, 103], offset: 1 },
+    { ids: [100, 101, 101], stream: [100, 101, 102], visible: [101], offset: 1 },
+    { ids: [100, 102, 103], stream: [100, 101, 102, 103], visible: [102, 103], offset: 0 },
+    { ids: [100, 102, 101], stream: [100, 101, 102, 103], visible: [102, 101], offset: 0 }
+  ])(
+    'keeps linux.do visible posts $ids and pages from the first gap in $stream (TOPIC-03)',
+    async ({ ids, stream, visible, offset }) => {
+      const { input, fill } = indexedTopic(stream, ids);
+      fill.mockReturnValueOnce(new Response('', { status: 503 }));
+      const detail = await getTopic(input);
+      expect(detail.replies.map((item) => item.commentId)).toEqual(visible);
+      expect(detail).toMatchObject({ replyCompleteness: 'partial', replyHasMore: true, replyNextOffset: offset });
+      const page = await getReplies({
+        ...input,
+        order: 'oldest',
+        position: { kind: 'cursor', offset: detail.replyNextOffset!, page: detail.replyNextPage! }
+      });
+      expect(page.items.map((item) => item.commentId)).toEqual(stream.slice(offset + 1));
+    }
+  );
+
+  it.each([
+    { ids: [100, 101, 103], missing: ['102'] },
+    { ids: [100, 101, 101], missing: ['102', '103'] },
+    { ids: [100, 102, 103], missing: ['101'] },
+    { ids: [100, 102, 101], missing: ['103'] }
+  ])(
+    'fills only missing linux.do reply IDs and restores the stream order for $ids (TOPIC-03)',
+    async ({ ids, missing }) => {
+      const { input, fill } = indexedTopic([100, 101, 102, 103], ids);
+      const detail = await getTopic(input);
+      expect(detail.replies.map((row) => row.commentId)).toEqual([101, 102, 103]);
+      expect(detail).toMatchObject({ replyCompleteness: 'complete', replyHasMore: false });
+      expect(fill).toHaveBeenCalledExactlyOnceWith(missing);
+      if (ids[1] === 101 && ids[2] === 103) {
+        const anchor = await getReplies({
+          ...input,
+          order: 'oldest',
+          position: { kind: 'target', target: { floor: 2 } }
+        });
+        expect(anchor.items.map((row) => row.commentId)).toEqual([101, 102, 103]);
+        expect(anchor).toMatchObject({ completeness: 'complete', hasMore: false });
+        expect(fill).toHaveBeenCalledTimes(2);
+        expect(fill).toHaveBeenLastCalledWith(missing);
+      }
+    }
+  );
+
+  it.each(
+    (['oldest', 'newest'] as const).flatMap((order) =>
+      [false, true].flatMap((sparse) => [false, true].map((olderFirst) => ({ order, sparse, olderFirst })))
+    )
+  )(
+    'reads disjoint sides of a linux.do anchor ($order, sparse $sparse, earlier side first $olderFirst, TOPIC-03)',
+    async ({ order, sparse, olderFirst }) => {
+      const stream = [100, 101, 102, 103, 104, 105];
+      const anchor = sparse ? [102, 104] : [102, 103, 104];
+      const { input, fill } = indexedTopic(stream, [100, 101], anchor);
+      if (sparse) fill.mockReturnValueOnce(new Response('', { status: 503 }));
+      type Position = Parameters<typeof getReplies>[0]['position'];
+      const load = (position: Position) => loadReplyPage({ ...input, order, position });
+      const target: Position = { kind: 'target', target: { floor: 5 } };
+      const data: { pages: ReplyPage[]; pageParams: Position[] } = {
+        pages: [await load(target)],
+        pageParams: [target]
+      };
+      if (sparse) expect(fill).toHaveBeenCalledTimes(1);
+      fill.mockClear();
+      const ordered = (ids: number[]) => (order === 'oldest' ? ids : [...ids].reverse());
+      const visible = () => mergedReplyPages(data).map((row) => row.commentId);
+      expect(data.pages[0].items.map((row) => row.commentId)).toEqual(ordered(anchor));
+      expect(visible()).toEqual(ordered(anchor));
+      const readSide = async (older: boolean) => {
+        const prepend = older === (order === 'oldest');
+        const position = prepend
+          ? previousReplyPage(data.pages[0], data.pages)
+          : nextReplyPage(data.pages.at(-1)!, data.pages);
+        const page = await load(position!);
+        if (prepend) {
+          data.pages.unshift(page);
+          data.pageParams.unshift(position!);
+        } else {
+          data.pages.push(page);
+          data.pageParams.push(position!);
+        }
+        expect(page.items.map((row) => row.commentId)).toEqual(
+          older ? [101] : ordered(sparse ? [102, 103, 104, 105] : [105])
+        );
+        if (older) {
+          const reverse = order === 'oldest' ? nextReplyPage(page) : previousReplyPage(page);
+          expect(reverse).toMatchObject({ page: 1, offset: 1 });
+        }
+      };
+      await readSide(olderFirst);
+      expect(visible()).toEqual(ordered(olderFirst ? [101, ...anchor] : [102, 103, 104, 105]));
+      await readSide(!olderFirst);
+      expect(visible()).toEqual(ordered(stream.slice(1)));
+      expect(fill).toHaveBeenCalledExactlyOnceWith(sparse ? ['102', '103', '104', '105'] : ['105']);
+      expect(previousReplyPage(data.pages[0], data.pages)).toBeUndefined();
+      expect(nextReplyPage(data.pages.at(-1)!, data.pages)).toBeUndefined();
+    }
+  );
+
+  it.each(['missing', 'deleted'] as const)(
+    'keeps the bounded older linux.do interval on a %s slot (TOPIC-03)',
+    async (state) => {
+      const stream = [100, 101, 102, 103, 104, 105];
+      const post = (id: number) =>
+        streamPost(
+          { id, floor: id - 99 },
+          'author',
+          `<p>${id}</p>`,
+          id === 102 && state === 'deleted' ? { deleted_at: '2026-05-20T00:03:00.000Z' } : {}
+        );
+      let available = false;
+      const requests: number[][] = [];
+      const fetcher = async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const ids = url.searchParams.getAll('post_ids[]').map(Number);
+          requests.push(ids);
+          return jsonResponse({
+            post_stream: { posts: ids.filter((id) => id !== 102 || state === 'deleted' || available).map(post) }
+          });
+        }
+        const ids = url.pathname === '/t/42/5.json' ? [103, 104] : [100];
+        return topicResponse(42, 'Topic', stream, ids.map(post));
+      };
+      const load = (position: Parameters<typeof getReplies>[0]['position']) =>
+        loadReplyPage({ source: 'linuxdo', id: '42', position, order: 'newest', fetcher });
+      const anchor = await load({ kind: 'target', target: { floor: 5 } });
+      const older = await load(nextReplyPage(anchor)!);
+      expect(older.items.map((row) => row.commentId)).toEqual([101]);
+      expect(older.completeness).toBe(state === 'deleted' ? 'complete' : 'partial');
+      expect(requests).toEqual([[101, 102]]);
+      if (state === 'missing') {
+        available = true;
+        const retry = await load(completeWindowCursor(older));
+        expect(retry.items.map((row) => row.commentId)).toEqual([102, 101]);
+        expect(requests).toEqual([
+          [101, 102],
+          [101, 102]
+        ]);
+        expect(previousReplyPage(retry)).toMatchObject({ page: 1, offset: 2 });
+      }
+    }
+  );
+
+  it('keeps the linux.do anchor cursor before a missing inline reply (TOPIC-03)', async () => {
+    const posts = [100, 101, 103].map((id) => streamPost({ id, floor: id - 99 }, 'author', '<p>visible</p>'));
+    const fetcher = async () => topicResponse(42, 'Topic', [100, 101, 102, 103], posts);
+    const page = await getReplies({
+      source: 'linuxdo',
+      id: '42',
+      fetcher,
+      order: 'oldest',
+      position: { kind: 'target', target: { floor: 2 } }
+    });
+    expect(page.items.map((item) => item.commentId)).toEqual([101, 103]);
+    expect(page).toMatchObject({ completeness: 'partial', hasMore: true, nextOffset: 1, nextPage: 1 });
+  });
+
+  it('uses all verified embedded linux.do identities across the 30-reply boundary without a stream (TOPIC-03)', async () => {
+    const posts = Array.from({ length: 32 }, (_, i) =>
+      streamPost({ id: 100 + i, floor: i + 1 }, 'author', '<p>reply</p>')
+    );
+    const fetcher = async () => topicResponse(42, 'Topic', undefined, posts, { posts_count: 32 });
+    const input = { source: 'linuxdo' as const, id: '42', fetcher };
+    const detail = await getTopic(input);
+    expect(detail.replies).toHaveLength(30);
+    const page = await getReplies({
+      ...input,
+      order: 'oldest',
+      position: { kind: 'cursor', offset: detail.replyNextOffset!, page: detail.replyNextPage! }
+    });
+    expect(page).toMatchObject({
+      items: [{ commentId: 131 }],
+      completeness: 'complete',
+      hasMore: false,
+      totalCount: 31
+    });
+    expect(detail.replyCompleteness).toBe('complete');
+  });
+
+  it.each([
+    { ids: [100], count: 1, expected: 'complete' },
+    { ids: [100, 101, 102], count: 3, expected: 'complete' },
+    { ids: [100], count: 3, expected: 'partial' },
+    { ids: [100, 101, 101], count: 3, expected: 'partial' },
+    { ids: [100, 101], count: 1, expected: 'partial' }
+  ])(
+    'uses a fully accounted topic without a pagination index ($ids, $count, TOPIC-03)',
+    async ({ ids, count, expected }) => {
+      const posts = ids.map((id, i) => streamPost({ id, floor: i + 1 }, 'alice', '<p>content</p>'));
+      const fetcher = async () => topicResponse(42, 'Topic', undefined, posts, { posts_count: count });
+      const detail = await getTopic({ source: 'linuxdo', id: '42', fetcher });
+      expect(detail.replyCompleteness).toBe(expected);
+      if (expected === 'complete') {
+        expect(detail.replyHasMore).toBe(false);
+        expect(detail.replies.map((reply) => reply.commentId)).toEqual(ids.slice(1));
+      }
+    }
+  );
+
+  it.each([{ stream: undefined }, { stream: [] }, { stream: [100] }])(
+    'keeps the embedded reply but refuses to report zero replies from stream $stream (TOPIC-03)',
+    async ({ stream }) => {
+      const fetcher = async () =>
+        topicResponse(
+          42,
+          'linux.do topic',
+          stream,
+          [
+            streamPost({ id: 100, floor: 1 }, 'alice', '<p>body</p>'),
+            streamPost({ id: 101, floor: 2 }, 'bob', '<p>reply</p>')
+          ],
+          { posts_count: 3 }
+        );
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const detail = await getTopic(input);
+      expect(detail).toMatchObject({ replyCount: 2, replies: [{ commentId: 101 }] });
+      for (const position of [{ kind: 'start' }, { kind: 'cursor', page: 1, offset: 1 }] as const) {
+        await expect(
+          getReplies({ ...input, order: 'newest', position, replyCount: detail.replyCount })
+        ).rejects.toThrow('回复列表不完整');
+      }
+    }
+  );
+
+  it.each([{ stream: [100, 101] }, { stream: [100, 101, 103] }, { stream: [100, 102, 103, 104] }])(
+    'preserves visible linux.do replies when their IDs contradict the index $stream (TOPIC-03)',
+    async ({ stream }) => {
+      const fetcher = vi.fn(async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const posts = url.searchParams
+            .getAll('post_ids[]')
+            .map((id) => streamPost({ id: Number(id), floor: Number(id) - 99 }, 'bob', `<p>${id}</p>`));
+          return jsonResponse({ post_stream: { posts } });
+        }
+        return topicResponse(
+          42,
+          'linux.do topic',
+          stream,
+          [
+            streamPost({ id: 100, floor: 1 }, 'alice', '<p>body</p>'),
+            streamPost({ id: 101, floor: 2 }, 'bob', '<p>second</p>'),
+            streamPost({ id: 102, floor: 3 }, 'eve', '<p>third</p>')
+          ],
+          { posts_count: 4 }
+        );
+      });
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const detail = await getTopic(input);
+      expect(detail.replies.map(({ commentId }) => commentId)).toEqual([101, 102]);
+      for (const position of [
+        { kind: 'start' },
+        { kind: 'cursor', page: 1, offset: 0 },
+        { kind: 'target', target: { floor: 2 } }
+      ] as const) {
+        await expect(
+          getReplies({ ...input, order: 'newest', position, replyCount: detail.replyCount })
+        ).rejects.toThrow('回复列表不完整');
+      }
+      expect(detail.replyCompleteness).toBe('partial');
+      expect(fetcher).toHaveBeenCalledTimes(4);
+    }
+  );
+
+  it('accepts sparse visible IDs even when the topic count includes other posts (TOPIC-03)', async () => {
+    const fetcher = async () =>
+      topicResponse(
+        42,
+        'linux.do topic',
+        [100, 103],
+        [
+          streamPost({ id: 100, floor: 1 }, 'alice', '<p>body</p>'),
+          streamPost({ id: 101, floor: 2 }, 'alice', '', { deleted_at: '2026-05-21T00:00:00.000Z' }),
+          streamPost({ id: 103, floor: 4 }, 'bob', '<p>fourth</p>')
+        ],
+        { posts_count: 4 }
+      );
+    await expect(
+      getReplies({ source: 'linuxdo', id: '42', order: 'newest', position: { kind: 'start' }, fetcher })
+    ).resolves.toMatchObject({ items: [{ commentId: 103 }], totalCount: 1, completeness: 'complete' });
+  });
+
+  it('distinguishes an unavailable linux.do stream from an opening-only index (TOPIC-03)', async () => {
+    const input = { source: 'linuxdo' as const, id: '42', order: 'oldest' as const };
+    const fetcher = async () => jsonResponse({ id: 42 });
+    await expect(getReplies({ ...input, fetcher, position: { kind: 'start' } })).rejects.toThrow('回复列表不完整');
+    await expect(
+      getReplies({ ...input, fetcher, position: { kind: 'target', target: { floor: 2, readingResume: true } } })
+    ).rejects.toThrow('回复列表不完整');
+    const empty = await getReplies({
+      ...input,
+      position: { kind: 'start' },
+      fetcher: async () => topicResponse(42, 'No replies', [100], [])
+    });
+    expect(empty).toMatchObject({ items: [], completeness: 'complete', totalCount: 0, hasMore: false });
+    expect(sourceDiagnosticSummary(empty)).toHaveProperty('isExpectedEmpty', true);
+  });
+
+  it.each([null, 0, true, 'x'])(
+    'does not confirm empty replies for an invalid opening ID %j (TOPIC-03)',
+    async (id) => {
+      const fetcher = async () => jsonResponse({ id: 42, post_stream: { stream: [id], posts: [] } });
+      await expect(
+        getReplies({ source: 'linuxdo', id: '42', order: 'oldest', position: { kind: 'start' }, fetcher })
+      ).rejects.toThrow('回复列表不完整');
+    }
+  );
 
   it('rejects an explicit wrong linux.do topic identity before projecting replies', async () => {
     await expect(
@@ -282,6 +697,61 @@ describe('Android local sources', () => {
       })
     ).rejects.toThrow('主题身份不一致');
   });
+
+  it.each(['opening', 'anchor', 'page'] as const)(
+    'removes a foreign embedded linux.do post before filling an indexed %s (TOPIC-03)',
+    async (entry) => {
+      const post = (id: number, owner: number) =>
+        streamPost({ id, floor: id - 99 }, 'author', `<p>topic ${owner}</p>`, { topic_id: owner });
+      const requests: string[][] = [];
+      const fetcher = async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          const ids = url.searchParams.getAll('post_ids[]');
+          requests.push(ids);
+          return jsonResponse({ post_stream: { posts: ids.map((id) => post(Number(id), 42)) } });
+        }
+        return topicResponse(42, 'Topic', [100, 101, 102], [post(100, 42), post(101, 43), post(102, 42)]);
+      };
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const rows =
+        entry === 'opening'
+          ? (await getTopic(input)).replies
+          : (
+              await getReplies({
+                ...input,
+                order: 'oldest',
+                position: entry === 'anchor' ? { kind: 'target', target: { floor: 2 } } : { kind: 'start' }
+              })
+            ).items;
+      expect(rows.map((row) => row.commentId)).toEqual([101, 102]);
+      expect(rows[0].contentHtml).toContain('topic 42');
+      expect(requests).toEqual([['101']]);
+    }
+  );
+
+  it.each([true, false])(
+    'does not use foreign embedded linux.do content during a failed read (indexed %s, TOPIC-03)',
+    async (indexed) => {
+      const posts = [
+        streamPost({ id: 100, floor: 1 }, 'author', '<p>Opening</p>'),
+        streamPost({ id: 101, floor: 2 }, 'other', '<p>Other topic</p>', { topic_id: 43 }),
+        streamPost({ id: 102, floor: 3 }, 'author', '<p>Third</p>', { topic_id: 42 })
+      ];
+      const fetcher = async (input: string) =>
+        new URL(input).pathname === '/t/42/posts.json'
+          ? new Response('', { status: 503 })
+          : topicResponse(42, 'Topic', indexed ? [100, 101, 102] : undefined, posts, { posts_count: 3 });
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const detail = await getTopic(input);
+      expect(detail.replies.map((row) => row.commentId)).toEqual([102]);
+      expect(detail.replyCompleteness).toBe('partial');
+      await expect(
+        getReplies({ ...input, order: 'oldest', position: { kind: 'target', target: { floor: 2 } } })
+      ).rejects.toThrow();
+      await expect(getReply({ ...input, floor: 2 })).rejects.toThrow();
+    }
+  );
 
   it('uses the linux.do post ID when an exact target supplies one', async () => {
     const target = { id: 101, post_number: 2, username: '', cooked: '', created_at: null };
@@ -1226,16 +1696,16 @@ describe('Android local sources', () => {
     });
 
     const topic = await getTopic({ source: 'linuxdo', id: '900', fetcher });
+    expect(topic).toMatchObject({ replyNextPage: 1, replyNextOffset: 2 });
     const replies = await getReplies({
       source: 'linuxdo',
       id: '900',
       order: 'oldest',
       position: {
         kind: 'cursor',
-        page: topic.replyNextPage ?? 2,
-        offset: topic.replyNextOffset ?? null
+        page: topic.replyNextPage!,
+        offset: topic.replyNextOffset!
       },
-      limit: 2,
       fetcher
     });
 
@@ -1540,6 +2010,70 @@ describe('Android local sources', () => {
     expect(topic.replies[0]).toMatchObject({ commentId: 2102, canLike: false });
     expect(topic.replies[1]).toMatchObject({ commentId: 2103, canLike: true });
   });
+
+  it.each([true, false])(
+    'advances by indexed slots across a deleted reply (embedded %s, TOPIC-03)',
+    async (embedded) => {
+      const stream = Array.from({ length: 36 }, (_, i) => 100 + i);
+      const post = (id: number) =>
+        streamPost(
+          { id, floor: id - 99 },
+          'author',
+          `<p>${id}</p>`,
+          id === 102 ? { deleted_at: '2026-05-20T00:03:00.000Z', user_deleted: true } : {}
+        );
+      const fetcher = async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/t/42/posts.json') {
+          return jsonResponse({
+            post_stream: { posts: url.searchParams.getAll('post_ids[]').map((id) => post(Number(id))) }
+          });
+        }
+        return topicResponse(42, 'Topic', stream, (embedded ? [100, 101, 102, 104] : [100, 101, 104]).map(post));
+      };
+      const input = { source: 'linuxdo' as const, id: '42', fetcher };
+      const detail = await getTopic(input);
+      expect(detail).toMatchObject({ replyCompleteness: 'complete', replyHasMore: true, replyNextOffset: 30 });
+      expect(detail.replies.map((row) => row.commentId)).toEqual(stream.slice(1, 31).filter((id) => id !== 102));
+      const data = firstReplyData(detail, 'oldest')!;
+      const position = nextReplyPage(data.pages[0])!;
+      const page = await getReplies({ ...input, order: 'oldest', position });
+      expect(page.items.map((row) => row.commentId)).toEqual(stream.slice(31));
+      expect(page.hasMore).toBe(false);
+    }
+  );
+
+  it.each(['deleted', 'missing', 'invalid'] as const)(
+    'distinguishes a %s linux.do window from a parse failure (TOPIC-03)',
+    async (state) => {
+      const deleted = streamPost({ id: 101, floor: 2 }, 'author', '', { deleted_at: '2026-05-20T00:03:00.000Z' });
+      const fetcher = async (input: string) => {
+        if (new URL(input).pathname === '/t/42/posts.json') {
+          return jsonResponse({
+            post_stream: {
+              posts: state === 'deleted' ? [{ ...deleted, id: 102, post_number: 3 }] : state === 'missing' ? [] : [{}]
+            }
+          });
+        }
+        return topicResponse(42, 'Topic', [100, 101, 102, 103], [deleted]);
+      };
+      const read = getReplies({
+        source: 'linuxdo',
+        id: '42',
+        fetcher,
+        order: 'oldest',
+        position: { kind: 'cursor', page: 1, offset: 0, requireComplete: true },
+        limit: 2
+      });
+      if (state !== 'deleted') {
+        await expect(read).rejects.toThrow('回复窗口不完整');
+        return;
+      }
+      const page = await read;
+      expect(page).toMatchObject({ items: [], completeness: 'complete', nextOffset: 2, hasMore: true });
+      expect(sourceDiagnosticSummary(page)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
+    }
+  );
 
   it('omits linux.do replies that the original site marks as deleted', async () => {
     const fetcher = vi.fn(async () =>
@@ -1978,22 +2512,12 @@ describe('Android local sources', () => {
     });
   });
 
-  it('reports non-JSON linux.do HTTP errors with the HTTP status', async () => {
-    const fetcher = textFetcher('<html>upstream unavailable</html>', {
-      status: 503,
-      headers: { 'content-type': 'text/html' }
-    });
-
-    await expect(getFeed({ source: 'linuxdo', fetcher })).rejects.toThrow('HTTP 503');
-  });
-
-  it('reports malformed linux.do JSON with a readable message', async () => {
-    const fetcher = textFetcher('<html>not json</html>', {
-      status: 200,
-      headers: { 'content-type': 'text/html' }
-    });
-
-    await expect(getFeed({ source: 'linuxdo', fetcher })).rejects.toThrow('linux.do 返回内容格式不正确');
+  it.each([
+    [503, '<html>upstream unavailable</html>', 'HTTP 503'],
+    [200, '<html>not json</html>', 'linux.do 返回内容格式不正确']
+  ] as const)('reports a non-JSON linux.do response with HTTP %i', async (status, html, error) => {
+    const fetcher = textFetcher(html, { status, headers: { 'content-type': 'text/html' } });
+    await expect(getFeed({ source: 'linuxdo', fetcher })).rejects.toThrow(error);
   });
 
   it('loads selectable linux.do tags with category and current selections', async () => {

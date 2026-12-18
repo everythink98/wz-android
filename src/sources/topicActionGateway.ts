@@ -1,4 +1,8 @@
 import { YAOHUO_URL } from '@/domain/forum/sourceUrls';
+import type { YaohuoTopicOperation } from '@/domain/forum/yaohuoTopicManagement';
+import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
+import { withRequestBeforeSend, type Fetcher } from '@/platform/network/request';
+import { submitYaohuoTopicOperation } from '@/sources/yaohuo/topicManagement';
 import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import {
   buildNodeSeekCollectionRequest,
@@ -92,3 +96,37 @@ export function runDiscourseTopicAction(
 }
 
 export type { DiscourseAction };
+
+export function yaohuoTopicOperationHandler(
+  target: YaohuoTopicOperation,
+  authorId: string,
+  account: {
+    ensureWritableSession: (source: 'yaohuo') => Promise<WritableSessionTicket>;
+    isWritableSessionTicketCurrent: (ticket: WritableSessionTicket) => boolean;
+  },
+  network: { fetcher: Fetcher; ensureNetworkProxyReady: () => Promise<void> }
+) {
+  return async (password: string | undefined, signal: AbortSignal) => {
+    const ticket = await account.ensureWritableSession('yaohuo');
+    const check = () => {
+      if (
+        signal.aborted ||
+        ticket.source !== 'yaohuo' ||
+        ticket.identityKey !== 'yaohuo:' + authorId ||
+        !account.isWritableSessionTicketCurrent(ticket)
+      )
+        throw new Error('站点或账号已变化');
+    };
+    check();
+    await network.ensureNetworkProxyReady();
+    check();
+    const result = await submitYaohuoTopicOperation(target, password, {
+      authorId,
+      signal,
+      userAgent: '',
+      fetcher: withRequestBeforeSend(network.fetcher, check)
+    });
+    check();
+    return result;
+  };
+}

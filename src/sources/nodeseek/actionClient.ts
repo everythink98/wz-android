@@ -1,7 +1,12 @@
 import { nodeSeekActionErrorMessage, type NodeSeekActionRequest } from './actionRequest';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { NODESEEK_VOTE_API_HEADERS, normalizeNodeSeekVoteInfo } from './polls';
-import { fetchWithTimeout, isDefinitiveHttpRejection, type RequestOptions } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  isDefinitiveHttpRejection,
+  type RequestOptions,
+  unauthorizedResponse
+} from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { isRecord } from '@/domain/forum/html';
 import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL } from './protocol';
@@ -19,7 +24,7 @@ export const NODESEEK_ACTION_HEADERS = {
 };
 
 export function isConfirmedNodeSeekAction(data: unknown): data is Record<string, unknown> & { success: true } {
-  return isRecord(data) && data.success === true;
+  return isRecord(data) && data.success === true && !isFailedActionPayload(data);
 }
 
 export function nodeSeekInteractionReceipt(data: unknown, action: 'upvote' | 'like' | 'dislike' | 'collection') {
@@ -47,11 +52,8 @@ function isFailedActionPayload(data: unknown) {
   if (record.success === false) {
     return true;
   }
-  if (typeof record.error === 'string' && record.error.trim()) {
-    return true;
-  }
-  if (Array.isArray(record.errors) && record.errors.some((entry) => typeof entry === 'string' && entry.trim()))
-    return true;
+  if (typeof record.error === 'string' ? record.error.trim() : record.error) return true;
+  if (Array.isArray(record.errors) ? record.errors.length > 0 : record.errors) return true;
   if (record.success !== true && typeof record.message === 'string') {
     return /high risk|risk|fail|error|invalid|csrf|unauthorized|forbidden|拒绝|失败|错误|风险|无效|登录/i.test(
       record.message
@@ -125,6 +127,12 @@ export async function fetchNodeSeekVoteInfo({
   return poll;
 }
 
+function confirmedNodeSeekRejection(data: unknown, status: number) {
+  // A rejection status can contradict a successful write receipt, including on session expiry.
+  const success = isRecord(data) ? data.success : undefined;
+  return success === false || (success !== true && isDefinitiveHttpRejection(status));
+}
+
 export async function runNodeSeekAction({
   request,
   fetcher = fetch,
@@ -159,29 +167,25 @@ export async function runNodeSeekAction({
       signal,
       timeoutMs
     }
-  );
+  ).catch(async (error: unknown) => {
+    const unauthorized = unauthorizedResponse(error);
+    if (!unauthorized || !(error instanceof Error)) throw error;
+    const { data } = await readNodeSeekActionPayload(unauthorized, url);
+    throw Object.assign(error, { serverRejected: confirmedNodeSeekRejection(data, unauthorized.status) });
+  });
   const { data, parsedJson } = await readNodeSeekActionPayload(response, url);
 
-  if (!response.ok) {
-    const attendanceRequest = /^\/api\/attendance\?random=(?:true|false)$/.test(request.path);
-    const requiresBusinessEvidence =
-      [408, 409].includes(response.status) || (attendanceRequest && response.status >= 500);
-    const payload = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
-    const explicitlyRejected =
-      payload?.success === false ||
-      (typeof payload?.error === 'string' && Boolean(payload.error.trim())) ||
-      (Array.isArray(payload?.errors) && payload.errors.some((error) => typeof error === 'string' && error.trim()));
-    const confirmedRejection =
-      explicitlyRejected || (!requiresBusinessEvidence && isDefinitiveHttpRejection(response.status));
-    throw nodeSeekActionError(data, response.status, request.fallbackErrorMessage, confirmedRejection);
+  if (!response.ok || isFailedActionPayload(data)) {
+    throw nodeSeekActionError(
+      data,
+      response.status,
+      request.fallbackErrorMessage,
+      confirmedNodeSeekRejection(data, response.status)
+    );
   }
   if (!parsedJson) {
     throw new Error('NodeSeek 返回内容格式不正确');
   }
-  if (isFailedActionPayload(data)) {
-    throw nodeSeekActionError(data, response.status, request.fallbackErrorMessage, true);
-  }
-
   return data;
 }
 

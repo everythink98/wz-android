@@ -4,7 +4,6 @@ import {
   notificationGateway,
   mockListNavigationProps,
   mockDetailNavigationProps,
-  mockHistoricalHtmlRender,
   notification,
   notificationDetailTree,
   detailNavigation,
@@ -12,38 +11,20 @@ import {
   FocusTestStack,
   linuxDoDetailTree,
   MutableNotificationRuntime,
-  routeRuntime,
-  privateMessageRow
+  routeRuntime
 } from './notificationRouteFixture';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
-import {
-  createLoggedInSession,
-  projectTestAccountSessions,
-  createSiteSessionStates
-} from '../../helpers/accountSessions';
+import { createSiteSessionStates } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
 import { focusManager } from '@tanstack/react-query';
 import { Linking, Text } from 'react-native';
-import { AppDialog } from '@/ui/controls/appDialog';
-import { AppDialogHost } from '@/ui/controls/AppDialogHost';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import * as WebBrowser from 'expo-web-browser';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
-import type {
-  ForumNotification,
-  NotificationDetail,
-  NotificationMarkResult,
-  NotificationPage
-} from '@/domain/notifications/models';
-import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import type { Topic, TopicDetail } from '@/domain/forum/models';
-import { notificationPageError } from '@/domain/notifications/notificationQuality';
-import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
+import type { ForumNotification } from '@/domain/notifications/models';
+import type { Topic } from '@/domain/forum/models';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { notificationSources } from '@/domain/forum/sourceCatalog';
@@ -53,19 +34,18 @@ import {
   NotificationRouteRuntimeProvider,
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { captureDiscoursePolicyRead, recordDiscoursePolicyReceipt } from '@/platform/query/discoursePolicyCache';
-import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
+import { observePrivateProgress, privateTopicReadTarget } from '@/features/notifications/notificationReadReceipt';
+import { appQueryClient, forumQueryKeys, forumWriteReceiptKeys } from '@/platform/query/serverState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import type { NotificationAdapter, NotificationAdapterAccess } from '@/sources/notificationAdapter';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { pressLabels, pressTexts, act, fireEvent, render, waitFor, within } from '../render';
+import { pressTexts, act, fireEvent, render, waitFor, within } from '../render';
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
-import { privateConversationMessage, completeNotificationPage } from '../../helpers/notificationFixtures';
-import { expectCalledOnce, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
-import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { completeNotificationPage } from '../../helpers/notificationFixtures';
+import { expectCalledOnce, expectNoCalls, expectNoLabels, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 type NotificationGateway = NotificationRouteRuntimeValue['gateway'];
 
@@ -99,6 +79,54 @@ describe('notification detail route', () => {
     expect(await view.findByText('暂无聊天消息')).toBeTruthy();
     if (single) await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
     else expect(markRead).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unknown chat receipt for the same latest message but advances to a new message in the channel', async () => {
+    const item: ForumNotification = {
+      source: 'linuxdo',
+      id: 'chat-channel:71',
+      kind: 'chat',
+      actor: { name: 'Bob' },
+      title: 'Bob',
+      createdAt: null,
+      unread: true,
+      target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+    };
+    let latest = '15';
+    const loadDetail = jest.fn(async () => ({
+      notification: item,
+      title: 'Bob',
+      messages: [{ id: latest, author: 'Bob', contentText: '聊天消息 ' + latest, createdAt: null }],
+      messageHistory: { olderCursor: null }
+    }));
+    const markRead = jest
+      .fn<NotificationGateway['markRead']>()
+      .mockResolvedValueOnce({ confirmed: false })
+      .mockResolvedValue({ confirmed: true });
+    const runtime = {
+      ...routeRuntime(notificationGateway({ loadDetail, markRead })),
+      activeSources: ['linuxdo' as const],
+      identityKeys: { linuxdo: 'linuxdo:7' }
+    };
+    const open = () =>
+      render(linuxDoDetailTree(runtime, item, createNavigationContainerRef<FocusTestStackParamList>()), {
+        wrapper: QueryTestWrapper
+      });
+    const first = await open();
+    expect(await first.findByLabelText('重试已读状态')).toBeTruthy();
+    await first.unmount();
+    const again = await open();
+    await waitFor(() => expect(loadDetail).toHaveBeenCalledTimes(2));
+    expect(await again.findByLabelText('重试已读状态')).toBeTruthy();
+    expect(markRead).toHaveBeenCalledTimes(1);
+    await again.unmount();
+    latest = '16';
+    const next = await open();
+    expect(await next.findByText('聊天消息 16')).toBeTruthy();
+    await waitFor(() =>
+      expect(markRead.mock.calls.map(([, detail]) => detail.messages?.at(-1)?.id)).toEqual(['15', '16'])
+    );
+    expect(next.queryByLabelText('重试已读状态')).toBeNull();
   });
 
   it.each(['chat', 'system'] as const)(
@@ -231,7 +259,7 @@ describe('notification detail route', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('records stationary visible floors once and continues after a partial private read', async () => {
+  function privateTopicReads(fetcher?: Fetcher) {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
 
     focusManager.setFocused(true);
@@ -242,19 +270,21 @@ describe('notification detail route', () => {
       kind: 'private-message',
       target: { type: 'private-conversation', conversationId: '201' }
     };
-    const markRead = jest
-      .fn<typeof notificationAdapters.linuxdo.markRead>()
-      .mockResolvedValueOnce({ confirmed: true, remainingUnread: true })
-      .mockResolvedValue({ confirmed: true });
+    let lastRead = 1;
+    let reads = 0;
+    let sessionEpoch = 0;
+    const markRead = jest.fn<typeof notificationAdapters.linuxdo.markRead>().mockResolvedValue({ confirmed: true });
+    if (fetcher) markRead.mockImplementation(notificationAdapters.linuxdo.markRead);
     const gateway = createNotificationGateway({
       adapters: {
         ...notificationAdapters,
         linuxdo: {
           ...notificationAdapters.linuxdo,
-          loadDetail: async () => ({
-            notification: item,
-            title: '私信',
-            privateLastReadPostNumber: 1,
+          loadDetail: async (current) => ({
+            notification: current,
+            title: '私信 ' + ++reads,
+            topic: createTestTopic('linuxdo', '201', { isPrivateMessage: true }),
+            privateLastReadPostNumber: lastRead,
             messages: [2, 3].map((postNumber) => ({
               id: String(postNumber),
               postNumber,
@@ -267,7 +297,8 @@ describe('notification detail route', () => {
           markRead
         }
       },
-      readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7' }),
+      readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher }),
+      requestSessionEpoch: () => sessionEpoch,
       privateAccessAllowed: () => true,
       sourceAllowed: () => true
     });
@@ -276,22 +307,339 @@ describe('notification detail route', () => {
       activeSources: ['linuxdo' as const],
       identityKeys: { linuxdo: 'linuxdo:7' }
     };
-    const nav = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await render(linuxDoDetailTree(runtime, item, nav), { wrapper: QueryTestWrapper });
-    try {
-      await view.findByLabelText('回复私信');
-      for (const floor of [2, 3]) {
-        await act(async () => {
-          mockDetailNavigationProps.onPrivateVisiblePosts!([floor]);
+    return {
+      markRead,
+      writes: () => markRead.mock.calls.map((args) => Object.keys(args[3]!.timings)),
+      async open(readThrough = 1, unread = true, epoch = 0, notificationId?: string) {
+        lastRead = readThrough;
+        sessionEpoch = epoch;
+        const title = '私信 ' + (reads + 1);
+        const nav = createNavigationContainerRef<FocusTestStackParamList>();
+        const session = { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, linuxdo: epoch } };
+        const view = await render(
+          linuxDoDetailTree(
+            session,
+            {
+              ...item,
+              unread,
+              ...(notificationId ? { id: `private-notification:${notificationId}`, remoteReadId: notificationId } : {})
+            },
+            nav
+          ),
+          { wrapper: QueryTestWrapper }
+        );
+        await view.findByLabelText('回复私信');
+        await waitFor(() => expect(mockDetailNavigationProps.detail?.title).toBe(title));
+        expect(mockDetailNavigationProps.detail?.privateLastReadPostNumber).toBe(readThrough);
+        return view;
+      },
+      setLastRead(floor: number) {
+        lastRead = floor;
+      },
+      see: (...floors: number[]) =>
+        act(async () => {
+          mockDetailNavigationProps.onPrivateVisiblePosts!(floors);
           await jest.advanceTimersByTimeAsync(1050);
+        })
+    };
+  }
+
+  it.each(['all', 'messages'])(
+    'retains a lost notification read receipt when reopening the same delivery via %s',
+    async (menu) => {
+      const row = {
+        id: 8315,
+        notification_type: 6,
+        read: false,
+        created_at: '2026-08-03T10:01:00Z',
+        topic_id: 202,
+        post_number: 2,
+        fancy_title: 'Message',
+        acting_user_name: 'Carol',
+        data: {}
+      };
+      const writes: string[] = [];
+      const fetcher: Fetcher = async (input, init) => {
+        const path = new URL(input).pathname;
+        const req = prepareRequestToSend(init);
+        if (path === '/notifications') return jsonTextResponse({ notifications: [row], total_rows_notifications: 1 });
+        if (path === '/u/alice/user-menu-private-messages')
+          return jsonTextResponse({ read_notifications: [], unread_notifications: [row], topics: [], users: [] });
+        if (path === '/session/csrf') return jsonTextResponse({ csrf: 'fixture' });
+        if (path === '/notifications/mark-read' && req?.method === 'PUT') {
+          writes.push(String(req.body));
+          throw new Error('lost');
+        }
+        throw new Error('unexpected ' + path);
+      };
+      const access = { identityKey: 'linuxdo:7', userId: '7', username: 'alice', fetcher };
+      const adapter = notificationAdapters.linuxdo;
+      const gateway = createNotificationGateway({
+        adapters: {
+          ...notificationAdapters,
+          linuxdo: {
+            ...adapter,
+            loadDetail: async (item) => ({
+              notification: item,
+              title: 'pm',
+              messages: [{ id: '2', postNumber: 2, contentText: '收到私信', createdAt: null, author: 'Carol' }],
+              reply: { format: 'markdown' }
+            })
+          }
+        },
+        readAccess: () => access,
+        privateAccessAllowed: () => true,
+        sourceAllowed: () => true
+      });
+      const runtime = {
+        ...routeRuntime(gateway),
+        activeSources: ['linuxdo' as const],
+        identityKeys: { linuxdo: 'linuxdo:7' }
+      };
+      const open = async (categoryId: string) => {
+        const item = (await adapter.listPage({ ...access, categoryId })).items[0]!;
+        expect(item.remoteReadId).toEqual('8315');
+        return render(linuxDoDetailTree(runtime, item, createNavigationContainerRef<FocusTestStackParamList>()), {
+          wrapper: QueryTestWrapper
         });
+      };
+      const one = await open('all');
+      await one.findByLabelText('重试已读状态');
+      expect(writes).toEqual(['id=8315']);
+      await one.unmount();
+      const two = await open(menu);
+      await two.findByLabelText('重试已读状态');
+      expect(writes).toEqual(['id=8315']);
+    }
+  );
+  it.each([1, 2])('reports only the visible floors above preflight progress %s', async (progress) => {
+    const server = privateTimingTransport(false);
+    server.setServerProgress(progress);
+    const topic = privateTopicReads(server.fetcher);
+    await topic.open(1);
+    await topic.see(2, 3);
+    expect(server.posts).toEqual([
+      { topic_id: '201', topic_time: '1000', ...(progress === 1 ? { 'timings[2]': '1000' } : {}), 'timings[3]': '1000' }
+    ]);
+  });
+  it.each([1, 2])('retains private preflight progress %s after a lost write and stale reopen', async (progress) => {
+    const server = privateTimingTransport(true);
+    server.setServerProgress(progress);
+    const topic = privateTopicReads(server.fetcher);
+    const view = await topic.open(1);
+    await topic.see(3);
+    await view.findByLabelText('重试已读状态');
+    await view.unmount();
+    server.setServerProgress(1);
+    const stale = await topic.open(1);
+    await topic.see(2);
+    await fireEvent.press(await stale.findByLabelText('重试已读状态'));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(100);
+    });
+    expect(server.posts).toEqual([
+      { topic_id: '201', topic_time: '1000', 'timings[3]': '1000' },
+      ...(progress === 1 ? [{ topic_id: '201', topic_time: '1050', 'timings[2]': '1050' }] : [])
+    ]);
+  });
+
+  it.each(
+    ['/t/201.json', '/session/csrf', '/topics/timings'].flatMap((stage) =>
+      [2, 3].map((progress) => ({ stage, progress }))
+    )
+  )('reconciles progress $progress from a second detail before dispatch during $stage', async ({ stage, progress }) => {
+    const server = privateTimingTransport(false);
+    const preflight = Promise.withResolvers<void>();
+    let requested = false;
+    const topic = privateTopicReads(async (url, init) => {
+      if (new URL(url).pathname === stage && !requested) {
+        requested = true;
+        await preflight.promise;
       }
-      expect(markRead.mock.calls.map((args) => Object.keys(args[3]!.timings))).toEqual([['2'], ['3']]);
+      return server.fetcher(url, init);
+    });
+    await topic.open();
+    await topic.see(2, 3);
+    expect(requested).toBe(true);
+    const key = forumWriteReceiptKeys.notificationRead('linuxdo', {
+      identityKey: 'linuxdo:7',
+      sessionEpoch: 0,
+      targetKey: privateTopicReadTarget('201')
+    });
+    await act(async () => {
+      observePrivateProgress(appQueryClient, key, progress);
+      preflight.resolve();
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(server.posts).toEqual(progress === 3 ? [] : [{ topic_id: '201', topic_time: '1000', 'timings[3]': '1000' }]);
+  });
+
+  function privateTimingTransport(loseFirstResponse: boolean, readback?: number) {
+    const posts: Record<string, string>[] = [];
+    let lastRead = 1;
+    const fetcher: Fetcher = async (input, init) => {
+      const path = new URL(input).pathname;
+      const request = prepareRequestToSend(init);
+      if (path === '/session/csrf') return jsonTextResponse({ csrf: 'fixture' });
+      if (path === '/t/201.json')
+        return jsonTextResponse({
+          id: 201,
+          archetype: 'private_message',
+          last_read_post_number: lastRead,
+          highest_post_number: 3
+        });
+      if (path === '/topics/timings' && request?.method === 'POST') {
+        const fields = Object.fromEntries(new URLSearchParams(String(request.body)));
+        posts.push(fields);
+        lastRead = readback ?? (fields['timings[3]'] ? 3 : 2);
+        if (loseFirstResponse && posts.length === 1) throw new Error('lost response');
+        return new Response(null, { status: 204 });
+      }
+      throw new Error('unexpected private timing request');
+    };
+    return {
+      posts,
+      fetcher,
+      setServerProgress(floor: number) {
+        lastRead = floor;
+      }
+    };
+  }
+
+  it.each([true, false])(
+    'reports only new private topic time after the first POST (lost response: %s)',
+    async (lost) => {
+      const { fetcher, posts } = privateTimingTransport(lost);
+      const topic = privateTopicReads(fetcher);
+      const view = await topic.open();
+      await topic.see(2);
+      expect(posts).toEqual([{ topic_id: '201', topic_time: '1000', 'timings[2]': '1000' }]);
+      if (lost) expect(view.getByLabelText('重试已读状态')).toBeTruthy();
+      await topic.see(3);
+      expect(posts).toEqual([
+        { topic_id: '201', topic_time: '1000', 'timings[2]': '1000' },
+        { topic_id: '201', topic_time: '1050', 'timings[3]': '1000' }
+      ]);
+      expect(view.queryByLabelText('重试已读状态')).toBeNull();
+    }
+  );
+
+  it.each(['preflight', 'readback'] as const)(
+    'retains the higher floor confirmed on %s when a private topic reopens with stale data',
+    async (source) => {
+      const server = privateTimingTransport(false, 3);
+      if (source === 'preflight') server.setServerProgress(3);
+      const topic = privateTopicReads(server.fetcher);
+      const first = await topic.open(1);
+      await topic.see(2);
+      const expected = source === 'preflight' ? [] : [{ topic_id: '201', topic_time: '1000', 'timings[2]': '1000' }];
+      expect(server.posts).toEqual(expected);
+      await first.unmount();
+      server.setServerProgress(1);
+      const stale = await topic.open(1);
+      await topic.see(3);
+      expect(server.posts).toEqual(expected);
+      expect(topic.markRead).toHaveBeenCalledTimes(1);
+      await stale.unmount();
+      await topic.open(1, true, 1);
+      await topic.see(3);
+      expect(server.posts).toEqual([...expected, { topic_id: '201', topic_time: '1000', 'timings[3]': '1000' }]);
+    }
+  );
+
+  it('settles a lost higher private read when a lower manual retry finds the server already caught up', async () => {
+    const { fetcher, posts } = privateTimingTransport(true);
+    const topic = privateTopicReads(fetcher);
+    const first = await topic.open(1);
+    await topic.see(3);
+    await first.findByLabelText('重试已读状态');
+    await first.unmount();
+    const stale = await topic.open(1);
+    await topic.see(2);
+    expect(topic.writes()).toEqual([['3']]);
+    await fireEvent.press(await stale.findByLabelText('重试已读状态'));
+    await waitFor(() => expect(topic.writes()).toEqual([['3'], ['2']]));
+    expect(posts).toEqual([{ topic_id: '201', topic_time: '1000', 'timings[3]': '1000' }]);
+    await waitFor(() => expect(mockDetailNavigationProps.onRetryMark).toBeUndefined());
+    expect(stale.queryByLabelText('重试已读状态')).toBeNull();
+  });
+
+  it.each([undefined, '8315'])('remembers private progress from either detail entry (notification %s)', async (id) => {
+    const server = privateTimingTransport(false);
+    const topic = privateTopicReads(server.fetcher);
+    const first = await topic.open(3, false, 0, id);
+    await first.unmount();
+    await topic.open(1);
+    await topic.see(3);
+    expect(server.posts).toEqual([]);
+  });
+
+  it('keeps initial private progress despite older detail and preflight snapshots within the same session', async () => {
+    const { fetcher, posts } = privateTimingTransport(false);
+    const topic = privateTopicReads(fetcher);
+    const first = await topic.open(3, false);
+    await topic.see(2, 3);
+    expect(posts).toEqual([]);
+    await first.unmount();
+    const stale = await topic.open(1);
+    await topic.see(2);
+    expect(posts).toEqual([]);
+    expect(topic.markRead).not.toHaveBeenCalled();
+    await stale.unmount();
+    await topic.open(1, true, 1);
+    await topic.see(2);
+    expect(posts).toEqual([{ topic_id: '201', topic_time: '1000', 'timings[2]': '1000' }]);
+  });
+
+  it('records stationary visible floors once and continues after a partial private read', async () => {
+    const topic = privateTopicReads();
+    topic.markRead.mockResolvedValueOnce({ confirmed: true, remainingUnread: true });
+    const view = await topic.open();
+    try {
+      await topic.see(2);
+      await topic.see(3);
+      expect(topic.writes()).toEqual([['2'], ['3']]);
     } finally {
       await view.unmount();
       appQueryClient.clear();
     }
   });
+
+  it.each([3, 2, 1])('reconciles a lost private read on reopening with the server at floor %s', async (lastRead) => {
+    const topic = privateTopicReads();
+    topic.markRead.mockResolvedValueOnce({ confirmed: false });
+    const first = await topic.open();
+    await topic.see(2);
+    expect(await first.findByLabelText('重试已读状态')).toBeTruthy();
+    await first.unmount();
+    const reopened = await topic.open(lastRead, lastRead < 3);
+    await topic.see(lastRead === 1 ? 2 : 3);
+    if (lastRead === 1) {
+      expect(topic.writes()).toEqual([['2']]);
+      await fireEvent.press(reopened.getByLabelText('重试已读状态'));
+      expect(mockDetailNavigationProps.markMessage).not.toBe('请先阅读需要标记的私信');
+      await waitFor(() => expect(topic.writes()).toEqual([['2'], ['2']]));
+    } else {
+      expect(topic.writes()).toEqual(lastRead === 2 ? [['2'], ['3']] : [['2']]);
+    }
+    expect(reopened.queryByLabelText('重试已读状态')).toBeNull();
+    expect(mockDetailNavigationProps.onRetryMark).toBeUndefined();
+    await reopened.unmount();
+  });
+
+  it('does not replay a private read that the retry refresh already confirmed', async () => {
+    const topic = privateTopicReads();
+    topic.markRead.mockResolvedValueOnce({ confirmed: false });
+    const view = await topic.open();
+    await topic.see(2);
+    topic.setLastRead(2);
+    await fireEvent.press(await view.findByLabelText('重试已读状态'));
+    await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
+    expect(topic.writes()).toEqual([['2']]);
+    await topic.see(3);
+    expect(topic.writes()).toEqual([['2'], ['3']]);
+  });
+
   it.each(['list', 'topic', 'actor'] as const)(
     'ignores captured %s navigation after leaving the notification route and permits returning',
     async (source) => {
@@ -686,1728 +1034,6 @@ describe('notification detail route', () => {
     }
   );
 
-  async function renderLinuxDoHistory() {
-    appQueryClient.clear();
-    let size = 65;
-    let failRead = false;
-    const missingIds = new Set<string>();
-    let pendingRead: Promise<void> | undefined;
-    let malformedCursor: 'repeat' | 'empty-advance' | undefined;
-    let runtime: NotificationRouteRuntimeValue;
-    const requests: { url: URL; method: string; signal?: AbortSignal | null }[] = [];
-    const item: ForumNotification = privateConversationMessage('201', {
-      source: 'linuxdo',
-      id: 'pm:201',
-      actor: { id: 'bob', name: 'Bob' },
-      title: '长私信',
-      unread: false
-    });
-    const fetcher: Fetcher = async (input, init) => {
-      const url = new URL(input);
-      requests.push({ url, method: init?.method || 'GET', signal: init?.signal });
-      const pending = pendingRead;
-      pendingRead = undefined;
-      await pending;
-      if (failRead) throw new Error('会话读取失败');
-      const posts = Array.from({ length: size }, (_, index) => ({
-        id: 1000 + index,
-        post_number: index + 1,
-        username: index % 2 ? 'alice' : 'bob',
-        cooked: `<p>历史消息 ${index + 1}</p>`,
-        created_at: new Date(Date.UTC(2026, 9, 1, 0, index)).toISOString()
-      })).filter((post) => !missingIds.has(String(post.id)));
-      if (url.pathname === '/t/201/posts.json') {
-        const ids = url.searchParams.getAll('post_ids[]');
-        return jsonTextResponse({ post_stream: { posts: posts.filter((post) => ids.includes(String(post.id))) } });
-      }
-      if (url.pathname !== '/t/201.json') throw new Error(`Unexpected history request ${url.pathname}`);
-      return jsonTextResponse({
-        id: 201,
-        title: '长私信',
-        slug: 'private-topic',
-        archetype: 'private_message',
-        details: { can_create_post: true },
-        posts_count: size,
-        created_at: '2026-10-01T00:00:00Z',
-        post_stream: { stream: posts.map((post) => post.id), posts: posts.slice(0, 20) }
-      });
-    };
-    const gateway = createNotificationGateway({
-      adapters: {
-        ...notificationAdapters,
-        linuxdo: {
-          ...notificationAdapters.linuxdo,
-          loadEarlierMessages: async (notification, cursor, access) => {
-            const page = await notificationAdapters.linuxdo.loadEarlierMessages(notification, cursor, access);
-            return malformedCursor === 'repeat'
-              ? { ...page, olderCursor: cursor }
-              : malformedCursor === 'empty-advance'
-                ? { ...page, messages: [] }
-                : page;
-          }
-        }
-      },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      readAccess: async () => ({ identityKey: 'linuxdo:7', userId: '7', username: 'alice', fetcher }),
-      sourceAllowed: (source) => source === 'linuxdo'
-    });
-    const readEarlier = gateway.loadEarlierMessages.bind(gateway);
-    const loadEarlier = jest.spyOn(gateway, 'loadEarlierMessages');
-    runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['linuxdo'],
-      identityKeys: { linuxdo: 'linuxdo:7' },
-      identitySignature: 'linuxdo:7'
-    };
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const tree = () => linuxDoDetailTree(runtime, item, navigation);
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
-    await waitFor(() => expect(view.getByText('历史消息 65')).toBeTruthy());
-    return {
-      view,
-      navigation,
-      requests,
-      loadEarlier,
-      deferHistoryResponse() {
-        const received = Promise.withResolvers<void>();
-        const delivery = Promise.withResolvers<void>();
-        loadEarlier.mockImplementationOnce(async (...args) => {
-          try {
-            return await readEarlier(...args);
-          } finally {
-            received.resolve();
-            await delivery.promise;
-          }
-        });
-        return { received: received.promise, release: delivery.resolve };
-      },
-      async refresh() {
-        await actAndWait(() =>
-          appQueryClient.refetchQueries({
-            queryKey: forumQueryKeys.notificationDetail({
-              source: 'linuxdo',
-              identityKey: 'linuxdo:7',
-              notificationId: item.id,
-              sessionEpoch: 0
-            }),
-            exact: true
-          })
-        );
-      },
-      updateRuntime(changes: Partial<NotificationRouteRuntimeValue>) {
-        runtime = { ...runtime, ...changes };
-        return view.rerender(tree());
-      },
-      holdRead(value: Promise<void>) {
-        pendingRead = value;
-      },
-      failRead(value: boolean) {
-        failRead = value;
-      },
-      setSize(value: number) {
-        size = value;
-      },
-      removeAnchor(value: string) {
-        missingIds.add(value);
-      },
-      malformedCursor(value: typeof malformedCursor) {
-        malformedCursor = value;
-      }
-    };
-  }
-
-  it('keeps loaded conversation HTML idle through separately committed draft edits', async () => {
-    mockHistoricalHtmlRender.mockClear();
-    const owner = await renderLinuxDoHistory();
-    try {
-      await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-      await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-      await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-      await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-      expect(new Set(mockHistoricalHtmlRender.mock.calls.map(([html]) => html)).size).toBe(65);
-      await fireEvent.press(owner.view.getByLabelText('回复私信'));
-      await waitFor(() => expect(owner.view.getByLabelText('私信回复内容')).toBeTruthy());
-      const requestCount = owner.requests.length;
-      mockHistoricalHtmlRender.mockClear();
-
-      for (let index = 1; index <= 3; index += 1) {
-        await fireEvent.changeText(owner.view.getByLabelText('私信回复内容'), `本机草稿 ${index}`);
-      }
-
-      expect(owner.view.getByLabelText('私信回复内容').props.value).toBe('本机草稿 3');
-      expect(owner.requests).toHaveLength(requestCount);
-      expect(owner.requests.every(({ method }) => method === 'GET')).toBe(true);
-      expect(mockHistoricalHtmlRender).not.toHaveBeenCalled();
-
-      owner.setSize(66);
-      await owner.refresh();
-      await waitFor(() => expect(owner.view.getByText('历史消息 66')).toBeTruthy());
-      expect(mockHistoricalHtmlRender.mock.calls.some(([html]) => html.includes('历史消息 66'))).toBe(true);
-      expect(owner.view.getByLabelText('私信回复内容').props.value).toBe('本机草稿 3');
-      expect(owner.requests.every(({ method }) => method === 'GET')).toBe(true);
-    } finally {
-      await owner.view.unmount();
-      appQueryClient.clear();
-      mockHistoricalHtmlRender.mockClear();
-    }
-  });
-
-  it('loads private history only on demand and retains its messages across latest-window refreshes', async () => {
-    const owner = await renderLinuxDoHistory();
-    expect(owner.requests).toHaveLength(2);
-    expect(owner.view.queryByText('历史消息 6')).toBeNull();
-    let settle!: () => void;
-    owner.holdRead(
-      new Promise<void>((resolve) => {
-        settle = resolve;
-      })
-    );
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      settle();
-    });
-    await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-    expect(owner.requests).toHaveLength(4);
-    owner.failRead(true);
-    await owner.refresh();
-    expect(owner.view.getByText('历史消息 6')).toBeTruthy();
-    owner.failRead(false);
-    owner.setSize(67);
-    await owner.refresh();
-    expect(owner.view.getByText('历史消息 67')).toBeTruthy();
-    expect(owner.view.getAllByText('历史消息 36')).toHaveLength(1);
-    expect(owner.view.getByText('历史消息 6')).toBeTruthy();
-    expect(owner.loadEarlier).toHaveBeenCalledTimes(1);
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.map((call) => call[1])).toEqual(['1035', '1005']);
-    expect(owner.view.getByText('已到最早消息')).toBeTruthy();
-  });
-
-  it('does not reuse a private-history cursor before the new messages commit', async () => {
-    const owner = await renderLinuxDoHistory();
-    const button = owner.view.getByLabelText('加载更早消息');
-    await act(async () => {
-      await fireEvent.press(button);
-      await owner.loadEarlier.mock.results[0].value;
-      await fireEvent.press(button);
-    });
-    expect(owner.loadEarlier.mock.calls.map((call) => call[1])).toEqual(['1035']);
-    await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.map((call) => call[1])).toEqual(['1035', '1005']);
-  });
-
-  it('retries a failed private-history cursor and can rebuild a deleted anchor without discarding readable messages on failure', async () => {
-    const owner = await renderLinuxDoHistory();
-    owner.failRead(true);
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText(/更早消息读取失败/)).toBeTruthy());
-    expect(owner.view.getByText('历史消息 65')).toBeTruthy();
-    owner.failRead(false);
-    owner.removeAnchor('1035');
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(2));
-    await waitFor(() =>
-      expect(owner.view.getByLabelText('重新读取会话').props.accessibilityState.disabled).toBe(false)
-    );
-    expect(owner.loadEarlier.mock.calls.map((call) => call[1])).toEqual(['1035', '1035']);
-    await fireEvent.press(owner.view.getByLabelText('重新读取会话'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 35')).toBeTruthy());
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 5')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1034');
-  });
-
-  it('replaces the refreshed private-message tail while retaining earlier history and chronological order', async () => {
-    const owner = await renderLinuxDoHistory();
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-    owner.removeAnchor('1049');
-    await owner.refresh();
-    expect(owner.view.queryByText('历史消息 50')).toBeNull();
-    expect(owner.view.getAllByText(/^历史消息 \d+$/).map((message) => message.props.children)).toEqual(
-      Array.from({ length: 60 }, (_, index) => index + 6)
-        .filter((number) => number !== 50)
-        .map((number) => `历史消息 ${number}`)
-    );
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1005');
-  });
-
-  it('rebuilds an overlapping latest window when its new boundary cannot preserve the previous prefix safely', async () => {
-    const owner = await renderLinuxDoHistory();
-    owner.removeAnchor('1035');
-    owner.removeAnchor('1049');
-    owner.setSize(66);
-    await owner.refresh();
-    expect(owner.view.queryByText('历史消息 36')).toBeNull();
-    expect(owner.view.queryByText('历史消息 50')).toBeNull();
-    expect(owner.view.getAllByText(/^历史消息 \d+$/).map((message) => message.props.children)).toEqual(
-      Array.from({ length: 32 }, (_, index) => index + 35)
-        .filter((number) => number !== 36 && number !== 50)
-        .map((number) => `历史消息 ${number}`)
-    );
-    expect(owner.view.getByText(/最新消息范围已变化/)).toBeTruthy();
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 5')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1034');
-  });
-
-  it('restarts a disjoint private-message window so intervening messages remain reachable', async () => {
-    const owner = await renderLinuxDoHistory();
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-    owner.setSize(105);
-    await owner.refresh();
-    expect(owner.view.queryByText('历史消息 6')).toBeNull();
-    expect(owner.view.getByText(/最新消息与已加载历史不连续/)).toBeTruthy();
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 66')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1075');
-  });
-
-  it('discards an older response after a concurrent latest read rebuilds the conversation window', async () => {
-    const owner = await renderLinuxDoHistory();
-    let settle!: () => void;
-    owner.holdRead(
-      new Promise<void>((resolve) => {
-        settle = resolve;
-      })
-    );
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(1));
-    const pending = owner.loadEarlier.mock.results[0].value;
-    owner.setSize(105);
-    await owner.refresh();
-    expect(owner.loadEarlier.mock.calls[0][3]?.aborted).toBe(true);
-    await act(async () => {
-      settle();
-      await Promise.resolve(pending).catch(() => undefined);
-    });
-    expect(owner.view.queryByText('历史消息 6')).toBeNull();
-    expect(owner.view.getByText('历史消息 105')).toBeTruthy();
-    await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-    await waitFor(() => expect(owner.view.getByText('历史消息 66')).toBeTruthy());
-    expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1075');
-  });
-
-  it.each(
-    (['blur', 'background', 'account', 'epoch', 'access'] as const).flatMap((change) =>
-      (['pending HTTP', 'completed HTTP'] as const).map((timing) => ({ change, timing }))
-    )
-  )(
-    'cancels private-history reads on $change with $timing and keeps late results from releasing a replacement request',
-    async ({ change, timing }) => {
-      const owner = await renderLinuxDoHistory();
-      await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-      await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-      const transport = Promise.withResolvers<void>();
-      const previous = owner.deferHistoryResponse();
-      const requestIndex = owner.requests.length;
-      if (timing === 'pending HTTP') owner.holdRead(transport.promise);
-      let settleReplacement: (() => void) | undefined;
-      try {
-        await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-        await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(2));
-        await waitFor(() => expect(owner.requests[requestIndex]?.signal).toBeDefined());
-        if (timing === 'completed HTTP') await previous.received;
-        const pending = owner.loadEarlier.mock.results[1].value;
-        const deliverPrevious = async () => {
-          transport.resolve();
-          previous.release();
-          if (timing === 'pending HTTP') await expect(pending).rejects.toThrow(/取消|abort/i);
-          else {
-            await expect(pending).resolves.toMatchObject({
-              messages: expect.arrayContaining([expect.objectContaining({ id: '1000' })])
-            });
-          }
-        };
-        if (change === 'blur') await act(async () => owner.navigation.navigate('Other'));
-        if (change === 'background') await act(async () => focusManager.setFocused(false));
-        if (change === 'account')
-          await owner.updateRuntime({ identityKeys: { linuxdo: 'linuxdo:8' }, identitySignature: 'linuxdo:8' });
-        if (change === 'epoch')
-          await owner.updateRuntime({ sessionEpochs: { ...initialForumSessionEpochs, linuxdo: 1 } });
-        if (change === 'access') await owner.updateRuntime({ activeSources: [] });
-        expect(owner.loadEarlier.mock.calls[1][3]?.aborted).toBe(true);
-        if (timing === 'pending HTTP') expect(owner.requests[requestIndex]?.signal?.aborted).toBe(true);
-        if (change === 'blur' || change === 'access') owner.setSize(66);
-        if (change === 'blur') await act(async () => owner.navigation.goBack());
-        if (change === 'background') await act(async () => focusManager.setFocused(true));
-        if (change === 'access') await owner.updateRuntime({ activeSources: ['linuxdo'] });
-        expect(owner.view.queryByText('历史消息 1')).toBeNull();
-        if (change === 'blur' || change === 'background' || change === 'access') {
-          await waitFor(() => expect(owner.view.getByText('历史消息 6')).toBeTruthy());
-          if (change === 'blur' || change === 'access') {
-            await waitFor(() => expect(owner.view.getByText('历史消息 66')).toBeTruthy());
-          }
-          owner.holdRead(
-            new Promise<void>((resolve) => {
-              settleReplacement = resolve;
-            })
-          );
-          await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-          await waitFor(() => expect(owner.loadEarlier).toHaveBeenCalledTimes(3));
-          await act(deliverPrevious);
-          expect(owner.view.getByLabelText('加载更早消息')).toBeDisabled();
-          expect(owner.loadEarlier.mock.calls[2][3]?.aborted).toBe(false);
-          expect(owner.view.queryByText('历史消息 1')).toBeNull();
-          await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-          expect(owner.loadEarlier).toHaveBeenCalledTimes(3);
-          await act(async () => settleReplacement?.());
-          await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-          expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1005');
-        } else {
-          await act(deliverPrevious);
-          expect(owner.view.queryByText('历史消息 1')).toBeNull();
-        }
-      } finally {
-        transport.resolve();
-        previous.release();
-        settleReplacement?.();
-        await owner.view.unmount();
-        focusManager.setFocused(true);
-      }
-    }
-  );
-
-  it.each(['repeat', 'empty-advance'] as const)(
-    'does not auto-fetch a private-history page with a %s cursor response',
-    async (kind) => {
-      const owner = await renderLinuxDoHistory();
-      owner.malformedCursor(kind);
-      await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-      if (kind === 'repeat') {
-        await waitFor(() => expect(owner.view.getByText(/历史游标重复/)).toBeTruthy());
-        expect(owner.view.queryByLabelText('加载更早消息')).toBeNull();
-      } else {
-        await waitFor(() =>
-          expect(owner.view.getByLabelText('加载更早消息').props.accessibilityState.disabled).toBe(false)
-        );
-        owner.malformedCursor(undefined);
-        await fireEvent.press(owner.view.getByLabelText('加载更早消息'));
-        await waitFor(() => expect(owner.view.getByText('历史消息 1')).toBeTruthy());
-        expect(owner.loadEarlier.mock.calls.at(-1)?.[1]).toBe('1005');
-      }
-      expect(owner.loadEarlier).toHaveBeenCalledTimes(kind === 'repeat' ? 1 : 2);
-    }
-  );
-
-  async function renderAnnouncementPolicy(initiallyAccepted = false) {
-    appQueryClient.clear();
-    let accepted = initiallyAccepted;
-    let revoked = false;
-    let runtime: NotificationRouteRuntimeValue;
-    let failRead = false;
-    let response = { success: 'OK' };
-    let applyUnconfirmedWrite = false;
-    let pendingWrite: Promise<void> | undefined;
-    const writes: { path: string; body: string; signal: AbortSignal | null | undefined }[] = [];
-    const item: ForumNotification = {
-      ...notification,
-      source: 'linuxdo',
-      id: 'announcement',
-      kind: 'system',
-      unread: false,
-      actor: { id: 'admin', name: '公告作者' },
-      title: '社区准则更新公告',
-      target: { type: 'topic-post', topicId: '293017', postId: '77', url: 'https://linux.do/t/topic/293017' }
-    };
-    const readPolicy = (): DiscoursePostPolicy => ({
-      postId: '77',
-      version: '2604181600',
-      acceptLabel: '我已知晓此更新内容',
-      revokeLabel: '等我再仔细阅读一番',
-      accepted,
-      revoked,
-      canAccept: !accepted,
-      canRevoke: accepted
-    });
-    const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
-      const path = new URL(url).pathname;
-      prepareRequestToSend(init);
-      if (path === '/session/csrf') return jsonTextResponse({ csrf: 'policy-test-csrf' });
-      if (path === '/policy/accept' || path === '/policy/unaccept') {
-        expect(init?.method).toBe('PUT');
-        writes.push({ path, body: String(init?.body), signal: init?.signal });
-        await pendingWrite;
-        if (response.success === 'OK' || applyUnconfirmedWrite) {
-          accepted = path === '/policy/accept';
-          revoked = !accepted;
-        }
-        return jsonTextResponse(response);
-      }
-      throw new Error(`Unexpected policy request: ${path}`);
-    });
-    const markRead = jest.fn(async () => ({ confirmed: true }));
-    const loadDetail = jest.fn(async () => {
-      if (failRead) throw new Error('公告最新状态暂不可用');
-      return {
-        notification: item,
-        title: item.title,
-        contentHtml: '<p>请阅读更新内容后确认。</p>',
-        policy: readPolicy()
-      };
-    });
-    const gateway = createNotificationGateway({
-      adapters: { ...notificationAdapters, linuxdo: { ...notificationAdapters.linuxdo, loadDetail, markRead } },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'linuxdo' &&
-        runtime.identityKeys.linuxdo === identityKey &&
-        runtime.activeSources.includes('linuxdo'),
-      readAccess: async () => ({ identityKey: 'linuxdo:7', username: 'policy-reader', userId: '7', fetcher }),
-      sourceAllowed: (source) => source === 'linuxdo'
-    });
-    runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['linuxdo'],
-      identityKeys: { linuxdo: 'linuxdo:7' },
-      identitySignature: 'linuxdo:7'
-    };
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const tree = () => linuxDoDetailTree(runtime, item, navigation);
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
-    await waitFor(() => expect(view.getByText('阅读确认')).toBeTruthy());
-    return {
-      view,
-      navigation,
-      markRead,
-      writes,
-      loadDetail,
-      queryKey: forumQueryKeys.notificationDetail({
-        source: 'linuxdo',
-        identityKey: 'linuxdo:7',
-        notificationId: item.id,
-        sessionEpoch: 0
-      }),
-      updateRuntime(changes: Partial<NotificationRouteRuntimeValue>) {
-        runtime = { ...runtime, ...changes };
-        return view.rerender(tree());
-      },
-      holdWrite(value: Promise<void>) {
-        pendingWrite = value;
-      },
-      failRead(value: boolean) {
-        failRead = value;
-      },
-      respond(value: { success: string }, applyWrite = false) {
-        response = value;
-        applyUnconfirmedWrite = applyWrite;
-      }
-    };
-  }
-
-  it.each(['return', 'unmount'] as const)('rejects a queued policy acceptance after %s', async (change) => {
-    const owner = await renderAnnouncementPolicy();
-    const previous = mockDetailNavigationProps.onSetPolicyAcceptance!;
-    if (change === 'return') {
-      await act(async () => owner.navigation.navigate('Other'));
-      await act(async () => owner.navigation.goBack());
-    } else await owner.view.unmount();
-    await act(async () => previous(true));
-    expect(owner.writes).toHaveLength(0);
-    if (change === 'return') {
-      await act(async () => mockDetailNavigationProps.onSetPolicyAcceptance!(true));
-      await waitFor(() => expect(owner.writes).toHaveLength(1));
-    }
-  });
-
-  it('confirms an already-read announcement through its policy without duplicate submissions', async () => {
-    const owner = await renderAnnouncementPolicy();
-    let settle!: () => void;
-    owner.holdWrite(
-      new Promise<void>((resolve) => {
-        settle = resolve;
-      })
-    );
-    expect(owner.markRead).not.toHaveBeenCalled();
-    expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.writes).toHaveLength(1));
-    expect(owner.writes[0]).toMatchObject({ path: '/policy/accept', body: 'post_id=77' });
-    expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    await act(async () => {
-      settle();
-    });
-    await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-    expect(owner.markRead).not.toHaveBeenCalled();
-    expect(owner.view.getByLabelText('等我再仔细阅读一番')).toBeTruthy();
-  });
-
-  it('keeps an unconfirmed policy result retryable without claiming acceptance', async () => {
-    const owner = await renderAnnouncementPolicy();
-    owner.respond({ success: 'unconfirmed' });
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.view.getByText('原站尚未明确确认操作结果，请刷新公告核对')).toBeTruthy());
-    expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    expect(owner.writes).toHaveLength(1);
-    owner.respond({ success: 'OK' });
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-    expect(owner.writes).toHaveLength(2);
-  });
-
-  it('clears an uncertain policy response only after the authoritative read confirms the requested acceptance', async () => {
-    const owner = await renderAnnouncementPolicy();
-    owner.respond({ success: 'unconfirmed' }, true);
-    const write = Promise.withResolvers<void>();
-    owner.holdWrite(write.promise);
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.writes).toHaveLength(1));
-    expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    await act(async () => write.resolve());
-    await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-    expect(owner.loadDetail).toHaveBeenCalledTimes(2);
-    expect(owner.view.queryByText('原站尚未明确确认操作结果，请刷新公告核对')).toBeNull();
-    expect(owner.view.getByLabelText('等我再仔细阅读一番').props.accessibilityState.disabled).toBe(false);
-  });
-
-  it('holds stale policy controls until a confirmed submission can be read back', async () => {
-    const owner = await renderAnnouncementPolicy();
-    const topicKey = forumQueryKeys.topic({
-      source: 'linuxdo',
-      topicId: '293017',
-      scope: initialForumSessionEpochs,
-      readPlanScope: `authenticated:${initialForumSessionEpochs.linuxdo}`
-    });
-    const cachedTopic: TopicDetail = {
-      source: 'linuxdo',
-      id: '293017',
-      title: '社区准则更新公告',
-      author: 'admin',
-      url: 'https://linux.do/t/topic/293017',
-      createdAt: '',
-      contentHtml: '<p>公告</p>',
-      replies: [],
-      policy: appQueryClient.getQueryData<NotificationDetail>(owner.queryKey)?.policy
-    };
-    appQueryClient.setQueryData(topicKey, cachedTopic);
-    owner.failRead(true);
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.view.getByText('暂时无法读取原站最新状态，请重试读取消息后核对。')).toBeTruthy());
-    expect(owner.view.getByLabelText('我已知晓此更新内容').props.accessibilityState.disabled).toBe(true);
-    expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(false);
-    owner.failRead(false);
-    await fireEvent.press(owner.view.getByRole('button', { name: '重试读取消息' }));
-    await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-    expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);
-    expect(owner.writes).toHaveLength(1);
-  });
-
-  it('discards an announcement revocation confirmation after leaving its page', async () => {
-    const dialogs = await render(<AppDialogHost />);
-    const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(AppDialog, 'show');
-    try {
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '撤销确认')?.onPress;
-      expect(confirm).toBeDefined();
-      expect(dialogs.getByText('撤销确认')).toBeTruthy();
-      await act(async () => owner.navigation.navigate('Other'));
-      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
-      await act(async () => {
-        confirm?.();
-      });
-      expect(owner.writes).toHaveLength(0);
-    } finally {
-      alert.mockRestore();
-    }
-  });
-
-  it('does not resubmit an acknowledged announcement from stale data after re-enabling linux.do', async () => {
-    const owner = await renderAnnouncementPolicy();
-    const firstRead = Promise.withResolvers<void>();
-    const initialRead = owner.loadDetail.mock.results[0];
-    if (initialRead?.type !== 'return') throw new Error('Expected the opening announcement read');
-    const detail = await initialRead.value;
-    owner.loadDetail.mockImplementationOnce(async () => {
-      await firstRead.promise;
-      return detail;
-    });
-    await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-    await waitFor(() => expect(owner.view.getByText('阅读确认已提交，正在核对原站状态。')).toBeTruthy());
-    expect(owner.writes).toHaveLength(1);
-
-    await act(async () => {
-      owner.navigation.reset({ index: 0, routes: [{ name: 'Other' }] });
-    });
-    expect(owner.view.getByText('其他页面')).toBeTruthy();
-    const enabled = { enabledSources: ['linuxdo', 'nodeseek'] as const, enabledSourcesKey: 'linuxdo|nodeseek' };
-    const disabled = { enabledSources: ['nodeseek'] as const, enabledSourcesKey: 'nodeseek' };
-    cleanupContentSourceQueries(appQueryClient, enabled, disabled);
-    cleanupContentSourceQueries(appQueryClient, disabled, enabled);
-    owner.loadDetail.mockResolvedValueOnce(detail);
-    await act(async () =>
-      owner.navigation.navigate('NotificationDetail', { notification: detail.notification, identityKey: 'linuxdo:7' })
-    );
-    try {
-      await waitFor(() => expect(owner.view.getByLabelText('我已知晓此更新内容')).toBeTruthy());
-      const action = owner.view.getByLabelText('我已知晓此更新内容');
-      await fireEvent.press(action);
-      expect(owner.writes).toHaveLength(1);
-      expect(action.props.accessibilityState.disabled).toBe(true);
-      expect(owner.view.getByText('阅读确认已提交，正在核对原站状态。')).toBeTruthy();
-    } finally {
-      await act(async () => firstRead.resolve());
-    }
-
-    expect(owner.view.getByLabelText('我已知晓此更新内容').props.accessibilityState.disabled).toBe(true);
-    await actAndWait(() => appQueryClient.refetchQueries({ queryKey: owner.queryKey, exact: true }));
-    await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-    expect(owner.writes).toHaveLength(1);
-  });
-
-  it('blocks an old announcement version while the same post has a newer acknowledgement to reconcile', async () => {
-    const owner = await renderAnnouncementPolicy(true);
-    const account = { identityKey: 'linuxdo:7', sessionEpoch: 0 };
-    const initial = owner.loadDetail.mock.results[0];
-    if (initial?.type !== 'return') throw new Error('Opening announcement read missing');
-    const stale = await initial.value;
-    const newer = { ...stale.policy, version: '2604181601', revokeLabel: '撤销新版阅读确认' };
-    const readStarted = Promise.withResolvers<void>();
-    const releaseRead = Promise.withResolvers<void>();
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    try {
-      await act(async () => owner.navigation.reset({ index: 0, routes: [{ name: 'Other' }] }));
-      recordDiscoursePolicyReceipt(appQueryClient, account, {
-        postId: newer.postId,
-        version: newer.version,
-        accepted: true
-      });
-      owner.loadDetail.mockImplementationOnce(async () => {
-        readStarted.resolve();
-        await releaseRead.promise;
-        return { ...stale, policy: newer };
-      });
-      await act(async () =>
-        owner.navigation.navigate('NotificationDetail', { notification: stale.notification, identityKey: 'linuxdo:7' })
-      );
-      await readStarted.promise;
-      const action = owner.view.getByLabelText('等我再仔细阅读一番');
-      expect(action.props.accessibilityState.disabled).toBe(true);
-      await fireEvent.press(action);
-      expect(alert).not.toHaveBeenCalled();
-      expect(owner.writes).toHaveLength(0);
-    } finally {
-      await act(async () => releaseRead.resolve());
-      alert.mockRestore();
-    }
-    await waitFor(() =>
-      expect(owner.view.getByLabelText('撤销新版阅读确认').props.accessibilityState.disabled).toBe(false)
-    );
-  });
-
-  it('keeps the authoritative announcement result when an older GET settles after cross-entry readback', async () => {
-    const owner = await renderAnnouncementPolicy();
-    const account = { identityKey: 'linuxdo:7', sessionEpoch: 0 };
-    const topicId = '293017';
-    const topicKey = forumQueryKeys.topic({
-      source: 'linuxdo',
-      topicId,
-      scope: initialForumSessionEpochs,
-      readPlanScope: 'authenticated:0'
-    });
-    const initial = owner.loadDetail.mock.results[0];
-    if (initial?.type !== 'return') throw new Error('Opening announcement read missing');
-    const stale = await initial.value;
-    const accepted = { ...stale.policy, accepted: true, canAccept: false, canRevoke: true };
-    const readStarted = Promise.withResolvers<void>();
-    const releaseRead = Promise.withResolvers<void>();
-    owner.loadDetail.mockImplementationOnce(async () => {
-      readStarted.resolve();
-      await releaseRead.promise;
-      return { ...stale, contentText: '先前请求返回的公告正文' };
-    });
-    appQueryClient.setQueryData<TopicDetail>(topicKey, {
-      source: 'linuxdo',
-      id: topicId,
-      title: stale.title,
-      author: 'author',
-      url: 'https://linux.do/t/293017',
-      createdAt: '',
-      contentHtml: stale.contentHtml,
-      replies: [],
-      policy: stale.policy
-    });
-    let slowRead!: Promise<void>;
-    await act(async () => {
-      slowRead = appQueryClient.refetchQueries({ queryKey: owner.queryKey, exact: true });
-      await readStarted.promise;
-    });
-    try {
-      await act(async () => {
-        recordDiscoursePolicyReceipt(appQueryClient, account, {
-          postId: accepted.postId,
-          version: accepted.version,
-          accepted: true
-        });
-        captureDiscoursePolicyRead(appQueryClient, account, topicId)({ policy: accepted });
-      });
-      expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);
-      expect(appQueryClient.getQueryData<NotificationDetail>(owner.queryKey)?.policy?.accepted).toBe(true);
-    } finally {
-      await actResolveAndWait(releaseRead, () => slowRead);
-    }
-    expect(await owner.view.findByText('先前请求返回的公告正文')).toBeTruthy();
-    expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);
-    expect(appQueryClient.getQueryData<NotificationDetail>(owner.queryKey)?.policy?.accepted).toBe(true);
-    expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy();
-  });
-
-  it('revokes an announcement only once when its action and native confirmation are pressed twice', async () => {
-    const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const write = Promise.withResolvers<void>();
-    owner.holdWrite(write.promise);
-    try {
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      expect(alert).toHaveBeenCalledTimes(1);
-      expect(owner.writes).toHaveLength(0);
-      const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.text === '撤销确认')?.onPress;
-      expect(confirm).toBeDefined();
-      await act(async () => {
-        confirm?.();
-        confirm?.();
-      });
-      await waitFor(() => expect(owner.writes).toHaveLength(1));
-      expect(owner.writes[0]).toMatchObject({ path: '/policy/unaccept', body: 'post_id=77' });
-      expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy();
-      await act(async () => write.resolve());
-      await waitFor(() => expect(owner.view.getByText('已撤销阅读确认')).toBeTruthy());
-      expect(owner.writes).toHaveLength(1);
-      expect(owner.view.getByLabelText('我已知晓此更新内容')).toBeTruthy();
-    } finally {
-      write.resolve();
-      alert.mockRestore();
-    }
-  });
-
-  it('reopens announcement revocation confirmation after Android dismiss without letting stale callbacks cancel or double-submit', async () => {
-    const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const write = Promise.withResolvers<void>();
-    owner.holdWrite(write.promise);
-    try {
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      expect(alert).toHaveBeenCalledTimes(1);
-      const firstButtons = alert.mock.calls[0]?.[2];
-      const firstOptions = alert.mock.calls[0]?.[3];
-      expect(firstOptions?.onDismiss).toBeDefined();
-
-      // Dismissed/replaced by another Android dialog: release immediately without writing.
-      await act(async () => {
-        firstOptions?.onDismiss?.();
-      });
-      expect(owner.writes).toHaveLength(0);
-
-      // Immediately reopenable on the same page; explicit cancel writes 0 times.
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      expect(alert).toHaveBeenCalledTimes(2);
-      const secondCancel = alert.mock.calls[1]?.[2]?.find((button) => button.text === '取消')?.onPress;
-      await act(async () => {
-        secondCancel?.();
-      });
-      expect(owner.writes).toHaveLength(0);
-
-      // Reopen a third time; stale callbacks from dialog #1 must not close dialog #3 or write.
-      await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
-      expect(alert).toHaveBeenCalledTimes(3);
-      await act(async () => {
-        firstOptions?.onDismiss?.();
-        firstButtons?.find((button) => button.text === '取消')?.onPress?.();
-        firstButtons?.find((button) => button.text === '撤销确认')?.onPress?.();
-      });
-      expect(owner.writes).toHaveLength(0);
-
-      // Confirm dialog #3, followed by Android onDismiss while in flight: must write once and complete.
-      const thirdConfirm = alert.mock.calls[2]?.[2]?.find((button) => button.text === '撤销确认')?.onPress;
-      const thirdDismiss = alert.mock.calls[2]?.[3]?.onDismiss;
-      await act(async () => {
-        thirdConfirm?.();
-        thirdDismiss?.();
-        thirdConfirm?.();
-      });
-      await waitFor(() => expect(owner.writes).toHaveLength(1));
-      await act(async () => write.resolve());
-      await waitFor(() => expect(owner.view.getByText('已撤销阅读确认')).toBeTruthy());
-      expect(owner.writes).toHaveLength(1);
-    } finally {
-      write.resolve();
-      alert.mockRestore();
-    }
-  });
-
-  it.each(['background', 'account'] as const)(
-    'ignores a late announcement policy response after %s changes',
-    async (change) => {
-      focusManager.setFocused(true);
-      const owner = await renderAnnouncementPolicy();
-      const write = Promise.withResolvers<void>();
-      owner.holdWrite(write.promise);
-      try {
-        await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
-        await waitFor(() => expect(owner.writes).toHaveLength(1));
-        const reads = owner.loadDetail.mock.calls.length;
-        if (change === 'background') await act(async () => focusManager.setFocused(false));
-        else await owner.updateRuntime({ identityKeys: { linuxdo: 'linuxdo:8' }, identitySignature: 'linuxdo:8' });
-        expect(owner.writes[0]?.signal?.aborted).toBe(true);
-        await act(async () => write.resolve());
-        expect(owner.loadDetail).toHaveBeenCalledTimes(reads);
-        expect(appQueryClient.getQueryData<{ policy: DiscoursePostPolicy }>(owner.queryKey)?.policy.accepted).toBe(
-          false
-        );
-        expect(owner.view.queryByText('已确认阅读当前版本')).toBeNull();
-        if (change === 'background') {
-          await act(async () => focusManager.setFocused(true));
-          await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
-        } else {
-          expect(owner.view.getByText('账号状态已变化，请返回消息列表重新打开。')).toBeTruthy();
-        }
-        expect(owner.writes).toHaveLength(1);
-      } finally {
-        write.resolve();
-        await owner.view.unmount();
-        focusManager.setFocused(true);
-      }
-    }
-  );
-  async function renderProfileConversation(
-    initialRows: ReturnType<typeof privateMessageRow>[],
-    firstMark: 'confirmed' | 'failure' | 'unconfirmed' = 'confirmed'
-  ) {
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    appQueryClient.clear();
-    let rows = initialRows;
-    const serverConfirmedIds = new Set<number>();
-    const markAttempts: string[][] = [];
-    const markSignals: (AbortSignal | undefined)[] = [];
-    const markSettlements: Promise<NotificationMarkResult>[] = [];
-    let markOutcome = firstMark;
-    let nextMarkSettlement: Promise<void> | undefined;
-    let nextReadBody: { promise: Promise<string>; started: () => void } | undefined;
-    let failNextRead = false;
-    let runtime: NotificationRouteRuntimeValue;
-    const item: ForumNotification = privateConversationMessage('9', {
-      source: 'nodeseek',
-      id: 'conversation:9',
-      actor: { id: '9', name: '张三' },
-      title: '张三',
-      unread: false
-    });
-    const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
-      const path = new URL(url).pathname;
-      if (path === '/api/notification/message/with/9') {
-        if (failNextRead) {
-          failNextRead = false;
-          return jsonTextResponse({ success: false, message: '会话暂不可用' }, { status: 503 });
-        }
-        const response = jsonTextResponse({ msgArray: rows });
-        const delayed = nextReadBody;
-        nextReadBody = undefined;
-        if (delayed) {
-          jest.spyOn(response, 'text').mockImplementationOnce(() => {
-            delayed.started();
-            return delayed.promise;
-          });
-        }
-        return response;
-      }
-      if (path === '/api/notification/message/markViewed') {
-        expect(init?.method).toBe('POST');
-        const body = JSON.parse(String(init?.body)) as { messages: number[] };
-        const settlement = nextMarkSettlement;
-        nextMarkSettlement = undefined;
-        await settlement;
-        body.messages.forEach((id) => serverConfirmedIds.add(id));
-        rows = rows.map((row) => (body.messages.includes(row.id) ? { ...row, viewed: true } : row));
-        return jsonTextResponse({ success: true });
-      }
-      if (path === '/api/notification/unread-count') {
-        return jsonTextResponse({
-          atMe: 0,
-          reply: 0,
-          message: rows.filter((row) => !row.viewed && !serverConfirmedIds.has(row.id)).length
-        });
-      }
-      throw new Error(`Unexpected private-message request: ${path}`);
-    });
-    const gateway = createNotificationGateway({
-      adapters: {
-        ...notificationAdapters,
-        nodeseek: {
-          ...notificationAdapters.nodeseek,
-          markRead: async (notification, detail, access) => {
-            markAttempts.push([...(detail.unreadMessageIds || [])]);
-            markSignals.push(access.signal);
-            const settlement = markSettlements.shift();
-            if (settlement) return settlement;
-            const outcome = markOutcome;
-            markOutcome = 'confirmed';
-            if (outcome === 'failure') throw new Error('已读请求失败');
-            if (outcome === 'unconfirmed') return { confirmed: false, message: '原站未确认已读' };
-            return notificationAdapters.nodeseek.markRead(notification, detail, access);
-          }
-        }
-      },
-      privateAccessAllowed: (source, identityKey) =>
-        source === 'nodeseek' &&
-        runtime.identityKeys.nodeseek === identityKey &&
-        runtime.activeSources.includes('nodeseek'),
-      readAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7', fetcher }),
-      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
-      sourceAllowed: (source) => source === 'nodeseek'
-    });
-    const snapshots: number[] = [];
-    runtime = {
-      ...routeRuntime(gateway),
-      identityKeys: { nodeseek: 'nodeseek:7' },
-      identitySignature: 'nodeseek:7',
-      refreshSnapshots: jest.fn(async () => {
-        snapshots.push((await gateway.readUnreadSnapshot('nodeseek')).total);
-        return [];
-      })
-    };
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const tree = () => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer ref={navigation}>
-          <FocusTestStack.Navigator initialRouteName="Other">
-            <FocusTestStack.Screen name="Other">{() => <Text>个人主页</Text>}</FocusTestStack.Screen>
-            <FocusTestStack.Screen name="NotificationDetail">
-              {(props) => <NotificationDetailRoute navigation={props.navigation as never} route={props.route} />}
-            </FocusTestStack.Screen>
-            <FocusTestStack.Screen name="User">{() => <Text>对方个人主页</Text>}</FocusTestStack.Screen>
-          </FocusTestStack.Navigator>
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
-    return {
-      view,
-      navigation,
-      item,
-      snapshots,
-      markAttempts,
-      markSignals,
-      get runtime() {
-        return runtime;
-      },
-      queryKey: forumQueryKeys.notificationDetail({
-        source: 'nodeseek',
-        identityKey: 'nodeseek:7',
-        notificationId: item.id,
-        sessionEpoch: 0
-      }),
-      snapshotReads: () => fetcher.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/unread-count')).length,
-      reads: () => fetcher.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/message/with/9')).length,
-      marks: () =>
-        fetcher.mock.calls
-          .filter(([url]) => new URL(url).pathname.endsWith('/message/markViewed'))
-          .map(([, init]) => init?.body),
-      pauseNextMark: () => {
-        const settlement = Promise.withResolvers<void>();
-        nextMarkSettlement = settlement.promise;
-        return settlement.resolve;
-      },
-      deferNextMarkResult: () => {
-        const settlement = Promise.withResolvers<NotificationMarkResult>();
-        markSettlements.push(settlement.promise);
-        return settlement;
-      },
-      pauseNextRead: () => {
-        const body = Promise.withResolvers<string>();
-        const started = Promise.withResolvers<void>();
-        nextReadBody = { promise: body.promise, started: started.resolve };
-        return { started: started.promise, resolve: () => body.resolve(JSON.stringify({ msgArray: rows })) };
-      },
-      failNextRead: () => {
-        failNextRead = true;
-      },
-      setNextMarkOutcome: (outcome: 'failure' | 'unconfirmed') => {
-        markOutcome = outcome;
-      },
-      open: () =>
-        act(async () => {
-          navigation.dispatch(
-            StackActions.push('NotificationDetail', { notification: item, identityKey: 'nodeseek:7' })
-          );
-        }),
-      setRows: (next: ReturnType<typeof privateMessageRow>[]) => {
-        rows = next;
-      },
-      updateRuntime: (changes: Partial<NotificationRouteRuntimeValue>) => {
-        runtime = { ...runtime, ...changes };
-        return view.rerender(tree());
-      }
-    };
-  }
-
-  it.each([
-    { label: '私信 20', rows: [privateMessageRow(20, true)] },
-    { label: '暂无私信', rows: [] }
-  ])('does not reconcile unread snapshots without a mark write ($label)', async ({ label, rows }) => {
-    const conversation = await renderProfileConversation(rows);
-    try {
-      await conversation.open();
-      await waitFor(() => expect(conversation.view.getByText(label)).toBeTruthy());
-      expect(conversation.reads()).toBe(1);
-      expect(conversation.markAttempts).toEqual([]);
-      expect(conversation.marks()).toEqual([]);
-      expect(conversation.runtime.refreshSnapshots).not.toHaveBeenCalled();
-      expect(conversation.snapshotReads()).toBe(0);
-    } finally {
-      await conversation.view.unmount();
-    }
-  });
-
-  it('reads the latest same-account conversation when reopening it from a cached profile route', async () => {
-    expect(appQueryClient.getDefaultOptions().queries?.refetchOnMount).toBe(false);
-    const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
-    await conversation.open();
-    await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-    expect(conversation.reads()).toBe(1);
-    await act(async () => conversation.navigation.goBack());
-    await waitFor(() => expect(conversation.navigation.getCurrentRoute()?.name).toBe('Other'));
-    expect(appQueryClient.getQueryData(conversation.queryKey)).toBeDefined();
-    conversation.setRows([privateMessageRow(20, true), privateMessageRow(21, true)]);
-
-    await conversation.open();
-    await waitFor(() => expect(conversation.view.getByText('私信 21')).toBeTruthy());
-    expect(conversation.reads()).toBe(2);
-    expect(conversation.marks()).toEqual([]);
-  });
-
-  it('loads the active page when moving directly between two views of the same conversation', async () => {
-    const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
-    const firstRead = conversation.pauseNextRead();
-    try {
-      await conversation.open();
-      await firstRead.started;
-      const firstKey = conversation.navigation.getCurrentRoute()?.key;
-      await conversation.open();
-      expect(conversation.navigation.getCurrentRoute()?.key).not.toBe(firstKey);
-      await act(async () => firstRead.resolve());
-      await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-    } finally {
-      firstRead.resolve();
-      await conversation.view.unmount();
-    }
-  });
-
-  it('shows conversation messages only after a read for the current session', async () => {
-    const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
-    await conversation.open();
-    await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-    const currentRead = conversation.pauseNextRead();
-    try {
-      conversation.setRows([privateMessageRow(21, true)]);
-      await conversation.updateRuntime({ sessionEpochs: { ...conversation.runtime.sessionEpochs, nodeseek: 1 } });
-      expect(conversation.view.queryByText('私信 20')).toBeNull();
-      await currentRead.started;
-      await act(async () => currentRead.resolve());
-      await waitFor(() => expect(conversation.view.getByText('私信 21')).toBeTruthy());
-    } finally {
-      currentRead.resolve();
-      await conversation.view.unmount();
-    }
-  });
-
-  it('opens the conversation participant from the native header with the canonical source and user id', async () => {
-    const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
-    await conversation.open();
-    await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-    const participant = conversation.view.getByRole('button', { name: '查看 张三 的主页' });
-    expect(conversation.view.queryByText('查看对方主页')).toBeNull();
-    await fireEvent.press(participant);
-    await waitFor(() => expect(conversation.view.getByText('对方个人主页')).toBeTruthy());
-    expect(conversation.navigation.getCurrentRoute()).toMatchObject({
-      name: 'User',
-      params: { user: { source: 'nodeseek', id: '9', displayName: '张三', url: 'https://www.nodeseek.com/space/9' } }
-    });
-    expect(conversation.marks()).toEqual([]);
-  });
-
-  it.each(['confirmed', 'failure', 'unconfirmed'] as const)(
-    'marks newly read profile conversation ids after %s without repeating an attempted batch',
-    async (firstMark) => {
-      const conversation = await renderProfileConversation([privateMessageRow(20)], firstMark);
-      await conversation.open();
-      await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-      expect(conversation.item.unread).toBe(false);
-      expect(conversation.item.remoteGroup).toBeUndefined();
-      if (firstMark !== 'confirmed') {
-        await waitFor(() => expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy());
-        await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-        expect(conversation.markAttempts).toEqual([['20']]);
-        expect(conversation.marks()).toEqual([]);
-
-        conversation.setRows([privateMessageRow(20), privateMessageRow(21)]);
-        await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-        await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] })]));
-        await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(1));
-        expect(conversation.view.getByText('部分消息的已读状态未确认')).toBeTruthy();
-        expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy();
-        expect(conversation.markAttempts).toEqual([['20'], ['21']]);
-
-        const resumeMark = conversation.pauseNextMark();
-        await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-        await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-        await waitFor(() => expect(conversation.markAttempts).toEqual([['20'], ['21'], ['20']]));
-        expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] }), JSON.stringify({ messages: [20] })]);
-        await act(async () => resumeMark());
-        await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-        expect(conversation.view.queryByLabelText('重试已读状态')).toBeNull();
-        return;
-      }
-      await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] })]));
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-
-      conversation.setRows([privateMessageRow(20)]);
-      await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-      expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] })]);
-      conversation.setRows([privateMessageRow(20), privateMessageRow(21)]);
-      await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-      await waitFor(() =>
-        expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] }), JSON.stringify({ messages: [21] })])
-      );
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-    }
-  );
-
-  it.each(['failure', 'unconfirmed'] as const)(
-    'keeps a current private-message retry attempted after an old canceled retry settles and the current ends in %s',
-    async (outcome) => {
-      focusManager.setFocused(true);
-      const conversation = await renderProfileConversation([privateMessageRow(20)], 'failure');
-      await conversation.open();
-      await waitFor(() => expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy());
-      const retryA = conversation.deferNextMarkResult();
-      await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-      await waitFor(() => expect(conversation.markAttempts).toHaveLength(2));
-      const signalA = conversation.markSignals[1];
-      expect(signalA?.aborted).toBe(false);
-
-      await act(async () => conversation.navigation.navigate('Other'));
-      expect(signalA?.aborted).toBe(true);
-      const retryB = conversation.deferNextMarkResult();
-      await act(async () => conversation.navigation.goBack());
-      await waitFor(() => expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy());
-      await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-      await waitFor(() => expect(conversation.markAttempts).toHaveLength(3));
-      expect(conversation.markSignals[2]?.aborted).toBe(false);
-
-      await act(async () => {
-        retryA.reject(new Error('旧重试迟到失败'));
-        await retryA.promise.catch(() => undefined);
-        await jest.advanceTimersByTimeAsync(0);
-      });
-      expect(conversation.markSignals[2]?.aborted).toBe(false);
-      expect(conversation.view.getByLabelText('重试已读状态')).toBeDisabled();
-      await act(async () => {
-        if (outcome === 'failure') retryB.reject(new Error('当前重试失败'));
-        else retryB.resolve({ confirmed: false, message: '当前重试未确认' });
-        await retryB.promise.catch(() => undefined);
-      });
-      const currentNotice = outcome === 'failure' ? '已读状态未更新：当前重试失败' : '当前重试未确认';
-      expect(await conversation.view.findByText(currentNotice)).toBeVisible();
-      expect(conversation.markAttempts).toEqual([['20'], ['20'], ['20']]);
-      expect(conversation.marks()).toEqual([]);
-
-      const retry = conversation.view.getByLabelText('重试已读状态');
-      expect(retry).toBeEnabled();
-      await fireEvent.press(retry);
-      await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] })]));
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-    }
-  );
-
-  it('marks newly arrived conversation ids after the previous read attempt finishes', async () => {
-    const conversation = await renderProfileConversation([privateMessageRow(20)]);
-    const finishFirstMark = conversation.pauseNextMark();
-    try {
-      await conversation.open();
-      await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] })]));
-      conversation.setRows([privateMessageRow(20), privateMessageRow(21)]);
-      await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-      await waitFor(() => expect(conversation.view.getByText('私信 21')).toBeTruthy());
-      expect(conversation.markAttempts).toEqual([['20']]);
-
-      await act(async () => finishFirstMark());
-      await waitFor(() =>
-        expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] }), JSON.stringify({ messages: [21] })])
-      );
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-      expect(conversation.markAttempts).toEqual([['20'], ['21']]);
-      expect(conversation.view.queryByLabelText('重试已读状态')).toBeNull();
-    } finally {
-      await act(async () => finishFirstMark());
-      await conversation.view.unmount();
-      appQueryClient.clear();
-    }
-  });
-
-  it('does not mark unread private messages when a pending foreground read finishes in the background', async () => {
-    focusManager.setFocused(true);
-    const conversation = await renderProfileConversation([privateMessageRow(20)]);
-    const read = conversation.pauseNextRead();
-    try {
-      await conversation.open();
-      await act(async () => read.started);
-      await act(async () => focusManager.setFocused(false));
-      await act(async () => read.resolve());
-      await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-      await act(async () => jest.advanceTimersByTimeAsync(0));
-      expect(conversation.markAttempts).toEqual([]);
-      expect(conversation.marks()).toEqual([]);
-
-      await act(async () => focusManager.setFocused(true));
-      await waitFor(() => expect(conversation.reads()).toBe(2));
-      await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] })]));
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-
-      conversation.setRows([privateMessageRow(20, true), privateMessageRow(21)]);
-      conversation.setNextMarkOutcome('failure');
-      await act(async () => appQueryClient.invalidateQueries({ queryKey: conversation.queryKey }));
-      await waitFor(() => expect(conversation.view.getByLabelText('重试已读状态')).toBeTruthy());
-      const retry = conversation.deferNextMarkResult();
-      await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-      await waitFor(() => expect(conversation.markAttempts).toEqual([['20'], ['21'], ['21']]));
-      const retrySignal = conversation.markSignals[2];
-      await act(async () => focusManager.setFocused(false));
-      expect(retrySignal?.aborted).toBe(true);
-      conversation.failNextRead();
-      await act(async () => focusManager.setFocused(true));
-      await waitFor(() => expect(appQueryClient.getQueryState(conversation.queryKey)?.status).toBe('error'));
-      expect(conversation.view.getByLabelText('重试已读状态').props.accessibilityState.disabled).toBe(false);
-
-      await act(async () => retry.resolve({ confirmed: false, message: '已取消的重试' }));
-      await fireEvent.press(conversation.view.getByLabelText('重试已读状态'));
-      await waitFor(() =>
-        expect(conversation.marks()).toEqual([JSON.stringify({ messages: [20] }), JSON.stringify({ messages: [21] })])
-      );
-      await waitFor(() => expect(conversation.snapshots.at(-1)).toBe(0));
-    } finally {
-      await conversation.view.unmount();
-      appQueryClient.clear();
-      focusManager.setFocused(true);
-    }
-  });
-
-  it('polls only the focused accessible foreground NodeSeek conversation every minute', async () => {
-    focusManager.setFocused(true);
-    const conversation = await renderProfileConversation([privateMessageRow(20, true)]);
-    try {
-      await conversation.open();
-      await waitFor(() => expect(conversation.view.getByText('私信 20')).toBeTruthy());
-      conversation.setRows([privateMessageRow(20, true), privateMessageRow(21)]);
-      const initialReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(60_001));
-      expect(conversation.reads()).toBeGreaterThan(initialReads);
-      expect(conversation.view.getByText('私信 21')).toBeTruthy();
-      expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] })]);
-
-      await act(async () => focusManager.setFocused(false));
-      const foregroundReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(120_001));
-      expect(conversation.reads()).toBe(foregroundReads);
-      await act(async () => focusManager.setFocused(true));
-      await waitFor(() => expect(conversation.reads()).toBeGreaterThan(foregroundReads));
-
-      await act(async () => conversation.navigation.navigate('Other'));
-      await waitFor(() => expect(conversation.navigation.getCurrentRoute()?.name).toBe('Other'));
-      const hiddenReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(120_001));
-      expect(conversation.reads()).toBe(hiddenReads);
-      await act(async () => conversation.navigation.goBack());
-      await waitFor(() => expect(conversation.reads()).toBeGreaterThan(hiddenReads));
-
-      await conversation.updateRuntime({ activeSources: [] });
-      const pendingReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(120_001));
-      expect(conversation.reads()).toBe(pendingReads);
-      await conversation.updateRuntime({ activeSources: ['nodeseek'] });
-      await waitFor(() => expect(conversation.reads()).toBeGreaterThan(pendingReads));
-
-      const readBlock = sourceErrorFromUnknown('nodeseek', { kind: 'verification-required', message: '请完成验证' });
-      await conversation.updateRuntime({ getReadBlock: () => readBlock });
-      const pausedReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(120_001));
-      expect(conversation.reads()).toBe(pausedReads);
-      await conversation.updateRuntime({ getReadBlock: () => undefined });
-
-      await conversation.updateRuntime({
-        identityKeys: { nodeseek: 'nodeseek:8' },
-        identitySignature: 'nodeseek:8'
-      });
-      const previousOwnerReads = conversation.reads();
-      await act(async () => jest.advanceTimersByTimeAsync(120_001));
-      expect(conversation.reads()).toBe(previousOwnerReads);
-      expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] })]);
-    } finally {
-      await conversation.view.unmount();
-      appQueryClient.clear();
-      jest.useRealTimers();
-      focusManager.setFocused(true);
-    }
-  });
-
-  it.each(['nodeseek', 'all'] as const)(
-    'keeps partial %s messages and same-account cached rows on invalid retries',
-    async (source) => {
-      let page: NotificationPage = {
-        quality: 'complete',
-        items: [notification],
-        cursor: null,
-        hasMore: false,
-        historyNotice: '仅提供近期消息'
-      };
-      const readPage = jest.fn(async () => page);
-      const gateway = notificationGateway({
-        getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
-        listPage: readPage,
-        listAllPage: jest.fn(async () => {
-          const result = await readPage();
-          const error = notificationPageError(result.quality);
-          return {
-            items: result.quality === 'invalid' ? [] : result.items,
-            qualities: { nodeseek: result.quality },
-            errors: error ? { nodeseek: sourceErrorFromUnknown('nodeseek', error) } : {},
-            nextCursors: { nodeseek: null },
-            hasMore: false
-          };
-        })
-      });
-      const runtime = routeRuntime(gateway);
-      const tree = (value = runtime) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
-      const view = await render(tree(), { wrapper: QueryTestWrapper });
-      await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
-      if (source !== 'all') expect(view.getByText('仅提供近期消息')).toBeTruthy();
-      page = { ...page, quality: 'partial', items: [{ ...notification, title: '部分有效消息' }] };
-      await fireEvent.press(view.getByTestId('notification-list-refresh'));
-      await waitFor(() => expect(view.getByText('部分有效消息')).toBeTruthy());
-      expect(view.getByRole('button', { name: '重试 NodeSeek' })).toBeTruthy();
-      page = { ...page, quality: 'invalid', items: [] };
-      await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
-      await waitFor(() => expect(view.getByText(/消息内容无法解析，请重试/)).toBeTruthy());
-      expect(view.getByText('部分有效消息')).toBeTruthy();
-      if (source !== 'all') expect(view.getByText('仅提供近期消息')).toBeTruthy();
-      page = completeNotificationPage([{ ...notification, title: '恢复后的消息' }]);
-      await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
-      await waitFor(() => expect(view.getByText('恢复后的消息')).toBeTruthy());
-      expect(view.queryByRole('button', { name: '重试 NodeSeek' })).toBeNull();
-      expect(view.queryByText('仅提供近期消息')).toBeNull();
-      page = { ...page, quality: 'invalid', items: [] };
-      await fireEvent.press(view.getByTestId('notification-list-refresh'));
-      await waitFor(() => expect(view.getByRole('button', { name: '重试 NodeSeek' })).toBeTruthy());
-      expect(view.getByText('恢复后的消息')).toBeTruthy();
-      const newAccountRead = Promise.withResolvers<NotificationPage>();
-      readPage.mockReturnValueOnce(newAccountRead.promise);
-      await view.rerender(
-        tree({
-          ...runtime,
-          identityKeys: { nodeseek: 'nodeseek:another-account' },
-          identitySignature: 'nodeseek:another-account'
-        })
-      );
-      expectNoTexts(view, '恢复后的消息', '部分有效消息');
-      await act(async () => newAccountRead.resolve(page));
-      await waitFor(() => expect(view.getByText(/消息内容无法解析，请重试/)).toBeTruthy());
-      expectNoTexts(view, '恢复后的消息', '部分有效消息');
-    }
-  );
-
-  async function renderReadLifecycle(markRead: NotificationGateway['markRead']) {
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    appQueryClient.clear();
-    const detail = { notification, title: 'Read lifecycle', contentText: 'detail' };
-    const loadDetail = jest.fn(async () => ({ ...detail }));
-    const gateway = notificationGateway({ loadDetail, markRead });
-    const runtime = routeRuntime(gateway);
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer ref={navigation}>
-          <FocusTestStack.Navigator initialRouteName="NotificationDetail">
-            <FocusTestStack.Screen
-              name="NotificationDetail"
-              initialParams={{ notification, identityKey: 'nodeseek:new-account' }}
-            >
-              {(props) => (
-                <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />
-              )}
-            </FocusTestStack.Screen>
-            <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
-          </FocusTestStack.Navigator>
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-    const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
-    return {
-      view,
-      navigation,
-      loadDetail,
-      runtime,
-      updateRuntime: (value: NotificationRouteRuntimeValue) => view.rerender(tree(value))
-    };
-  }
-
-  it.each(['identity-pending', 'source-disabled'] as const)(
-    'cancels read access during %s and permits a fresh attempt after restoration',
-    async (change) => {
-      const markRead = jest
-        .fn<NotificationGateway['markRead']>()
-        .mockImplementationOnce(
-          (_item, _detail, _identity, signal) =>
-            new Promise((_resolve, reject) => {
-              signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-            })
-        )
-        .mockResolvedValue({ confirmed: true });
-      const { runtime, updateRuntime } = await renderReadLifecycle(markRead);
-      await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
-      await actAndWait(() =>
-        updateRuntime(
-          change === 'identity-pending'
-            ? { ...runtime, identityKeys: {}, activeSources: [] }
-            : { ...runtime, enabledNotificationSources: [], activeSources: [] }
-        )
-      );
-      expect(markRead.mock.calls[0][3]!.aborted).toBe(true);
-      await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
-      await actAndWait(() => updateRuntime(runtime));
-      await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(2));
-    }
-  );
-
-  it('retries a canceled read on returning to the same detail instance and keeps confirmation', async () => {
-    const markRead = jest
-      .fn<NotificationGateway['markRead']>()
-      .mockImplementationOnce(
-        (_item, _detail, _identity, signal) =>
-          new Promise((_resolve, reject) => {
-            signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-          })
-      )
-      .mockResolvedValue({ confirmed: true });
-    const { navigation, runtime } = await renderReadLifecycle(markRead);
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
-    await act(async () => navigation.navigate('Other'));
-    expect(markRead.mock.calls[0][3]!.aborted).toBe(true);
-    await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
-    await act(async () => navigation.goBack());
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(2));
-    await act(async () => navigation.navigate('Other'));
-    await act(async () => navigation.goBack());
-    expect(markRead).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not start a queued mark-read retry after the detail has unmounted', async () => {
-    const markRead = jest.fn(async () => ({ confirmed: false, message: 'unknown' }));
-    const { view, loadDetail } = await renderReadLifecycle(markRead);
-    await waitFor(() => expect(view.getByLabelText('重试已读状态')).toBeTruthy());
-    const retry = mockDetailNavigationProps.onRetryMark!;
-    const reads = loadDetail.mock.calls.length;
-    await view.unmount();
-    await act(async () => retry());
-    expect(loadDetail).toHaveBeenCalledTimes(reads);
-    expect(markRead).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(['failure', 'unconfirmed'] as const)(
-    'allows explicit retry after %s without retrying on detail refresh',
-    async (failure) => {
-      const markRead = jest.fn<NotificationGateway['markRead']>();
-      if (failure === 'failure') markRead.mockRejectedValueOnce(new Error('offline'));
-      else markRead.mockResolvedValueOnce({ confirmed: false, message: 'unknown' });
-      const pending = Promise.withResolvers<Awaited<ReturnType<typeof markRead>>>();
-      markRead.mockReturnValueOnce(pending.promise);
-      const { view, loadDetail } = await renderReadLifecycle(markRead);
-      await waitFor(() => expect(view.getByLabelText('重试已读状态')).toBeTruthy());
-      await actAndWait(() =>
-        appQueryClient.invalidateQueries({
-          queryKey: forumQueryKeys.notificationDetail({
-            source: notification.source,
-            identityKey: 'nodeseek:new-account',
-            notificationId: notification.id,
-            sessionEpoch: 0
-          })
-        })
-      );
-      expect(markRead).toHaveBeenCalledTimes(1);
-      const before = loadDetail.mock.calls.length;
-      await pressLabels(view, '重试已读状态', '重试已读状态');
-      await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
-      expect(loadDetail).toHaveBeenCalledTimes(before + 1);
-      const signal = markRead.mock.calls[1][3]!;
-      await actAndWait(() =>
-        appQueryClient.invalidateQueries({
-          queryKey: forumQueryKeys.notificationDetail({
-            source: notification.source,
-            identityKey: 'nodeseek:new-account',
-            notificationId: notification.id,
-            sessionEpoch: 0
-          })
-        })
-      );
-      expect(signal.aborted).toBe(false);
-      await actResolveAndWait(pending, () => pending.promise, { confirmed: true });
-      await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
-      expect(markRead).toHaveBeenCalledTimes(2);
-    }
-  );
-
-  it('ignores an old canceled result and keeps a new confirmation when reconciliation fails', async () => {
-    const old = Promise.withResolvers<{ confirmed: boolean; message?: string }>();
-    const current = Promise.withResolvers<{ confirmed: boolean }>();
-    const markRead = jest
-      .fn<NotificationGateway['markRead']>()
-      .mockReturnValueOnce(old.promise)
-      .mockReturnValueOnce(current.promise);
-    const { navigation, view, runtime } = await renderReadLifecycle(markRead);
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
-    await act(async () => navigation.navigate('Other'));
-    await act(async () => navigation.goBack());
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
-    jest.mocked(runtime.refreshSnapshots).mockRejectedValue(new Error('snapshot offline'));
-    await actResolveAndWait(current, () => current.promise, { confirmed: true });
-    await actResolveAndWait(old, () => old.promise, { confirmed: false, message: 'old failure' });
-    expect(view.queryByText('old failure')).toBeNull();
-    expect(view.queryByLabelText('重试已读状态')).toBeNull();
-    await act(async () => navigation.navigate('Other'));
-    await act(async () => navigation.goBack());
-    expect(markRead).toHaveBeenCalledTimes(2);
-  });
-  it('reconciles a written NodeSeek receipt without restarting the first linux.do unread GET', async () => {
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-
-    let persisted: string | null = null;
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
-    const linuxDoSnapshot = Promise.withResolvers<Response>();
-    const linuxDoUnread = (count: number) =>
-      jsonTextResponse({ current_user: { username: 'reader', grouped_unread_notifications: { 2: count } } });
-    const linuxDoSignals: (AbortSignal | null | undefined)[] = [];
-    let unread = 2;
-    let markCalls = 0;
-    const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
-      const parsed = new URL(url);
-      if (parsed.hostname === 'linux.do' && parsed.pathname === '/session/current.json') {
-        linuxDoSignals.push(init?.signal);
-        if (linuxDoSignals.length === 1) return linuxDoSnapshot.promise;
-        return linuxDoUnread(9);
-      }
-      if (parsed.pathname.endsWith('/unread-count')) {
-        return jsonTextResponse({ atMe: 0, reply: unread, message: 0 });
-      }
-      if (parsed.pathname.endsWith('/markViewed')) {
-        expect(init?.method).toBe('POST');
-        markCalls++;
-        unread = 1;
-        return jsonTextResponse({ success: true });
-      }
-      return jsonTextResponse({ data: [] });
-    });
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createLoggedInSession('nodeseek', {
-          currentUser: testForumUser('nodeseek', '41', 'reader')
-        }),
-        linuxdo: createLoggedInSession('linuxdo', {
-          currentUser: testForumUser('linuxdo', '42', 'reader')
-        })
-      })
-    );
-    const navigationRef = createNavigationContainerRef<FocusTestStackParamList>();
-    function Harness() {
-      const runtime = useNotificationsRuntime({
-        appActive: true,
-        contentSourcesReady: true,
-        enabledNotificationSources: ['nodeseek', 'linuxdo'],
-        fetcher,
-        getLinuxDoUserAgent: () => 'test',
-        getNodeSeekUserAgent: () => 'test',
-        onSessionExpired: jest.fn(),
-        requestAccountRecheck: jest.fn(() => undefined),
-        openSource: () => true,
-        privateAccessAllowed: () => true,
-        remoteReady: true,
-        sessionEpochs: initialForumSessionEpochs,
-        sessions
-      });
-      return (
-        <>
-          <Text testID="unread-total">{runtime.unreadTotal}</Text>
-          <NotificationRouteRuntimeProvider value={{ ...routeRuntime(runtime.gateway), ...runtime }}>
-            <NavigationContainer ref={navigationRef}>
-              <FocusTestStack.Navigator initialRouteName="Other">
-                <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
-                <FocusTestStack.Screen name="NotificationDetail">
-                  {(props) => (
-                    <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />
-                  )}
-                </FocusTestStack.Screen>
-              </FocusTestStack.Navigator>
-            </NavigationContainer>
-          </NotificationRouteRuntimeProvider>
-        </>
-      );
-    }
-    const nodeSeekUnreadKey = forumQueryKeys.notificationSnapshot({
-      source: 'nodeseek',
-      identityKey: 'nodeseek:41',
-      sessionEpoch: 0
-    });
-    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
-    try {
-      await waitFor(() => expect(linuxDoSignals).toHaveLength(1));
-      await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(2));
-      expect(linuxDoSignals[0]?.aborted).toBe(false);
-      await act(async () =>
-        navigationRef.navigate('NotificationDetail', {
-          notification: { ...notification, id: 'reply:known-writer', remoteReadId: '1', remoteGroup: 'reply-to-me' },
-          identityKey: 'nodeseek:41'
-        })
-      );
-      await waitFor(() => expect(markCalls).toBe(1));
-      await waitFor(() =>
-        expect(appQueryClient.getQueryData(nodeSeekUnreadKey)).toMatchObject({ snapshot: { total: 1 } })
-      );
-      expect(linuxDoSignals).toHaveLength(1);
-      expect(linuxDoSignals[0]?.aborted).toBe(false);
-      await actResolveAndWait(linuxDoSnapshot, () => linuxDoSnapshot.promise, linuxDoUnread(4));
-      await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(5));
-    } finally {
-      linuxDoSnapshot.resolve(linuxDoUnread(4));
-      await view.unmount();
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => null);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async () => undefined);
-    }
-  });
-
   it('shows a disabled-source guide without mounting a notification detail controller', async () => {
     const setOptions = jest.fn();
     const gateway = notificationGateway();
@@ -2500,6 +1126,21 @@ describe('notification detail route', () => {
     expect(gateway.markRead).not.toHaveBeenCalled();
   });
 
+  async function renderLinuxDoNotification(item: ForumNotification, gateway: Parameters<typeof routeRuntime>[0]) {
+    const runtime: NotificationRouteRuntimeValue = {
+      ...routeRuntime(gateway),
+      activeSources: ['linuxdo'],
+      identityKeys: { linuxdo: 'linuxdo:alice' },
+      identitySignature: 'linuxdo:alice'
+    };
+    const navigation = detailNavigation();
+    const view = await render(
+      notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
+      { wrapper: QueryTestWrapper }
+    );
+    return { view, navigation };
+  }
+
   it('opens a topic-only notification without inventing a reply target', async () => {
     const item: ForumNotification = {
       source: 'linuxdo',
@@ -2522,17 +1163,7 @@ describe('notification detail route', () => {
       ),
       markRead: jest.fn(async () => ({ confirmed: true }))
     });
-    const runtime = {
-      ...routeRuntime(gateway),
-      activeSources: ['linuxdo'] as const,
-      identityKeys: { linuxdo: 'linuxdo:alice' },
-      identitySignature: 'linuxdo:alice'
-    } as NotificationRouteRuntimeValue;
-    const navigation = detailNavigation();
-    const view = await render(
-      notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
-      { wrapper: QueryTestWrapper }
-    );
+    const { view, navigation } = await renderLinuxDoNotification(item, gateway);
 
     await waitFor(() => expect(view.getByText(item.preview!)).toBeTruthy());
     await fireEvent.press(view.getByText('查看相关主题'));
@@ -2564,17 +1195,7 @@ describe('notification detail route', () => {
         }
       })
     });
-    const runtime: NotificationRouteRuntimeValue = {
-      ...routeRuntime(gateway),
-      activeSources: ['linuxdo'],
-      identityKeys: { linuxdo: 'linuxdo:alice' },
-      identitySignature: 'linuxdo:alice'
-    };
-    const navigation = detailNavigation();
-    const view = await render(
-      notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
-      { wrapper: QueryTestWrapper }
-    );
+    const { view, navigation } = await renderLinuxDoNotification(item, gateway);
 
     await view.findByText('私信提及正文');
     await fireEvent.press(view.getByText('前往主题回复'));
@@ -2618,17 +1239,7 @@ describe('notification detail route', () => {
         })),
         markRead: jest.fn(async () => ({ confirmed: true }))
       });
-      const runtime = {
-        ...routeRuntime(gateway),
-        activeSources: ['linuxdo'] as const,
-        identityKeys: { linuxdo: 'linuxdo:alice' },
-        identitySignature: 'linuxdo:alice'
-      } as NotificationRouteRuntimeValue;
-      const navigation = detailNavigation();
-      const view = await render(
-        notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
-        { wrapper: QueryTestWrapper }
-      );
+      const { view, navigation } = await renderLinuxDoNotification(item, gateway);
 
       await waitFor(() => expect(view.getByText('抽奖规则正文')).toBeTruthy());
       await fireEvent.press(view.getByText('查看相关主题'));

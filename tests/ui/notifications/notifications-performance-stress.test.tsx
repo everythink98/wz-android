@@ -373,7 +373,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect(fetcher).toHaveBeenCalledTimes(id * 15);
       expect(hook.result.current.unreadTotal).toBe(id);
       const saved = (await loadNotificationState()).sources.nodeseek;
-      expect(saved.deliveredIds).toEqual(Array.from({ length: id }, (_, index) => `reply-to-me:${id - index}`));
+      expect(saved.deliveredIds).toEqual(Array.from({ length: id }, (_, index) => `reply-to-me:row:${id - index}:7:`));
       expect(saved.unreadCount).toBe(id);
       expect(presentSourceNotification).toHaveBeenCalledTimes(id - 1);
       if (id > 1) {
@@ -432,7 +432,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
         identityKey: `nodeseek:${42 + cycle}`,
         unreadCount: total,
-        deliveredIds: [`reply-to-me:${total}`]
+        deliveredIds: [`reply-to-me:row:${total}:7:`]
       });
 
       holdSnapshots = true;
@@ -460,7 +460,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
         identityKey: `nodeseek:${42 + cycle}`,
         unreadCount: total,
-        deliveredIds: [`reply-to-me:${total}`]
+        deliveredIds: [`reply-to-me:row:${total}:7:`]
       });
       expect(presentSourceNotification).not.toHaveBeenCalled();
       expect(mockWorkerPeak).toBe(1);
@@ -524,7 +524,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect(await staleWorker).toMatchObject({ status: 'success', delivered: 0, failedSources: 0 });
       expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
         identityKey: `nodeseek:${100 + (cycle % 2 ? cycle : cycle - 1)}`,
-        deliveredIds: [`reply-to-me:${id}`],
+        deliveredIds: [`reply-to-me:row:${id}:7:`],
         unreadCount: id,
         baselineReady: true
       });

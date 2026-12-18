@@ -28,10 +28,86 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from './actionClient';
 import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
+import { discourseLikeReceipt } from '@/sources/discourse/model';
+import { discourseReplyReceipt } from '@/sources/replyReceipt';
+import { rejectUnauthorizedResponse } from '@/platform/network/request';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 
 describe('linux.do action client', () => {
+  const reply = { id: 999, topic_id: 42, post_number: 2 };
+  const replyRequest = buildDiscourseActionRequest({ type: 'reply', topicId: 42, content: '待核对的回复' });
+
+  it.each([
+    [reply, 'confirmed'],
+    [{ post: reply }, 'confirmed'],
+    [{ post: reply, errors: ['保存失败'] }, 'unconfirmed'],
+    [{ ...reply, error: 'upstream timeout' }, 'unconfirmed'],
+    [{ post: reply, success: false }, 'unconfirmed'],
+    [{ errors: ['upstream timeout'] }, 'unconfirmed'],
+    [{ action: 'enqueued', success: true, errors: ['失败'] }, 'unconfirmed'],
+    [{ action: 'enqueued', success: true, post: reply }, 'unconfirmed'],
+    [{ action: 'enqueued', success: true }, 'enqueued'],
+    [{ success: false, errors: ['禁止回复'] }, 'rejected'],
+    [{ post: { ...reply, topic_id: 43 } }, 'unconfirmed'],
+    [{ post: { ...reply, post_number: 1 } }, 'unconfirmed']
+  ] as const)('checks the HTTP 200 reply receipt %j as %s (WRITE-01)', async (body, expected) => {
+    const fetcher = vi.fn(async () => Response.json(body));
+    const data = await runLinuxDoAction({ request: replyRequest, csrfToken: 'fixture', fetcher });
+    expect(discourseReplyReceipt(data, '42').kind).toBe(expected);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [401, reply, false],
+    [403, reply, false],
+    [404, reply, false],
+    [422, reply, false],
+    [422, { ...reply, topic_id: 43 }, true],
+    [422, { ...reply, post_number: 1 }, true],
+    [422, { ...reply, id: 0 }, true],
+    [422, undefined, true]
+  ] as const)(
+    'preserves matching reply evidence on HTTP %i with post %j (WRITE-01)',
+    async (status, post, rejected) => {
+      const fetcher = vi.fn(async () => Response.json({ post, errors: ['保存失败'] }, { status }));
+      const result = runLinuxDoAction({
+        request: replyRequest,
+        csrfToken: 'fixture',
+        fetcher: rejectUnauthorizedResponse('linuxdo', fetcher)
+      });
+      await expect(result).rejects.toMatchObject({
+        status,
+        serverRejected: rejected,
+        ...(status === 401 && { reason: 'http-401' })
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([
+    [401, 101, false],
+    [404, 101, false],
+    [422, 101, false],
+    [422, 102, true]
+  ] as const)(
+    'checks interaction evidence on HTTP %i for returned post %i (WRITE-03)',
+    async (status, id, rejected) => {
+      const body = { id, actions_summary: [{ id: 2, acted: true }], errors: ['保存失败'] };
+      const interactionAccepted = vi.fn((data: unknown, httpStatus?: number) =>
+        Boolean(discourseLikeReceipt(data, 101, true, httpStatus))
+      );
+      const options = {
+        request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
+        csrfToken: 'fixture',
+        fetcher: rejectUnauthorizedResponse('linuxdo', async () => Response.json(body, { status })),
+        interactionAccepted
+      };
+      await expect(runLinuxDoAction(options)).rejects.toMatchObject({ status, serverRejected: rejected });
+      expect(interactionAccepted).toHaveBeenCalledExactlyOnceWith(body, status);
+    }
+  );
+
   it.each([{}, { id: 99 }, { topic_id: 99 }, { post_number: 4 }, { can_edit: false }])(
     'validates the exact reply and permission when reading edit source with %j',
     async (override) => {

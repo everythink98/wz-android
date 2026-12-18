@@ -326,8 +326,8 @@ class SvgRendererInstrumentedTest {
             val trace = "trace-$size"
             val headers = JavaOnlyMap.of("X-WZ-Image-Trace", trace, "X-WZ-Image-Session", session)
             val pending = PendingPoster()
-            if (avatar) module.fetchAvatarSvgDocument(url, headers, 10_000.0, pending.promise)
-            else module.fetchSvgDocument(url, headers, 10_000.0, pending.promise)
+            if (avatar) module.fetchAvatarSvgDocument(url, headers, 10_000.0, "avatar", pending.promise)
+            else module.fetchSvgDocument(url, headers, 10_000.0, "document", pending.promise)
             assertTrue("SVG probe did not finish for $size bytes", pending.settled.await(12, TimeUnit.SECONDS))
             pending.failure?.let { throw it }
             if (size == limit) {

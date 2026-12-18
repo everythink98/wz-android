@@ -20,6 +20,7 @@ it('builds a normal proof with its own entry and identity, without signing crede
   directories.push(root);
   const output = path.join(root, 'android/app/build/outputs/apk/release/app-release.apk');
   vi.stubEnv('ENTRY_FILE', 'unexpected-entry.ts');
+  vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
   vi.stubEnv('WZ_ANDROID_KEYSTORE_PASSWORD', 'fixture-secret');
   vi.mocked(execFileSync).mockImplementation(() => {
     mkdirSync(path.dirname(output), { recursive: true });
@@ -51,8 +52,29 @@ it('builds a normal proof with its own entry and identity, without signing crede
   );
   const options = vi.mocked(execFileSync).mock.calls[0][2] as { env: NodeJS.ProcessEnv };
   expect(options.env).not.toHaveProperty('ENTRY_FILE');
+  expect(options.env).not.toHaveProperty('EXPO_OVERRIDE_METRO_CONFIG');
   expect(options.env).not.toHaveProperty('WZ_ANDROID_KEYSTORE_PASSWORD');
   expect(process.env.ENTRY_FILE).toBe('unexpected-entry.ts');
+});
+
+it('enables only the project storage override for a build with private storage', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wz-private-proof-'));
+  directories.push(root);
+  vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
+  vi.mocked(execFileSync).mockImplementation(() => {
+    const output = path.join(root, 'android/app/build/outputs/apk/release/app-release.apk');
+    mkdirSync(path.dirname(output), { recursive: true });
+    writeFileSync(output, 'private-proof-apk');
+    return Buffer.alloc(0);
+  });
+  buildDeviceProof(root, {
+    name: 'reader-storage-proof',
+    entryFile: 'dev/reader-storage-proof/index.tsx',
+    scheme: 'wzproof'
+  });
+  const options = vi.mocked(execFileSync).mock.calls[0][2] as { env: NodeJS.ProcessEnv };
+  expect(options.env.EXPO_OVERRIDE_METRO_CONFIG).toBe(path.join(root, 'dev/reader-storage-proof/metro.config.cjs'));
+  expect(process.env.EXPO_OVERRIDE_METRO_CONFIG).toBe('unexpected-metro-config.cjs');
 });
 
 it.each([

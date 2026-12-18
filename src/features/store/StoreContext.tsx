@@ -2,7 +2,7 @@ import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useQueryClient } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { useMemo, useCallback } from 'react';
+import { useMemo, useCallback, useLayoutEffect } from 'react';
 import type { StoreSystemStatus } from '@/domain/store/catalog';
 import { StoreError, type StoreDestination } from '@/domain/store/store';
 import type { StoreAccess, StoreSession } from '@/platform/network/storeAccess';
@@ -19,9 +19,14 @@ export type StorePageProps = NativeStackScreenProps<StoreStackParams, 'StorePage
 export type StoreConnection =
   | { phase: 'restoring' | 'resuming' | 'connecting' | 'guest' }
   | { phase: 'awaiting-account'; requested: boolean }
-  | { phase: 'prompt'; guestSearch?: string }
+  | { phase: 'prompt' }
   | { phase: 'connected'; session: StoreSession }
   | { phase: 'disconnecting' };
+
+export interface CatalogSearches {
+  term: (page: string) => string | undefined;
+  change: (page: string, term: string | null) => void;
+}
 
 interface StoreOwner {
   session?: StoreSession;
@@ -32,8 +37,11 @@ interface StoreOwner {
   phase: StoreConnection['phase'];
   error?: string;
   reload: () => void;
-  clearSavedSearch?: () => void;
-  connect: (guestSearch?: string) => void;
+  catalogs: CatalogSearches;
+  connect: () => void;
+  skip: () => void;
+  checkAccount: (page: string) => void;
+  confirm: () => void;
   disconnect: () => Promise<void>;
   expire: () => void;
 }
@@ -74,6 +82,14 @@ export function useStorePage(navigation: StorePageProps['navigation']): StoreCon
     [lifetime, session, navigation, visit]
   );
   const queryKey = useMemo(() => storeQueryKey(scope), [scope]);
+  // Only the focused page can issue reads in this route's scope. Retire its
+  // in-flight queries with the visit, before the next page can reuse them.
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => {
+      void client.cancelQueries({ queryKey });
+    };
+  }, [active, client, queryKey]);
   const gateway = useMemo(
     () =>
       createStoreGateway({ session, fetcher, lifetime, canRead: isCurrent, canWrite: isCurrent, onExpired: expire }),

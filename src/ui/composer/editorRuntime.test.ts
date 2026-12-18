@@ -78,6 +78,10 @@ function snapshotMessage(requestId: string): ComposerHostMessage {
   return { type: 'REQUEST_SNAPSHOT', payload: { requestId } };
 }
 
+function submissionMessage(requestId: string, documentEpoch = 7): ComposerHostMessage {
+  return { type: 'REQUEST_SNAPSHOT', payload: { requestId, submission: { documentEpoch } } };
+}
+
 function isHostRequest(action: ComposerHostActionRequest['action']) {
   return (entry: { type: string; payload?: { action?: string } }) =>
     entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === action;
@@ -380,6 +384,59 @@ describe('Composer editor runtime codec', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each(['rich', 'source'] as const)(
+    'previews the latest Yaohuo %s draft without changing the submitted text, cursor or undo history',
+    async (mode) => {
+      const raw = '首行\r\n[b]粗[i]斜[/i][/b]\r[hr][url=https://example.com]站点[/url]\n[img]/face/汗.gif[/img]';
+      const { host, send, command, requestSnapshot } = await mountRuntime({
+        site: 'yaohuo',
+        intentKind: 'create-topic',
+        mode,
+        markdown: raw
+      });
+      const input = () =>
+        mode === 'rich' ? editorDocument(host).editor.state.selection.from : sourceView(host).state.selection.main.from;
+      await command({ name: 'insert-markdown', markdown: '[u]新[/u]' });
+      const cursor = input();
+      const before = (await requestSnapshot('before-preview')).payload.snapshot;
+      await send({ type: 'SET_READ_ONLY', payload: { readOnly: true, preview: true } });
+      const preview = host.querySelector('[aria-label="帖子正文预览"]')!;
+      expect(preview?.querySelector('u')?.textContent).toBe('新');
+      expect(preview.textContent).toContain('首行\n粗斜\n站点');
+      expect(preview.querySelector('strong em')?.textContent).toBe('斜');
+      expect(preview.querySelector('hr')).toBeTruthy();
+      expect(preview.querySelector('a')?.textContent).toBe('站点');
+      expect(preview.querySelector('.yaohuo-inline-expression img')).toBeTruthy();
+      expect(preview.querySelector('[href], [contenteditable=true]')).toBeNull();
+      expect((await requestSnapshot('in-preview')).payload.snapshot).toEqual(before);
+      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+      expect(host.querySelector('[aria-label="帖子正文预览"]')).toBeNull();
+      expect(input()).toBe(cursor);
+      await command({ name: 'undo' });
+      expect((await requestSnapshot('after-preview')).payload.snapshot).toMatchObject({ mode, markdown: raw });
+    }
+  );
+
+  it('keeps literal code and unsafe markup inert in a Yaohuo edit preview, distinct from a submission lock', async () => {
+    const markdown =
+      '[code]\n[b]<script>[/b][img]https://example.com/a[/img]\n[/code]\n[md]**粗体** <iframe>[/md]\n[img]javascript:alert(1)[/img]<img src=x onerror=alert(1)>[i]未闭合';
+    const { host, send, requestSnapshot } = await mountRuntime({
+      site: 'yaohuo',
+      intentKind: 'edit-topic',
+      mode: 'source',
+      markdown
+    });
+    await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+    expect(host.querySelector('[aria-label="帖子正文预览"]')).toBeNull();
+    await send({ type: 'SET_READ_ONLY', payload: { readOnly: true, preview: true } });
+    const preview = host.querySelector('[aria-label="帖子正文预览"]')!;
+    expect(preview?.querySelector('pre code')?.textContent).toContain('[b]<script>[/b][img]');
+    expect(preview.querySelector('strong')?.textContent).toBe('粗体');
+    expect(preview.querySelector('script, iframe, img, [onerror]')).toBeNull();
+    expect(preview.textContent).toContain('[i]未闭合');
+    expect((await requestSnapshot('preview-code')).payload.snapshot.markdown).toBe(markdown);
   });
 
   it('boots a local Yaohuo draft with one editor instance', async () => {
@@ -1217,21 +1274,89 @@ describe('Composer editor runtime codec', () => {
     }
   });
 
-  it.each(['rich', 'source'] as const)(
-    'hands the last queued DOM edit to a closing %s draft before its observer callback',
-    async (mode) => {
-      const { host, replyFor } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
-      const text = host.querySelector(mode === 'rich' ? '.composer-document p' : '.cm-line')!.firstChild as Text;
-      const request = { type: 'REQUEST_SNAPSHOT', payload: { requestId: 'closing-edit', closeDocumentEpoch: 7 } };
-      await act(async () => {
-        text.appendData('，新输入𠮷');
-        window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(request) }));
-        const reply = replyFor('closing-edit');
-        expect(reply).toMatchObject({
-          type: 'SNAPSHOT',
-          payload: { documentEpoch: 7, snapshot: { markdown: '草稿，新输入𠮷', revision: 1, mode } }
-        });
+  it.each(
+    (['rich', 'source'] as const).flatMap((mode) => (['close', 'send'] as const).map((action) => ({ mode, action })))
+  )('captures the last queued $mode edit synchronously on $action (WRITE-01)', async ({ mode, action }) => {
+    const { host, replyFor } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
+    const text = host.querySelector(mode === 'rich' ? '.composer-document p' : '.cm-line')!.firstChild as Text;
+    const request =
+      action === 'send'
+        ? submissionMessage('last-edit')
+        : { type: 'REQUEST_SNAPSHOT', payload: { requestId: 'last-edit', closeDocumentEpoch: 7 } };
+    await act(async () => {
+      text.appendData('，新输入𠮷');
+      window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(request) }));
+      const reply = replyFor('last-edit');
+      expect(reply).toMatchObject({
+        type: 'SNAPSHOT',
+        payload: { documentEpoch: 7, snapshot: { markdown: '草稿，新输入𠮷', revision: 1, mode } }
       });
+    });
+  });
+
+  it.each(['rich', 'source'] as const)(
+    'waits for %s composition before locking the submitted text (WRITE-01)',
+    async (mode) => {
+      const { host, send, replyFor, command, requestSnapshot } = await mountRuntime({
+        mode,
+        markdown: '草稿',
+        documentEpoch: 7
+      });
+      const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
+      await act(async () => {
+        input.focus();
+        if (mode === 'source') await new Promise((resolve) => window.setTimeout(resolve, 20));
+        input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '拼' }));
+      });
+      await send(submissionMessage('send'));
+      expect(replyFor('send')).toBeUndefined();
+      await act(async () => {
+        const text = input.querySelector(mode === 'rich' ? 'p' : '.cm-line')!.firstChild as Text;
+        text.appendData('拼');
+        input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '拼' }));
+        await new Promise(requestAnimationFrame);
+      });
+      await vi.waitFor(() => expect(replyFor('send')?.payload.snapshot).toMatchObject({ markdown: '草稿拼', mode }));
+      expect(input.getAttribute('contenteditable')).toBe('false');
+      await command({ name: 'insert-markdown', markdown: '迟到' });
+      expect((await requestSnapshot('pending')).payload.snapshot.markdown).toBe('草稿拼');
+      const release = (requestId: string) =>
+        send({ type: 'RELEASE_SUBMISSION', payload: { requestId, documentEpoch: 7 } });
+      await release('previous');
+      expect(input.getAttribute('contenteditable')).toBe('false');
+      await release('send');
+      expect(input.getAttribute('contenteditable')).toBe('true');
+      await command({ name: 'insert-markdown', markdown: '可继续' });
+      expect((await requestSnapshot('retry')).payload.snapshot.markdown).toContain('可继续');
+    }
+  );
+
+  it.each(['timeout', 'cancel', 'replace'] as const)(
+    'never submits or locks a late composition after %s (WRITE-01)',
+    async (exit) => {
+      const { host, send, replyFor, requestSnapshot } = await mountRuntime({ markdown: '原稿', documentEpoch: 7 });
+      const input = host.querySelector<HTMLElement>('.composer-document')!;
+      await act(async () => {
+        input.focus();
+        input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '拼' }));
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      await send(submissionMessage('pending'));
+      if (exit === 'timeout') {
+        await act(async () => vi.advanceTimersByTimeAsync(599));
+        expect(replyFor('pending')).toBeUndefined();
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(replyFor('pending')).toMatchObject({ type: 'ERROR', payload: { code: 'submit-snapshot-unavailable' } });
+      }
+      if (exit === 'replace') await send(initMessage({ documentEpoch: 8, markdown: '新草稿' }));
+      else await send({ type: 'RELEASE_SUBMISSION', payload: { requestId: 'pending', documentEpoch: 7 } });
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '拼' }));
+        await vi.advanceTimersByTimeAsync(650);
+      });
+      expect(replyFor('pending', 'SNAPSHOT')).toBeUndefined();
+      expect(input.getAttribute('contenteditable')).toBe('true');
+      expect((await requestSnapshot('after')).payload.snapshot.markdown).toBe(exit === 'replace' ? '新草稿' : '原稿');
     }
   );
 
@@ -1623,7 +1748,7 @@ describe('Composer editor runtime codec', () => {
     expect({ wholeDocumentPasses, visitedNodes }).toEqual({ wholeDocumentPasses: 0, visitedNodes: 0 });
   });
 
-  it('blocks rich text mutations during settlement and unlocks on a replacement document', async () => {
+  it('blocks rich text mutations during sending and unlocks on a replacement document', async () => {
     const { host, send, command, requestSnapshot } = await mountRuntime({ markdown: '已发送', documentEpoch: 3 });
     await send({
       type: 'REQUEST_SNAPSHOT',
@@ -1871,7 +1996,7 @@ describe('Composer editor runtime codec', () => {
     expect(reply.payload.snapshot.markdown.trim()).toBe(markdown.trim());
   });
 
-  it('locks the captured revision of the matching document during submission settlement', async () => {
+  it('locks only the current source document and requires the matching release', async () => {
     const { host, replyFor, send } = await mountRuntime({
       mode: 'source',
       markdown: '已发送',
@@ -1885,7 +2010,7 @@ describe('Composer editor runtime codec', () => {
       payload: { requestId: 'old', submission: { documentEpoch: 6 } }
     });
     const old = replyFor('old');
-    expect(old.payload.snapshot).toMatchObject({ revision: 1, markdown: '已发送后续输入' });
+    expect(old).toMatchObject({ type: 'ERROR', payload: { documentEpoch: 6, code: 'submit-snapshot-unavailable' } });
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '仍可输入' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入');
     await send({
@@ -1898,6 +2023,8 @@ describe('Composer editor runtime codec', () => {
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入');
     expect(host.querySelector('.source-pane')?.classList.contains('active')).toBe(true);
     await send(readOnlyMessage(false));
+    expect(source.contentDOM.getAttribute('contenteditable')).toBe('false');
+    await send({ type: 'RELEASE_SUBMISSION', payload: { requestId: 'current', documentEpoch: 7 } });
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '恢复输入' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入恢复输入');
   });

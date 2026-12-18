@@ -750,7 +750,7 @@ describe('LDC website authorization', () => {
     expect(view.getByText(/HTTP 500/)).toBeTruthy();
   });
 
-  it('keeps the visible Credit homepage operable without an App error banner on top-level HTTP 403', async () => {
+  async function openCreditPage() {
     const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async () =>
       linuxDoCurrentUserResponse(7, 'alice')
     );
@@ -758,10 +758,18 @@ describe('LDC website authorization', () => {
     await act(async () => runtime().center.linuxDoCredit.open());
     const browser = view.getByTestId('login-webview');
     const homeUrl = 'https://credit.linux.do/home';
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
+    const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
+    const start = (url: string) => fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url, loading: true } });
+    const end = (url: string) => fireEvent(browser, 'loadEnd', { nativeEvent: { url } });
+    return { view, runtime, fetcher, browser, homeUrl, authUrl, start, end };
+  }
+
+  it('keeps the visible Credit homepage operable without an App error banner on top-level HTTP 403', async () => {
+    const { view, runtime, fetcher, browser, homeUrl, start, end } = await openCreditPage();
+    await start(homeUrl);
     await fireEvent(browser, 'httpError', { nativeEvent: { url: homeUrl, statusCode: 403 } });
     await fireEvent(browser, 'loadStart', { nativeEvent: { url: homeUrl, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    await end(homeUrl);
 
     expect(view.getByTestId('login-webview')).toBe(browser);
     expect(view.queryByText('正在打开 LDC…')).toBeNull();
@@ -775,48 +783,31 @@ describe('LDC website authorization', () => {
   });
 
   it('shows the visible Credit error banner for non-home HTTP 403 and other HTTP or network failures across POST and redirects', async () => {
-    const { view, runtime } = await renderCreditHosts();
-    await act(async () => runtime().center.linuxDoCredit.open());
-    const browser = view.getByTestId('login-webview');
-
-    const nonHome403 = 'https://credit.linux.do/oauth/callback';
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: nonHome403, loading: true } });
-    await fireEvent(browser, 'httpError', { nativeEvent: { url: nonHome403, statusCode: 403 } });
-    await fireEvent(browser, 'loadStart', { nativeEvent: { url: nonHome403, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: nonHome403 } });
-    expect(view.getByText(/HTTP 403/)).toBeTruthy();
-
-    const nonHome500 = 'https://connect.linux.do/oauth2/authorize';
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: nonHome500, loading: true } });
-    await fireEvent(browser, 'httpError', { nativeEvent: { url: nonHome500, statusCode: 500 } });
-    await fireEvent(browser, 'loadStart', { nativeEvent: { url: nonHome500, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: nonHome500 } });
-    expect(view.getByText(/HTTP 500/)).toBeTruthy();
-
-    await fireEvent(browser, 'mainFrameLoadStart', {
-      nativeEvent: { url: 'https://credit.linux.do/home', loading: true }
-    });
+    const { view, browser, homeUrl, start, end } = await openCreditPage();
+    for (const [url, statusCode] of [
+      ['https://credit.linux.do/oauth/callback', 403],
+      ['https://connect.linux.do/oauth2/authorize', 500]
+    ] as const) {
+      await start(url);
+      await fireEvent(browser, 'httpError', { nativeEvent: { url, statusCode } });
+      await fireEvent(browser, 'loadStart', { nativeEvent: { url, loading: true } });
+      await end(url);
+      expect(view.getByText(new RegExp('HTTP ' + statusCode))).toBeTruthy();
+    }
+    await start(homeUrl);
     await fireEvent(browser, 'error', { nativeEvent: { description: 'net::ERR_CONNECTION_RESET' } });
     await fireEvent(browser, 'loadEnd', { nativeEvent: { url: 'https://credit.linux.do/home', code: -2 } });
     expect(view.getByText(/net::ERR_CONNECTION_RESET/)).toBeTruthy();
   });
 
   it('ignores stale authorization page HTTP errors and history callbacks after navigating back to the Credit homepage', async () => {
-    const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async () =>
-      linuxDoCurrentUserResponse(7, 'alice')
-    );
-    const { view, runtime } = await renderCreditHosts(fetcher);
-    await act(async () => runtime().center.linuxDoCredit.open());
-    const browser = view.getByTestId('login-webview');
-    const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
+    const { view, runtime, fetcher, browser, homeUrl, authUrl, start, end } = await openCreditPage();
     const callbackUrl = 'https://credit.linux.do/oauth/callback?code=stale';
-    const homeUrl = 'https://credit.linux.do/home';
-
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: authUrl, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: authUrl } });
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
+    await start(authUrl);
+    await end(authUrl);
+    await start(homeUrl);
     await fireEvent(browser, 'httpError', { nativeEvent: { url: authUrl, statusCode: 403 } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    await end(homeUrl);
     await fireEvent(browser, 'loadStart', { nativeEvent: { url: authUrl, loading: true } });
     await fireEvent(browser, 'httpError', { nativeEvent: { url: authUrl, statusCode: 403 } });
 
@@ -832,12 +823,12 @@ describe('LDC website authorization', () => {
     await fireEvent(browser, 'httpError', { nativeEvent: { url: homeUrl, statusCode: 500 } });
     expect(view.queryByText(/HTTP 500/)).toBeNull();
     // A new main-frame load can receive its HTTP response before committing the same URL.
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
+    await start(homeUrl);
     expect(view.getByText(/HTTP 500/)).toBeTruthy();
 
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
+    await start(homeUrl);
     await fireEvent(browser, 'httpError', { nativeEvent: { url: homeUrl, statusCode: 403 } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    await end(homeUrl);
     expect(view.queryByText(/HTTP 403/)).toBeNull();
     expect(view.queryByText(/页面加载失败/)).toBeNull();
 
@@ -847,15 +838,10 @@ describe('LDC website authorization', () => {
   });
 
   it('does not let a stale authorization page loadEnd rewind ownership or expose a late HTTP 403 on the homepage', async () => {
-    const { view, runtime } = await renderCreditHosts();
-    await act(async () => runtime().center.linuxDoCredit.open());
-    const browser = view.getByTestId('login-webview');
-    const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
-    const homeUrl = 'https://credit.linux.do/home';
-
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: authUrl, loading: true } });
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: authUrl } });
+    const { view, browser, homeUrl, authUrl, start, end } = await openCreditPage();
+    await start(authUrl);
+    await start(homeUrl);
+    await end(authUrl);
     await fireEvent(browser, 'httpError', { nativeEvent: { url: authUrl, statusCode: 403 } });
 
     expect(view.getByTestId('login-webview')).toBe(browser);
@@ -863,20 +849,15 @@ describe('LDC website authorization', () => {
     expect(view.queryByText(/HTTP 403/)).toBeNull();
     expect(view.queryByText(/页面加载失败/)).toBeNull();
 
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    await end(homeUrl);
     expect(view.queryByText('正在打开 LDC…')).toBeNull();
     expect(view.queryByText(/页面加载失败/)).toBeNull();
   });
 
   it('ignores confirmed retired authorization network errors while keeping current and ambiguous same-URL errors', async () => {
-    const { view, runtime } = await renderCreditHosts();
-    await act(async () => runtime().center.linuxDoCredit.open());
-    const browser = view.getByTestId('login-webview');
-    const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
-    const homeUrl = 'https://credit.linux.do/home';
-
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: authUrl, loading: true } });
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
+    const { view, browser, homeUrl, authUrl, start, end } = await openCreditPage();
+    await start(authUrl);
+    await start(homeUrl);
     const loadingStalePreventDefault = jest.fn();
     await fireEvent(browser, 'error', {
       nativeEvent: { url: authUrl, description: 'net::ERR_ABORTED' },
@@ -890,7 +871,7 @@ describe('LDC website authorization', () => {
     expect(view.queryByText(/ERR_ABORTED/)).toBeNull();
     expect(view.queryByText(/页面加载失败/)).toBeNull();
 
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    await end(homeUrl);
     expect(view.queryByText('正在打开 LDC…')).toBeNull();
 
     const settledStalePreventDefault = jest.fn();
@@ -916,17 +897,9 @@ describe('LDC website authorization', () => {
   });
 
   it('shows a pre-onLoadStart network error after approving an official Credit authorization navigation', async () => {
-    const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async () =>
-      linuxDoCurrentUserResponse(7, 'alice')
-    );
-    const { view, runtime } = await renderCreditHosts(fetcher);
-    await act(async () => runtime().center.linuxDoCredit.open());
-    const browser = view.getByTestId('login-webview');
-    const homeUrl = 'https://credit.linux.do/home';
-    const authUrl = 'https://connect.linux.do/oauth2/authorize?client_id=ldc';
-
-    await fireEvent(browser, 'mainFrameLoadStart', { nativeEvent: { url: homeUrl, loading: true } });
-    await fireEvent(browser, 'loadEnd', { nativeEvent: { url: homeUrl } });
+    const { view, fetcher, browser, homeUrl, authUrl, start, end } = await openCreditPage();
+    await start(homeUrl);
+    await end(homeUrl);
 
     expect(browser.props.onShouldStartLoadWithRequest({ url: authUrl, isTopFrame: true })).toBe(true);
     const pendingPreventDefault = jest.fn();

@@ -25,7 +25,7 @@ import { CleanAuthSubmitWebView } from './CleanAuthSubmitWebView';
 import { CustomLoginFormView } from './CustomLoginFormView';
 import { LoginCaptchaSheet } from './LoginCaptchaSheet';
 import { LegacyLoginWebViewSurface } from './LegacyLoginWebViewSurface';
-import { LoginFormHeader } from './LoginFormLayout';
+import { dismissAnd, LoginFormHeader } from './LoginFormLayout';
 import { TwoFactorStepView } from './TwoFactorStepView';
 import { hiddenBrowserStyles } from '../accountHostStyles';
 import { useLoginFormProbe } from './useLoginFormProbe';
@@ -63,13 +63,6 @@ function buildHeaderSubtitle(state: CustomLoginState, sessionSummary: string, pr
   const base = headerSubtitleBase(state, sessionSummary);
   if (!proxyEnabled) return base;
   return base ? `${base} · 已启用代理` : '已启用代理';
-}
-
-function dismissAnd(action: () => void) {
-  return () => {
-    Keyboard.dismiss();
-    action();
-  };
 }
 
 function WebViewMountTracker({ onMount, generation }: { onMount: () => () => void; generation: string }) {

@@ -48,8 +48,13 @@ export function NotificationSettingsScreen({
 }) {
   const { styles } = useReaderThemeStyles(createNotificationStyles);
   const onPageLayout = useStartupPageLayout();
-  const canContinuePermissionRequest =
-    state.globalEnabled && !state.androidPermissionRequestStarted && Boolean(onRequestPermission);
+  const requestPermission =
+    state.globalEnabled && !state.androidPermissionRequestStarted && onRequestPermission ? (
+      <AppButton label="继续申请权限" disabled={busy} onPress={onRequestPermission} />
+    ) : null;
+  const retryInitialization = onRetryInitialization ? (
+    <AppButton label="重试通知初始化" onPress={onRetryInitialization} />
+  ) : null;
   return (
     <ScrollView
       overScrollMode="never"
@@ -60,10 +65,8 @@ export function NotificationSettingsScreen({
       {initializationError ? (
         <View style={styles.permissionBox} accessibilityLiveRegion="polite">
           <Text style={styles.errorText}>{initializationError}</Text>
-          {canContinuePermissionRequest && onRequestPermission && permission === 'unavailable' ? (
-            <AppButton label="继续申请权限" disabled={busy} onPress={onRequestPermission} />
-          ) : null}
-          {onRetryInitialization ? <AppButton label="重试通知初始化" onPress={onRetryInitialization} /> : null}
+          {permission === 'unavailable' ? requestPermission : null}
+          {retryInitialization}
         </View>
       ) : null}
       <View style={styles.settingsSection}>
@@ -108,21 +111,15 @@ export function NotificationSettingsScreen({
           <Text style={styles.stateText}>
             请在系统设置中开启应用通知和「消息通知」类别，以恢复后台检查。消息中心仍可使用。
           </Text>
-          {canContinuePermissionRequest && onRequestPermission ? (
-            <AppButton label="继续申请权限" disabled={busy} onPress={onRequestPermission} />
-          ) : (
-            <AppButton label="打开系统设置" onPress={onOpenSystemSettings} />
-          )}
+          {requestPermission ?? <AppButton label="打开系统设置" onPress={onOpenSystemSettings} />}
         </View>
       ) : null}
       {state.globalEnabled && permission === 'unavailable' && !initializationError ? (
         <View style={styles.permissionBox} accessibilityLiveRegion="polite">
           <Text style={styles.stateTitle}>系统通知权限读取失败</Text>
           <Text style={styles.stateText}>站内消息仍可使用；权限确认前不会注册后台检查，也不会显示 Android 通知。</Text>
-          {canContinuePermissionRequest && onRequestPermission ? (
-            <AppButton label="继续申请权限" disabled={busy} onPress={onRequestPermission} />
-          ) : null}
-          {onRetryInitialization ? <AppButton label="重试通知初始化" onPress={onRetryInitialization} /> : null}
+          {requestPermission}
+          {retryInitialization}
         </View>
       ) : null}
       {backgroundError ? (

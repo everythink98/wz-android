@@ -374,7 +374,7 @@ test('restricts Store credentials, authorization and order journal to their prod
     'platform/storage/storeCredentials.ts':
       "import * as vault from 'expo-secure-store'; export const read = vault.getItemAsync;",
     'platform/storage/storeOrderJournal.ts':
-      "import * as vault from 'expo-secure-store'; export const reserve = vault.setItemAsync;",
+      "import { requireNativeModule } from 'expo'; export const reserve = requireNativeModule('StoreOrderJournal').replace;",
     'sources/linuxdo/storeOrders.ts': "import { reserve } from '@/platform/storage/storeOrderJournal';",
     'sources/storeAuthorization.ts':
       "import { read } from '@/platform/storage/storeCredentials'; export const authorize = () => read();",
@@ -387,6 +387,12 @@ test('restricts Store credentials, authorization and order journal to their prod
       "import { StoreRoute } from '@/features/store/StoreRoute'; import { Provider } from '@/features/store/StoreRouteRuntime';"
   };
   assert.deepEqual(analyzeArchitecture(architectureFixture(modules)).issues, []);
+  const insecureJournal = architectureFixture({
+    ...modules,
+    'platform/storage/storeOrderJournal.ts':
+      "import * as vault from 'expo-secure-store'; export const reserve = vault.setItemAsync;"
+  });
+  assert.ok(analyzeArchitecture(insecureJournal).issues.some((issue) => issue.code === 'storage-owner-boundary'));
   const rejected = architectureFixture({
     ...modules,
     'features/store/checkout.ts': "export { read } from '@/platform/storage/storeCredentials';",
@@ -404,6 +410,198 @@ test('restricts Store credentials, authorization and order journal to their prod
       ['features/account/read.ts', 'store-owner-boundary'],
       ['features/store/checkout.ts', 'store-owner-boundary']
     ]
+  );
+});
+
+test('reserves the native Store order journal for its storage owner even through aliased loaders', () => {
+  const bypasses = [
+    "import { requireNativeModule } from 'expo'; requireNativeModule('StoreOrderJournal');",
+    "import { requireNativeModule as load } from 'expo'; const name = 'StoreOrderJournal'; load(name);",
+    "import * as Expo from 'expo-modules-core'; Expo.requireOptionalNativeModule('StoreOrderJournal');",
+    "const { requireNativeModule: load } = require('expo'); load('StoreOrderJournal');",
+    "require('expo')['requireNativeModule']('StoreOrderJournal');",
+    "import { NativeModules as native } from 'react-native'; native['StoreOrderJournal'].read('1');",
+    "const { StoreOrderJournal: journal } = globalThis.expo.modules; journal.read('1');",
+    "const k='StoreOrderJournal'; let orders: unknown; ({ [k]: orders } = globalThis.expo.modules);",
+    'let direct: unknown; ({modules: { StoreOrderJournal: direct }} = globalThis.expo);',
+    'let StoreOrderJournal: unknown; ({StoreOrderJournal} = globalThis.expo.modules);',
+    "import { requireNativeModule } from 'expo'; enum Modules {Orders='StoreOrderJournal'} requireNativeModule(Modules.Orders);",
+    "import { requireNativeModule } from 'expo'; const enum Names {Orders='StoreOrderJournal'} requireNativeModule(Names['Orders']);",
+    'global.expo.modules.StoreOrderJournal.replace();',
+    "const { modules: { StoreOrderJournal: journal } } = globalThis.expo; journal.read('11');",
+    "import { requireNativeModule } from 'expo'; const moduleName='StoreOrderJournal'; const name=moduleName; requireNativeModule(name);"
+  ];
+  const files = Object.fromEntries(bypasses.map((body, index) => [`features/store/bypass${index}.ts`, body]));
+  const fixture = architectureFixture(
+    {
+      ...files,
+      'features/store/fixture.test.ts': bypasses[0],
+      'platform/storage/storeOrderJournal.ts': bypasses[1],
+      'features/store/safe.ts': [
+        "import { requireNativeModule as load } from 'expo'; load('OtherModule');",
+        "function requireNativeModule(name: string) { return name; } requireNativeModule('StoreOrderJournal');",
+        "let value: unknown; const local = {StoreOrderJournal:'example'}; ({StoreOrderJournal: value} = local);",
+        'const hasKey = { StoreOrderJournal: globalThis.expo.modules }; console.log(hasKey);',
+        "const example = { StoreOrderJournal: 'example' }; console.log(example.StoreOrderJournal);"
+      ].join('\n')
+    },
+    { 'App.tsx': bypasses[0] }
+  );
+  assert.deepEqual(
+    analyzeArchitecture(fixture)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    ['App.tsx', ...Object.keys(files)].sort().map((file) => [file, 'store-owner-boundary'])
+  );
+});
+
+test('checks the native order journal at the app entry and through local exports and computed keys (STORE-04)', () => {
+  const direct = "import { requireNativeModule } from 'expo'; requireNativeModule('StoreOrderJournal');";
+  const fixture = architectureFixture(
+    {
+      'features/store/bridge.ts':
+        "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
+      'features/store/relay.ts': "export { native as load } from './bridge';",
+      'features/store/reexport.ts': "import { native } from './bridge'; native('StoreOrderJournal');",
+      'features/store/renamed.ts': "import { load as get } from './relay'; get('StoreOrderJournal');",
+      'features/store/namespace.ts': "import * as bridge from './bridge'; bridge.native('StoreOrderJournal');",
+      'features/store/namespaceKey.ts':
+        "import * as bridge from './bridge'; const key = 'native'; bridge[key]('StoreOrderJournal');",
+      'features/store/computed.ts':
+        "import * as Expo from 'expo'; const key = 'requireNativeModule'; Expo[key]('StoreOrderJournal');",
+      'features/store/destructure.ts': "const { ['StoreOrderJournal']: journal } = globalThis.expo.modules;",
+      'features/store/nested.ts':
+        "import { key } from './bridge'; const { modules: { [key]: journal } } = globalThis.expo;",
+      'features/store/safe.ts': [
+        "import { native } from './bridge'; native('OtherModule');",
+        "const key = 'StoreOrderJournal'; const { [key]: local } = { StoreOrderJournal: 'local' };",
+        "const Expo = { requireNativeModule: (name: string) => name }; const prop='requireNativeModule'; Expo[prop](key);"
+      ].join('\n')
+    },
+    { 'package.json': JSON.stringify({ main: 'index.ts' }), 'index.ts': direct, 'App.tsx': direct }
+  );
+  assert.deepEqual(
+    analyzeArchitecture(fixture)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    [
+      'App.tsx',
+      'features/store/computed.ts',
+      'features/store/destructure.ts',
+      'features/store/namespace.ts',
+      'features/store/namespaceKey.ts',
+      'features/store/nested.ts',
+      'features/store/reexport.ts',
+      'features/store/renamed.ts',
+      'index.ts'
+    ].map((file) => [file, 'store-owner-boundary'])
+  );
+});
+
+test('tracks native loaders and order names across namespace, wildcard and CommonJS imports (STORE-04)', () => {
+  const bypasses = {
+    'namespaced.ts': "import * as b from './bridge'; b.native(b.key);",
+    'destructure.ts': "import * as b from './bridge'; const { [b.key]: orders } = globalThis.expo.modules;",
+    'wildcard.ts': "import { requireNativeModule as load } from './all'; load('StoreOrderJournal');",
+    'wildcardNamespace.ts': "import * as Expo from './all'; Expo.requireNativeModule('StoreOrderJournal');",
+    'common.ts': "const b = require('./bridge'); b.native('StoreOrderJournal');",
+    'commonKey.ts': "const b = require('./bridge'); b.native(b.key);",
+    'commonDestructure.ts': "const { native: get, key } = require('./bridge'); get(key);",
+    'commonWildcard.ts': "require('./all').requireNativeModule('StoreOrderJournal');"
+  };
+  const files = {
+    ...bypasses,
+    'bridge.ts': "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
+    'all.ts': "export * from 'expo';",
+    'shadow.ts': "export * from 'expo'; export const requireNativeModule = (name: string) => name;",
+    'safe.ts': [
+      "import { requireNativeModule } from './shadow'; requireNativeModule('StoreOrderJournal');",
+      "const local = { native: (name: string) => name, key: 'StoreOrderJournal' }; local.native(local.key);",
+      "function localRequire(require: (path: string) => typeof local) { const b = require('./bridge'); b.native(b.key); }"
+    ].join('\n')
+  };
+  const src = architectureFixture(
+    Object.fromEntries(Object.entries(files).map(([name, body]) => [`features/store/${name}`, body]))
+  );
+  assert.deepEqual(
+    analyzeArchitecture(src)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    Object.keys(bypasses)
+      .map((file) => [`features/store/${file}`, 'store-owner-boundary'])
+      .sort()
+  );
+});
+
+test('follows CommonJS exports and TypeScript instantiation expressions to the native order loader (STORE-04)', () => {
+  const bypasses = {
+    'named.ts': "const { load } = require('./bridge'); load('StoreOrderJournal');",
+    'whole.ts': "const loader = require('./defaultLoader'); loader('StoreOrderJournal');",
+    'forwarded.ts': "const b = require('./forward'); b.load(b.key);",
+    'object.ts': "const { load } = require('./objectLoader'); load('StoreOrderJournal');",
+    'objectNamed.ts': "const { load } = require('./explicitObject'); load('StoreOrderJournal');",
+    'member.cjs': "const bridge = require('./bridge'); bridge.load(bridge.key);",
+    'esNamed.ts': "import { load } from './bridge'; load('StoreOrderJournal');",
+    'direct.cjs': "require('./defaultLoader')('StoreOrderJournal');",
+    'typed.ts':
+      "import { requireNativeModule } from 'expo'; const loader = requireNativeModule<unknown>; loader('StoreOrderJournal');"
+  };
+  const files = {
+    ...bypasses,
+    'bridge.cjs': "exports.load = require('expo').requireNativeModule; module.exports.key = 'StoreOrderJournal';",
+    'defaultLoader.cjs': "module.exports = require('expo').requireNativeModule;",
+    'forward.cjs': "module.exports = require('./bridge');",
+    'objectLoader.cjs': "const load = require('expo').requireNativeModule; module.exports = { load };",
+    'explicitObject.cjs': "module.exports = { load: require('expo').requireNativeModule };",
+    'local.cjs': 'exports.load = (name) => name;',
+    'shadow.cjs': "const module = {}; module.exports = require('expo').requireNativeModule;",
+    'shadowExports.cjs': "const exports = {}; exports.load = require('expo').requireNativeModule;",
+    'safe.ts': [
+      "require('./local').load('StoreOrderJournal');",
+      "require('./shadow')('StoreOrderJournal');",
+      "require('./shadowExports').load('StoreOrderJournal');",
+      "require('./defaultLoader')('AnotherModule');",
+      "const local = <T>(name: string) => name; const loader = local<unknown>; loader('StoreOrderJournal');"
+    ].join('\n')
+  };
+  const src = architectureFixture(
+    Object.fromEntries(Object.entries(files).map(([name, body]) => [`features/store/${name}`, body]))
+  );
+  assert.deepEqual(
+    analyzeArchitecture(src)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    Object.keys(bypasses)
+      .map((file) => [`features/store/${file}`, 'store-owner-boundary'])
+      .sort()
+  );
+});
+
+test('stops following circular CommonJS exports without identifying a native loader (STORE-04)', () => {
+  const src = architectureFixture({
+    'features/store/cycleA.cjs': "module.exports = require('./cycleB');",
+    'features/store/cycleB.cjs': "module.exports = require('./cycleA');",
+    'features/store/consumer.ts': "require('./cycleA').load('StoreOrderJournal');"
+  });
+  assert.deepEqual(
+    analyzeArchitecture(src).issues.map(({ code }) => code),
+    ['cycle']
+  );
+});
+
+test('applies Store dependencies to the declared root entry as well as source modules (STORE-04)', () => {
+  const src = architectureFixture(
+    { 'platform/storage/storeOrderJournal.ts': 'export const read = () => [];' },
+    {
+      'package.json': JSON.stringify({ main: './startup.ts' }),
+      'startup.ts': "import '@/platform/storage/storeOrderJournal'; import 'expo-secure-store';"
+    }
+  );
+  assert.deepEqual(
+    analyzeArchitecture(src)
+      .issues.map(({ code }) => code)
+      .sort(),
+    ['storage-owner-boundary', 'store-owner-boundary']
   );
 });
 

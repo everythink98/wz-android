@@ -1,9 +1,13 @@
-import { jsonResponse } from '../../helpers/jsonResponse';
+import { jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
 import { getReplies, getTopic, getUserDetails, getUserReplies, getUserTopics } from '@/sources/sourceRead';
-import type { Fetcher } from '@/platform/network/request';
+import { type Fetcher, RequestCanceledError, RequestTimeoutError } from '@/platform/network/request';
+import {
+  getReadNetworkRuntimeSnapshot,
+  publishReadNetworkRuntimeRotation
+} from '@/platform/network/readNetworkRuntime';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
@@ -12,7 +16,7 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
-import { htmlFetcher, html, routeFetcher, failingRoute, unexpectedRoute } from './fixtures';
+import { createReadGateway, htmlFetcher, html, htmlAt, routeFetcher, failingRoute, unexpectedRoute } from './fixtures';
 import { expectIncludes } from '../../unit/checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
@@ -37,19 +41,28 @@ function unavailableTopicPage(topic: Parameters<typeof topicResponse>[0], replie
   ]);
 }
 
-function replyRowsFrom(idBase: number) {
-  return (firstFloor: number, lastFloor: number) =>
-    Array.from({ length: lastFloor - firstFloor + 1 }, (_, index) => firstFloor + index)
-      .map(
-        (floor) => `
+const firstPageFloors = Array.from({ length: 100 }, (_, index) => index + 1);
+
+function replyRows(idBase: number, floors: number[]) {
+  return floors
+    .map(
+      (floor) => `
             <div id="r_${idBase + floor}" class="cell">
               <span class="no">${floor}</span>
               <strong><a href="/member/user-${floor}">user-${floor}</a></strong>
               <div class="reply_content">reply ${floor}</div>
             </div>
           `
-      )
-      .join('');
+    )
+    .join('');
+}
+
+function replyPage(count: number, rows: string, pager = '') {
+  return html(`
+    <script type="application/ld+json">{"commentCount":${count},"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":${count}}]}</script>
+    ${rows}
+    ${pager}
+  `);
 }
 
 function firstV2exReplies(id: string, fetcher: Fetcher) {
@@ -79,6 +92,295 @@ function topicResponse({
     }
   ]);
 }
+
+describe('V2EX topic opening (TOPIC-01)', () => {
+  const id = '1259830';
+  const api = 'https://www.v2ex.com/api/topics/show.json?id=' + id;
+  const page = 'https://www.v2ex.com/t/' + id;
+  const body = replyRows(7000, [1]);
+  const ok = () => topicResponse({ id: Number(id), title: 'Topic', replies: 1, content_rendered: '<pre>code</pre>' });
+
+  function open(fetcher: Fetcher, signal?: AbortSignal, timeoutMs?: number) {
+    return createReadGateway({ anonymousFetcher: fetcher, fetcher: vi.fn(), nodeSeekUserAgent: () => '' }).getTopic({
+      source: 'v2ex',
+      id,
+      signal,
+      timeoutMs
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    setDiagnosticWriter(null);
+  });
+
+  it('retries only the unanswered JSON two seconds after the complete HTML, ignoring a late first result', async () => {
+    vi.useFakeTimers();
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const htmlBody = Promise.withResolvers<string>();
+    const response = html('');
+    vi.spyOn(response, 'text').mockReturnValue(htmlBody.promise);
+    const order: string[] = [];
+    const fetcher = vi.fn<Fetcher>(async (url, init) => {
+      expect(init?.credentials).toBe('omit');
+      if (url === page) return response;
+      if (!order.length) {
+        order.push('first');
+        init?.signal?.addEventListener('abort', () => order.push('aborted'));
+        return first.promise;
+      }
+      order.push('retry');
+      return second.promise;
+    });
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page]);
+    htmlBody.resolve(body);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(order).toEqual(['first']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(order).toEqual(['first', 'aborted', 'retry']);
+    first.resolve(topicResponse({ id: Number(id), title: 'Stale', replies: 0 }));
+    second.resolve(ok());
+    await expect(topic).resolves.toMatchObject({
+      title: 'Topic',
+      contentHtml: expect.stringContaining('<pre'),
+      replies: [{ commentId: 7001, floor: 1 }]
+    });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page, api]);
+    expect(fetcher.mock.calls[2]?.[1]?.signal?.aborted).toBe(false);
+  });
+
+  it('keeps the first JSON when the response arrived but reading the body takes longer', async () => {
+    vi.useFakeTimers();
+    const data = Promise.withResolvers<string>();
+    const json = ok();
+    const text = await json.text();
+    vi.spyOn(json, 'text').mockReturnValue(data.promise);
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : json));
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(3500);
+    data.resolve(text);
+    await expect(topic).resolves.toMatchObject({ title: 'Topic' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['slow', 'failed', 'empty'])('skips the early retry for %s HTML', async (mode) => {
+    vi.useFakeTimers();
+    const data = Promise.withResolvers<Response>();
+    const doc = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<Fetcher>(async (url) => {
+      if (url === api) return data.promise;
+      if (mode === 'slow') return doc.promise;
+      return new Response('', { status: mode === 'failed' ? 503 : 200 });
+    });
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(3500);
+    data.resolve(ok());
+    await vi.advanceTimersByTimeAsync(1);
+    doc.resolve(html(body));
+    await expect(topic).resolves.toMatchObject({ title: 'Topic' });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([403, 429])('does not retry an HTTP %i response', async (status) => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Response('', { status })));
+    await expect(open(fetcher)).rejects.toMatchObject({ status });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['rejected', 'mismatched'])('cancels a pending HTML request when the JSON is %s', async (mode) => {
+    vi.useFakeTimers();
+    const json =
+      mode === 'rejected' ? new Response('', { status: 429 }) : topicResponse({ id: 1, title: 'Other', replies: 0 });
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? new Promise<Response>(() => {}) : json));
+    const settled = open(fetcher).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(100);
+    const htmlSignal = fetcher.mock.calls.find(([url]) => url === page)?.[1]?.signal;
+    expect(htmlSignal?.aborted).toBe(true);
+    const error = await settled;
+    if (mode === 'rejected') expect(error).toMatchObject({ status: 429 });
+    else expect(error).toHaveProperty('message', 'V2EX 返回的主题与请求不符');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps only the matching JSON when the V2EX HTML is redirected to another topic (TOPIC-01/03)', async () => {
+    const other = '<div class="subtle"><div class="topic_content">other supplement</div></div>' + body;
+    const fetcher: Fetcher = async (url) => (url === page ? htmlAt(other, 'https://www.v2ex.com/t/43') : ok());
+    const topic = await open(fetcher);
+    expect(topic).toMatchObject({ id, title: 'Topic', replies: [], replyCompleteness: 'partial' });
+    expect(topic.contentHtml).toContain('code');
+    expect(topic.contentHtml).not.toContain('other supplement');
+    expect(topic.replyWatermark).toBeUndefined();
+    expect(sourceDiagnosticSummary(topic)).toHaveProperty('partialErrorCount', 1);
+  });
+
+  it('does not use another V2EX topic to locate a floor or advance the reply cursor (TOPIC-03)', async () => {
+    const fetcher = vi.fn<Fetcher>(async () => htmlAt(body, 'https://www.v2ex.com/t/43'));
+    for (const position of [
+      { kind: 'target', target: { floor: 1 } },
+      { kind: 'cursor', page: 2, offset: null }
+    ] as const) {
+      await expect(getReplies({ source: 'v2ex', id, order: 'oldest', position, fetcher })).rejects.toThrow(
+        '主题与请求不符'
+      );
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const samePage: Fetcher = async () => htmlAt(body, page + '?p=1#reply1');
+    await expect(firstV2exReplies(id, samePage)).resolves.toMatchObject({ items: [{ commentId: 7001 }] });
+  });
+
+  it.each([1600, 2300])('aborts the active JSON on exit at %i ms without a later replay', async (ms) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Promise<Response>(() => {})));
+    const settled = open(fetcher, controller.signal).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ms);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(await settled).toBeInstanceOf(RequestCanceledError);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(ms < 2000 ? [api, page] : [api, page, api]);
+    expect(fetcher.mock.calls.filter(([url]) => url === api).every(([, init]) => init?.signal?.aborted)).toBe(true);
+  });
+
+  it('keeps a JSON that finishes during the grace period, without aborting it later', async () => {
+    vi.useFakeTimers();
+    const data = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : data.promise));
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(1999);
+    data.resolve(ok());
+    await expect(topic).resolves.toMatchObject({ title: 'Topic' });
+    await vi.advanceTimersByTimeAsync(16000);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page]);
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+  });
+
+  it('retries the interrupted JSON alone when another request rotates the V2EX connection during the grace period', async () => {
+    vi.useFakeTimers();
+    const first = Promise.withResolvers<Response>();
+    const fetcher = vi
+      .fn<Fetcher>(async (url) => (url === page ? html(body) : ok()))
+      .mockReturnValueOnce(first.promise);
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(500);
+    publishReadNetworkRuntimeRotation(getReadNetworkRuntimeSnapshot().generation + 1, 'v2ex');
+    first.reject(new TypeError('Network request failed'));
+    await expect(topic).resolves.toMatchObject({ title: 'Topic', replies: [{ floor: 1 }] });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page, api]);
+  });
+
+  it('does not spend a third JSON request after the gateway has already retried a failed page', async () => {
+    vi.useFakeTimers();
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const fetcher = vi
+      .fn<Fetcher>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(html(body));
+    const topic = open(fetcher);
+    await vi.advanceTimersByTimeAsync(100);
+    publishReadNetworkRuntimeRotation(getReadNetworkRuntimeSnapshot().generation + 1, 'v2ex');
+    first.reject(new TypeError('Network request failed'));
+    await vi.advanceTimersByTimeAsync(3000);
+    second.resolve(ok());
+    await expect(topic).resolves.toMatchObject({ title: 'Topic', replies: [{ floor: 1 }] });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page, api, page]);
+  });
+
+  it('does not replay an HTTP rejection even if its body stalls before HTML arrives', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    setDiagnosticWriter((event) => {
+      events.push(event.operation);
+    });
+    const json = new Response('', { status: 429 });
+    vi.spyOn(json, 'text').mockReturnValue(new Promise<string>(() => {}));
+    const web = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? web.promise : json));
+    const settled = open(fetcher, undefined, 3000).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(100);
+    web.resolve(html(body));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await settled).toBeInstanceOf(RequestTimeoutError);
+    expect(events).not.toContain('rotate-read-runtime');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a pending HTML body after the topic JSON has already completed', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const web = html(body);
+    const text = Promise.withResolvers<string>();
+    vi.spyOn(web, 'text').mockReturnValue(text.promise);
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? web : ok()));
+    const settled = open(fetcher, controller.signal).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(250);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(10);
+    const state = await Promise.race([settled, Promise.resolve('pending')]);
+    text.resolve(body);
+    expect(state).toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('never replays a successful HTML request when the budget expires before the grace period', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    setDiagnosticWriter((event) => {
+      events.push(event.operation);
+    });
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Promise<Response>(() => {})));
+    const settled = open(fetcher, undefined, 1200).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await settled).toBeInstanceOf(RequestTimeoutError);
+    expect(events).not.toContain('rotate-read-runtime');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page]);
+  });
+
+  it('never dispatches a JSON retry for a disabled source', async () => {
+    vi.useFakeTimers();
+    let enabled = true;
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Promise<Response>(() => {})));
+    const reader = createReadGateway({
+      anonymousFetcher: fetcher,
+      fetcher: vi.fn(),
+      nodeSeekUserAgent: () => '',
+      getEnabledSources: () => (enabled ? ['v2ex'] : [])
+    });
+    const settled = reader.getTopic({ source: 'v2ex', id }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1000);
+    enabled = false;
+    await vi.advanceTimersByTimeAsync(16000);
+    expect(await settled).toBeInstanceOf(Error);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page]);
+  });
+
+  it('shares the original deadline with the retry and never replays the whole topic', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    setDiagnosticWriter((event) => {
+      events.push(event.operation);
+    });
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Promise<Response>(() => {})));
+    const settled = open(fetcher, undefined, 3000).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([api, page, api]);
+    expect(fetcher.mock.calls[2]?.[1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await settled).toBeInstanceOf(RequestTimeoutError);
+    expect(fetcher.mock.calls[2]?.[1]?.signal?.aborted).toBe(true);
+    expect(events).not.toContain('rotate-read-runtime');
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe('Android local sources', () => {
   it('keeps literal markup and entities in unrendered V2EX topic and reply text', async () => {
@@ -648,45 +950,33 @@ describe('Android local sources', () => {
   });
 
   it('exposes V2EX body and usable first-page rows without reading linked pages in the Topic query', async () => {
-    const rows = replyRowsFrom(92000);
-    let pageCalls = 0;
-    let replyApiCalls = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('/api/topics/show.json')) {
-        return topicResponse({
+    const api = 'https://www.v2ex.com/api/topics/show.json?id=1232881';
+    const page = 'https://www.v2ex.com/t/1232881';
+    const fetcher = routeFetcher([
+      [
+        { exact: api },
+        topicResponse({
           id: 1232881,
           title: 'V2EX reply snapshot race',
           replies: 105,
           content_rendered: '<p>body remains available</p>'
-        });
-      }
-      if (input.includes('/api/replies/show.json')) {
-        replyApiCalls += 1;
-        throw new Error('public replies API must not run during the topic read');
-      }
-      if (input === 'https://www.v2ex.com/t/1232881') {
-        return html(`
-          <script type="application/ld+json">{"commentCount":106,"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":106}]}</script>
-          ${rows(1, 100)}
-          <a href="?p=2">2</a>
-        `);
-      }
-      if (input === 'https://www.v2ex.com/t/1232881?p=2') {
-        pageCalls += 1;
-        throw new Error('the topic read must not wait for page two');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+        })
+      ],
+      [{ exact: page }, replyPage(106, replyRows(92000, firstPageFloors), '<a href="?p=2">2</a>')],
+      unexpectedRoute()
+    ]);
 
     const topic = await getTopic({ source: 'v2ex', id: '1232881', fetcher });
-
     expect(topic.contentHtml).toContain('body remains available');
-    expect(topic.replyCount).toBe(106);
-    expect(topic.replies.map(({ floor }) => floor)).toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
-    expect(topic).toMatchObject({ replyCompleteness: 'complete', replyHasMore: true, replyNextPage: 2 });
+    expect(topic.replies.map(({ floor }) => floor)).toEqual(firstPageFloors);
+    expect(topic).toMatchObject({
+      replyCount: 106,
+      replyCompleteness: 'complete',
+      replyHasMore: true,
+      replyNextPage: 2
+    });
     expect(sourceDiagnosticSummary(topic)).toMatchObject({ parserVariant: 'html-topic' });
-    expect(pageCalls).toBe(0);
-    expect(replyApiCalls).toBe(0);
+    expect(fetcher.mock.calls.map(([input]) => input).sort()).toEqual([api, page]);
   });
 
   it('reads a linked V2EX page only when its cursor is requested and preserves its retry', async () => {
@@ -723,13 +1013,12 @@ describe('Android local sources', () => {
   });
 
   it('keeps every parsed V2EX page row when a later declaration changes', async () => {
-    const rows = replyRowsFrom(93000);
-    const declaration = (count: number) => `
-      <script type="application/ld+json">{"commentCount":${count},"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":${count}}]}</script>
-    `;
     const fetcher = routeFetcher([
-      [{ exact: 'https://www.v2ex.com/t/1232881' }, html(`${declaration(106)}${rows(1, 100)}<a href="?p=2">2</a>`)],
-      [{ exact: 'https://www.v2ex.com/t/1232881?p=2' }, html(`${declaration(105)}${rows(101, 105)}`)],
+      [
+        { exact: 'https://www.v2ex.com/t/1232881' },
+        replyPage(106, replyRows(93000, firstPageFloors), '<a href="?p=2">2</a>')
+      ],
+      [{ exact: 'https://www.v2ex.com/t/1232881?p=2' }, replyPage(105, replyRows(93000, [101, 102, 103, 104, 105]))],
       unexpectedRoute()
     ]);
 
@@ -810,56 +1099,40 @@ describe('Android local sources', () => {
   });
 
   it('exposes each explicitly linked V2EX page as one reply window', async () => {
-    const rows = replyRowsFrom(90000);
-    let replyApiCalls = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('/api/topics/show.json')) {
-        return topicResponse({
+    const api = 'https://www.v2ex.com/api/topics/show.json?id=1231874';
+    const first = 'https://www.v2ex.com/t/1231874';
+    const second = first + '?p=2';
+    const tail = [101, 102, 103, 104, 105, 106, 107];
+    const fetcher = routeFetcher([
+      [
+        { exact: api },
+        topicResponse({
           id: 1231874,
           title: 'V2EX paged replies',
           replies: 107,
           content_rendered: '<p>detail body</p>'
-        });
-      }
-      if (input.includes('/api/replies/show.json')) {
-        replyApiCalls += 1;
-        throw new Error('public replies API must not run');
-      }
-      if (input === 'https://www.v2ex.com/t/1231874') {
-        return html(`
-          <script type="application/ld+json">{"commentCount":107,"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":107}]}</script>
-          ${rows(1, 100)}
-          <a href="?p=2">2</a>
-        `);
-      }
-      if (input === 'https://www.v2ex.com/t/1231874?p=2') {
-        return html(`
-          <script type="application/ld+json">{"commentCount":107,"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":107}]}</script>
-          ${rows(101, 107)}
-          <a href="?p=1">1</a>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const topic = await getTopic({ source: 'v2ex', id: '1231874', fetcher });
-
-    expect(topic.replyCount).toBe(107);
+        })
+      ],
+      [{ exact: first }, replyPage(107, replyRows(90000, firstPageFloors), '<a href="?p=2">2</a>')],
+      [{ exact: second }, replyPage(107, replyRows(90000, tail), '<a href="?p=1">1</a>')],
+      unexpectedRoute()
+    ]);
+    const requests = () => fetcher.mock.calls.map(([url]) => url);
+    const input = { source: 'v2ex' as const, id: '1231874', fetcher };
+    const topic = await getTopic(input);
     expect(topic.replies).toHaveLength(100);
-    expect(topic).toMatchObject({ replyCompleteness: 'complete', replyHasMore: true, replyNextPage: 2 });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain('https://www.v2ex.com/t/1231874?p=2');
-
-    fetcher.mockClear();
-    const replies = await getReplies({
-      source: 'v2ex',
-      id: '1231874',
-      order: 'oldest',
-      position: { kind: 'cursor', page: 2, offset: null },
-      replyCount: topic.replyCount,
-      fetcher
+    expect(topic).toMatchObject({
+      replyCount: 107,
+      replyCompleteness: 'complete',
+      replyHasMore: true,
+      replyNextPage: 2
     });
+    expect(requests().sort()).toEqual([api, first]);
 
-    expect(replies.items.map(({ floor }) => floor)).toEqual(Array.from({ length: 7 }, (_, index) => index + 101));
+    const read = { ...input, replyCount: topic.replyCount };
+    fetcher.mockClear();
+    const replies = await getReplies({ ...read, order: 'oldest', position: { kind: 'cursor', page: 2, offset: null } });
+    expect(replies.items.map(({ floor }) => floor)).toEqual(tail);
     expect(replies).toMatchObject({
       completeness: 'complete',
       currentPage: 2,
@@ -868,148 +1141,71 @@ describe('Android local sources', () => {
       nextPage: null,
       totalCount: 107
     });
-    expect(replyApiCalls).toBe(0);
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual(['https://www.v2ex.com/t/1231874?p=2']);
+    expect(requests()).toEqual([second]);
 
     fetcher.mockClear();
-    const newestReplies = await getReplies({
-      source: 'v2ex',
-      id: '1231874',
-      order: 'newest',
-      position: { kind: 'start' },
-      replyCount: topic.replyCount,
-      fetcher
-    });
-    expect(newestReplies.items.map(({ floor }) => floor)).toEqual(Array.from({ length: 7 }, (_, index) => 107 - index));
-    expect(newestReplies).toMatchObject({ currentPage: 2, hasMore: true, nextPage: 1, totalCount: 107 });
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
-      'https://www.v2ex.com/t/1231874',
-      'https://www.v2ex.com/t/1231874?p=2'
-    ]);
+    const newest = await getReplies({ ...read, order: 'newest', position: { kind: 'start' } });
+    expect(newest.items.map(({ floor }) => floor)).toEqual([...tail].reverse());
+    expect(newest).toMatchObject({ currentPage: 2, hasMore: true, nextPage: 1, totalCount: 107 });
+    expect(requests()).toEqual([first, second]);
 
     fetcher.mockClear();
-    const targetReplies = await getReplies({
-      source: 'v2ex',
-      id: '1231874',
-      order: 'oldest',
-      position: { kind: 'target', target: { floor: 105 } },
-      replyCount: topic.replyCount,
-      fetcher
-    });
-    expect(targetReplies.items.map(({ floor }) => floor)).toEqual(Array.from({ length: 7 }, (_, index) => index + 101));
-    expect(targetReplies).toMatchObject({ currentPage: 2, previousPage: 1, hasMore: false, nextPage: null });
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
-      'https://www.v2ex.com/t/1231874',
-      'https://www.v2ex.com/t/1231874?p=2'
-    ]);
+    const target = await getReplies({ ...read, order: 'oldest', position: { kind: 'target', target: { floor: 105 } } });
+    expect(target.items.map(({ floor }) => floor)).toEqual(tail);
+    expect(target).toMatchObject({ currentPage: 2, previousPage: 1, hasMore: false, nextPage: null });
+    expect(requests()).toEqual([first, second]);
   });
 
   it.each([
-    {
-      name: 'a changed reply declaration on page two',
-      firstLink: '/t/1231875?p=2',
-      secondCount: 108,
-      secondFloors: Array.from({ length: 7 }, (_, index) => index + 101),
-      expectedSecondFloors: Array.from({ length: 7 }, (_, index) => index + 101),
-      expectedPageCalls: 1
-    },
+    { name: 'a changed reply declaration on page two', count: 108, floors: [101, 102, 103, 104, 105, 106, 107] },
     {
       name: 'a missing floor after the explicit links are exhausted',
-      firstLink: '/t/1231875?p=2',
-      secondCount: 107,
-      secondFloors: [101, 102, 103, 104, 106, 107],
-      expectedSecondFloors: [101, 102, 103, 104, 106, 107],
-      expectedPageCalls: 1
+      count: 107,
+      floors: [101, 102, 103, 104, 106, 107]
     },
     {
       name: 'a duplicate floor and comment id across pages',
-      firstLink: '/t/1231875?p=2',
-      secondCount: 107,
-      secondFloors: [100, 102, 103, 104, 105, 106, 107],
-      expectedSecondFloors: [102, 103, 104, 105, 106, 107],
-      expectedPageCalls: 1
+      count: 107,
+      floors: [100, 102, 103, 104, 105, 106, 107],
+      expected: [102, 103, 104, 105, 106, 107]
     },
-    {
-      name: 'an external pagination link',
-      firstLink: 'https://example.com/t/1231875?p=2',
-      secondCount: 107,
-      secondFloors: Array.from({ length: 7 }, (_, index) => index + 101),
-      expectedSecondFloors: Array.from({ length: 7 }, (_, index) => index + 101),
-      expectedPageCalls: 0
-    }
-  ])('keeps every unique parsed row for $name without using the replies API', async (scenario) => {
-    const rows = (floors: number[]) =>
-      floors
-        .map(
-          (floor) => `
-            <div id="r_${91000 + floor}" class="cell">
-              <span class="no">${floor}</span>
-              <strong><a href="/member/user-${floor}">user-${floor}</a></strong>
-              <div class="reply_content">reply ${floor}</div>
-            </div>
-          `
-        )
-        .join('');
-    let replyApiCalls = 0;
-    let pageCalls = 0;
-    const declaration = (count: number) => `
-      <script type="application/ld+json">{"commentCount":${count},"interactionStatistic":[{"interactionType":"https://schema.org/ReplyAction","userInteractionCount":${count}}]}</script>
-    `;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('/api/topics/show.json')) {
-        return topicResponse({ id: 1231875, title: 'V2EX invalid paged replies', replies: 107 });
-      }
-      if (input.includes('/api/replies/show.json')) {
-        replyApiCalls += 1;
-        return jsonResponse([]);
-      }
-      if (input === 'https://www.v2ex.com/t/1231875') {
-        return html(`
-          ${declaration(107)}
-          ${rows(Array.from({ length: 100 }, (_, index) => index + 1))}
-          <a href="${scenario.firstLink}">2</a>
-        `);
-      }
-      if (input === 'https://www.v2ex.com/t/1231875?p=2') {
-        pageCalls += 1;
-        return html(`${declaration(scenario.secondCount)}${rows(scenario.secondFloors)}`);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    { name: 'an external pagination link', count: 107, floors: [101, 102, 103, 104, 105, 106, 107], external: true }
+  ])(
+    'keeps every unique parsed row for $name without using the replies API',
+    async ({ count, floors, expected, external }) => {
+      const first = 'https://www.v2ex.com/t/1231875';
+      const second = first + '?p=2';
+      const link = external ? 'https://example.com/t/1231875?p=2' : '/t/1231875?p=2';
+      const fetcher = routeFetcher([
+        ['/api/topics/show.json', topicResponse({ id: 1231875, title: 'V2EX invalid paged replies', replies: 107 })],
+        [{ exact: first }, replyPage(107, replyRows(91000, firstPageFloors), `<a href="${link}">2</a>`)],
+        [{ exact: second }, replyPage(count, replyRows(91000, floors))],
+        unexpectedRoute()
+      ]);
+      const input = { source: 'v2ex' as const, id: '1231875', fetcher };
+      const topic = await getTopic(input);
+      expect(topic.replies).toHaveLength(100);
+      expect(topic.replyHasMore).toBe(!external);
 
-    const topic = await getTopic({ source: 'v2ex', id: '1231875', fetcher });
-    expect(topic.replies).toHaveLength(100);
-    expect(topic.replyHasMore).toBe(scenario.expectedPageCalls === 1);
-
-    const firstPage = await getReplies({
-      source: 'v2ex',
-      id: '1231875',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: topic.replyCount,
-      fetcher
-    });
-    const firstPageFloors = Array.from({ length: 100 }, (_, index) => index + 1);
-    expect(firstPage.items.map(({ floor }) => floor)).toEqual(firstPageFloors);
-    expect(replyApiCalls).toBe(0);
-    expect(pageCalls).toBe(0);
-
-    if (scenario.expectedPageCalls) {
-      const secondPage = await getReplies({
-        source: 'v2ex',
-        id: '1231875',
-        order: 'oldest',
-        position: { kind: 'cursor', page: 2, offset: null },
-        replyCount: topic.replyCount,
-        fetcher
-      });
-      expect(secondPage.items.map(({ floor }) => floor)).toEqual(scenario.expectedSecondFloors);
+      const read = { ...input, order: 'oldest' as const, replyCount: topic.replyCount };
+      const firstPage = await getReplies({ ...read, position: { kind: 'start' } });
+      expect(firstPage.items.map(({ floor }) => floor)).toEqual(firstPageFloors);
+      expect(fetcher.mock.calls.map(([input]) => input).sort()).toEqual([
+        'https://www.v2ex.com/api/topics/show.json?id=1231875',
+        first,
+        first
+      ]);
+      if (external) {
+        expect(firstPage).toMatchObject({ completeness: 'partial', hasMore: false, nextPage: null, totalCount: 107 });
+        return;
+      }
+      fetcher.mockClear();
+      const secondPage = await getReplies({ ...read, position: { kind: 'cursor', page: 2, offset: null } });
+      expect(secondPage.items.map(({ floor }) => floor)).toEqual(expected ?? floors);
       expect(secondPage).toMatchObject({ completeness: 'partial', totalCount: 107 });
-      expect(pageCalls).toBe(1);
-    } else {
-      expect(firstPage).toMatchObject({ completeness: 'partial', hasMore: false, nextPage: null, totalCount: 107 });
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual([second]);
     }
-  });
+  );
 
   it('keeps valid V2EX rows around a malformed node', async () => {
     const fetcher = v2exTopicPages(
@@ -1240,6 +1436,56 @@ describe('Android local sources', () => {
     expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
       'https://www.v2ex.com/api/replies/show.json?topic_id=811&page=1'
     );
+  });
+
+  it.each([
+    { resource: 'replies', query: 'topic_id=813&page=1' },
+    { resource: 'replies', query: 'topic_id=812&topic_id=813&page=1' },
+    { resource: 'topics', query: 'id=813' }
+  ])(
+    'rejects another V2EX topic at the final $resource API URL after HTTP 503 ($query, TOPIC-03)',
+    async ({ resource, query }) => {
+      const anonymousFetcher = vi.fn<Fetcher>(async (url) => {
+        const path = new URL(url).pathname;
+        if (path === '/t/812') return new Response('', { status: 503 });
+        const response =
+          path === '/api/topics/show.json'
+            ? topicResponse({ id: 812, title: 'Topic', replies: 1 })
+            : jsonResponse([{ id: 7201, member: { username: 'other' }, content_rendered: '<p>other reply</p>' }]);
+        return withResponseUrl(
+          response,
+          path === '/api/' + resource + '/show.json' ? 'https://www.v2ex.com' + path + '?' + query : url
+        );
+      });
+      const gateway = createReadGateway({ anonymousFetcher, fetcher: vi.fn(), nodeSeekUserAgent: () => '' });
+      await expect(
+        gateway.getReplies({ source: 'v2ex', id: '812', order: 'oldest', position: { kind: 'start' } })
+      ).rejects.toThrow('主题与请求不符');
+      expect(anonymousFetcher).toHaveBeenCalledTimes(resource === 'topics' ? 2 : 3);
+    }
+  );
+
+  it('validates the API topic behind both the opening page and fallback collection (TOPIC-01/03)', async () => {
+    const fetcher: Fetcher = async (url) => {
+      if (url.includes('/api/topics/'))
+        return withResponseUrl(topicResponse({ id: 812, title: 'Topic', replies: 1 }), url.replace('812', '813'));
+      return new Response('', { status: 503 });
+    };
+    await expect(getTopic({ source: 'v2ex', id: '812', fetcher })).rejects.toThrow('主题与请求不符');
+    const valid: Fetcher = async (url) => {
+      if (url.includes('/api/topics/'))
+        return withResponseUrl(topicResponse({ id: 812, title: 'Topic', replies: 1 }), url);
+      if (url.includes('/api/replies/'))
+        return withResponseUrl(
+          jsonResponse([{ id: 7201, member: { username: 'alice' }, content: 'reply' }]),
+          'https://www.v2ex.com/api/replies/show.json?page=1&topic_id=812'
+        );
+      return new Response('', { status: 503 });
+    };
+    await expect(firstV2exReplies('812', valid)).resolves.toMatchObject({
+      items: [{ commentId: 7201 }],
+      completeness: 'complete'
+    });
   });
 
   it('falls back to the V2EX replies API only after the origin HTML request fails', async () => {

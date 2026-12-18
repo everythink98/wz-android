@@ -4,11 +4,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { aapt2FromApkSigner, deviceApkSignerSha256, findApkSignerJar, parseApkBadging } from './device-apk-signer.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
 export function inspectDeviceApk(apk) {
   const signer = findApkSignerJar();
   if (!signer) throw new Error('Android apksigner unavailable');
   const badging = execFileSync(aapt2FromApkSigner(signer), ['dump', 'badging', apk], {
+    env: unsignedReleaseChildEnv(process.env, {}),
     encoding: 'utf8',
     windowsHide: true
   });

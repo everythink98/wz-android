@@ -1010,6 +1010,30 @@ describe('network settings transitions', () => {
       health: {},
       crashLines: '',
       jsLines: [
+        {
+          time,
+          source: 'yaohuo',
+          area: 'topic',
+          operation: 'createTopic',
+          phase: 'finish',
+          receiptStatus: 'posted',
+          hasTopicEntry: true,
+          hasMetaRefresh: true,
+          details: 'private-field'
+        },
+        {
+          time,
+          source: 'yaohuo',
+          area: 'reply',
+          operation: 'submit',
+          phase: 'parse',
+          receiptStatus: 'posted',
+          isJson: true,
+          status: 200,
+          replyCode: 'OK',
+          hasReplyFloor: true,
+          message: 'private-field'
+        },
         { ...sourceFailure, operation: 'getAccountOverview', reason: 'invalid_response' },
         { ...sourceFailure, operation: 'attendance', reason: 'timeout' },
         { ...verificationEvent, verificationAction: 'load-end' },
@@ -1044,6 +1068,8 @@ describe('network settings transitions', () => {
     expect(await view.findByText('暂时无法读取网络日志，请刷新重试。')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
     expect(await view.findByText('HTTP 200')).toBeTruthy();
+    expect(view.getByText('发布成功 · 主题链接、跳转')).toBeTruthy();
+    expect(view.getByText('回复成功 · HTTP 200 · JSON · OK · 已返回楼层')).toBeTruthy();
     expect(view.getAllByText(/^\d{2}:\d{2}:\d{2}$/).length).toBeGreaterThan(1);
     expect(view.getAllByRole('header', { name: '2026年11月22日' })).toHaveLength(1);
     expect(view.getByText('响应格式不符')).toBeTruthy();
@@ -1051,7 +1077,7 @@ describe('network settings transitions', () => {
     expect(view.getByText('TLS 握手失败')).toBeTruthy();
     expect(view.queryByText(/private-field/)).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '仅看失败' }));
-    expectNoTexts(view, 'HTTP 200', '连接已关闭');
+    expectNoTexts(view, 'HTTP 200', '连接已关闭', '回复成功 · HTTP 200 · JSON · OK · 已返回楼层');
     expectTexts(view, '连接被拒绝', '响应格式不符');
     await fireEvent.press(view.getByRole('button', { name: '复制日志' }));
     expect(copy).toHaveBeenCalledWith(

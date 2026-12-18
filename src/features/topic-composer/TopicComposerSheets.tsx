@@ -178,7 +178,7 @@ export function YaohuoTopicOptions({
             style={[styles.chip, draft.kind === kind && styles.selectedChip]}
             onPress={() => updateYaohuo((value) => ({ ...value, kind }))}
           >
-            <Check size={16} color={draft.kind === kind ? theme.primary : 'transparent'} />
+            {draft.kind === kind ? <Check size={16} color={theme.primary} /> : null}
             <Text style={[styles.text, draft.kind === kind && styles.selectedText]}>{kindLabels[kind]}</Text>
           </Pressable>
         ))}

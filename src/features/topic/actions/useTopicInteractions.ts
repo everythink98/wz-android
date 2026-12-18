@@ -23,7 +23,12 @@ import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import { siteBookmarkActionKey, siteBookmarkNeedsRead } from './actionHelpers';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
-import { type TopicWriteDelivery, HandledMutationError, writeDeliveryOutcome } from './topicActionDelivery';
+import {
+  type TopicWriteDelivery,
+  HandledMutationError,
+  unconfirmedWriteFailure,
+  writeDeliveryOutcome
+} from './topicActionDelivery';
 import type { TopicWriteContext } from './useTopicSiteRequests';
 
 import { updateReplyCache } from './topicReplyWriteCache';
@@ -127,7 +132,7 @@ export function useTopicInteractions({
         if (writeDeliveryOutcome({ dispatchState }, error) === 'uncertain') {
           nodeSeekInteractionChecks.set(checkKey, true);
           if (currentWritableTicket(ticket)) notify('结果待核对。再次点击此操作可读取原站状态。');
-          throw new HandledMutationError('结果待核对', 'failure', 'unconfirmed');
+          throw unconfirmedWriteFailure(error, '结果待核对');
         }
         if (error instanceof HandledMutationError && currentWritableTicket(ticket)) notify(error.message);
         throw error;

@@ -1,8 +1,7 @@
 import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { ContentSourceDisabledState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
-import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
+import { ContentSourceDisabledState, AccountUnavailableState } from '@/ui/controls/FeedbackStates';
 import { useMoreRouteRuntime } from './MoreRouteRuntime';
 import { useLinuxDoCredit } from './useLinuxDoCredit';
 import { LinuxDoCreditScreen } from './LinuxDoCreditScreen';
@@ -25,14 +24,7 @@ export function LinuxDoCreditRoute({ navigation, route }: NativeStackScreenProps
     transactions: true
   });
   if (!enabled) return <ContentSourceDisabledState source="linuxdo" navigation={navigation} />;
-  if (!sameIdentity)
-    return (
-      <RecoverableEmptyState
-        message="账号已变化或暂不可用，请返回账号中心"
-        actionLabel="返回账号中心"
-        onAction={() => goBackFromFocusedRoute(navigation)}
-      />
-    );
+  if (!sameIdentity) return <AccountUnavailableState navigation={navigation} />;
   return (
     <LinuxDoCreditScreen
       account={controller.account}

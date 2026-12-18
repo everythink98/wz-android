@@ -11,4 +11,4 @@ export {
   isConfirmedNodeSeekAction,
   nodeSeekInteractionReceipt
 } from '@/sources/nodeseek/actionClient';
-export { discourseActionResponseMessage } from '@/sources/discourse/actionRequest';
+export { discourseActionResponseMessage, discourseWriteEvidence } from '@/sources/discourse/actionRequest';

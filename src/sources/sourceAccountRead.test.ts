@@ -345,12 +345,24 @@ describe('source account read', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps ordinary content with exact NodeSeek login links unknown', async () => {
-    const fetcher = nodeSeekAccountPages(
+  it.each([
+    [
+      'login tutorials',
       '<article><a href="/signIn.html">登录教程</a><a href="/register.html">注册教程</a></article>',
       '<main>设置页面暂时无法读取</main>'
-    );
-
+    ],
+    [
+      'author links near sign-out',
+      '<a href="/space/4706">帖子作者</a><a href="/setting"></a><a href="/api/account/signOut"></a>',
+      '<main>设置页面</main>'
+    ],
+    [
+      'UID text beside an author',
+      '<article>如何查看 UID: 4706</article><a href="/space/4706">帖子作者</a>',
+      '<main>设置页面</main>'
+    ]
+  ])('does not infer the NodeSeek session from %s', async (_case, home, settings) => {
+    const fetcher = nodeSeekAccountPages(home, settings);
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
@@ -410,28 +422,6 @@ describe('source account read', () => {
       id: '15105',
       username: '新账号'
     });
-  });
-
-  it('does not read the current NodeSeek account from sign-out-adjacent post author links', async () => {
-    const fetcher = nodeSeekAccountPages(
-      `
-          <a href="/space/4706">帖子作者</a>
-          <a href="/setting"></a>
-          <a href="/api/account/signOut"></a>
-        `,
-      '<main>设置页面</main>'
-    );
-
-    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
-  });
-
-  it('does not use UID text beside a homepage author link as current-session proof', async () => {
-    const fetcher = nodeSeekAccountPages(
-      '<article>如何查看 UID: 4706</article><a href="/space/4706">帖子作者</a>',
-      '<main>设置页面</main>'
-    );
-
-    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('keeps a proven Yaohuo identity without reading profile or activity pages', async () => {

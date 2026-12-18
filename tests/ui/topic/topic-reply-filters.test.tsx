@@ -1141,6 +1141,33 @@ async function showNewestRepliesFirst(view: Awaited<ReturnType<typeof renderTopi
   await pressLabels(view, '回复排序，当前正序', '倒序');
 }
 
+function spyOnReplyItem() {
+  const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
+    '@/features/topic/components/ReplyItem'
+  );
+  const actual = jest.requireActual<typeof import('@/features/topic/components/ReplyItem')>(
+    '@/features/topic/components/ReplyItem'
+  );
+  return jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+}
+
+async function renderPreviousWindow(windowTopic: TopicDetail, order: 'oldest' | 'newest') {
+  const onLoadPreviousReplies = jest.fn<() => void>();
+  const harnessProps = {
+    onLoadPreviousReplies,
+    replyHasPrevious: true,
+    selectedTopic: windowTopic,
+    topicDetail: windowTopic
+  };
+  const view = await renderTopic({
+    ...harnessProps,
+    replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 },
+    topicReplies: windowTopic.replies
+  });
+  if (order === 'newest') await showNewestRepliesFirst(view);
+  return { view, harnessProps, onLoadPreviousReplies };
+}
+
 describe('NodeSeek reply count availability', () => {
   it('omits an unavailable NodeSeek total instead of showing the loaded window size', async () => {
     const nodeSeekTopic = {
@@ -1824,13 +1851,7 @@ describe('Topic reply filters', () => {
     }
   );
   it('marks new rows using the fixed entry watermark across arbitrary windows and never infers it from the count', async () => {
-    const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
-      '@/features/topic/components/ReplyItem'
-    );
-    const actual = jest.requireActual<typeof import('@/features/topic/components/ReplyItem')>(
-      '@/features/topic/components/ReplyItem'
-    );
-    const renderer = jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+    const renderer = spyOnReplyItem();
     try {
       const detail = { ...topic, source: 'nodeseek' as const, replyCount: 100 };
       const rows = (floors: number[]) => floors.map((floor) => ({ ...sourceReplies[0], commentId: floor, floor }));
@@ -1942,13 +1963,7 @@ describe('Topic reply filters', () => {
     expect(view.queryByText('暂无回复')).toBeNull();
   });
   it('shows the badges supplied by NodeSeek for the opening author and reply authors', async () => {
-    const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
-      '@/features/topic/components/ReplyItem'
-    );
-    const actual = jest.requireActual<typeof import('@/features/topic/components/ReplyItem')>(
-      '@/features/topic/components/ReplyItem'
-    );
-    const renderer = jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+    const renderer = spyOnReplyItem();
     const topicDetail: TopicDetail = {
       ...topic,
       source: 'nodeseek',
@@ -1974,13 +1989,7 @@ describe('Topic reply filters', () => {
   ] as const)(
     'hides new-reply controls when a $source topic closes while preserving reading and reopening',
     async ({ source, url }) => {
-      const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
-        '@/features/topic/components/ReplyItem'
-      );
-      const actual = jest.requireActual<typeof import('@/features/topic/components/ReplyItem')>(
-        '@/features/topic/components/ReplyItem'
-      );
-      const renderer = jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+      const renderer = spyOnReplyItem();
       try {
         const opening: TopicDetail = {
           ...topic,
@@ -6250,25 +6259,13 @@ describe('Topic reply filters', () => {
   it.each(replyWindowCases)(
     'continues upward through successive windows only while the reader moves ($source $order)',
     async ({ source, url, order }) => {
-      const onLoadPreviousReplies = jest.fn<() => void>();
       const windowReplies = Array.from({ length: 10 }, (_, index) => ({
         ...sourceReplies[0],
         commentId: index + 101,
         floor: order === 'oldest' ? index + 101 : 110 - index
       }));
       const windowTopic: TopicDetail = { ...topic, source, url, replies: windowReplies, replyCount: 1000 };
-      const harnessProps = {
-        onLoadPreviousReplies,
-        replyHasPrevious: true,
-        selectedTopic: windowTopic,
-        topicDetail: windowTopic
-      };
-      const view = await renderTopic({
-        ...harnessProps,
-        replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 },
-        topicReplies: windowReplies
-      });
-      if (order === 'newest') await showNewestRepliesFirst(view);
+      const { view, harnessProps, onLoadPreviousReplies } = await renderPreviousWindow(windowTopic, order);
       const boundaryIndex = lastFlashListItemTypes.indexOf('replyWindowStart');
       const boundaryY = (boundaryIndex + 1) * 200;
       mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: (index + 1) * 200, width: 320, height: 200 }));
@@ -6679,7 +6676,6 @@ describe('Topic reply filters', () => {
   it.each(replyWindowCases)(
     'prefetches before the previous button is visible ($source $order)',
     async ({ source, url, order }) => {
-      const onLoadPreviousReplies = jest.fn<() => void>();
       const replyForFloor = (floor: number): Reply => ({
         author: `author-${floor}`,
         contentHtml: `<p>reply-${floor}</p>`,
@@ -6690,18 +6686,7 @@ describe('Topic reply filters', () => {
         replyForFloor(order === 'oldest' ? index + 11 : 20 - index)
       );
       const windowTopic: TopicDetail = { ...topic, id: '101', source, url, replies: windowReplies, replyCount: 30 };
-      const harnessProps = {
-        onLoadPreviousReplies,
-        replyHasPrevious: true,
-        selectedTopic: windowTopic,
-        topicDetail: windowTopic
-      };
-      const view = await renderTopic({
-        ...harnessProps,
-        replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 },
-        topicReplies: windowReplies
-      });
-      if (order === 'newest') await showNewestRepliesFirst(view);
+      const { view, harnessProps, onLoadPreviousReplies } = await renderPreviousWindow(windowTopic, order);
 
       const data = lastFlashListProps.data as { type: string; reply?: Reply }[];
       const visibleReplies = data.filter(

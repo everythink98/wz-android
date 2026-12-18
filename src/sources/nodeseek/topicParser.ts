@@ -953,10 +953,21 @@ export function normalizePostData(
   };
 }
 
-function renderedFields<T extends object>(value: T): Partial<T> {
-  return Object.fromEntries(
-    Object.entries(value).filter(([, field]) => field !== undefined && field !== null && field !== '')
+function renderedPostFields<T extends Reply | TopicDetail>(rendered: T, embedded: T) {
+  const fields = Object.fromEntries(
+    Object.entries(rendered).filter(([, field]) => field !== undefined && field !== null && field !== '')
   ) as Partial<T>;
+  fields.author = rendered.author || embedded.author;
+  fields.createdAt = rendered.createdAt || embedded.createdAt;
+  fields.commentId = rendered.commentId ?? embedded.commentId;
+  fields.upvoteCount = rendered.upvoteCount ?? embedded.upvoteCount;
+  fields.likeCount = rendered.likeCount ?? embedded.likeCount;
+  fields.dislikeCount = rendered.dislikeCount ?? embedded.dislikeCount;
+  fields.upvoted = rendered.upvoted ?? embedded.upvoted;
+  fields.liked = rendered.liked ?? embedded.liked;
+  fields.disliked = rendered.disliked ?? embedded.disliked;
+  fields.canEdit = embedded.canEdit ?? rendered.canEdit;
+  return fields;
 }
 
 function nodeSeekReplyHasBody(reply?: Reply) {
@@ -983,19 +994,9 @@ export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): R
   const body = nodeSeekReplyHasBody(rendered) ? rendered : embedded;
   return {
     ...embedded,
-    ...renderedFields(rendered),
-    author: rendered.author || embedded.author,
+    ...renderedPostFields(rendered, embedded),
     contentHtml: body.contentHtml,
     preparedContent: body.preparedContent,
-    createdAt: rendered.createdAt || embedded.createdAt,
-    commentId: rendered.commentId ?? embedded.commentId,
-    upvoteCount: rendered.upvoteCount ?? embedded.upvoteCount,
-    likeCount: rendered.likeCount ?? embedded.likeCount,
-    dislikeCount: rendered.dislikeCount ?? embedded.dislikeCount,
-    upvoted: rendered.upvoted ?? embedded.upvoted,
-    liked: rendered.liked ?? embedded.liked,
-    disliked: rendered.disliked ?? embedded.disliked,
-    canEdit: embedded.canEdit ?? rendered.canEdit,
     canLike: embedded.canLike ?? rendered.canLike,
     canDelete: embedded.canDelete ?? rendered.canDelete,
     deletePath: embedded.deletePath ?? rendered.deletePath,
@@ -1034,20 +1035,10 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
   const replyHasMore = useRenderedCursor || Boolean(embedded.replyHasMore);
   return {
     ...embedded,
-    ...renderedFields(rendered),
+    ...renderedPostFields(rendered, embedded),
     title: rendered.title || embedded.title,
-    author: rendered.author || embedded.author,
     contentHtml: rendered.contentHtml || embedded.contentHtml,
-    createdAt: rendered.createdAt || embedded.createdAt,
     lastReplyAt: embedded.replyCount === 0 ? undefined : embedded.lastReplyAt || rendered.lastReplyAt,
-    commentId: rendered.commentId ?? embedded.commentId,
-    canEdit: embedded.canEdit ?? rendered.canEdit,
-    upvoteCount: rendered.upvoteCount ?? embedded.upvoteCount,
-    likeCount: rendered.likeCount ?? embedded.likeCount,
-    dislikeCount: rendered.dislikeCount ?? embedded.dislikeCount,
-    upvoted: rendered.upvoted ?? embedded.upvoted,
-    liked: rendered.liked ?? embedded.liked,
-    disliked: rendered.disliked ?? embedded.disliked,
     collectionCount: rendered.collectionCount ?? embedded.collectionCount,
     collected: rendered.collected ?? embedded.collected,
     closed: rendered.closed ?? embedded.closed,

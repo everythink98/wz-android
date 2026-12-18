@@ -209,7 +209,7 @@ class FullscreenPlayerActivityEarlyExitTest {
     val host = controller.get()
     val inline = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
     val fullscreen = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
-    val type = inline.javaClass
+    val type = Class.forName("androidx.media3.ui.PlayerView")
     val bind = type.getMethod("setPlayer", Player::class.java)
     val boundPlayer = type.getMethod("getPlayer")
     val video = object : SimpleBasePlayer(Looper.getMainLooper()) {

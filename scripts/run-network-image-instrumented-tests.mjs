@@ -1,4 +1,5 @@
 import { runProofCleanup } from './proof-cleanup.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,14 +47,15 @@ if (
     )
 )
   throw new Error(usage);
-const runAdb = (...args) => execFileSync('adb', args, { encoding: 'utf8' });
+const proofEnv = unsignedReleaseChildEnv(process.env, { NODE_ENV: 'production' });
+const runAdb = (args, timeout) => execFileSync('adb', args, { encoding: 'utf8', env: proofEnv, timeout });
 const { serial, avd } = selectConnectedProofDevice(
-  runAdb('devices'),
-  (candidate) => readProofAvd((...args) => runAdb('-s', candidate, ...args)),
+  runAdb(['devices']),
+  (candidate) => readProofAvd((...args) => runAdb(['-s', candidate, ...args])),
   'WZ_ImageRuntime_Test_API35',
   process.env.ANDROID_SERIAL
 );
-const adb = (...args) => runAdb('-s', serial, ...args);
+const adb = (...args) => runAdb(['-s', serial, ...args]);
 if (adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== '35')
   throw new Error(`Expected Android API 35 on ${avd}`);
 const sourceCases = androidInstrumentationCases(
@@ -76,8 +78,7 @@ const cookieStages = [
 
 function runInstrumentation(classes, args, timeout) {
   const expected = selectedAndroidInstrumentationCases(sourceCases, classes);
-  const output = execFileSync(
-    'adb',
+  const output = runAdb(
     [
       '-s',
       serial,
@@ -92,7 +93,7 @@ function runInstrumentation(classes, args, timeout) {
       classes,
       'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
     ],
-    { encoding: 'utf8', timeout }
+    timeout
   );
   process.stdout.write(output);
   verifyAndroidInstrumentation(output, expected);
@@ -128,11 +129,7 @@ function gradle(args) {
     ],
     {
       cwd: android,
-      env: Object.fromEntries(
-        Object.entries({ ...process.env, NODE_ENV: 'production' }).filter(
-          ([name]) => !name.startsWith('WZ_ANDROID_KEY')
-        )
-      ),
+      env: proofEnv,
       shell: process.platform === 'win32',
       stdio: 'inherit'
     }
@@ -224,22 +221,12 @@ ${
     installDeviceApk({ adb, ...artifact, allowNew: true });
   }
   if (platformExports) {
-    const packageState = execFileSync('adb', ['-s', serial, 'shell', 'dumpsys', 'package', 'com.wz.reader'], {
-      encoding: 'utf8'
-    });
+    const packageState = adb('shell', 'dumpsys', 'package', 'com.wz.reader');
     imagePermissionPolicy = /android\.permission\.READ_MEDIA_IMAGES: granted=true/.test(packageState)
       ? 'unchanged'
       : 'revoke-required';
     if (imagePermissionPolicy === 'revoke-required')
-      execFileSync('adb', [
-        '-s',
-        serial,
-        'shell',
-        'pm',
-        'grant',
-        'com.wz.reader',
-        'android.permission.READ_MEDIA_IMAGES'
-      ]);
+      adb('shell', 'pm', 'grant', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES');
   }
   const primaryClasses = topicShare
     ? [
@@ -285,8 +272,7 @@ ${
       'com.wz.reader.PlatformExportInstrumentedTest#safRoundTripCancellationRecreationAndDelayedSharingUseRealExpoBridges'
     );
   for (const classes of batches) {
-    if (platformExports || hardwarePressure)
-      execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
+    if (platformExports || hardwarePressure) adb('shell', 'am', 'force-stop', 'com.wz.reader');
     runInstrumentation(
       classes,
       ['-e', 'proofBuildId', proofBuildId],
@@ -297,7 +283,7 @@ ${
     const webViewFailures = [];
     for (const [argument, value, method] of cookieStages) {
       // These stages must run in separate processes against the same synthetic origin.
-      execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
+      adb('shell', 'am', 'force-stop', 'com.wz.reader');
       try {
         runInstrumentation(`${cookieClass}#${method}`, ['-e', argument, value], 60_000);
       } catch (error) {
@@ -308,7 +294,7 @@ ${
     if (webViewFailures.length)
       throw new AggregateError(webViewFailures, 'WebView cookie restart instrumentation failed');
     // Isolate real decode pressure from the identity owner's late-registered decoder and cached Glide LoadPaths.
-    execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
+    adb('shell', 'am', 'force-stop', 'com.wz.reader');
     runInstrumentation('com.wz.reader.NetworkImagePressureInstrumentedTest', [], 180_000);
   }
 } catch (error) {
@@ -318,15 +304,7 @@ ${
   runProofCleanup(businessFailure, 'Image proof and cleanup failed', [
     () => {
       if (imagePermissionPolicy === 'revoke-required')
-        execFileSync('adb', [
-          '-s',
-          serial,
-          'shell',
-          'pm',
-          'revoke',
-          'com.wz.reader',
-          'android.permission.READ_MEDIA_IMAGES'
-        ]);
+        adb('shell', 'pm', 'revoke', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES');
     },
     () => {
       if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))

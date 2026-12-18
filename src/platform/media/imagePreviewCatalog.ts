@@ -15,7 +15,12 @@ import {
 } from '@/domain/forum/forumContentMedia';
 import { linkDiagnosticRefs } from '@/platform/diagnostics/diagnosticPolicy';
 import type { ForumMediaRequestContext } from './mediaRequestContext';
-import { createImageRequestReferrerResolver, isHttpOrHttpsUrl, normalizeImagePreviewUrl } from './imageRequestSource';
+import {
+  createImageRequestReferrerResolver,
+  isHttpOrHttpsUrl,
+  mediaReferrerIdentity,
+  normalizeImagePreviewUrl
+} from './imageRequestSource';
 import {
   normalizeMediaReferrerPolicy,
   type MediaReferrerContext,
@@ -174,8 +179,8 @@ export function projectImagePreviewCatalog(
   type UrlEntry = Position & { policy: Policy; variants?: Map<Policy, Position> };
   const items: ImagePreviewItem[] = [];
   const byUrl = new Map<string, UrlEntry>();
-  const referrerForUrl = mediaContext?.referrer ? createImageRequestReferrerResolver(mediaContext) : undefined;
-  // Only compare effective Referers when the same URL occurs under different policies.
+  const referrerForUrl = mediaContext ? createImageRequestReferrerResolver(mediaContext) : undefined;
+  // Only compare the complete referrer policy if a URL recurs under different policies.
   function position(url: string, policy: Policy, register = false): Position {
     const first = byUrl.get(url);
     if (!first) {
@@ -187,10 +192,10 @@ export function projectImagePreviewCatalog(
     const known = first.variants?.get(policy);
     if (known) return known;
     const policies = first.variants ?? new Map<Policy, Position>([[first.policy, first]]);
-    const referrer = referrerForUrl(url, policy);
+    const referrer = mediaReferrerIdentity(referrerForUrl(url, policy));
     let found: Position = {};
     for (const [other, index] of policies) {
-      if (referrerForUrl(url, other) === referrer) {
+      if (mediaReferrerIdentity(referrerForUrl(url, other)) === referrer) {
         found = index;
         break;
       }

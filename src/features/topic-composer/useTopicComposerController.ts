@@ -1,25 +1,29 @@
 import { useTopicAttachmentUploadController } from './useTopicAttachmentUploadController';
 import { useUntouchedTopicEditRebase } from './useUntouchedTopicEditRebase';
-import { nodeSeekTopicActions } from '@/sources/topicActionGateway';
-import { loadTopicCreationRules, publishTopic, saveTopicEdit, searchLinuxDoTopicTags } from '@/sources/topicPublishing';
+import { loadTopicCreationRules, searchLinuxDoTopicTags } from '@/sources/topicPublishing';
+import {
+  recordTopicSubmission,
+  sendRecordedTopic,
+  receiptAfterFailure,
+  readReconciledAttempt
+} from './topicSubmission';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
-import { isRecord } from '@/domain/forum/html';
+import { refreshPublishedFeeds } from '@/platform/query/topicWriteCache';
+import { YaohuoEditPasswordRequired } from '@/domain/forum/yaohuoTopicManagement';
 import type { Topic } from '@/domain/forum/models';
 import {
   applyTopicCategory,
   applyTopicEditReceipt,
   hasLinuxDoTopicMetadataConflict,
-  normalizedTopicEditInput,
   sameTopicTag,
   topicSubmissionWithReceipt,
   emptyTopicDraft,
   validateTopicDraft,
-  type CreateTopicResult,
-  type TopicEditResult,
+  type TopicEditContext,
   type TopicCreationSource,
   type TopicDraft,
   type TopicSubmissionAttempt,
@@ -44,8 +48,6 @@ import {
 } from '@/platform/network/request';
 import {
   acknowledgeTopicSubmissionAttempt,
-  beginTopicSubmissionAttempt,
-  checkpointTopicEdit,
   discardTopicDraft,
   loadTopicDraft,
   readLastTopicCreationSource,
@@ -61,7 +63,6 @@ import {
   fetchLinuxDoPollCapabilities,
   resolveLinuxDoUpload
 } from '@/sources/composerGateway';
-import { materializePendingNodeSeekPolls } from '@/sources/pendingNodeSeekPolls';
 
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 
@@ -81,50 +82,6 @@ const SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
 const NO_ERRORS: Record<string, string> = {};
 const PARTIAL_SAVE_MESSAGE = '部分修改已保存，请核对剩余修改后继续';
 const REVIEW_SUBMISSION_MESSAGE = '请先核对上次保存结果';
-function identifier() {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-async function readReconciledAttempt(attempt: TopicSubmissionAttempt) {
-  const stored = await readTopicSubmissionAttempt(attempt.source, attempt.identityKey, attempt.target);
-  if (stored?.id === attempt.id && stored.draftId === attempt.draftId && stored.revision === attempt.revision)
-    return stored;
-  return topicSubmissionWithReceipt(attempt, {
-    status: 'unknown',
-    message: '本机提交记录已变化，请先到原站核对，勿重复提交'
-  });
-}
-
-async function receiptAfterFailure(
-  attempt: TopicSubmissionAttempt,
-  mayHaveSent: boolean,
-  cause: unknown,
-  result?: TopicSubmissionReceipt
-) {
-  if (result)
-    return topicSubmissionWithReceipt(attempt, {
-      status: 'unknown',
-      message: '原站已返回结果，但本机记录保存失败，请先到原站核对，勿重复提交',
-      ...('confirmed' in result && result.confirmed ? { confirmed: result.confirmed } : {})
-    });
-  const verificationRequired =
-    attempt.source === 'linuxdo' && sourceErrorFromUnknown('linuxdo', cause).kind === 'verification-required';
-  const failure: TopicSubmissionReceipt = {
-    status: mayHaveSent ? 'unknown' : 'rejected',
-    message: mayHaveSent ? '提交结果未知，请先到原站核对，勿重复提交' : errorMessage(cause),
-    ...(verificationRequired ? { verificationRequired: true } : {})
-  };
-  try {
-    await settleTopicSubmissionAttempt(attempt, failure);
-    return await readReconciledAttempt(attempt);
-  } catch {
-    return topicSubmissionWithReceipt(attempt, {
-      status: 'unknown',
-      message: '本机记录保存失败，请先到原站核对，勿重复提交'
-    });
-  }
-}
-
 export function useTopicComposerController({
   runtime,
   intent,
@@ -626,6 +583,8 @@ export function useTopicComposerController({
   const {
     loading,
     retry: retryDraft,
+    resumeVerifiedEdit,
+    editPasswordPage,
     recoverInitialEditRead
   } = useTopicDraftHydration({
     scope: { source, identityKey, target, editTopicId },
@@ -693,6 +652,8 @@ export function useTopicComposerController({
     editContext,
     contextLoading,
     failure: contextFailure,
+    editPasswordPage: contextPasswordPage,
+    dismissEditPassword,
     emojiUrls,
     reload: reloadContext,
     reset: resetDraftContext,
@@ -791,18 +752,7 @@ export function useTopicComposerController({
     };
   }, [assertOwner, ownsFocus, runtimeRef]);
 
-  const {
-    hasAttachmentWork,
-    pendingUpload,
-    waitForUploads,
-    attachmentPhase,
-    attachmentProgress,
-    isAttachmentUploadInProgress,
-    cancelAttachmentUpload,
-    uploadFiles,
-    pickAttachments,
-    removeAttachment
-  } = useTopicAttachmentUploadController({
+  const { hasAttachmentWork, pendingUpload, waitForUploads, ...attachments } = useTopicAttachmentUploadController({
     active,
     owner: { source, identityKey, target, sessionEpoch, enabled },
     ownsFocus,
@@ -946,7 +896,7 @@ export function useTopicComposerController({
   }, [source, enabled, loading, draft?.source, editTopicId]);
 
   const uploadDecisionSignal = useDialogSignal(
-    attachmentPhase === 'uploading' && actionVisit.scope !== null ? actionVisit : null
+    attachments.attachmentPhase === 'uploading' && actionVisit.scope !== null ? actionVisit : null
   );
   const travel = useCallback(
     async (next?: TopicCreationSource) => {
@@ -1166,79 +1116,24 @@ export function useTopicComposerController({
         }
       }
       assertCurrent();
-      const submission: TopicSubmissionAttempt = {
-        id: identifier(),
-        source: value.source,
-        identityKey: value.identityKey,
-        ...(editing ? { target: topicDraftTarget(value) } : {}),
-        ...(editing && value.additionalReward ? { additionalReward: value.additionalReward } : {}),
-        draftId: value.id,
-        revision: value.revision,
-        startedAt: Date.now(),
-        status: 'sending'
-      };
-      await beginTopicSubmissionAttempt(submission);
+      const submission = await recordTopicSubmission(value, Boolean(editing));
       recorded = submission;
       installAttempt(submission);
-      let body = value.body;
-      if (value.source === 'nodeseek' && (!editing || value.pendingNodeSeekPolls.length)) {
-        body = await materializePendingNodeSeekPolls({
-          content: body,
-          polls: value.pendingNodeSeekPolls,
-          identityKey: value.identityKey,
-          assertCurrent,
-          confirmReplacement: () =>
-            editing
-              ? confirmOnCurrentRoute('投票已有创建记录', '修改后的投票会创建新对象，继续？', '继续保存')
-              : confirmOnCurrentRoute('投票已有创建记录', '修改后的投票会创建一个新对象，继续？', '继续发布'),
-          notify: runtimeRef.current.notify,
-          createPoll: async (poll, options) => {
-            const response = await nodeSeekTopicActions.createPoll({ poll })({
-              fetcher: withRequestBeforeSend(access.accountFetcher, assertCurrent, options.dispatchState),
-              userAgent: access.userAgent
-            });
-            await options.persistResult(response);
-            assertCurrent();
-            return response;
-          }
-        });
-      }
-      assertCurrent();
-      const fetcher = withRequestBeforeSend(access.fetcher, assertCurrent);
-      let acknowledged: TopicSubmissionAttempt = submission;
-      let result: CreateTopicResult | TopicEditResult;
-      if (editing) {
-        const options = { draft: { ...value, body }, fetcher, userAgent: access.userAgent };
-        result = await saveTopicEdit({
-          ...options,
-          context: editing,
-          checkpoint: (fields) => checkpointTopicEdit(submission, fields, normalizedTopicEditInput(sentDraft, fields))
-        });
-        if (result.status === 'saved') {
-          result = { ...result, confirmed: { ...topicEditChanges(options.draft), ...result.confirmed } };
-        }
-        acknowledged = { ...submission, normalizedFrom: normalizedTopicEditInput(value, result.confirmed) };
-      } else {
-        const options = { input: { draft: value, body }, fetcher, userAgent: access.userAgent };
-        result = await publishTopic(options);
-      }
+      const { result, acknowledged } = await sendRecordedTopic({
+        submission,
+        draft: value,
+        editing,
+        access,
+        assertCurrent,
+        confirmReplacement: () =>
+          editing
+            ? confirmOnCurrentRoute('投票已有创建记录', '修改后的投票会创建新对象，继续？', '继续保存')
+            : confirmOnCurrentRoute('投票已有创建记录', '修改后的投票会创建一个新对象，继续？', '继续发布'),
+        notify: runtimeRef.current.notify
+      });
 
       received = result;
-      if (result.status === 'posted') {
-        const source = value.source;
-        void queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.source(source), 'feed'] });
-        void queryClient.invalidateQueries({
-          queryKey: [...forumQueryKeys.source('all'), 'feed'],
-          predicate: ({ queryKey }) => {
-            const filters = queryKey[3];
-            return (
-              !isRecord(filters) ||
-              typeof filters.enabledSources !== 'string' ||
-              filters.enabledSources.split(',').includes(source)
-            );
-          }
-        });
-      }
+      if (result.status === 'posted') refreshPublishedFeeds(queryClient, value.source);
       const receipt = topicSubmissionWithReceipt(acknowledged, result);
       const published = isAcceptedCreation(result.status);
       const completed = published || result.status === 'saved';
@@ -1275,6 +1170,14 @@ export function useTopicComposerController({
         showReconciledAttempt(await receiptAfterFailure(recorded, dispatchState.mayHaveSent, cause, received));
       } else if (owner && ownsFocus() && isMountedDraft(owner)) setError(errorMessage(cause));
       if (
+        cause instanceof YaohuoEditPasswordRequired &&
+        owner?.source === 'yaohuo' &&
+        owner.edit?.topicId === cause.page.topicId &&
+        ownsFocus() &&
+        isMountedDraft(owner)
+      )
+        reloadContext();
+      if (
         owner?.source === 'linuxdo' &&
         !received &&
         sourceErrorFromUnknown('linuxdo', cause).kind === 'verification-required'
@@ -1303,6 +1206,7 @@ export function useTopicComposerController({
     readEditContext,
     runtimeRef,
     showReconciledAttempt,
+    reloadContext,
     flushDraft,
     acceptSnapshot,
     ownsFocus,
@@ -1314,69 +1218,102 @@ export function useTopicComposerController({
     releaseOperation
   ]);
 
-  const acknowledgeUnknown = useCallback(async () => {
-    if (
-      !ownsFocus() ||
-      operationSubmitting() ||
-      !attempt ||
-      !(await confirmOnCurrentRoute(
-        editTopicId ? '确认未保存的部分' : '确认没有发布成功',
-        editTopicId
-          ? '请在原站核对剩余修改和追加悬赏，确认未生效后才解除再次保存限制。已确认保存的字段不会重发。'
-          : '请先在原站核对。确认未发布后，才解除本稿的再次发布限制。',
-        editTopicId ? '已核对，未保存' : '已核对，未发布'
-      ))
-    )
-      return;
-    if (!ownsFocus()) return;
-    const run = beginOperation('travel');
-    if (!run) return;
-    const ownsAccount = () =>
-      draftRef.current?.source === attempt.source &&
-      siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) === attempt.identityKey;
-    try {
-      if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
-      if (editTopicId) {
-        // Keep the durable checkpoint until its confirmed baseline is safely in the draft.
-        const recorded = await readTopicSubmissionAttempt(attempt.source, attempt.identityKey, target);
-        if (!ownsFocus()) return;
-        if (recorded?.id !== attempt.id) throw new Error('保存记录已变化，请重新进入后核对');
-        const value = await flush();
-        if (!ownsFocus()) return;
-        if (value?.id === recorded.draftId) await applyConfirmedEdit(value, recorded);
-      }
-      if (!ownsFocus()) return;
-      if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
-      if (!(await acknowledgeTopicSubmissionAttempt(attempt.source, attempt.identityKey, attempt.id, target))) {
-        showReconciledAttempt(await readReconciledAttempt(attempt));
+  const acknowledgeUnknown = useCallback(
+    async (outcome: 'posted' | 'not-posted' = 'not-posted') => {
+      const posted = outcome === 'posted';
+      if (posted && (editTopicId || attempt?.source !== 'yaohuo' || attempt.status !== 'unknown')) return;
+      if (
+        !ownsFocus() ||
+        operationSubmitting() ||
+        !attempt ||
+        !(await confirmOnCurrentRoute(
+          posted ? '确认已发布这篇帖子？' : editTopicId ? '确认未保存的部分' : '确认没有发布成功',
+          posted
+            ? '请先在「我的帖子」中核对。确认后将移除已发布的本机草稿，保留后续修改。'
+            : editTopicId
+              ? '请在原站核对剩余修改和追加悬赏，确认未生效后才解除再次保存限制。已确认保存的字段不会重发。'
+              : attempt.source === 'yaohuo'
+                ? '请先到「我的帖子」中核对。确认未发布后，才可以再次发布本稿。'
+                : '请先在原站核对。确认未发布后，才解除本稿的再次发布限制。',
+          posted ? '确认已发布' : editTopicId ? '已核对，未保存' : '已核对，未发布'
+        ))
+      )
         return;
+      if (!ownsFocus()) return;
+      const run = beginOperation('travel');
+      if (!run) return;
+      const ownsAccount = () =>
+        draftRef.current?.source === attempt.source &&
+        siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) === attempt.identityKey;
+      try {
+        if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
+        if (posted) {
+          const value = await flush();
+          if (!value || !ownsFocus() || !ownsAccount()) return;
+          const result = { status: 'posted' as const, message: '已确认发布' };
+          if (!(await settleTopicSubmissionAttempt(attempt, result))) {
+            showReconciledAttempt(await readReconciledAttempt(attempt));
+            return;
+          }
+          refreshPublishedFeeds(queryClient, attempt.source);
+          if (!isMountedDraft(value)) return;
+          const sameDraft = value.id === attempt.draftId && draftRef.current?.revision === attempt.revision;
+          installAttempt(null);
+          setError('');
+          if (sameDraft) {
+            completedSubmission.current = topicSubmissionWithReceipt(attempt, result);
+            retirePublishedDraft(value);
+            await Promise.allSettled(value.attachments.map((file) => removeTopicDraftAttachmentFile(value, file)));
+          }
+          if (ownsFocus()) runtimeRef.current.notify(sameDraft ? result.message : '已确认发布，已保留当前草稿');
+          return;
+        }
+        if (editTopicId) {
+          // Keep the durable checkpoint until its confirmed baseline is safely in the draft.
+          const recorded = await readTopicSubmissionAttempt(attempt.source, attempt.identityKey, target);
+          if (!ownsFocus()) return;
+          if (recorded?.id !== attempt.id) throw new Error('保存记录已变化，请重新进入后核对');
+          const value = await flush();
+          if (!ownsFocus()) return;
+          if (value?.id === recorded.draftId) await applyConfirmedEdit(value, recorded);
+        }
+        if (!ownsFocus()) return;
+        if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
+        if (!(await acknowledgeTopicSubmissionAttempt(attempt.source, attempt.identityKey, attempt.id, target))) {
+          showReconciledAttempt(await readReconciledAttempt(attempt));
+          return;
+        }
+        if (!mounted.current || !ownsAccount()) return;
+        installAttempt(null);
+        setError('');
+        if (hasBaseline(draftRef.current)) reloadContext();
+      } catch (cause) {
+        setError(errorMessage(cause));
+      } finally {
+        releaseOperation(run);
       }
-      if (!mounted.current || !ownsAccount()) return;
-      installAttempt(null);
-      setError('');
-      if (hasBaseline(draftRef.current)) reloadContext();
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      releaseOperation(run);
-    }
-  }, [
-    attempt,
-    ownsFocus,
-    confirmOnCurrentRoute,
-    hasBaseline,
-    runtimeRef,
-    editTopicId,
-    target,
-    flush,
-    applyConfirmedEdit,
-    operationSubmitting,
-    beginOperation,
-    installAttempt,
-    showReconciledAttempt,
-    reloadContext,
-    releaseOperation
-  ]);
+    },
+    [
+      attempt,
+      ownsFocus,
+      confirmOnCurrentRoute,
+      hasBaseline,
+      runtimeRef,
+      editTopicId,
+      target,
+      flush,
+      applyConfirmedEdit,
+      queryClient,
+      isMountedDraft,
+      retirePublishedDraft,
+      operationSubmitting,
+      beginOperation,
+      installAttempt,
+      showReconciledAttempt,
+      reloadContext,
+      releaseOperation
+    ]
+  );
   const discard = useCallback(async () => {
     if (!ownsFocus() || hasAttachmentWork() || !draftRef.current) return;
     const owner = draftRef.current;
@@ -1535,10 +1472,7 @@ export function useTopicComposerController({
     contextLoading,
     busy,
     traveling,
-    attachmentPhase,
-    attachmentProgress,
-    isAttachmentUploadInProgress,
-    cancelAttachmentUpload,
+    ...attachments,
     error,
     contextError: contextFailure.kind === 'none' ? '' : contextFailure.message,
     contextAccountAction:
@@ -1561,13 +1495,25 @@ export function useTopicComposerController({
     discard,
     acknowledgeUnknown,
     searchTags,
-    pickAttachments,
-    uploadFiles,
-    removeAttachment,
     insertMarkup,
     editorServices,
     reloadContext,
     retryDraft,
+    editPasswordPage: editPasswordPage ?? contextPasswordPage,
+    dismissEditPassword: !editPasswordPage && contextPasswordPage ? dismissEditPassword : undefined,
+    resumeEditRead: (context: TopicEditContext) => {
+      if (editPasswordPage) return resumeVerifiedEdit(context);
+      const value = draftRef.current;
+      if (
+        contextPasswordPage &&
+        value?.source === 'yaohuo' &&
+        value.identityKey === context.identityKey &&
+        value.edit?.topicId === context.topicId &&
+        ownsFocus() &&
+        isMountedDraft(value)
+      )
+        installRestoredEdit(context, value.id);
+    },
     recoverInitialEditRead,
     reviewLatest: async () => {
       try {
@@ -1578,6 +1524,8 @@ export function useTopicComposerController({
         reviewEditContext(fresh);
         return fresh.original;
       } catch (cause) {
+        if (cause instanceof YaohuoEditPasswordRequired && cause.page.topicId === editTopicId && ownsFocus())
+          reloadContext();
         setError(errorMessage(cause));
       }
     },

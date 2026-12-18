@@ -33,37 +33,40 @@ import RenderHTML, {
 } from 'react-native-render-html';
 
 import { FORUM_STICKER_TAG, INLINE_FORUM_IMAGE_TAG } from '@/domain/forum/forumContentMedia';
+import { parseForumTopicLink } from '@/domain/forum/links';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { TopicDetail } from '@/domain/forum/models';
 import { normalizeMediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
-import { formatDateTime, sourceLabel } from '@/domain/forum/presentation';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import {
   cachedCompatibleSvgArtifact,
   recoverCompatibleSvgArtifact,
   refreshCompatibleSvgPoster
 } from '@/platform/media/compatibleImageSources';
-import { captureLongTopicImage } from '@/platform/media/topicShareCapture';
+import { captureLongTopicImage, loadTopicShareImage } from '@/platform/media/topicShareCapture';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { errorMessage } from '@/platform/network/errors';
+import { RequestTimeoutError } from '@/platform/network/request';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { buildHtmlRenderingStyles, HTML_ALLOWED_INLINE_STYLES, useForumHtmlFonts } from '@/ui/content/forumHtmlStyles';
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createTheme } from '@/ui/theme/tokens';
 import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
 import { prepareTopicShareContent } from '../topicShareContent';
 import { shareTopicImageFile } from '../shareTopicImageFile';
-import { createTopicShareSheetStyles } from '../shareStyles';
+import { createTopicShareSheetStyles, shareImageStyles, sharePaper, sharePaperInset } from '../shareStyles';
+import { TopicShareFooter, TopicShareHeader, TopicShareMeta, useShareAvatar } from './TopicSharePaper';
 
 type ShareImageOptions = {
   decodeSize: { maxWidth: number; maxHeight: number };
+  packOriginal: boolean;
+  capture: TopicShareCaptureSession;
   mediaContext: ForumMediaRequestContext;
   nodeSeekUserAgent?: string;
   onComplete: (index: number) => void;
   onStart: (index: number) => void;
-  onError: () => void;
+  onError: (problem?: 'failed' | 'timeout') => void;
   width: number;
 };
 
@@ -76,7 +79,8 @@ const tableModels = {
 
 const MAX_SHARE_IMAGE_HEIGHT = 10_000;
 const MAX_SHARE_IMAGE_WIDTH = 1440;
-// The preview retains every drawable for capture. At four bytes per pixel this budgets 192 MiB across them.
+const SHARE_IMAGE_BATCH_SIZE = 4;
+// Keep the original decode budget even if every image needs to stay decoded (192 MiB at four bytes per pixel).
 const MAX_SHARE_DECODE_PIXELS = 48 * 1024 * 1024;
 
 function shareImageDecodeSize(imageCount: number): ShareImageOptions['decodeSize'] {
@@ -90,21 +94,25 @@ type ShareImageAsset = { image: ImageRef | ImageURISource; dimensions?: { width:
 async function decodeShareImage(
   source: ImageURISource & { uri: string },
   declaredSvg: boolean,
-  decodeSize: ShareImageOptions['decodeSize'],
+  { decodeSize, packOriginal, onError }: Pick<ShareImageOptions, 'decodeSize' | 'packOriginal' | 'onError'>,
   signal: AbortSignal
 ): Promise<ShareImageAsset> {
+  const svgOptions = { signal, onTimeout: () => onError('timeout') };
   let artifact = cachedCompatibleSvgArtifact(source);
   if (!artifact && declaredSvg) {
-    artifact = await recoverCompatibleSvgArtifact(source, { signal }).catch(() => null);
+    artifact = await recoverCompatibleSvgArtifact(source, svgOptions).catch((error) => {
+      if (error instanceof RequestTimeoutError) throw error;
+      return null;
+    });
     if (signal.aborted) throw new Error('图片加载已取消');
     if (!artifact && isLinuxDoPacketCover(source.uri)) throw new Error('无法读取最新的红包封面');
   }
   if (!artifact) {
     try {
-      return { image: await Image.loadAsync(source, decodeSize) };
+      return { image: await loadTopicShareImage(source, decodeSize, signal, packOriginal) };
     } catch (error) {
-      if (signal.aborted || declaredSvg) throw error;
-      artifact = await recoverCompatibleSvgArtifact(source, { signal });
+      if (signal.aborted || declaredSvg || error instanceof RequestTimeoutError) throw error;
+      artifact = await recoverCompatibleSvgArtifact(source, svgOptions);
       if (!artifact || signal.aborted) throw error;
     }
   }
@@ -123,11 +131,17 @@ async function decodeShareImage(
     };
   }
   try {
-    return { image: await Image.loadAsync(artifact.posterSource, decodeSize), dimensions: artifact.dimensions };
+    return {
+      image: await loadTopicShareImage(artifact.posterSource, decodeSize, signal),
+      dimensions: artifact.dimensions
+    };
   } catch (error) {
-    if (signal.aborted) throw error;
-    const refreshed = await refreshCompatibleSvgPoster(artifact, { signal });
-    return { image: await Image.loadAsync(refreshed.posterSource, decodeSize), dimensions: refreshed.dimensions };
+    if (signal.aborted || error instanceof RequestTimeoutError) throw error;
+    const refreshed = await refreshCompatibleSvgPoster(artifact, svgOptions);
+    return {
+      image: await loadTopicShareImage(refreshed.posterSource, decodeSize, signal),
+      dimensions: refreshed.dimensions
+    };
   }
 }
 
@@ -155,7 +169,7 @@ const ShareImageContent = memo(function ShareImageContent({
   options: ShareImageOptions;
   tnode: TNode;
 }) {
-  const { decodeSize, mediaContext, nodeSeekUserAgent, onComplete, onError, onStart } = options;
+  const { capture, decodeSize, packOriginal, mediaContext, nodeSeekUserAgent, onComplete, onError, onStart } = options;
   const contentWidth = useForumContentWidth();
   const [asset, setAsset] = useState<ShareImageAsset | null>(null);
   const observed = useRef({ loaded: false, displayed: false });
@@ -167,7 +181,8 @@ const ShareImageContent = memo(function ShareImageContent({
   const referrerPolicy = normalizeMediaReferrerPolicy(tnode.attributes.referrerpolicy);
   useEffect(() => {
     if (!enabled || !mediaContext || !decodeSize) return;
-    const controller = new AbortController();
+    const controller = capture.beginImageLoad();
+    if (!controller) return;
     let decoded: ImageRef | undefined;
     observed.current = { loaded: false, displayed: false };
     setAsset(null);
@@ -175,25 +190,42 @@ const ShareImageContent = memo(function ShareImageContent({
     void decodeShareImage(
       { uri, ...imageSourceFromUrl(uri, { mediaContext, nodeSeekUserAgent, referrerPolicy }) },
       declaredSvg,
-      decodeSize,
+      { decodeSize, packOriginal, onError },
       controller.signal
-    ).then(
-      (loaded) => {
-        decoded = 'release' in loaded.image ? loaded.image : undefined;
-        if (controller.signal.aborted) decoded?.release();
-        else {
+    )
+      .then(
+        (loaded) => {
+          if (controller.signal.aborted) {
+            if ('release' in loaded.image) loaded.image.release();
+            return;
+          }
+          decoded = 'release' in loaded.image ? loaded.image : undefined;
           setAsset(loaded);
+        },
+        (error) => {
+          if (!controller.signal.aborted) onError(error instanceof RequestTimeoutError ? 'timeout' : 'failed');
         }
-      },
-      () => {
-        if (!controller.signal.aborted) onError();
-      }
-    );
+      )
+      .finally(() => capture.finishImageLoad(controller));
     return () => {
       controller.abort();
+      capture.finishImageLoad(controller);
       decoded?.release();
     };
-  }, [declaredSvg, decodeSize, enabled, index, mediaContext, nodeSeekUserAgent, onError, onStart, referrerPolicy, uri]);
+  }, [
+    declaredSvg,
+    decodeSize,
+    enabled,
+    index,
+    capture,
+    packOriginal,
+    mediaContext,
+    nodeSeekUserAgent,
+    onError,
+    onStart,
+    referrerPolicy,
+    uri
+  ]);
   const heightLimit = Math.min(Number(tnode.attributes['data-share-height']) || Infinity, MAX_SHARE_IMAGE_HEIGHT);
   const aspect = size.width ? size.height / size.width : 0;
   const decodedToBudget =
@@ -246,13 +278,13 @@ const ShareImageContent = memo(function ShareImageContent({
         observed.current.displayed = true;
         if (observed.current.loaded) onComplete(index);
       }}
-      onError={onError}
+      onError={() => onError()}
     />
   );
   if (inline) return renderedImage;
   return (
     <View
-      style={{ maxWidth: '100%', alignSelf: sticker ? 'flex-start' : 'stretch' }}
+      style={sticker ? shareImageStyles.sticker : shareImageStyles.block}
       onLayout={({ nativeEvent }) => setContainerWidth(nativeEvent.layout.width)}
     >
       {renderedImage}
@@ -273,27 +305,47 @@ const ShareTableCell: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => 
   );
 };
 
-const defaultTextProps = { selectable: false };
+const defaultTextProps = { selectable: false, textBreakStrategy: 'balanced' } as const;
 const renderersProps = { a: { onPress: () => undefined } };
 
 /** Admission and cancellation belong to one export; preview readiness remains an independent native observation. */
 class TopicShareCaptureSession {
   private run: AbortController | null = null;
-  private mounted = true;
-  private preview = 0;
+  private readonly pendingImages = new Set<AbortController>();
+  private phase: 'active' | 'stopped' | 'closed' = 'active';
   private ready = false;
 
-  constructor(private publishOperation: (action: 'share' | 'save' | null) => void) {}
+  constructor(
+    readonly attempt: number,
+    private publishOperation: (action: 'share' | 'save' | null) => void
+  ) {}
 
   mount() {
-    this.mounted = true;
+    if (this.phase === 'closed') this.phase = 'active';
   }
   close() {
-    this.mounted = false;
-    this.invalidateCapture();
+    this.stopPreview();
+    this.phase = 'closed';
   }
-  acceptsPreview(preview: number) {
-    return this.mounted && preview === this.preview;
+  beginImageLoad() {
+    if (!this.active) return null;
+    const controller = new AbortController();
+    this.pendingImages.add(controller);
+    return controller;
+  }
+  finishImageLoad(controller: AbortController) {
+    this.pendingImages.delete(controller);
+  }
+  stopPreview() {
+    if (!this.active) return false;
+    this.phase = 'stopped';
+    this.invalidateCapture();
+    for (const controller of this.pendingImages) controller.abort();
+    this.pendingImages.clear();
+    return true;
+  }
+  get active() {
+    return this.phase === 'active';
   }
   observeReady(ready: boolean) {
     this.ready = ready;
@@ -303,13 +355,13 @@ class TopicShareCaptureSession {
   }
 
   retryPreview() {
-    if (!this.mounted || this.run) return null;
-    this.preview += 1;
-    return this.preview;
+    if (this.phase !== 'stopped' || this.run) return null;
+    this.close();
+    return new TopicShareCaptureSession(this.attempt + 1, this.publishOperation);
   }
 
   claim(action: 'share' | 'save') {
-    if (!this.ready || !this.mounted || this.run) return null;
+    if (!this.ready || this.phase !== 'active' || this.run) return null;
     const run = new AbortController();
     this.run = run;
     this.publishOperation(action);
@@ -327,34 +379,92 @@ class TopicShareCaptureSession {
   finish(run: AbortController) {
     if (this.run !== run) return;
     this.run = null;
-    if (this.mounted) this.publishOperation(null);
+    if (this.phase !== 'closed') this.publishOperation(null);
   }
 }
 
-export function TopicShareSheet({
-  topic,
-  mediaContext,
-  nodeSeekUserAgent,
-  onClose,
-  onBack
-}: {
+type TopicShareSheetProps = {
   topic: TopicDetail;
   mediaContext: ForumMediaRequestContext;
   nodeSeekUserAgent?: string;
   onClose: () => void;
   onBack?: () => void;
+};
+
+export function TopicShareSheet(props: TopicShareSheetProps) {
+  const { source, id, url } = props.topic;
+  const target = useMemo(() => parseForumTopicLink(url), [url]);
+  return <TopicSharePreview {...props} showQrCode={target?.source === source && target.id === id} />;
+}
+
+type TopicSharePreviewProps = TopicShareSheetProps & { showQrCode: boolean };
+
+export function TopicSharePreview(props: TopicSharePreviewProps) {
+  const { theme } = useReaderThemeStyles(createTopicShareSheetStyles);
+  const [operation, setOperation] = useState<'share' | 'save' | null>(null);
+  const [capture, setCapture] = useState(() => new TopicShareCaptureSession(0, setOperation));
+  useLayoutEffect(() => {
+    capture.mount();
+    return () => capture.close();
+  }, [capture]);
+  const close = () => {
+    capture.close();
+    props.onClose();
+  };
+  const back = () => {
+    capture.close();
+    (props.onBack ?? props.onClose)();
+  };
+  const retry = () => {
+    const next = capture.retryPreview();
+    if (next) setCapture(next);
+  };
+
+  return (
+    <Modal visible backdropColor={theme.surface} animationType="slide" onRequestClose={back}>
+      <NavigationBackdropProvider>
+        <TopicShareAttempt
+          key={capture.attempt}
+          {...props}
+          onClose={close}
+          onBack={props.onBack && back}
+          capture={capture}
+          operation={operation}
+          retry={retry}
+        />
+      </NavigationBackdropProvider>
+    </Modal>
+  );
+}
+
+// Layout, avatar display and decoded images all belong to this mounted preview.
+function TopicShareAttempt({
+  capture,
+  operation,
+  retry,
+  topic,
+  mediaContext,
+  nodeSeekUserAgent,
+  onClose,
+  onBack,
+  showQrCode
+}: TopicSharePreviewProps & {
+  capture: TopicShareCaptureSession;
+  operation: 'share' | 'save' | null;
+  retry: () => void;
 }) {
   const { styles, theme, settings } = useReaderThemeStyles(createTopicShareSheetStyles);
   const { width: windowWidth, fontScale: systemFontScale } = useWindowDimensions();
   const { fontFamily, fontScale, lineHeight } = settings;
+  const avatar = useShareAvatar(topic);
   const forumHtmlFonts = useForumHtmlFonts(fontFamily);
   const width = Math.min(windowWidth - 32, 480);
-  const contentWidth = width - 48;
+  const contentWidth = width - 2 * sharePaperInset;
   const { htmlBaseStyle, htmlClassesStyles, htmlIgnoredStyles, htmlTagsStyles } = useMemo(
     () =>
       buildHtmlRenderingStyles({
         settings: { fontFamily, fontScale, lineHeight },
-        theme: createTheme({ theme: 'light' }),
+        theme: sharePaper,
         enableDiscourseCallouts: isDiscourseSource(topic.source)
       }),
     [fontFamily, fontScale, lineHeight, topic.source]
@@ -362,8 +472,17 @@ export function TopicShareSheet({
   const tagsStyles = useMemo(
     () => ({
       ...htmlTagsStyles,
+      p: { ...htmlTagsStyles.p, marginBottom: 12 },
+      a: { ...htmlTagsStyles.a, color: sharePaper.accent },
+      blockquote: { ...htmlTagsStyles.blockquote, borderLeftColor: sharePaper.primary, color: sharePaper.muted },
       pre: { ...htmlTagsStyles.pre, fontFamily: 'monospace', whiteSpace: 'pre' as const },
-      table: { ...htmlTagsStyles.table, marginBottom: 12 },
+      table: {
+        ...htmlTagsStyles.table,
+        borderLeftWidth: 1,
+        borderTopWidth: 1,
+        borderColor: sharePaper.line,
+        marginBottom: 12
+      },
       td: { ...htmlTagsStyles.td, flex: 1, flexShrink: 1, minWidth: 0 },
       th: { ...htmlTagsStyles.th, flex: 1, flexShrink: 1, minWidth: 0 }
     }),
@@ -389,12 +508,10 @@ export function TopicShareSheet({
     [mediaContext, nodeSeekUserAgent, settings.fontScale]
   );
   const stackActions = windowWidth < 360 || settings.uiFontScale * systemFontScale > 1.3;
+  const compactAuthor = windowWidth < 360 || fontScale * systemFontScale > 1.3;
   const scrollRef = useRef<ScrollViewInstance>(null);
-  const [operation, setOperation] = useState<'share' | 'save' | null>(null);
-  const [capture] = useState(() => new TopicShareCaptureSession(setOperation));
   const [saved, setSaved] = useState(false);
   const [topBarHeight, setTopBarHeight] = useState(0);
-  const [attempt, setAttempt] = useState(0);
   const [completed, setCompleted] = useState<ReadonlySet<number>>(() => new Set());
   const [height, setHeight] = useState(0);
   const [imageProblem, setImageProblem] = useState<'failed' | 'timeout' | null>(null);
@@ -411,14 +528,14 @@ export function TopicShareSheet({
   const source = useMemo(() => ({ html: document.kind === 'ready' ? document.html : '' }), [document]);
   const onImageComplete = useCallback(
     (index: number) => {
-      if (!capture.acceptsPreview(attempt)) return;
+      if (!capture.active) return;
       setCompleted((current) => (current.has(index) ? current : new Set(current).add(index)));
     },
-    [attempt, capture]
+    [capture]
   );
   const onImageStart = useCallback(
     (index: number) => {
-      if (!capture.acceptsPreview(attempt)) return;
+      if (!capture.active) return;
       capture.invalidateCapture();
       setCompleted((current) => {
         if (!current.has(index)) return current;
@@ -427,14 +544,20 @@ export function TopicShareSheet({
         return next;
       });
     },
-    [attempt, capture]
+    [capture]
   );
-  const onImageError = useCallback(() => {
-    if (capture.acceptsPreview(attempt)) setImageProblem('failed');
-  }, [attempt, capture]);
+  const onImageError = useCallback(
+    (problem: 'failed' | 'timeout' = 'failed') => {
+      if (capture.stopPreview()) setImageProblem(problem);
+    },
+    [capture]
+  );
   const imageOptions = useMemo(
     () => ({
       decodeSize,
+      // For one batch, comparing a second decode can cost more memory than it saves.
+      packOriginal: imageCount > SHARE_IMAGE_BATCH_SIZE,
+      capture,
       mediaContext,
       nodeSeekUserAgent,
       onComplete: onImageComplete,
@@ -442,51 +565,37 @@ export function TopicShareSheet({
       onError: onImageError,
       width: contentWidth
     }),
-    [contentWidth, decodeSize, mediaContext, nodeSeekUserAgent, onImageComplete, onImageError, onImageStart]
+    [
+      capture,
+      contentWidth,
+      decodeSize,
+      imageCount,
+      mediaContext,
+      nodeSeekUserAgent,
+      onImageComplete,
+      onImageError,
+      onImageStart
+    ]
   );
-  const images = useMemo(() => ({ limit: completed.size + 4, options: imageOptions }), [completed.size, imageOptions]);
-  useLayoutEffect(() => {
-    capture.mount();
-    return () => capture.close();
-  }, [capture]);
+  const images = useMemo(
+    () => ({ limit: completed.size + SHARE_IMAGE_BATCH_SIZE, options: imageOptions }),
+    [completed.size, imageOptions]
+  );
+  const imagesReady = completed.size === imageCount && avatar.ready;
   useEffect(() => {
-    if (completed.size >= imageCount) {
-      if (imageProblem === 'timeout') setImageProblem(null);
-      return;
-    }
-    if (imageProblem) return;
-    const timeout = setTimeout(() => {
-      if (capture.acceptsPreview(attempt)) setImageProblem((current) => current || 'timeout');
-    }, 30_000);
+    if (document.kind === 'error' || imagesReady || imageProblem) return;
+    const timeout = setTimeout(() => onImageError('timeout'), 30_000);
     return () => clearTimeout(timeout);
-  }, [attempt, capture, completed.size, imageCount, imageProblem]);
+  }, [completed.size, document.kind, imagesReady, imageProblem, onImageError]);
 
   const imageError =
     imageProblem === 'failed' ? '有图片未能加载，请重试。' : imageProblem === 'timeout' ? '图片加载超时，请重试。' : '';
   const error = document.kind === 'error' ? document.message : imageError;
-  const ready = !error && height > 0 && completed.size === imageCount;
-  capture.observeReady(ready);
-  useEffect(() => {
+  const ready = !error && height > 0 && imagesReady;
+  useLayoutEffect(() => {
+    capture.observeReady(ready);
     if (!ready) capture.invalidateCapture();
   }, [capture, ready]);
-  const close = () => {
-    capture.close();
-    onClose();
-  };
-  const back = () => {
-    capture.close();
-    (onBack || onClose)();
-  };
-  const retry = () => {
-    const nextAttempt = capture.retryPreview();
-    if (nextAttempt === null) return;
-    setAttempt(nextAttempt);
-    setCompleted(new Set());
-    setHeight(0);
-    setImageProblem(null);
-    setShareError('');
-    setSaved(false);
-  };
   const exportImage = async (action: 'share' | 'save') => {
     const run = capture.claim(action);
     if (!run) return;
@@ -523,55 +632,48 @@ export function TopicShareSheet({
   };
 
   return (
-    <Modal visible backdropColor={theme.surface} animationType="slide" onRequestClose={back}>
-      <NavigationBackdropProvider>
-        <SafeAreaView style={styles.root}>
-          <View
-            style={[styles.toolbar, styles.toolbarLayer]}
-            onLayout={(event) => setTopBarHeight(event.nativeEvent.layout.height)}
-          >
-            <IconButton
-              icon={onBack ? ArrowLeft : X}
-              label={onBack ? '返回分享方式' : '关闭'}
-              iconOnly
-              ghost
-              onPress={back}
-            />
-            <View style={styles.headingGroup}>
-              <Text accessibilityRole="header" style={styles.heading}>
-                正文长图
-              </Text>
-              {imageCount ? <Text style={styles.subtitle}>{imageCount} 张图片</Text> : null}
-            </View>
-            {onBack ? (
-              <IconButton icon={X} label="关闭" iconOnly ghost onPress={close} />
-            ) : (
-              <View style={styles.headerSpacer} />
-            )}
-          </View>
-          <NavigationBackdropTarget active testID="share-glass-content" topInset={topBarHeight}>
-            <View style={styles.preview}>
-              {document.kind === 'ready' ? (
-                <ScrollView
-                  overScrollMode="never"
-                  key={attempt}
-                  ref={scrollRef}
-                  testID="topic-share-content"
-                  style={[styles.paper, { width }]}
-                  contentContainerStyle={styles.card}
-                  removeClippedSubviews={false}
-                  onContentSizeChange={(_width, nextHeight) => {
-                    if (capture.acceptsPreview(attempt)) setHeight(nextHeight);
-                  }}
-                >
-                  <View style={styles.brandRow}>
-                    <Text style={styles.source}>{sourceLabel(topic.source)}</Text>
-                    <Text style={styles.brand}>阅坛</Text>
-                  </View>
-                  <Text style={styles.title}>{topic.title}</Text>
-                  <Text style={styles.date}>
-                    {[topic.author, topic.createdAt && formatDateTime(topic.createdAt)].filter(Boolean).join(' · ')}
-                  </Text>
+    <SafeAreaView style={styles.root}>
+      <View
+        style={[styles.toolbar, styles.toolbarLayer]}
+        onLayout={(event) => setTopBarHeight(event.nativeEvent.layout.height)}
+      >
+        <IconButton
+          icon={onBack ? ArrowLeft : X}
+          label={onBack ? '返回分享方式' : '关闭'}
+          iconOnly
+          ghost
+          onPress={onBack ?? onClose}
+        />
+        <View style={styles.headingGroup}>
+          <Text accessibilityRole="header" style={styles.heading}>
+            正文长图
+          </Text>
+          {imageCount ? <Text style={styles.subtitle}>{imageCount} 张图片</Text> : null}
+        </View>
+        {onBack ? (
+          <IconButton icon={X} label="关闭" iconOnly ghost onPress={onClose} />
+        ) : (
+          <View style={styles.headerSpacer} />
+        )}
+      </View>
+      <NavigationBackdropTarget active testID="share-glass-content" topInset={topBarHeight}>
+        {/* Cache just the viewport while the progress indicator animates. Export draws the full content separately. */}
+        <View style={styles.preview} renderToHardwareTextureAndroid={operation !== null}>
+          {document.kind === 'ready' ? (
+            <ScrollView
+              overScrollMode="never"
+              ref={scrollRef}
+              testID="topic-share-content"
+              style={[styles.paper, { width }]}
+              contentContainerStyle={styles.canvas}
+              removeClippedSubviews={false}
+              onContentSizeChange={(_width, nextHeight) => {
+                if (capture.active) setHeight(nextHeight);
+              }}
+            >
+              <View style={styles.frame}>
+                <View style={styles.card}>
+                  <TopicShareHeader topic={topic} photo={avatar.photo} compact={compactAuthor} />
                   <ShareImagesContext.Provider value={images}>
                     <RenderHTML
                       {...forumHtmlFonts}
@@ -589,57 +691,55 @@ export function TopicShareSheet({
                       renderersProps={renderersProps}
                     />
                   </ShareImagesContext.Provider>
-                  <View style={styles.footer}>
-                    <Text style={styles.source}>阅读原帖</Text>
-                    <Text style={styles.link}>{topic.url}</Text>
-                  </View>
-                </ScrollView>
-              ) : null}
-              {!error && !shareError && !ready ? (
-                <View pointerEvents="none" style={styles.statusOverlay}>
-                  <ActivityIndicator accessible={false} size={15} color={theme.primary} />
-                  <Text accessibilityLiveRegion="polite" style={styles.status}>
-                    {imageCount ? `加载图片 ${completed.size}/${imageCount}` : '生成预览中'}
-                  </Text>
+                  <TopicShareMeta topic={topic} />
                 </View>
-              ) : null}
+                <TopicShareFooter url={topic.url} showQrCode={showQrCode} />
+              </View>
+            </ScrollView>
+          ) : null}
+          {!error && !shareError && !ready ? (
+            <View pointerEvents="none" style={styles.statusOverlay}>
+              <ActivityIndicator accessible={false} size={15} color={theme.primary} />
+              <Text accessibilityLiveRegion="polite" style={styles.status}>
+                {imageCount ? `加载图片 ${completed.size}/${imageCount}` : '生成预览中'}
+              </Text>
             </View>
-          </NavigationBackdropTarget>
-          <View testID="topic-share-actions" style={styles.actions}>
-            {error || shareError ? (
-              <View style={styles.errorRow}>
-                <Text accessibilityRole="alert" style={styles.error}>
-                  {error || shareError}
-                </Text>
-                {imageError ? <AppButton compact label="重新加载图片" onPress={retry} /> : null}
-              </View>
-            ) : null}
-            <View style={[styles.actionRow, stackActions && styles.stackedActions]}>
-              <View style={[styles.actionSlot, stackActions && styles.stackedButton]}>
-                <AppButton
-                  accessibilityLabel={saved ? '已保存到相册' : '保存到相册'}
-                  icon={saved ? Check : Download}
-                  label={operation === 'save' ? '保存中' : saved ? '已保存到相册' : '保存到相册'}
-                  loading={operation === 'save'}
-                  disabled={!ready || operation !== null || saved}
-                  onPress={() => void exportImage('save')}
-                />
-              </View>
-              <View style={[styles.actionSlot, stackActions && styles.stackedButton]}>
-                <AppButton
-                  accessibilityLabel="分享图片"
-                  variant="solid"
-                  icon={Share2}
-                  label={operation === 'share' ? '准备中' : '分享图片'}
-                  loading={operation === 'share'}
-                  disabled={!ready || operation !== null}
-                  onPress={() => void exportImage('share')}
-                />
-              </View>
-            </View>
+          ) : null}
+        </View>
+      </NavigationBackdropTarget>
+      <View testID="topic-share-actions" style={styles.actions}>
+        {error || shareError ? (
+          <View style={styles.errorRow}>
+            <Text accessibilityRole="alert" style={styles.error}>
+              {error || shareError}
+            </Text>
+            {imageError ? <AppButton compact label="重新加载图片" onPress={retry} /> : null}
           </View>
-        </SafeAreaView>
-      </NavigationBackdropProvider>
-    </Modal>
+        ) : null}
+        <View style={[styles.actionRow, stackActions && styles.stackedActions]}>
+          <View style={[styles.actionSlot, stackActions && styles.stackedButton]}>
+            <AppButton
+              accessibilityLabel={saved ? '已保存到相册' : '保存到相册'}
+              icon={saved ? Check : Download}
+              label={operation === 'save' ? '保存中' : saved ? '已保存到相册' : '保存到相册'}
+              loading={operation === 'save'}
+              disabled={!ready || operation !== null || saved}
+              onPress={() => void exportImage('save')}
+            />
+          </View>
+          <View style={[styles.actionSlot, stackActions && styles.stackedButton]}>
+            <AppButton
+              accessibilityLabel="分享图片"
+              variant="solid"
+              icon={Share2}
+              label={operation === 'share' ? '准备中' : '分享图片'}
+              loading={operation === 'share'}
+              disabled={!ready || operation !== null}
+              onPress={() => void exportImage('share')}
+            />
+          </View>
+        </View>
+      </View>
+    </SafeAreaView>
   );
 }

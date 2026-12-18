@@ -1,4 +1,6 @@
 import { FakeUploadXhr } from '../../helpers/fakeUploadXhr';
+import { htmlResponse, withResponseUrl } from '../../helpers/jsonResponse';
+import { yaohuoLoginWithTurnstile } from '../../helpers/yaohuoLogin';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { checkForumConnectivity } from '@/sources/forumConnectivity';
@@ -443,6 +445,16 @@ describe('network proxy controller', () => {
     await expect(
       checkForumConnectivity('nodeseek', async () => response, new AbortController().signal)
     ).resolves.toMatchObject({ message });
+  });
+
+  it('reports an ordinary Yaohuo login 401 after redirection without requiring site verification (LIVE-LOCAL-03)', async () => {
+    const response = withResponseUrl(
+      htmlResponse(yaohuoLoginWithTurnstile, { status: 401 }),
+      'https://www.yaohuo.me/waplogin.aspx?siteid=1000'
+    );
+    await expect(
+      checkForumConnectivity('yaohuo', async () => response, new AbortController().signal)
+    ).resolves.toMatchObject({ message: '站点返回错误 · HTTP 401', failed: true });
   });
 
   it.each([true, false])('measures elapsed time across a wall-clock correction (reachable=%s)', async (reachable) => {

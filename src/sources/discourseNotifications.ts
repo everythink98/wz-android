@@ -59,15 +59,15 @@ import {
   getLinuxDoReply,
   readLinuxDoReplyTarget
 } from '@/sources/linuxdo/reader';
-import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
+import { linuxDoAccountRecheckError, LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
 import { fetchLinuxDoCurrentUser } from '@/sources/linuxdo/account';
-import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
+import { getLinuxDoCsrfToken, runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { buildDiscourseActionRequest, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import { discourseChatReplyReceipt, discourseReplyReceipt } from './replyReceipt';
 import { sourceErrorFromUnknown } from './sourceErrors';
 import { isCanceledRequest } from '@/platform/network/errors';
-import { RequestCanceledError } from '@/platform/network/request';
+import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
 
 const typeKinds = new Map<number, ForumNotification['kind']>([
   [1, 'mention'],
@@ -1006,6 +1006,54 @@ function runNotificationAction(
   return runLinuxDoAction({ request, fetcher, signal, timeoutMs, userAgent });
 }
 
+// A second detail can confirm more floors while authentication or the transport
+// is preparing. Only an unsent batch can be rebuilt, and each rebuild removes
+// at least one floor. A transport failure never re-enters this loop.
+async function submitPrivateRead(
+  id: string,
+  topicTime: number,
+  entries: [string, number][],
+  confirmedThrough: () => number,
+  { fetcher = fetch, signal, timeoutMs, userAgent }: NotificationAdapterAccess
+) {
+  const csrfToken = await getLinuxDoCsrfToken({ fetcher, signal, timeoutMs, userAgent });
+  const superseded = new RequestCanceledError();
+  let pending = entries;
+  while (pending.length) {
+    const through = confirmedThrough();
+    pending = pending.filter(([floor]) => Number(floor) > through);
+    if (!pending.length) break;
+    const first = Math.min(...pending.map(([floor]) => Number(floor)));
+    const body = new URLSearchParams({ topic_id: id, topic_time: String(topicTime) });
+    for (const [floor, milliseconds] of pending) body.set(`timings[${floor}]`, String(milliseconds));
+    try {
+      await runLinuxDoAction({
+        request: {
+          path: '/topics/timings',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-SILENCE-LOGGER': 'true',
+            'Discourse-Background': 'true'
+          },
+          body: body.toString()
+        },
+        fetcher: withRequestBeforeSend(fetcher, () => {
+          if (confirmedThrough() >= first) throw superseded;
+        }),
+        signal,
+        timeoutMs,
+        userAgent,
+        csrfToken
+      });
+      return true;
+    } catch (error) {
+      if (error !== superseded) throw error;
+    }
+  }
+  return false;
+}
+
 async function runMarkRead(id: string | undefined, options: NotificationAdapterAccess, chatChannelId?: string) {
   if (id && !/^\d+$/.test(id)) throw new Error('站内消息标识不正确');
   const request: DiscourseActionRequest = chatChannelId
@@ -1167,14 +1215,7 @@ export const linuxDoNotificationAdapter = {
       timeoutMs: options.timeoutMs
     });
     const expectedUsername = (options.username?.trim() || options.userId).toLowerCase();
-    if (user.username.toLowerCase() !== expectedUsername) {
-      throw Object.assign(new Error('需要重新核对当前 L 站账号'), {
-        source: 'linuxdo',
-        kind: 'login-required',
-        reason: 'account-recheck-required',
-        loginRequired: true
-      });
-    }
+    if (user.username.toLowerCase() !== expectedUsername) throw linuxDoAccountRecheckError();
     const counts = groupedUnreadNotifications.safeParse(user.grouped_unread_notifications);
     if (!counts.success) {
       throw new Error('linux.do 未读数量格式不正确');
@@ -1407,27 +1448,21 @@ export const linuxDoNotificationAdapter = {
         readLinuxDoReplyTarget(id, { ...readOptions(options), expectPrivateMessage: true }, false);
       const observedFloor = Math.max(...entries.map(([floor]) => Number(floor)));
       let reading = await readTarget();
-      if ((positiveInteger(reading.last_read_post_number) ?? 0) < observedFloor) {
-        const body = new URLSearchParams({ topic_id: id, topic_time: String(topicTime) });
-        for (const [floor, milliseconds] of entries) body.set(`timings[${floor}]`, String(milliseconds));
-        await runNotificationAction(
-          {
-            path: '/topics/timings',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
-              'X-SILENCE-LOGGER': 'true',
-              'Discourse-Background': 'true'
-            },
-            body: body.toString()
-          },
-          options
-        );
+      let confirmed = positiveInteger(reading.last_read_post_number) ?? 0;
+      const confirmedThrough = () => {
+        confirmed = Math.max(confirmed, privateTopicTimings?.reconcileProgress?.(confirmed) ?? 0);
+        return confirmed;
+      };
+      if (
+        confirmedThrough() < observedFloor &&
+        (await submitPrivateRead(id, topicTime, entries, confirmedThrough, options))
+      ) {
         reading = await readTarget();
       }
-      const lastRead = positiveInteger(reading.last_read_post_number) ?? 0;
+      const lastRead = Math.max(confirmedThrough(), positiveInteger(reading.last_read_post_number) ?? 0);
       return {
         confirmed: lastRead >= observedFloor,
+        privateLastReadPostNumber: lastRead,
         remainingUnread:
           (positiveInteger(reading.highest_post_number) ?? 0) > lastRead ||
           (positiveInteger(reading.unread_posts) ?? 0) > 0

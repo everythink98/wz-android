@@ -300,7 +300,9 @@ describe('NodeSeek notifications', () => {
 
     const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
-    expect(page.items).toEqual([expect.objectContaining({ id: 'at-me:15', kind: 'other' })]);
+    expect(page.items).toEqual([
+      expect.objectContaining({ id: 'at-me:row:15:101:', remoteReadId: '15', kind: 'other' })
+    ]);
   });
 
   it('treats a missing viewed marker as unread', async () => {
@@ -312,7 +314,9 @@ describe('NodeSeek notifications', () => {
 
     const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
-    expect(page.items).toEqual([expect.objectContaining({ id: 'at-me:14', unread: true })]);
+    expect(page.items).toEqual([
+      expect.objectContaining({ id: 'at-me:row:14:101:', remoteReadId: '14', unread: true })
+    ]);
   });
 
   it('does not report an outgoing private message as unread', async () => {
@@ -665,7 +669,13 @@ describe('NodeSeek notifications', () => {
         actor: expect.objectContaining({ avatarUrl: 'https://www.nodeseek.com/avatar/9.png' })
       }),
       expect.objectContaining({ id: 'reply-to-me:98', kind: 'reply', unread: false, remoteReadId: '12' }),
-      expect.objectContaining({ id: 'at-me:11', kind: 'mention', createdAt: null, unread: true })
+      expect.objectContaining({
+        id: 'at-me:row:11:101:',
+        remoteReadId: '11',
+        kind: 'mention',
+        createdAt: null,
+        unread: true
+      })
     ]);
     expect(page.items[0]?.target).toEqual({ type: 'private-conversation', conversationId: '9' });
     expect(page.items[1]?.target).toMatchObject({ type: 'topic-post', topicId: '102', postNumber: 3 });

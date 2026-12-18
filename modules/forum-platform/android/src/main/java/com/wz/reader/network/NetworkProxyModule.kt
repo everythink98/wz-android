@@ -309,11 +309,22 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     if (!invalidated && reactContext.hasActiveReactInstance())
       reactContext.emitDeviceEvent("linuxDoLoginCookieDeleted", null)
   }
+  private val imageDimensionListener: (String, String, Int, Int) -> Unit = { session, trace, width, height ->
+    if (!invalidated && reactContext.hasActiveReactInstance()) {
+      reactContext.emitDeviceEvent("forumImageDimensions", Arguments.createMap().apply {
+        putString("sessionId", session)
+        putString("traceId", trace)
+        putInt("width", width)
+        putInt("height", height)
+      })
+    }
+  }
   private val connectivity = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
   init {
     proxyServers.register(owner)
     LinuxDoCookieResponses.loginDeletionListener.set(loginDeletionListener)
+    NetworkProxyRuntime.imageDimensionListener.set(imageDimensionListener)
   }
 
   override fun getName(): String = "NetworkProxyModule"
@@ -664,6 +675,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   override fun invalidate() {
     invalidated = true
     LinuxDoCookieResponses.loginDeletionListener.compareAndSet(loginDeletionListener, null)
+    NetworkProxyRuntime.imageDimensionListener.compareAndSet(imageDimensionListener, null)
     workers.shutdownNow().filterIsInstance<WorkerTask>().forEach { it.reject() }
     var released = false
     val server = proxyServers.retire(owner) {

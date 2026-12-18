@@ -75,11 +75,12 @@ export function isYaohuoExpressionImage(src: string) {
   }
 }
 
-export type YaohuoUbbAtom = { raw: string; from: number } & (
+export type YaohuoUbbNode =
   | { kind: 'image'; src: string }
   | { kind: 'video'; src: string; poster?: string }
-  | { kind: 'mention'; id: string; nick: string }
-);
+  | { kind: 'mention'; id: string; nick: string };
+
+export type YaohuoUbbAtom = { raw: string; from: number } & YaohuoUbbNode;
 
 const mediaContents = /(?:https?:\/\/\[[\da-f:.]+\]|[^\[\]\r\n])+/.source;
 const ubbTokenPattern = [

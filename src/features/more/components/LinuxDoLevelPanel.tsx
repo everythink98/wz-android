@@ -3,12 +3,12 @@ import { useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import {
+  formatDiscourseLevelValue,
   formatDiscourseLevelHeading,
   type DiscourseLevelRequirement,
   type LinuxDoLevelProfile
 } from '@/domain/forum/discourseLevel';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
-import { type ReaderTheme } from '@/ui/theme/tokens';
 import { SettingsAction } from './SettingsControls';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
@@ -21,17 +21,6 @@ const LINUXDO_LEVEL_TABS = [
 type LinuxDoLevelTab = (typeof LINUXDO_LEVEL_TABS)[number]['value'];
 const MAX_LEVEL_RISK_SEGMENTS = 20;
 
-function formatActivitySeconds(seconds: number | undefined) {
-  if (seconds === undefined) return undefined;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes >= 60) {
-    const hours = Math.floor(minutes / 60);
-    const rest = minutes % 60;
-    return rest ? `${hours}小时${rest}分` : `${hours}小时`;
-  }
-  return `${minutes}分`;
-}
-
 export function LinuxDoLevelPanel({
   active,
   busy,
@@ -41,7 +30,6 @@ export function LinuxDoLevelPanel({
   profile,
   siteSession,
   styles,
-  theme: _theme,
   onOpenLogin,
   onRefresh
 }: {
@@ -53,7 +41,6 @@ export function LinuxDoLevelPanel({
   profile: LinuxDoLevelProfile | null;
   siteSession: SiteSessionViewModel;
   styles: MoreScreenStyles;
-  theme: ReaderTheme;
   onOpenLogin?: () => void;
   onRefresh: () => void;
 }) {
@@ -142,7 +129,11 @@ export function LinuxDoLevelPanel({
               <LevelStat label="访问天数" value={profile.activity.daysVisited} styles={styles} />
               <LevelStat label="浏览话题" value={profile.activity.topicsEntered} styles={styles} />
               <LevelStat label="已读帖子" value={profile.activity.postsReadCount} styles={styles} />
-              <LevelStat label="阅读时长" value={formatActivitySeconds(profile.activity.timeRead)} styles={styles} />
+              <LevelStat
+                label="阅读时长"
+                value={formatDiscourseLevelValue(profile.activity.timeRead, 'seconds')}
+                styles={styles}
+              />
               <LevelStat label="送出赞" value={profile.activity.likesGiven} styles={styles} />
               <LevelStat label="获赞" value={profile.activity.likesReceived} styles={styles} />
               <LevelStat label="帖子数量" value={profile.activity.postCount} styles={styles} />

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Text, useWindowDimensions, View, type NativeScrollEvent } from 'react-native';
 import { formatDateTime } from '@/domain/forum/presentation';
 import {
@@ -6,18 +6,12 @@ import {
   type NodeSeekStardustPaymentPage,
   type NodeSeekStardustStatus
 } from '@/domain/forum/nodeSeekStardust';
-import { withAbortableTimeout } from '@/platform/network/request';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createNodeSeekStardustPaymentsSheetStyles } from '../postStyles';
-
-export type StardustPaymentSheetStart =
-  | { kind: 'page'; page: NodeSeekStardustPaymentPage }
-  | { kind: 'pending'; status: Promise<NodeSeekStardustStatus | null> }
-  | { kind: 'unloaded' };
 
 type PaymentRequest = { kind: 'initial' | 'refresh' } | { kind: 'next'; beforeId: number };
 type PaymentList = { pages: readonly NodeSeekStardustPaymentPage[] } & (
@@ -40,24 +34,31 @@ export function formatStardustPaymentSummary({
 }
 
 export function NodeSeekStardustPaymentsSheet({
-  start,
+  pages,
+  waitingForStatus,
   readPage,
+  requiresReview,
+  onRecords,
   onClose
 }: {
-  start: StardustPaymentSheetStart;
-  readPage: (beforeId: number | undefined, signal: AbortSignal) => Promise<NodeSeekStardustPaymentPage>;
+  pages?: readonly NodeSeekStardustPaymentPage[];
+  waitingForStatus: boolean;
+  readPage: (beforeId: number | undefined, operation: AbortController) => Promise<NodeSeekStardustPaymentPage>;
+  requiresReview: boolean;
+  onRecords: (pages: readonly NodeSeekStardustPaymentPage[]) => void;
   onClose: () => void;
 }) {
   const { styles } = useReaderThemeStyles(createNodeSeekStardustPaymentsSheetStyles);
   const { height } = useWindowDimensions();
   const [snapshot, setSnapshot] = useState<PaymentList>(() => ({
     phase: 'ready',
-    pages: start.kind === 'page' ? [start.page] : []
+    pages: pages ?? []
   }));
   // Event ownership is synchronous so repeated scroll events cannot dispatch the same cursor.
   const current = useRef(snapshot);
   const dragOffset = useRef<number | null>(null);
   const committedReadPage = useCommittedRef(readPage);
+  const shareRecords = useCommittedRef(requiresReview ? undefined : onRecords);
   const publish = useCallback((next: PaymentList) => {
     current.current = next;
     setSnapshot(next);
@@ -77,32 +78,35 @@ export function NodeSeekStardustPaymentsSheet({
       publish(loading);
       const { signal } = operation;
       try {
-        const initial =
-          target.kind === 'initial' && start.kind === 'pending'
-            ? (await withAbortableTimeout(start.status, { signal }))?.firstPage
-            : undefined;
-        const page =
-          initial ?? (await committedReadPage.current(target.kind === 'next' ? target.beforeId : undefined, signal));
+        const page = await committedReadPage.current(target.kind === 'next' ? target.beforeId : undefined, operation);
         if (current.current === loading && !signal.aborted) {
-          publish({ phase: 'ready', pages: target.kind === 'next' ? [...previous.pages, page] : [page] });
+          const nextPages = target.kind === 'next' ? [...previous.pages, page] : [page];
+          publish({ phase: 'ready', pages: nextPages });
+          shareRecords.current?.(nextPages);
         }
       } catch {
         if (current.current === loading && !signal.aborted) publish({ phase: 'failed', target, pages: previous.pages });
+      } finally {
+        if (current.current === loading && signal.aborted) publish({ phase: 'ready', pages: previous.pages });
       }
     },
-    [committedReadPage, publish, start]
+    [committedReadPage, publish, shareRecords]
   );
 
-  useEffect(() => {
-    if (start.kind !== 'page') void request({ kind: 'initial' });
+  useLayoutEffect(() => {
+    if (pages && current.current.pages !== pages) publish({ phase: 'ready', pages });
     return () => {
-      const pending = current.current;
-      if (pending.phase === 'loading') {
-        pending.operation.abort();
-        current.current = { phase: 'ready', pages: pending.pages };
+      const previous = current.current;
+      if (previous.phase === 'loading') {
+        previous.operation.abort();
+        current.current = { phase: 'ready', pages: previous.pages };
       }
     };
-  }, [request, start.kind]);
+  }, [pages, publish]);
+
+  useLayoutEffect(() => {
+    if (!pages && !waitingForStatus && current.current.phase === 'ready') void request({ kind: 'initial' });
+  }, [pages, request, waitingForStatus]);
 
   const { records, totals } = useMemo(() => summarizeNodeSeekStardustPaymentPages(snapshot.pages), [snapshot.pages]);
   const continuation = snapshot.pages.at(-1)?.continuation;
@@ -163,7 +167,7 @@ export function NodeSeekStardustPaymentsSheet({
         )}
         ListFooterComponent={
           <View style={styles.footer}>
-            {snapshot.phase === 'loading' && snapshot.target.kind !== 'refresh' ? (
+            {waitingForStatus || (snapshot.phase === 'loading' && snapshot.target.kind !== 'refresh') ? (
               <LoadingState text="正在读取付款记录" compact />
             ) : null}
             {snapshot.phase === 'failed' ? (
@@ -179,6 +183,17 @@ export function NodeSeekStardustPaymentsSheet({
             ) : null}
             {snapshot.phase === 'ready' && continuation?.kind === 'unavailable' ? (
               <Text style={styles.meta}>暂时无法继续加载，可以下拉刷新</Text>
+            ) : null}
+            {requiresReview && snapshot.phase === 'ready' && continuation?.kind === 'end' ? (
+              <>
+                <Text style={styles.meta}>请核对本次付款。完成核对只解除待确认状态，不会发起付款。</Text>
+                <AppButton
+                  label="已核对付款记录"
+                  onPress={() => {
+                    if (current.current === snapshot) onRecords(snapshot.pages);
+                  }}
+                />
+              </>
             ) : null}
           </View>
         }

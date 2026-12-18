@@ -30,6 +30,8 @@ test('allows documented build output paths before generated files exist', async 
       'Output directory: `android/app/build/outputs/apk/release/`.',
       'Published APK: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk`.',
       'Smoke APK: `android/app/build/outputs/apk/release/app-x86_64-smoke-dev.apk`.',
+      'Persistent smoke APK: `dist/android/smoke/app-x86_64-smoke-dev.apk`.',
+      'ARM smoke APK: `dist/android/smoke/app-arm64-v8a-smoke-dev.apk`.',
       'Generated media: `android/app/build/generated/res/react/release/raw`.',
       'Module APK: `modules/forum-content-selection/android/build/outputs/apk/androidTest/debug/forum-content-selection-debug-androidTest.apk`.',
       'Generated composer: `src/ui/composer/generated/editorDocument.js`.',
@@ -38,6 +40,7 @@ test('allows documented build output paths before generated files exist', async 
     ].join('\n')
   );
   await mkdir(path.join(rootDir, 'modules'));
+  await mkdir(path.join(rootDir, 'dist'));
   await mkdir(path.join(rootDir, 'node_modules'));
 
   const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);

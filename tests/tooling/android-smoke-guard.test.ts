@@ -15,6 +15,7 @@ import {
 } from '../../scripts/agent-device-runtime.mjs';
 import {
   parseBootedAndroidDevice,
+  resolveSmokeApkPath,
   runApkSanity as executeApkSanity,
   withSmokeSession
 } from '../../scripts/smoke-android.mjs';
@@ -40,6 +41,7 @@ import {
   sensitiveReplayPlan
 } from '../../scripts/sensitive-replay.mjs';
 import { expectExcludes, expectIncludes } from '../unit/checks';
+import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
 const loggedOutNodeSeekTerminal =
@@ -289,6 +291,18 @@ describe('Android release evidence guards', () => {
 
     expect(runner).not.toContain("'--timeout', '180000'");
     expect(feedSourceControls).toContain('context timeout=240000');
+  });
+
+  it('uses the persistent smoke APK by default and accepts an explicit local app-release.apk (RELEASE-01)', () => {
+    const project = temporaryDirectory('wz-smoke-apk-');
+    const smoke = path.join(project, 'dist/android/smoke/app-x86_64-smoke-dev.apk');
+    const local = 'android/app/build/outputs/apk/release/app-release.apk';
+    for (const file of [smoke, path.join(project, local)]) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, 'fixture APK');
+    }
+    expect(resolveSmokeApkPath(local, project)).toBe(path.join(project, local));
+    expect(resolveSmokeApkPath(undefined, project)).toBe(smoke);
   });
 
   it('selects the explicit targeted Replay directory while retaining APK sanity', () => {

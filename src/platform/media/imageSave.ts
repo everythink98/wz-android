@@ -81,7 +81,10 @@ async function saveSvgAsPng(uri: string, size: number, assertCurrent: () => void
     length: size
   });
   assertCurrent();
-  const poster = await withAbortableTimeout(() => renderSvgPoster(bytes, null, SVG_POSTER_TIMEOUT_MS), { signal });
+  const poster = await withAbortableTimeout(
+    (workSignal) => renderSvgPoster(bytes, null, SVG_POSTER_TIMEOUT_MS, workSignal),
+    { signal }
+  );
   assertCurrent();
   const png = parseDataImageUrl(poster.uri);
   if (png?.extension !== 'png') throw new Error('SVG 转换未生成有效的 PNG 图片');

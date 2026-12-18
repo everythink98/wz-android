@@ -67,17 +67,21 @@ import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDi
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import {
   assertDiscourseTopicIdentity,
+  belongsToDiscourseTopic,
   discourseCategories,
   discourseOriginalPoster,
   discourseDisplayName,
   discoursePolls,
   discoursePostFields,
+  discoursePostId,
+  discoursePostStream,
   discourseRepliesInStreamOrder,
+  discourseReplyStream,
   discourseReplyWindow,
   discourseStreamReplyWindow,
   discourseTopicFields,
   discourseUsersById,
-  discourseVisiblePostIds
+  discourseReplyCoverage
 } from '@/sources/discourse/model';
 import { prepareLinuxDoContent } from './parser';
 import { linuxDoBoostFields } from './boosts';
@@ -236,7 +240,7 @@ export async function readLinuxDoReplyEditTarget(
   const readOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const data = await readLinuxDoActionTopic(id, readOptions, floor);
   const posts =
-    floor === undefined ? await fetchPosts(id, [commentId], readOptions) : topicStreamState(data).embeddedPosts;
+    floor === undefined ? await fetchPosts(id, [commentId], readOptions) : discoursePostStream(data).embeddedPosts;
   const matches = posts.filter((post): post is Record<string, unknown> => isRecord(post) && post.id === commentId);
   const post = matches[0];
   if (
@@ -494,7 +498,7 @@ function boostCountFromPost(value: Record<string, unknown>) {
 }
 
 function normalizePost(raw: unknown, topicId?: string): Reply | null {
-  if (!isRecord(raw)) {
+  if (!isRecord(raw) || !belongsToDiscourseTopic(raw, topicId)) {
     return null;
   }
   const polls = discoursePolls(raw);
@@ -644,13 +648,6 @@ export async function fetchLinuxDoJson<T>(...args: Parameters<typeof fetchLinuxD
 export async function fetchLinuxDoJsonWithMeta<T>(...args: Parameters<typeof fetchLinuxDoJsonResponse<T>>) {
   const { data, response } = await fetchLinuxDoJsonResponse<T>(...args);
   return { data, responseDateMs: parseHttpDate(response.headers.get('date')) };
-}
-
-function topicStreamState(data: Record<string, unknown>): { stream: unknown[]; embeddedPosts: unknown[] } {
-  const postStream = isRecord(data.post_stream) ? data.post_stream : {};
-  const stream = Array.isArray(postStream.stream) ? postStream.stream : [];
-  const embeddedPosts = Array.isArray(postStream.posts) ? postStream.posts : [];
-  return { stream, embeddedPosts };
 }
 
 function linuxDoFeedRows(data: Record<string, unknown> | undefined) {
@@ -1480,9 +1477,10 @@ export async function getLinuxDoTopic(
       }
     );
   }
-  const { stream, embeddedPosts: posts } = topicStreamState(data);
+  const { stream, embeddedPosts: posts, index } = discourseReplyStream(data, id);
   const firstPost = posts[0];
   const firstPostRecord = isRecord(firstPost) ? firstPost : undefined;
+  if (firstPostRecord && !belongsToDiscourseTopic(firstPostRecord, id)) throw new Error('Discourse 主题身份不一致');
   const polls = discoursePolls(firstPost);
   const preparedDeletedOpening =
     firstPostRecord?.user_deleted === true && !firstPostRecord.deleted_at
@@ -1504,10 +1502,22 @@ export async function getLinuxDoTopic(
     throw new Error('linux.do 主题不存在');
   }
   const replyLimit = Math.trunc(options.replyLimit || 30);
-  const initialReplyPosts = posts.slice(1, replyLimit < 0 ? replyLimit : replyLimit + 1);
-  const replies = normalizeReplies(initialReplyPosts, topic.id);
-  const totalPosts = stream.length || (topic.replyCount || 0) + 1;
-  const replyHasMore = totalPosts > initialReplyPosts.length + 1;
+  const initialReplyPosts = (index?.slots ?? posts.slice(1))
+    .slice(0, replyLimit)
+    .filter((post) => isRecord(post) && !post.deleted_at && belongsToDiscourseTopic(post, id));
+  const recovered =
+    index?.slots.length && (!index.complete || index.firstIndex !== 1)
+      ? await fillEmbeddedReplyWindow(data, id, options, 0, replyLimit)
+      : undefined;
+  const replies = recovered?.items ?? normalizeReplies(initialReplyPosts, topic.id);
+  const totalPosts = index ? stream.length : (topic.replyCount || 0) + 1;
+  const consumed = recovered
+    ? (recovered.nextOffset ?? totalPosts - 1)
+    : index?.firstIndex === 1
+      ? Math.min(replyLimit, index.consumed)
+      : 0;
+  const replyHasMore = totalPosts > consumed + 1;
+  const completePage = index?.complete && index.firstIndex === 1 && (!replyHasMore || consumed > 0);
   const firstPostBoostCount = firstPostRecord ? boostCountFromPost(firstPostRecord) : undefined;
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (options.signal?.aborted) {
@@ -1538,12 +1548,15 @@ export async function getLinuxDoTopic(
     preparedContent,
     replies,
     replyCompleteness:
-      replies.length === initialReplyPosts.length && (!replyHasMore || initialReplyPosts.length > 0)
+      recovered || (completePage && replies.length === initialReplyPosts.length)
         ? ('complete' as const)
         : ('partial' as const),
+    ...(!recovered && index && replyHasMore && !completePage
+      ? { replyPreview: embeddedReplyPreview(replies, index.positions, replyLimit, 'oldest') }
+      : {}),
     replyHasMore,
-    replyNextPage: replyHasMore ? 2 : null,
-    replyNextOffset: replyHasMore ? initialReplyPosts.length : null,
+    replyNextPage: replyHasMore ? Math.floor(consumed / Math.max(1, replyLimit)) + 1 : null,
+    replyNextOffset: replyHasMore ? consumed : null,
     ...(firstPostFields.commentId ? { commentId: firstPostFields.commentId } : {}),
     canEdit:
       firstPostFields.canEdit === true ||
@@ -1579,15 +1592,7 @@ async function fetchPosts(id: string, postIds: unknown[], options: LinuxDoOption
     { 'post_ids[]': postIds.map(String), ...(options.linuxDoAccess?.authenticated ? { include_raw: 'true' } : {}) },
     options
   );
-  return topicStreamState(data).embeddedPosts;
-}
-
-function conversationPostId(value: unknown) {
-  if (typeof value === 'number') return value > 0 && Number.isSafeInteger(value) ? value : undefined;
-  const text = String(value);
-  if (!/^[1-9]\d*$/.test(text)) return undefined;
-  const id = Number(text);
-  return Number.isSafeInteger(id) ? id : undefined;
+  return discoursePostStream(data).embeddedPosts;
 }
 
 export async function getLinuxDoConversationPage(
@@ -1595,19 +1600,19 @@ export async function getLinuxDoConversationPage(
   options: LinuxDoOptions & { beforePostId?: string } = {}
 ): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null; lastReadPostNumber?: number }> {
   const beforePostId = options.beforePostId;
-  const cursor = beforePostId === undefined ? undefined : conversationPostId(beforePostId);
+  const cursor = beforePostId === undefined ? undefined : discoursePostId(beforePostId);
   if (beforePostId !== undefined && cursor === undefined) {
     throw new Error('私信历史游标不正确');
   }
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const data = await topicData(id, { ...options, expectPrivateMessage: true, trackVisit: false, trackView: false });
-  const { stream: rawStream, embeddedPosts } = topicStreamState(data);
+  const { stream: rawStream, embeddedPosts } = discoursePostStream(data);
   // Numeric stream IDs need no decimal round trip. Canonical string IDs share
   // the same duplicate check, including IDs outside the displayed window.
   const seen = new Set<number>();
   let end = beforePostId === undefined ? rawStream.length : -1;
   for (const rawId of rawStream) {
-    const postId = conversationPostId(rawId);
+    const postId = discoursePostId(rawId);
     if (postId === undefined || seen.has(postId)) {
       throw new Error('私信历史列表不完整，请刷新会话后重试');
     }
@@ -1662,6 +1667,14 @@ export async function getLinuxDoConversationPage(
   };
 }
 
+function replyMetadata(data: Record<string, unknown>) {
+  const reading = discourseReadingFromJson(data);
+  return {
+    ...(data.archetype === 'private_message' ? { isPrivateMessage: true } : {}),
+    ...(reading ? { reading } : {})
+  };
+}
+
 export async function getLinuxDoReplies(
   id: string,
   options: LinuxDoOptions & {
@@ -1679,8 +1692,7 @@ export async function getLinuxDoReplies(
       if (!Number.isSafeInteger(targetCommentId) || targetCommentId <= 0) throw new Error('linux.do 目标评论不正确');
       const posts = await fetchPosts(id, [targetCommentId], options);
       const matches = posts.filter(
-        (post) =>
-          isRecord(post) && post.id === targetCommentId && (post.topic_id === undefined || String(post.topic_id) === id)
+        (post) => isRecord(post) && post.id === targetCommentId && belongsToDiscourseTopic(post, id)
       );
       if (matches.length !== 1) throw new Error('linux.do 目标楼层未找到');
       targetFloor = parsePositiveInteger((matches[0] as Record<string, unknown>).post_number);
@@ -1689,26 +1701,33 @@ export async function getLinuxDoReplies(
       throw new Error('linux.do 目标楼层不正确');
     }
     const data = await topicData(id, options, targetFloor);
-    const reading = discourseReadingFromJson(data);
-    const window = discourseReplyWindow(data, limit);
-    const items = normalizeReplies(window.posts, id);
-    const hasTarget = items.some((reply) =>
-      targetCommentId === undefined ? reply.floor === targetFloor : reply.commentId === targetCommentId
-    );
-    if (!hasTarget && !options.position.target.readingResume) {
+    const { posts, positions, ...window } = discourseReplyWindow(data, limit, id);
+    const matchesTarget = (reply: Reply) =>
+      targetCommentId === undefined ? reply.floor === targetFloor : reply.commentId === targetCommentId;
+    const recovered =
+      window.completeness === 'partial'
+        ? await fillEmbeddedReplyWindow(data, id, options, window.currentOffset, limit)
+        : undefined;
+    if (recovered?.items.some(matchesTarget)) return orientReplyWindow(recovered, options.order);
+    const items = normalizeReplies(posts, id);
+    if (!items.some(matchesTarget) && !options.position.target.readingResume) {
       throw new Error('linux.do 目标楼层未找到');
     }
-    if (!window.posts.length && window.hasMore) {
+    if (!posts.length && window.hasMore) {
       return readLinuxDoStreamReplies(data, id, options, { kind: 'start' }, limit);
     }
-    const { posts, ...windowState } = window;
+    const complete = items.length === posts.length && window.completeness === 'complete';
     const chronological = annotateSourceDiagnosticSummary(
       {
         items,
-        ...windowState,
-        ...(data.archetype === 'private_message' ? { isPrivateMessage: true } : {}),
-        ...(reading ? { reading } : {}),
-        completeness: items.length === posts.length ? ('complete' as const) : ('partial' as const)
+        ...window,
+        ...replyMetadata(data),
+        completeness: complete ? ('complete' as const) : ('partial' as const),
+        ...(!complete && window.hasMore
+          ? {
+              preview: embeddedReplyPreview(items, positions, window.currentOffset + limit, options.order)
+            }
+          : {})
       },
       {
         parserVariant: 'discourse-near-replies',
@@ -1724,6 +1743,47 @@ export async function getLinuxDoReplies(
   return readLinuxDoStreamReplies(data, id, options, options.position, limit);
 }
 
+function embeddedReplyPreview(
+  items: Reply[],
+  positions: ReadonlyMap<number, number>,
+  endOffset: number,
+  order: ReplyOrder
+): NonNullable<RepliesResponse['preview']> {
+  const beyond = items.flatMap(({ commentId }) => {
+    const position = commentId && positions.get(commentId);
+    return commentId && position && position - 1 >= endOffset ? [{ commentId, offset: position - 1 }] : [];
+  });
+  return { edge: order === 'oldest' ? 'end' : 'start', ...(beyond.length ? { beyond } : {}) };
+}
+// The stream defines the requested window. An embedded post beyond its
+// boundary belongs to a later page and need not occur in this response.
+async function fillEmbeddedReplyWindow(
+  data: Record<string, unknown>,
+  id: string,
+  options: LinuxDoOptions,
+  offset: number,
+  limit: number
+) {
+  if (limit < 1) return;
+  const position: ReplyWindowPosition = {
+    kind: 'cursor',
+    offset,
+    page: Math.floor(offset / limit) + 1,
+    requireComplete: true
+  };
+  try {
+    return await readLinuxDoStreamReplies(data, id, { ...options, order: 'oldest' }, position, limit);
+  } catch (error) {
+    if (options.signal?.aborted) throw new RequestCanceledError();
+    if (
+      error instanceof RequestCanceledError ||
+      error instanceof LinuxDoCloudflareError ||
+      (isRecord(error) && error.status === 401)
+    )
+      throw error;
+  }
+}
+
 async function readLinuxDoStreamReplies(
   data: Awaited<ReturnType<typeof topicData>>,
   id: string,
@@ -1731,57 +1791,53 @@ async function readLinuxDoStreamReplies(
   position: Exclude<ReplyWindowPosition, { kind: 'target' }>,
   limit: number
 ): Promise<RepliesResponse> {
-  const reading = discourseReadingFromJson(data);
-  const metadata = {
-    ...(data.archetype === 'private_message' ? { isPrivateMessage: true } : {}),
-    ...(reading ? { reading } : {})
-  };
-  const streamState = topicStreamState(data);
-  const stream = streamState.stream;
+  const { stream, embeddedPosts, index } = discourseReplyStream(data, id);
+  if (!index) throw new Error('Discourse 回复列表不完整，请刷新后重试');
   const { postIds, ...windowState } = discourseStreamReplyWindow(stream, {
     limit,
     order: options.order,
     position
   });
-  if (!postIds.length) {
-    return annotateSourceDiagnosticSummary(
-      { items: [], ...windowState, ...metadata },
-      {
-        parserVariant: 'discourse-replies',
-        candidateCount: 0,
-        validCount: 0,
-        droppedCount: 0,
-        isExpectedEmpty: true
-      }
-    );
-  }
-  const present = new Map<string, boolean>();
-  for (const postId of postIds) present.set(String(postId), false);
+  const missing = new Set(postIds.map(String));
   const posts: unknown[] = [];
-  for (const post of streamState.embeddedPosts) {
-    if (!isRecord(post)) continue;
-    const postId = String(post.id);
-    if (!present.has(postId) || (post.topic_id !== undefined && String(post.topic_id) !== id)) continue;
+  for (const post of embeddedPosts) {
+    if (!missing.size) break;
+    if (!isRecord(post) || !belongsToDiscourseTopic(post, id)) continue;
     if (!post.deleted_at && (typeof post.cooked !== 'string' || parsePositiveInteger(post.post_number) <= 1)) continue;
-    posts.push(post);
-    present.set(postId, true);
+    if (missing.delete(String(post.id))) posts.push(post);
   }
-  const missing = postIds.filter((postId) => !present.get(String(postId)));
-  if (missing.length) posts.push(...(await fetchPosts(id, missing, options)));
-  const visiblePostIds = discourseVisiblePostIds(posts, postIds);
+  if (missing.size) {
+    const loaded = await fetchPosts(
+      id,
+      postIds.filter((postId) => missing.has(String(postId))),
+      options
+    );
+    if (loaded.some((post) => isRecord(post) && !belongsToDiscourseTopic(post, id)))
+      throw new Error('Discourse 主题身份不一致');
+    posts.push(...loaded);
+  }
+  const { covered, visiblePostIds } = discourseReplyCoverage(posts, postIds);
   const normalizedItems = normalizeReplies(posts, id);
   const items = discourseRepliesInStreamOrder(normalizedItems, visiblePostIds, options.order);
+  const complete = covered === postIds.length && items.length === visiblePostIds.length;
+  // Replacing a sparse preview requires the entire requested interval. A
+  // partial read would discard visible rows and consume their retry cursor.
+  if (position.kind === 'cursor' && position.requireComplete) {
+    const ascending = options.order === 'oldest' ? items : [...items].reverse();
+    if (!complete || ascending.some((item, i) => !item.floor || item.floor <= (ascending[i - 1]?.floor ?? 1)))
+      throw new Error('Discourse 回复窗口不完整，请刷新后重试');
+  }
   const result = {
     items,
     ...windowState,
-    ...metadata,
-    completeness:
-      posts.length === postIds.length && items.length === postIds.length ? ('complete' as const) : ('partial' as const)
+    ...replyMetadata(data),
+    completeness: complete ? ('complete' as const) : ('partial' as const)
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-replies',
     candidateCount: postIds.length,
     validCount: items.length,
+    isExpectedEmpty: complete && items.length === 0,
     droppedCount: Math.max(0, postIds.length - items.length),
     missingFloorCount: missingFloorCount(posts),
     hasRepeatedCursor:
@@ -1793,7 +1849,7 @@ export async function getLinuxDoReply(id: string, floor: number, options: LinuxD
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   if (!Number.isSafeInteger(floor) || floor < 1) throw new Error('引用楼层不正确');
   const data = await topicData(id, options, floor);
-  const { embeddedPosts: posts } = topicStreamState(data);
+  const { embeddedPosts: posts } = discoursePostStream(data);
   const matches = posts.filter((post) => isRecord(post) && post.post_number === floor);
   const reply = matches.length === 1 ? normalizePost(matches[0], id) : null;
   if (!reply) {

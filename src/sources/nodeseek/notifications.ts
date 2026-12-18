@@ -233,11 +233,14 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
   const commentId = text(row, 'comment_id', 'message_id');
   const maxMessageId =
     typeof row.max_id === 'number' && Number.isSafeInteger(row.max_id) && row.max_id > 0 ? String(row.max_id) : '';
-  const remoteId =
-    group === 'message'
-      ? rawId || maxMessageId || (createdValue ? stableFallbackId(createdValue) : '')
-      : commentId || rawId || (floorValue || createdValue ? stableFallbackId(postId, floorValue, createdValue) : '');
-  if (!remoteId) return null;
+  // A notification row is the mark-read destination, not an immutable delivery.
+  // When a comment ID is missing, include the topic and floor in the display and detail identity.
+  let deliveryId: string;
+  if (group === 'message') deliveryId = rawId || maxMessageId || stableFallbackId(createdValue);
+  else if (commentId) deliveryId = commentId;
+  else if (rawId) deliveryId = ['row', rawId, postId, floorValue].map(encodeURIComponent).join(':');
+  else deliveryId = floorValue || createdValue ? stableFallbackId(postId, floorValue, createdValue) : '';
+  if (!deliveryId) return null;
   const createdAt = toIsoString(createdValue) || null;
   const actorName =
     group === 'message'
@@ -271,7 +274,7 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
           : ({ type: 'topic', topicId: postId, url: nodeSeekTopicUrl(postId) } as const);
   return {
     source: 'nodeseek',
-    id: `${group}:${remoteId}`,
+    id: `${group}:${deliveryId}`,
     kind: notificationKind(group, row),
     actor: {
       ...(actorId ? { id: actorId } : {}),

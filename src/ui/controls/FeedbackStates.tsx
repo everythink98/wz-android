@@ -85,6 +85,26 @@ export function LoadingState({
   );
 }
 
+export function NoContentSourcesState({
+  onManage,
+  actionLabel = '前往更多管理'
+}: {
+  onManage: () => void;
+  actionLabel?: string;
+}) {
+  return <RecoverableEmptyState message="尚未启用内容源" actionLabel={actionLabel} onAction={onManage} />;
+}
+
+export function AccountUnavailableState({ navigation }: { navigation: FocusedRouteNavigation }) {
+  return (
+    <RecoverableEmptyState
+      message="账号已变化或暂不可用，请返回账号中心"
+      actionLabel="返回账号中心"
+      onAction={() => goBackFromFocusedRoute(navigation)}
+    />
+  );
+}
+
 export function ContentSourceDisabledState({
   source,
   navigation

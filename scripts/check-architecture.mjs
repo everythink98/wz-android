@@ -83,7 +83,6 @@ const SECURE_STORE_ALLOWED_FILES = new Set([
   'platform/storage/legacyCookieSnapshotMigration.ts',
   'platform/storage/nodeImageCredentials.ts',
   'platform/storage/storeCredentials.ts',
-  'platform/storage/storeOrderJournal.ts',
   'sources/notificationBackgroundAccess.ts'
 ]);
 const ASYNC_STORAGE_ALLOWED_FILES = new Set([
@@ -100,9 +99,10 @@ const FORBIDDEN_PAPER_PRIMITIVES = new Set(['Button', 'IconButton', 'TextInput',
 const THEME_PALETTE_HEX_PATTERN =
   /#(?:1677ff|0958d9|5b9cff|18191b|f9f9fb|111113|1c2024|edeef0|60646c|b0b4ba|e8e8ec|2e3135|ce2c31|ff9592)\b/i;
 const STRICT_DOMAIN_MODEL_FILES = new Set(['domain/forum/models.ts', 'domain/notifications/models.ts']);
+const STORE_ORDER_STORAGE = 'platform/storage/storeOrderJournal';
 const STORE_OWNERS = new Map([
   ['platform/storage/storeCredentials', 'sources/storeAuthorization.ts'],
-  ['platform/storage/storeOrderJournal', 'sources/linuxdo/storeOrders.ts'],
+  [STORE_ORDER_STORAGE, 'sources/linuxdo/storeOrders.ts'],
   ['sources/storeAuthorization', 'features/account']
 ]);
 const NAVIGATION_CONTAINER_ALLOWED_FILES = new Set(['app/AppNavigator.tsx']);
@@ -367,7 +367,184 @@ function collectPasswordAlias(node, names) {
   } else if (isPasswordDestructuringElement(node) && ts.isIdentifier(node.name)) names.add(node.name.text);
 }
 
-function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker) {
+// Stop at the import or re-export that names the external module. Its
+// declarations are intentionally outside the local architecture program.
+function bindingDeclaration(symbol, checker) {
+  const seen = new Set();
+  while (symbol && symbol.flags & ts.SymbolFlags.Alias && !seen.has(symbol)) {
+    seen.add(symbol);
+    const next = checker.getImmediateAliasedSymbol(symbol);
+    if (!next?.declarations?.length) break;
+    symbol = next;
+  }
+  const declaration = symbol?.declarations?.[0];
+  if (!declaration) return;
+  // The binder uses the assignment for module.exports and its left side for named exports.
+  const assignment = ts.isBinaryExpression(declaration) ? declaration : declaration.parent;
+  if (
+    !assignment ||
+    !ts.isBinaryExpression(assignment) ||
+    assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+    (assignment !== declaration && assignment.left !== declaration)
+  )
+    return declaration;
+  let root = assignment.left;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = root.expression;
+  if (!ts.isIdentifier(root) || (root.text !== 'module' && root.text !== 'exports')) return declaration;
+  // CommonJS supplies synthetic bindings. A local declaration with the same name is unrelated.
+  const binding = checker.resolveName(root.text, root, ts.SymbolFlags.Value, true);
+  if (binding?.declarations?.some((item) => !ts.isSourceFile(item) && !ts.isIdentifier(item))) return;
+  return assignment.right;
+}
+
+const NATIVE_LOADERS = new Set([
+  'expo.requireNativeModule',
+  'expo.requireOptionalNativeModule',
+  'expo-modules-core.requireNativeModule',
+  'expo-modules-core.requireOptionalNativeModule',
+  'react-native.TurboModuleRegistry.get',
+  'react-native.TurboModuleRegistry.getEnforcing'
+]);
+const NATIVE_REGISTRIES = new Set([
+  'expo.modules',
+  'global.expo.modules',
+  'globalThis.expo.modules',
+  'react-native.NativeModules',
+  'expo-modules-core.NativeModulesProxy'
+]);
+
+// Follow the same declarations for loader functions, registries and their string keys.
+// External libraries stay outside the program, so only their native API paths are relevant.
+function createNativeOrderCheck(checker, localModule) {
+  const nativePaths = new Set();
+  for (const api of [...NATIVE_LOADERS, ...NATIVE_REGISTRIES]) {
+    const parts = api.split('.');
+    while (parts.length) {
+      nativePaths.add(parts.join('.'));
+      parts.pop();
+    }
+  }
+  const native = (name) => (nativePaths.has(name) ? { binding: name } : undefined);
+  function moduleReference(node, specifier, seen) {
+    if (!specifier) return;
+    if (!isInternalSpecifier(specifier)) return native(specifier);
+    const source = localModule(node.getSourceFile().fileName, specifier);
+    if (source) return value(source, seen);
+  }
+
+  function member(base, key, seen) {
+    if (!base || !key) return;
+    if (base.binding) return native(`${base.binding}.${key}`);
+    if (base.object) {
+      const property = checker.getPropertyOfType(checker.getTypeAtLocation(base.object), key);
+      return value(bindingDeclaration(property, checker), seen);
+    }
+    const source = base.source;
+    const owner = base.enumType ?? (source && checker.getSymbolAtLocation(source));
+    const exported = owner && checker.getExportsOfModule(owner).find((item) => item.name === key);
+    if (exported) return value(bindingDeclaration(exported, checker), seen);
+    if (!source) return;
+    // TypeScript cannot enumerate external star exports without loading their declarations.
+    for (const statement of source.statements) {
+      if (!ts.isExportDeclaration(statement) || statement.exportClause || statement.isTypeOnly || seen.has(statement))
+        continue;
+      const branch = new Set(seen).add(statement);
+      const target = moduleReference(statement, statement.moduleSpecifier?.text, branch);
+      const forwarded = member(target, key, branch);
+      if (forwarded) return forwarded;
+    }
+  }
+
+  function selection(node, seen) {
+    // A destructuring declaration and an assignment have different ASTs.
+    // Follow the source expression through nested object patterns in either form.
+    if (ts.isBindingElement(node) || ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) {
+      const declaration = node.parent.parent;
+      let owner;
+      if (ts.isBindingElement(node)) owner = ts.isBindingElement(declaration) ? declaration : declaration.initializer;
+      else if (
+        ts.isBinaryExpression(declaration) &&
+        declaration.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        declaration.left === node.parent
+      )
+        owner = declaration.right;
+      else if (
+        ts.isPropertyAssignment(declaration) &&
+        declaration.initializer === node.parent &&
+        selection(declaration, seen)
+      )
+        owner = declaration;
+      else return;
+      const property = ts.isBindingElement(node) ? (node.propertyName ?? node.name) : node.name;
+      const key = ts.isComputedPropertyName(property)
+        ? value(property.expression, new Set(seen))?.literal
+        : property.text;
+      return { owner, key };
+    }
+    if (ts.isPropertyAccessExpression(node)) return { owner: node.expression, key: node.name.text };
+    if (ts.isElementAccessExpression(node)) {
+      return { owner: node.expression, key: value(node.argumentExpression, new Set(seen))?.literal };
+    }
+  }
+
+  function value(node, seen = new Set()) {
+    node = unwrapProjection(node);
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    const resolve = (expression) => value(expression, seen);
+    if (ts.isStringLiteralLike(node)) return { literal: node.text };
+    if (ts.isIdentifier(node)) {
+      const declaration = bindingDeclaration(checker.getSymbolAtLocation(node), checker);
+      return declaration ? resolve(declaration) : native(node.text);
+    }
+    if (ts.isSourceFile(node)) {
+      const assignment = checker.getSymbolAtLocation(node)?.exports?.get(ts.InternalSymbolName.ExportEquals);
+      return assignment ? resolve(bindingDeclaration(assignment, checker)) : { source: node };
+    }
+    if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
+      const declaration = ts.isImportSpecifier(node) ? node.parent.parent.parent : node.parent.parent;
+      return member(
+        moduleReference(node, declaration.moduleSpecifier?.text, seen),
+        (node.propertyName ?? node.name).text,
+        seen
+      );
+    }
+    if (ts.isNamespaceImport(node)) return moduleReference(node, node.parent.parent.moduleSpecifier.text, seen);
+    if (ts.isNamespaceExport(node) || ts.isImportClause(node))
+      return moduleReference(node, node.parent.moduleSpecifier?.text, seen);
+    if (ts.isVariableDeclaration(node)) return resolve(node.initializer);
+    if (ts.isEnumDeclaration(node)) return { enumType: checker.getSymbolAtLocation(node.name) };
+    if (ts.isEnumMember(node)) {
+      const constant = checker.getConstantValue(node);
+      if (typeof constant === 'string') return { literal: constant };
+    }
+    const selected = selection(node, seen);
+    if (selected) return member(resolve(selected.owner), selected.key, seen);
+    if (ts.isPropertyAssignment(node)) return resolve(node.initializer);
+    if (ts.isObjectLiteralExpression(node)) return { object: node };
+    if (ts.isShorthandPropertyAssignment(node))
+      return resolve(bindingDeclaration(checker.getShorthandAssignmentValueSymbol(node), checker));
+    if (ts.isAwaitExpression(node) || ts.isExportAssignment(node)) return resolve(node.expression);
+
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) &&
+          node.expression.text === 'require' &&
+          isGlobalReference(node.expression, checker)))
+    )
+      return moduleReference(node, resolve(node.arguments[0])?.literal, seen);
+  }
+
+  return (node) => {
+    if (ts.isCallExpression(node) && value(node.arguments[0])?.literal === 'StoreOrderJournal')
+      return NATIVE_LOADERS.has(value(node.expression)?.binding);
+    const selected = selection(node);
+    return selected?.key === 'StoreOrderJournal' && NATIVE_REGISTRIES.has(value(selected.owner)?.binding);
+  };
+}
+
+function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker, readsNativeOrderJournal) {
   const issues = [];
   const sourceText = sourceFile.text;
   for (const term of RETIRED_USER_FACING_TERMS) {
@@ -438,6 +615,7 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   }
 
   let reportedCookieClear = false;
+  let reportedNativeOrderJournal = false;
   let reportedNavContainer = false;
   let reportedSecretEnv = false;
   let reportedUntypedModel = false;
@@ -478,6 +656,10 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   const checkDialog = createDialogCheck(sourceFile, fromFile, issues, checker);
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
     checkDialog(node);
+    if (!reportedNativeOrderJournal && fromFile !== `${STORE_ORDER_STORAGE}.ts` && readsNativeOrderJournal(node)) {
+      reportedNativeOrderJournal = true;
+      issues.push(violation('store-owner-boundary', `${fromFile} 不得绕过 ${STORE_ORDER_STORAGE} 读取原生订单模块`));
+    }
     const nextInJsxKey = inJsxKey || (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === 'key');
     const nextInJsonStringify = inJsonStringify || isJsonStringifyCall(node);
     const isPasswordRead = readsPassword(node);
@@ -897,6 +1079,7 @@ function unwrapProjection(node) {
   while (
     node &&
     (ts.isParenthesizedExpression(node) ||
+      ts.isExpressionWithTypeArguments(node) ||
       ts.isAsExpression(node) ||
       ts.isSatisfiesExpression(node) ||
       ts.isTypeAssertionExpression(node) ||
@@ -1138,11 +1321,7 @@ function importStyleIssue(fromFile, toFile, specifier) {
   return null;
 }
 
-function dependencyIssue(fromFile, toFile) {
-  const fromParts = moduleParts(fromFile);
-  const toParts = moduleParts(toFile);
-  const fromRoot = fromParts[0];
-  const toRoot = toParts[0];
+function ownerImportIssue(fromFile, toFile) {
   if (isProductionSourceFile(fromFile)) {
     const target = toFile.replace(/(?:\.android|\.native)?\.(?:tsx?|cjs)$/, '');
     const owner = STORE_OWNERS.get(target);
@@ -1151,6 +1330,15 @@ function dependencyIssue(fromFile, toFile) {
     if (target === 'ui/controls/AppDialogHost' && fromFile !== 'app/AppComposition.tsx')
       return violation('single-dialog-host', `${fromFile} 只有 AppComposition 可挂载 AppDialogHost`);
   }
+}
+
+function dependencyIssue(fromFile, toFile) {
+  const ownership = ownerImportIssue(fromFile, toFile);
+  if (ownership) return ownership;
+  const fromParts = moduleParts(fromFile);
+  const toParts = moduleParts(toFile);
+  const fromRoot = fromParts[0];
+  const toRoot = toParts[0];
   if (!ALLOWED_DEPENDENCIES[fromRoot]?.has(toRoot)) {
     return violation('dependency-direction', `${fromFile} 不得依赖 ${toFile}`);
   }
@@ -1222,21 +1410,6 @@ function findDependencyCycles(graph) {
 export function analyzeArchitecture(srcDir) {
   const resolvedSrcDir = path.resolve(srcDir);
   const issues = [];
-  const bootstrap = path.resolve(resolvedSrcDir, '..', 'App.tsx');
-  if (existsSync(bootstrap)) {
-    const source = ts.createSourceFile(bootstrap, readFileSync(bootstrap, 'utf8'), ts.ScriptTarget.Latest, true);
-    for (const hook of importedRawStateHooks(source)) {
-      issues.push(violation('app-root-state-hook', `App.tsx 不得持有 React 业务状态 hook：${hook}`));
-    }
-    for (const specifier of collectModuleImports(source)) {
-      if (
-        isInternalSpecifier(specifier) &&
-        !['@/app/AppComposition', '@/platform/query/serverState'].includes(specifier)
-      ) {
-        issues.push(violation('app-root-import', `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`));
-      }
-    }
-  }
   const entries = existsSync(resolvedSrcDir) ? readdirSync(resolvedSrcDir, { withFileTypes: true }) : [];
   const rootDirectories = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
 
@@ -1255,20 +1428,59 @@ export function analyzeArchitecture(srcDir) {
 
   const files = listCodeFiles(resolvedSrcDir);
   const projectRoot = path.dirname(resolvedSrcDir);
+  const packagePath = path.join(projectRoot, 'package.json');
+  const main = existsSync(packagePath) ? JSON.parse(readFileSync(packagePath, 'utf8')).main : undefined;
+  const bootstrapFiles = [
+    ...new Set(['App.tsx', main || 'index.ts'].map((file) => path.resolve(projectRoot, file)))
+  ].filter((file) => path.dirname(file) === projectRoot && existsSync(file));
+  const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
   const behaviorReaders = ['tests/integration', 'tests/ui']
     .flatMap((directory) => listCodeFiles(path.join(projectRoot, directory)))
     .filter((file) => /\breadFile(?:Sync)?\b/.test(readFileSync(file, 'utf8')));
-  // Bind local names without loading ambient globals or following imports.
-  const program = ts.createProgram([...files, ...behaviorReaders], {
+  // Bind imports to the same local files the dependency graph uses, without loading node_modules.
+  const options = {
     noLib: true,
     noResolve: true,
     types: [],
     allowJs: true,
     target: ts.ScriptTarget.Latest,
     moduleDetection: ts.ModuleDetectionKind.Force
-  });
+  };
+  const host = ts.createCompilerHost(options);
+  host.resolveModuleNameLiterals = (names, fromFile) =>
+    names.map(({ text }) => {
+      const target = resolveInternalModule(fromFile, text, resolvedSrcDir, filesByPath);
+      return { resolvedModule: target ? { resolvedFileName: target, extension: path.extname(target) } : undefined };
+    });
+  const program = ts.createProgram([...files, ...behaviorReaders, ...bootstrapFiles], options, host);
   const checker = program.getTypeChecker();
-  const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
+  const readsNativeOrderJournal = createNativeOrderCheck(checker, (file, specifier) => {
+    const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
+    return target && program.getSourceFile(target);
+  });
+  for (const file of bootstrapFiles) {
+    const bootstrapSource = program.getSourceFile(file);
+    const fromFile = relativePath(projectRoot, file);
+    issues.push(...productionOwnerAstIssues(bootstrapSource, fromFile, new Set(), checker, readsNativeOrderJournal));
+    if (fromFile === 'App.tsx') {
+      for (const hook of importedRawStateHooks(bootstrapSource)) {
+        issues.push(violation('app-root-state-hook', `App.tsx 不得持有 React 业务状态 hook：${hook}`));
+      }
+    }
+    for (const specifier of collectModuleImports(bootstrapSource)) {
+      issues.push(...externalBoundaryIssues(fromFile, specifier));
+      const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
+      const ownership = target && ownerImportIssue(fromFile, relativePath(resolvedSrcDir, target));
+      if (ownership) issues.push(ownership);
+      if (
+        fromFile === 'App.tsx' &&
+        isInternalSpecifier(specifier) &&
+        !['@/app/AppComposition', '@/platform/query/serverState'].includes(specifier)
+      ) {
+        issues.push(violation('app-root-import', `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`));
+      }
+    }
+  }
   const graph = new Map(files.map((file) => [relativePath(resolvedSrcDir, file), new Set()]));
 
   for (const file of files) {
@@ -1310,7 +1522,7 @@ export function analyzeArchitecture(srcDir) {
     for (const name of domainGlobals ?? []) {
       issues.push(violation('domain-io', `${fromFile} 的 domain model 不得依赖网络 I/O 全局：${name}`));
     }
-    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker));
+    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker, readsNativeOrderJournal));
     issues.push(...webViewIssues);
     for (const specifier of specifiers) {
       issues.push(...externalBoundaryIssues(fromFile, specifier));

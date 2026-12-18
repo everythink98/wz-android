@@ -18,6 +18,7 @@ export interface StoreRouteRuntimeValue {
 
 type StoreRuntime = StoreRouteRuntimeValue & {
   identity: string;
+  confirmed: boolean;
   guestFor?: string;
   setGuestFor: (identity?: string) => void;
 };
@@ -33,12 +34,14 @@ export function storeAccountActionLabel(session: SiteSessionViewModel) {
 export function StoreRouteRuntimeProvider({ value, children }: { value: StoreRouteRuntimeValue; children: ReactNode }) {
   const [guestFor, setGuestFor] = useState<string>();
   const identity = JSON.stringify([value.sessionEpoch, value.session.currentUser?.id]);
+  const { canWrite, identityTrust, currentUser } = value.session;
+  const confirmed = !!(canWrite && identityTrust === 'confirmed' && currentUser);
   // A manual disconnect can outlive the route, but never the forum session that requested it.
   const session = useScopedVisit(value.enabled ? identity : null);
   const notify = useVisitCallback(session, value.notify);
   const runtime = useMemo(
-    () => ({ ...value, identity, notify, guestFor, setGuestFor }),
-    [value, identity, notify, guestFor]
+    () => ({ ...value, identity, confirmed, notify, guestFor, setGuestFor }),
+    [value, identity, confirmed, notify, guestFor]
   );
   return <Provider value={runtime}>{children}</Provider>;
 }

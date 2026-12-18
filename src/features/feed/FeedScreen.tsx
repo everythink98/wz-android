@@ -54,7 +54,7 @@ import type { ReadingFilter } from '@/domain/forum/feed';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton, FloatingIconButton } from '@/ui/controls/ButtonControls';
-import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
+import { EmptyText, LoadingState, NoContentSourcesState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
@@ -190,7 +190,8 @@ export const FeedScreen = memo(function FeedScreen({
   );
   const initialContentPhaseRef = useRef<'awaiting-list' | 'awaiting-terminal' | 'reported'>('awaiting-list');
   const initialContentTerminal = !busy && (allSourcesDisabled || Boolean(feedOutcomeKind));
-  const firstPageReadFailed = feedRefreshFailed || feedOutcomeKind === 'error' || feedOutcomeKind === 'auth';
+  const feedFailed = feedOutcomeKind === 'error' || feedOutcomeKind === 'auth';
+  const firstPageReadFailed = feedRefreshFailed || feedFailed;
   const reportInitialContentReady = useCallback(() => {
     if (initialContentPhaseRef.current === 'reported') return;
     initialContentPhaseRef.current = 'reported';
@@ -468,6 +469,13 @@ export const FeedScreen = memo(function FeedScreen({
     ({ route }: { route: { key: string } }) => {
       const activeSource = route.key === feedSource;
       const loadingScene = renderFeedLoadingScene({ route });
+      const retry = firstPageReadFailed ? (
+        <RecoverableEmptyState
+          message={feedOutcomeKind === 'auth' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。'}
+          actionLabel="重试"
+          onAction={onRefresh}
+        />
+      ) : null;
       return (
         <View style={styles.content}>
           {activeSource && showList ? (
@@ -572,17 +580,9 @@ export const FeedScreen = memo(function FeedScreen({
               ListEmptyComponent={
                 <View testID="feed-empty-state" onLayout={handleInitialListLoad}>
                   {allSourcesDisabled ? (
-                    <RecoverableEmptyState
-                      message="尚未启用内容源"
-                      actionLabel="前往更多管理"
-                      onAction={onManageContentSources}
-                    />
-                  ) : feedOutcomeKind === 'error' || feedOutcomeKind === 'auth' ? (
-                    <RecoverableEmptyState
-                      message={feedOutcomeKind === 'auth' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。'}
-                      actionLabel="重试"
-                      onAction={onRefresh}
-                    />
+                    <NoContentSourcesState onManage={onManageContentSources} />
+                  ) : feedFailed ? (
+                    retry
                   ) : (
                     <EmptyText text={feedEmptyText} />
                   )}
@@ -611,11 +611,7 @@ export const FeedScreen = memo(function FeedScreen({
                   </View>
                 ) : visibleFeedItems.length > 0 && !busy && !refreshing ? (
                   firstPageReadFailed ? (
-                    <RecoverableEmptyState
-                      message={feedOutcomeKind === 'auth' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。'}
-                      actionLabel="重试"
-                      onAction={onRefresh}
-                    />
+                    retry
                   ) : feedOutcomeKind ? (
                     <Text testID="feed-end-of-list" style={styles.endOfListText}>
                       已经到底了
@@ -657,6 +653,7 @@ export const FeedScreen = memo(function FeedScreen({
       failedFeedSources,
       feedEmptyText,
       feedFilter,
+      feedFailed,
       feedHasMore,
       feedOutcomeKind,
       firstPageReadFailed,

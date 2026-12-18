@@ -9,6 +9,7 @@ import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { YaohuoEditPasswordRequired, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 
 type Failure = { kind: 'none' } | { kind: 'error' | 'login' | 'verification'; message: string };
 type ReadRun = { key: string; request: object; controller: AbortController };
@@ -16,7 +17,13 @@ type Rules =
   | { phase: 'idle'; preloaded: TopicCreationContext | null }
   | { phase: 'loading'; run: ReadRun }
   | { phase: 'ready'; key: string; request: object; context: TopicCreationContext }
-  | { phase: 'failed'; key: string; request: object; failure: Exclude<Failure, { kind: 'none' }> };
+  | {
+      phase: 'failed';
+      key: string;
+      request: object;
+      failure: Exclude<Failure, { kind: 'none' }>;
+      editPassword?: YaohuoTopicPage;
+    };
 type Emojis = { urls: Record<string, string> } & (
   { phase: 'idle' } | { phase: 'loading'; run: ReadRun } | { phase: 'ready'; key: string; request: object }
 );
@@ -82,6 +89,12 @@ export function useTopicDraftContext(input: {
       return;
     publish({ ...state, request: {} });
   }, [key, keyRef, publish, request]);
+  const dismissEditPassword = useCallback(() => {
+    const state = current.current;
+    const rules = state.rules;
+    if (rules.phase === 'failed' && rules.key === key && rules.request === request && rules.editPassword)
+      publish({ ...state, rules: { ...rules, editPassword: undefined } });
+  }, [key, request, publish]);
   const installRestoredEdit = useCallback(
     (editing: TopicEditContext, verifiedDraftId?: string) => {
       const state = current.current;
@@ -142,6 +155,12 @@ export function useTopicDraftContext(input: {
           phase: 'failed',
           key,
           request,
+          editPassword:
+            value.source === 'yaohuo' &&
+            cause instanceof YaohuoEditPasswordRequired &&
+            cause.page.topicId === value.edit?.topicId
+              ? cause.page
+              : undefined,
           failure: {
             kind:
               kind === 'verification-required'
@@ -209,6 +228,11 @@ export function useTopicDraftContext(input: {
     context,
     editContext: snapshot.editContext,
     contextLoading: rules.phase === 'loading' || requested,
+    editPasswordPage:
+      eligible && rules.phase === 'failed' && rules.key === key && rules.request === request
+        ? rules.editPassword
+        : undefined,
+    dismissEditPassword,
     failure,
     emojiUrls: snapshot.emojis.urls,
     reload,

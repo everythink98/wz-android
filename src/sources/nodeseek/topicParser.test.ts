@@ -16,6 +16,26 @@ import {
 } from './topicParser';
 
 describe('rendered nested reply rows', () => {
+  it.each([
+    ['image', '<img class="sticker" src="/static/image/sticker/ac/01.png">', '表情'],
+    ['named image', '<img class="sticker" src="/static/image/sticker/ac/01.png" title="ac01">', 'ac01'],
+    ['animation', '<video class="sticker"><source src="/static/image/sticker/emoji/13.webm"></video>', '表情'],
+    [
+      'named animation',
+      '<video class="sticker" alt="&lt;笑&gt;"><source src="/static/image/sticker/emoji/13.webm"></video>',
+      '<笑>'
+    ]
+  ])('keeps the same NodeSeek sticker label in text, a disclosure and a standalone row (%s)', (_, sticker, label) => {
+    const mixed = `A${sticker}B`;
+    const { contentPlan } = prepareNodeSeekForumContent(
+      `<p>${mixed}</p><details><summary>${mixed}</summary>正文</details><p>${sticker}</p>`,
+      { role: 'reply' }
+    );
+    const heading = contentPlan.rows.find((row) => row.type === 'disclosureHeader');
+    expect(heading?.titleLabel).toBe(`A${label}B`);
+    expect(contentPlan.rows.map(forumContentRowPlainText).join('')).toBe(`A${label}BA${label}B正文${label}`);
+  });
+
   it('retains text on both sides of an extremely deep large sticker', () => {
     const html =
       '<p>before' +
@@ -360,20 +380,24 @@ function topicDocument(body: string) {
 }
 
 describe('NodeSeek rendered restricted notices', () => {
-  it('rejects long numeric entity fringes containing notice words without joining every candidate', () => {
-    const depth = 1024;
-    const html =
-      '<h1>Notice boundary</h1><div id="nsk-body"><div>&#' +
-      '0<div>'.repeat(depth) +
-      '65;&amp;登录经验交流' +
-      '</div>'.repeat(depth) +
-      '</div></div>';
+  const noticeDepth = 1024;
+  function expectBoundedRejection(html: string) {
     const document = parseNodeSeekPageDocument(html);
     const { result: topic, units } = measureNoticeInput(html.length * 16, () =>
       parseRenderedNodeSeekTopicHtml(document, '42')
     );
     expect(topic).toBeNull();
     expect(units).toBeLessThan(html.length * 16);
+  }
+
+  it('rejects long numeric entity fringes containing notice words without joining every candidate', () => {
+    const html =
+      '<h1>Notice boundary</h1><div id="nsk-body"><div>&#' +
+      '0<div>'.repeat(noticeDepth) +
+      '65;&amp;登录经验交流' +
+      '</div>'.repeat(noticeDepth) +
+      '</div></div>';
+    expectBoundedRejection(html);
   });
 
   it.each([
@@ -383,38 +407,26 @@ describe('NodeSeek rendered restricted notices', () => {
     ['quoted tag delimiters', '&lt;q &quot; &gt;', ''],
     ['nested script text', '&lt;script&gt;', '']
   ])('rejects %s containing notice words without rescanning negative boundaries', (_name, prefix, attribute) => {
-    const depth = 1024;
     const html =
       '<h1>Notice boundary</h1><div id="nsk-body">' +
-      `<div${attribute}>${prefix}`.repeat(depth) +
+      `<div${attribute}>${prefix}`.repeat(noticeDepth) +
       '登录经验交流' +
       (prefix === '&lt;script&gt;' ? '&lt;/script&gt;' : '') +
-      '</div>'.repeat(depth) +
+      '</div>'.repeat(noticeDepth) +
       '</div>';
-    const document = parseNodeSeekPageDocument(html);
-    const { result: topic, units } = measureNoticeInput(html.length * 16, () =>
-      parseRenderedNodeSeekTopicHtml(document, '42')
-    );
-    expect(topic).toBeNull();
-    expect(units).toBeLessThan(html.length * 16);
+    expectBoundedRejection(html);
   });
 
   it.each(['&amp;', '&lt;x&gt;'])(
     'rejects distinct %s boundaries without rescanning every full notice candidate',
     (prefix) => {
-      const depth = 1024;
       const html =
         '<title>NodeSeek</title><div id="nsk-body">' +
-        `<div>${prefix}`.repeat(depth) +
+        `<div>${prefix}`.repeat(noticeDepth) +
         '页面暂时无法显示，请稍后重试。' +
-        '</div>'.repeat(depth) +
+        '</div>'.repeat(noticeDepth) +
         '</div>';
-      const document = parseNodeSeekPageDocument(html);
-      const { result: topic, units } = measureNoticeInput(html.length * 16, () =>
-        parseRenderedNodeSeekTopicHtml(document, '42')
-      );
-      expect(topic).toBeNull();
-      expect(units).toBeLessThan(html.length * 16);
+      expectBoundedRejection(html);
     }
   );
 

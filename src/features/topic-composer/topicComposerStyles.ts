@@ -35,6 +35,10 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     root: screenSurface(theme),
     header: { ...row(8), ...hairlineBottom, zIndex: 1, minHeight: 56, paddingHorizontal: 8 },
     siteButton: { ...row(6), ...flexBody, ...actionTarget },
+    yaohuoSite: { justifyContent: 'flex-start' },
+    yaohuoIdentity: { ...flexBody, alignItems: 'flex-start' },
+    yaohuoSiteName: { maxWidth: '100%' },
+    yaohuoHeading: { flexShrink: 0 },
     siteIdentity: {
       flexDirection: 'column',
       alignItems: 'center',
@@ -49,11 +53,13 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     muted: { ...ui.text(theme.muted, 12, 18), flexShrink: 1 },
     error: ui.text(theme.danger, 13),
     meta: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 4 },
-    yaohuoMeta: { paddingTop: 12, paddingBottom: 8, gap: 8 },
+    yaohuoMeta: { paddingTop: 0, paddingBottom: 0, gap: 6 },
     metaCollapsed: { maxHeight: 0 },
     metaViewport: { maxHeight: '42%', flexGrow: 0, flexShrink: 1 },
     metadataRow: row(4),
     metadataBar: { ...row(8), ...hairlineBottom, paddingHorizontal: 12, paddingVertical: 6 },
+    yaohuoBar: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6, borderBottomWidth: 0 },
+    yaohuoControl: { minHeight: 48, paddingHorizontal: 8, gap: 4 },
     settingsControl: {
       ...row(6),
       ...borderedControl,
@@ -80,15 +86,17 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
       maxHeight: 104,
       textAlignVertical: 'top'
     },
+    yaohuoTitleRow: { ...row(8), ...hairlineBottom },
+    titleCount: ui.text(theme.muted, 12, 18),
     yaohuoTitle: {
-      ...hairlineBottom,
+      ...flexBody,
       fontSize: Math.round(20 * settings.fontScale),
       lineHeight: Math.round(28 * settings.fontScale),
-      paddingVertical: 10
+      paddingVertical: 12
     },
     input: { minHeight: 48 },
     label: ui.weightedText('500', theme.ink, 13),
-    field: { gap: 6, marginBottom: 12 },
+    field: { gap: 6 },
     editor: { flex: 1, minHeight: 120 },
     metadataSummary: {
       ...row(4, 'flex-start'),
@@ -130,7 +138,16 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     switchRow: { ...row(12), minHeight: 56 },
     section: { ...hairlineBottom, gap: 8, paddingVertical: 12 },
     sheetBody: { gap: 4 },
-    chip: { ...row(8), ...borderedControl, minHeight: 48, paddingHorizontal: 10, paddingVertical: 8 },
+    chip: {
+      ...row(6, 'center'),
+      ...borderedControl,
+      minWidth: 96,
+      flexGrow: 1,
+      flexBasis: '30%',
+      minHeight: 48,
+      paddingHorizontal: 6,
+      paddingVertical: 8
+    },
     selectedChip: { borderColor: theme.primary, backgroundColor: theme.primarySoft },
     disabled: { opacity: 0.5 },
     flex: fillSpace

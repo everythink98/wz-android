@@ -63,14 +63,14 @@ internal class SharedPrefsUserApiKeyAliasMetadataStore(
   private val prefs: SharedPreferences,
 ) : UserApiKeyAliasMetadataStore {
   override fun recordCreatedAt(alias: String, createdAtMs: Long) {
-    prefs.edit().putLong(alias, createdAtMs).apply()
+    check(prefs.edit().putLong(alias, createdAtMs).commit()) { "Could not persist authorization." }
   }
 
   override fun getCreatedAt(alias: String): Long? =
     if (prefs.contains(alias)) prefs.getLong(alias, 0L).takeIf { it > 0L } else null
 
   override fun remove(alias: String) {
-    prefs.edit().remove(alias).apply()
+    check(prefs.edit().remove(alias).commit()) { "Could not persist authorization removal." }
   }
 
   override fun pruneExcept(activeAliases: Set<String>) {
@@ -180,12 +180,18 @@ internal class UserApiKeyCryptoStore(
   private val metadata: UserApiKeyAliasMetadataStore,
   private val clock: () -> Long = System::currentTimeMillis,
 ) {
+  @Synchronized
   fun generateKeyPair(keyAlias: String): String {
     val alias = validateUserApiKeyAlias(keyAlias)
     val now = clock()
     val publicKey = backend.generateRsaKeyPair(alias, now)
-    metadata.recordCreatedAt(alias, now)
-    return encodePublicKeyToPem(publicKey)
+    try {
+      metadata.recordCreatedAt(alias, now)
+      return encodePublicKeyToPem(publicKey)
+    } catch (failure: Exception) {
+      runCatching { deleteKeyAlias(alias) }.exceptionOrNull()?.let(failure::addSuppressed)
+      throw failure
+    }
   }
 
   /**
@@ -194,6 +200,9 @@ internal class UserApiKeyCryptoStore(
    */
   fun decryptCallback(keyAlias: String, payloadB64: String, otpB64: String): DecryptedUserApiCallback {
     val alias = validateUserApiKeyAlias(keyAlias)
+    // The persisted creation record grants use of this key. A leftover Keystore entry alone cannot restore it.
+    val createdAt = checkNotNull(metadata.getCreatedAt(alias)) { "No pending authorization for key." }
+    check(clock() - createdAt in 0L until DEFAULT_USER_API_KEY_MAX_AGE_MS) { "Authorization expired." }
     val payloadBytes = decodeEncryptedBase64(payloadB64)
     val otpBytes = decodeEncryptedBase64(otpB64)
     val privateKey = backend.getPrivateKey(alias)
@@ -224,15 +233,17 @@ internal class UserApiKeyCryptoStore(
     throw IllegalStateException("Failed to decrypt Discourse callback payload.", lastError)
   }
 
+  @Synchronized
   fun deleteKeyAlias(keyAlias: String) {
     val alias = validateUserApiKeyAlias(keyAlias)
     try {
-      backend.deleteAlias(alias)
-    } finally {
       metadata.remove(alias)
+    } finally {
+      backend.deleteAlias(alias)
     }
   }
 
+  @Synchronized
   fun cleanupExpiredKeyAliases(maxAgeMs: Long = DEFAULT_USER_API_KEY_MAX_AGE_MS): Int {
     require(maxAgeMs >= 0L) { "maxAgeMs must be non-negative." }
     val now = clock()
@@ -269,7 +280,7 @@ class UserApiKeyCryptoModule : Module() {
     Name("UserApiKeyCrypto")
 
     AsyncFunction("generateKeyPair") Coroutine { keyAlias: String ->
-      withContext(Dispatchers.Default) {
+      withContext(Dispatchers.IO) {
         store.generateKeyPair(keyAlias)
       }
     }

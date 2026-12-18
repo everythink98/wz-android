@@ -250,6 +250,17 @@ describe('topic reply list model', () => {
     ]);
   });
 
+  it('keeps a short reply with inline emoji in one list item while counting each image request', () => {
+    const emoji = '<img class="emoji" src="https://img.example.com/joy.png" alt=":joy:" width="20" height="20">';
+    const contentHtml = `<p>正文${emoji.repeat(5)}</p>`;
+    const items = buildVirtualizedReplyItems(
+      unquotedReplyOptions('nodeseek', '42', [{ ...reply, contentHtml, signatureHtml: `<p>签名${emoji}</p>` }])
+    );
+
+    expect(items.map((item) => item.type)).toEqual(['reply']);
+    expect(items[0]).toMatchObject({ networkMediaCount: 6, plannedRowCount: 2 });
+  });
+
   it.each([
     {
       body: `<p>${'<span></span>'.repeat(40)}</p>`,

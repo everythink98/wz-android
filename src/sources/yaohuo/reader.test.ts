@@ -18,6 +18,7 @@ import { yaohuoUserReplyNextPageUrlFromRoot, yaohuoUserTopicNextPageUrlFromRoot 
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { parseHtml } from '@/domain/forum/html';
 import { FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE } from '@/domain/forum/forumContentMedia';
+import { forumContentRowPlainText, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import type { ReplyOrder, ReplyWindowPosition, Topic } from '@/domain/forum/models';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 import { testForumUser } from '../../../tests/helpers/topicFixtures';
@@ -2186,6 +2187,43 @@ describe('Android direct yaohuo API', () => {
         'true'
       );
     }
+  });
+
+  it.each([
+    ['unlabelled face', '/face/%E6%B1%97.gif', '', '表情'],
+    ['relative face', 'face/淡定.gif', '', '表情'],
+    ['named face', '/face/%E6%B1%97.gif', 'alt="ok" title="汗"', 'ok'],
+    ['titled face', '/bbs/face/汗.gif', 'title="汗"', '汗'],
+    ['emoji', '/emoji/test.gif', '', '表情']
+  ])('uses the same text for a Yaohuo %s in a reply and its disclosure heading', (_, src, attributes, label) => {
+    const content = `A<img src="${src}" class="ubbimg" ${attributes}>B`;
+    const [reply] = parseReplies(
+      `<div class="list-reply" data-floor="1"><span class="retext"><p>${content}</p><details><summary>${content}</summary>正文</details></span><span class="renick">alice</span></div>`
+    ).items;
+    const { rows } = requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
+      role: 'reply',
+      source: 'yaohuo'
+    });
+    expect(rows[1]).toMatchObject({ type: 'disclosureHeader', titleLabel: `A${label}B` });
+    expect(rows.slice(0, 2).map(forumContentRowPlainText)).toEqual([`A${label}B`, `A${label}B`]);
+  });
+
+  it('keeps Yaohuo faces and a linked GIF in the reply text flow without exempting external photos', () => {
+    const face = '<img src="face/狂踩.gif" class="ubbimg">';
+    const external =
+      '<img src="https://cdn.example.com/reply.gif" class="ubbimg" data-forum-bounded-inline-image="true">';
+    const compile = (images: string) => {
+      const [reply] = parseReplies(
+        `<div class="list-reply" data-floor="2"><span class="retext">前${images}后</span><span class="renick">alice</span></div>`
+      ).items;
+      return requirePreparedForumContent(reply.preparedContent, reply.contentHtml, { role: 'reply', source: 'yaohuo' });
+    };
+
+    const mixed = compile(face.repeat(5) + external);
+    expect(mixed.rows.map((row) => row.networkMediaCount)).toEqual([6]);
+    expect(mixed.previewImages.map((image) => image.source)).toEqual(['https://cdn.example.com/reply.gif']);
+    expect(forumContentRowPlainText(mixed.rows[0]!)).toBe('前' + '表情'.repeat(5) + '后');
+    expect(compile(external.repeat(5)).rows.map((row) => row.networkMediaCount)).toEqual([4, 1]);
   });
 
   it('keeps period-only yaohuo reply times parsed outside list cards', () =>

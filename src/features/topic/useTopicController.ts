@@ -18,7 +18,7 @@ import {
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import type { ReadGateway } from '@/sources/readGateway';
-import { createEditedReplyUpdater, fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/replyContent';
+import { fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/replyContent';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
@@ -29,8 +29,14 @@ import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError } from '@/platform/network/request';
 import {
   firstReplyData,
+  matchesReplyCursor,
+  replyCursor,
+  settleReplyPages,
+  completeWindowCursor,
+  needsPartialReplyRead,
   createReplyPageProjection,
   mergedReplyPages,
+  visibleReplyPages,
   nextReplyPage,
   previousReplyPage,
   cachedReplyPageAt,
@@ -41,14 +47,14 @@ import {
   type ReplyPageParam,
   type ReplyWindowEdge
 } from './model/replyPagination';
+import { updateConfirmedReplyCaches } from './actions/actionHelpers';
 import {
-  mapReplyPages,
-  matchesReplyRefreshTarget,
-  removeRepliesForRefresh,
-  replaceConfirmedReplyBody,
-  shouldApplyEditedReplyFallback,
-  updateConfirmedReplyCaches
-} from './actions/actionHelpers';
+  replyWriteCursor,
+  replyWritePosition,
+  readAfterReplyWrite,
+  planReplyWriteUpdate,
+  usesCreatedReplyTarget
+} from './actions/replyWriteRefresh';
 import type { TopicSessionController } from './useTopicSessionController';
 import {
   sourceErrorFromUnknown,
@@ -122,7 +128,12 @@ type PrefetchedResumePage = {
 const PARTIAL_NODESEEK_POLLS: ReplyFailure = {
   error: { kind: 'ordinary', message: '部分投票未能载入，可重试。', retryable: true },
   position: { kind: 'start' },
-  retryMode: { kind: 'polls', silent: true }
+  retryMode: { kind: 'partial', silent: true }
+};
+const PARTIAL_INDEXED_REPLIES: ReplyFailure = {
+  error: { kind: 'ordinary', message: '部分回复未能载入，可重试。', retryable: true },
+  position: { kind: 'start' },
+  retryMode: { kind: 'partial', silent: true }
 };
 type TopicReadIntent = {
   resume: (read: ResumedTopicRead) => Promise<LinuxDoReadResumeOutcome>;
@@ -163,19 +174,6 @@ function replyFailure(
 ): ReplyFailure {
   const sourceError = sourceErrorFromUnknown(source, error);
   return { error: retryMode === 'none' ? { ...sourceError, retryable: false } : sourceError, position, retryMode };
-}
-
-function matchesReplyCursor(position: ReplyWindowPosition | undefined, cursor: ReplyCursorPosition) {
-  return position?.kind === 'cursor' && position.page === cursor.page && position.offset === cursor.offset;
-}
-
-function replyLocationTarget(reply: Reply | undefined, pageHint?: number): ReplyLocationTarget | undefined {
-  if (!reply?.commentId && !reply?.floor) return undefined;
-  return {
-    ...(reply.commentId ? { commentId: reply.commentId } : {}),
-    ...(reply.floor ? { floor: reply.floor } : {}),
-    ...(pageHint ? { pageHint } : {})
-  };
 }
 
 const readOutcome = sourceReadRecoveryOutcome;
@@ -504,12 +502,13 @@ export function useTopicController({
   );
   const canUseTopicReplies =
     selectedSource !== 'nodeseek' || (!selectedReadBlocked && topicReadPlan.cacheScope === repliesReadPlan.cacheScope);
+  const replySeed =
+    enabled && topicDetail && canUseTopicReplies && !topicCacheInvalidated && !replyAccessDenied
+      ? topicDetail
+      : undefined;
   const openingReplies = useMemo(
-    () =>
-      enabled && topicDetail && canUseTopicReplies && !topicCacheInvalidated && !replyAccessDenied
-        ? firstReplyData(topicDetail, replyOrder)
-        : undefined,
-    [canUseTopicReplies, enabled, replyAccessDenied, replyOrder, topicDetail, topicCacheInvalidated]
+    () => (replySeed ? firstReplyData(replySeed, replyOrder) : undefined),
+    [replyOrder, replySeed]
   );
   const replyCache = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
   const cachedReplyPages = replyCache?.data;
@@ -892,10 +891,37 @@ export function useTopicController({
     ? undefined
     : (repliesQuery.data as InfiniteData<ReplyPage, ReplyPageParam> | undefined);
   const [projectReplyPages] = useState(createReplyPageProjection);
-  const topicReplies = useMemo(() => projectReplyPages(replyData), [replyData, projectReplyPages]);
-  const firstReplyPage = replyData?.pages[0];
-  const replyPreviousCursor = firstReplyPage ? previousReplyPage(firstReplyPage, replyData?.pages) : undefined;
-  const lastReplyPage = replyData?.pages.at(-1);
+  // Keep the last readable window on a failed order change. Its cursors
+  // belong to the other order, so only its rows participate in display.
+  const displayReplies = useMemo(() => {
+    if (
+      replyData?.pages.length ||
+      !repliesQuery.isError ||
+      !enabled ||
+      selectedReadBlocked ||
+      replyAccessDenied ||
+      !isDiscourseSource(selectedSource)
+    )
+      return replyData;
+    const previous = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(otherRepliesQueryKey);
+    if (previous?.data?.pages.length && !previous.isInvalidated) return previous.data;
+    return replySeed ? firstReplyData(replySeed, 'oldest') : undefined;
+  }, [
+    replyData,
+    repliesQuery.isError,
+    enabled,
+    selectedReadBlocked,
+    replyAccessDenied,
+    selectedSource,
+    queryClient,
+    otherRepliesQueryKey,
+    replySeed
+  ]);
+  const topicReplies = useMemo(() => projectReplyPages(displayReplies), [displayReplies, projectReplyPages]);
+  const replyPages = visibleReplyPages(replyData);
+  const firstReplyPage = replyPages[0];
+  const replyPreviousCursor = firstReplyPage ? previousReplyPage(firstReplyPage, replyPages) : undefined;
+  const lastReplyPage = replyPages.at(-1);
   const replyHasPrevious = !replyAccessDenied && Boolean(repliesQuery.hasPreviousPage);
   const replyHasMore = !replyAccessDenied && Boolean(repliesQuery.hasNextPage);
   const nextReplyCursor = useMemo(() => (lastReplyPage ? nextReplyPage(lastReplyPage) : undefined), [lastReplyPage]);
@@ -904,11 +930,12 @@ export function useTopicController({
 
   const replyRowsPartial = Boolean(
     !replyAccessDenied &&
-    (replyData?.pages.some((page) => page.completeness !== 'complete') ||
+    ((displayReplies !== replyData && topicReplies.length > 0) ||
+      replyPages.some((page) => page.completeness !== 'complete') ||
       (!replyData && topicDetail?.replies.length && topicDetail.replyCompleteness !== 'complete'))
   );
   const rebuildReplyWindow = useCallback(
-    async (detail: TopicDetail, windowRun: TopicReadRun, refresh: 'topic' | 'replies' | 'polls') => {
+    async (detail: TopicDetail, windowRun: TopicReadRun, refresh: 'topic' | 'replies' | 'partial') => {
       const ownsWindow = windowRun.isCurrent;
       if (isTopicAccessNotice(detail)) return ownsWindow();
       const wholeTopic = refresh === 'topic';
@@ -921,12 +948,12 @@ export function useTopicController({
       if (!rebuilt) {
         const cachedWindow = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
         const retryWindow =
-          refresh === 'polls' &&
+          refresh === 'partial' &&
           !cachedWindow?.isInvalidated &&
-          cachedWindow?.data?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
+          cachedWindow?.data?.pages.some((page) => needsPartialReplyRead(detail.source, page))
             ? cachedWindow.data
             : undefined;
-        if (refresh === 'polls' && !retryWindow) return false;
+        if (refresh === 'partial' && !retryWindow) return false;
         const pageParams = retryWindow?.pageParams ?? [{ kind: 'start' } as const];
         const resumed = 'signal' in windowRun;
         const queryKey = resumed
@@ -944,21 +971,35 @@ export function useTopicController({
             queryKey,
             staleTime: 0,
             queryFn: ({ signal }: QueryFunctionContext) =>
-              Promise.all(
+              Promise.allSettled(
                 pageParams.map((position, index) => {
                   const cached = retryWindow?.pages[index];
-                  if (cached && !cached.nodeSeekPendingPollIds?.length) return cached;
+                  if (cached && !needsPartialReplyRead(detail.source, cached)) return cached;
+                  if (cached && isDiscourseSource(detail.source)) position = completeWindowCursor(cached);
                   return loadReplyPage(detail, replyOrder, position, signal, trace, cached ?? fromTopic?.pages[0]);
                 })
               ),
             retry: false as const
           };
-          const pages = resumed
+          const results = resumed
             ? await resumeTopicQuery(queryClient, queryOptions, windowRun)
             : await queryClient.query(queryOptions);
           if (!ownsWindow()) {
             finishDiagnosticTrace(trace, 'stale', { reason: 'stale' });
             return false;
+          }
+          const { pages, failure } = settleReplyPages(
+            results,
+            retryWindow,
+            (reason) => !isCanceledRequest(reason) && sourceErrorFromUnknown(detail.source, reason).kind === 'ordinary'
+          );
+          if (failure && retryWindow) {
+            if (pages.some((page, i) => page !== retryWindow.pages[i])) {
+              queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey, (current) =>
+                current === retryWindow ? { pages, pageParams } : undefined
+              );
+            }
+            throw failure.reason;
           }
           rebuilt = { pages, pageParams };
           const first = pages[0];
@@ -1074,15 +1115,16 @@ export function useTopicController({
       showYaohuoLoginForRead
     ]
   );
-  const partialPollFailure =
-    selectedSource === 'nodeseek' &&
+  const partialReplyFailure =
     !replyCache?.isInvalidated &&
     !repliesQuery.isFetching &&
     !repliesQuery.error &&
-    repliesQuery.data?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
-      ? PARTIAL_NODESEEK_POLLS
+    repliesQuery.data?.pages.some((page) => needsPartialReplyRead(selectedSource, page))
+      ? selectedSource === 'nodeseek'
+        ? PARTIAL_NODESEEK_POLLS
+        : PARTIAL_INDEXED_REPLIES
       : null;
-  const replyRefreshFailure = replyAccessDenied ? null : (replyWindowFailures.refresh ?? partialPollFailure);
+  const replyRefreshFailure = replyAccessDenied ? null : (replyWindowFailures.refresh ?? partialReplyFailure);
   useEffect(() => {
     if (
       selectedSource === 'yaohuo' &&
@@ -1416,11 +1458,6 @@ export function useTopicController({
       }
 
       const windowRun = resumedRead ?? replyWindows.beginRead(ownsReplyVisit);
-      let createdTarget: ReplyLocationTarget | undefined;
-      const targetedCreatedCommand =
-        command.kind === 'created' && (selectedTopic.source === 'nodeseek' || isDiscourseSource(selectedTopic.source))
-          ? command
-          : null;
       const ownsWindow = windowRun.isCurrent;
       const offerRecovery = (error: unknown, queryKey: ReadRecovery['queryKey']) => {
         if (!('ownsIntent' in windowRun)) return;
@@ -1430,10 +1467,10 @@ export function useTopicController({
           resume: (read) => refreshReplies(command, undefined, read)
         });
       };
-      if (command.kind === 'manual' || command.kind === 'polls') {
+      if (command.kind === 'manual' || command.kind === 'partial') {
         if (command.kind === 'manual') releaseEntryForManualRefresh();
         try {
-          if (!(await rebuildReplyWindow(topicDetail, windowRun, command.kind === 'polls' ? 'polls' : 'replies')))
+          if (!(await rebuildReplyWindow(topicDetail, windowRun, command.kind === 'partial' ? 'partial' : 'replies')))
             return 'stale';
           if (command.kind === 'manual' && !command.silent) notify('评论已更新');
           return 'completed';
@@ -1441,7 +1478,7 @@ export function useTopicController({
           if (!ownsWindow()) return 'stale';
           recordReplyWindowFailure(
             'refresh',
-            replyFailure(selectedTopic.source, error, { kind: 'start' }, command.kind === 'polls' ? command : 'query')
+            replyFailure(selectedTopic.source, error, { kind: 'start' }, command.kind === 'partial' ? command : 'query')
           );
           offerRecovery(error, [...rebuildRepliesQueryRoot, 'replies']);
           return readOutcome(selectedTopic.source, error);
@@ -1450,19 +1487,13 @@ export function useTopicController({
 
       await queryClient.cancelQueries({ queryKey: repliesQueryKey, exact: true });
       if (!ownsWindow()) return 'stale';
-      const target = command.kind === 'edited' || command.kind === 'deleted' ? command.target : undefined;
+      const targetedCreatedCommand = usesCreatedReplyTarget(command, selectedTopic.source);
       const current = queryClient.getQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
-      const targetPage = target
-        ? current?.pages.find((page) => page.items.some((reply) => matchesReplyRefreshTarget(reply, target)))
-        : undefined;
-      const capturedPosition = command.kind === 'edited' || command.kind === 'deleted' ? command.position : undefined;
-      if (target && !capturedPosition && !targetPage) {
+      const cursor = replyWriteCursor(command, current);
+      if (!cursor) {
         markQueryStale(queryClient, otherRepliesQueryKey);
         return refreshReplies({ kind: 'manual', silent: command.silent }, undefined, resumedRead);
       }
-
-      const pageNumber = capturedPosition?.page || targetPage?.currentPage || targetPage?.requestedPage || 1;
-      const pageOffset = capturedPosition?.offset ?? targetPage?.currentOffset ?? targetPage?.requestedOffset ?? null;
       let refreshedDetail = topicDetail;
       try {
         if (command.kind !== 'edited' && !targetedCreatedCommand) {
@@ -1479,30 +1510,12 @@ export function useTopicController({
         }
         if (!ownsWindow()) return 'stale';
 
-        const hasKnownReplies =
-          typeof refreshedDetail.replyCount === 'number'
-            ? refreshedDetail.replyCount > 0
-            : refreshedDetail.source === 'nodeseek';
-        const reanchor =
-          command.kind === 'created' ||
-          (command.kind === 'deleted' &&
-            (refreshedDetail.replyCount === 0 ||
-              (!capturedPosition && !targetPage) ||
-              (typeof refreshedDetail.replyCount === 'number' &&
-                typeof pageOffset === 'number' &&
-                pageOffset >= refreshedDetail.replyCount)));
-        const position: ReplyPageParam = reanchor
-          ? { kind: 'start' }
-          : { kind: 'cursor', page: pageNumber, offset: pageOffset };
-        const refreshPosition = position;
+        const position = replyWritePosition(command, cursor, refreshedDetail.replyCount);
+        const reanchor = position.kind === 'start';
         const refreshKey = [
-          ...forumQueryKeys.replyRefresh(
-            scopedRepliesQueryKey,
-            refreshPosition.kind === 'cursor' ? refreshPosition.page : pageNumber,
-            refreshPosition.kind === 'cursor' ? refreshPosition.offset : pageOffset,
-            REPLY_PAGE_SIZE
-          ),
+          ...forumQueryKeys.replyRefresh(scopedRepliesQueryKey, cursor.page, cursor.offset, REPLY_PAGE_SIZE),
           command.kind,
+          ...(position.kind === 'cursor' && position.endOffset !== undefined ? [position.endOffset] : []),
           ...(resumedRead ? ['verification'] : [])
         ] as const;
         const trace =
@@ -1510,8 +1523,7 @@ export function useTopicController({
           beginDiagnosticTrace('reply', 'refresh', {
             source: selectedTopic.source,
             replyOrder,
-            positionKind:
-              targetedCreatedCommand || (reanchor && replyOrder === 'oldest') ? 'target' : refreshPosition.kind
+            positionKind: targetedCreatedCommand || (reanchor && replyOrder === 'oldest') ? 'target' : position.kind
           });
         const ownsTrace = !diagnosticTrace;
         try {
@@ -1519,65 +1531,10 @@ export function useTopicController({
           const queryOptions = {
             queryKey: refreshKey,
             staleTime: 0,
-            queryFn: async ({ signal }: QueryFunctionContext) => {
-              if (targetedCreatedCommand) {
-                const target = targetedCreatedCommand.createdTarget;
-                markDiagnosticStage(trace, 'apply', {
-                  state: 'refresh-unconfirmed',
-                  hasTarget: Boolean(target)
-                });
-                if (!target) throw new Error('回复已提交，但原站未返回可定位的评论');
-                const page = await loadReplyPage(
-                  refreshedDetail,
-                  replyOrder,
-                  {
-                    kind: 'target',
-                    target: { floor: target.floor, ...(target.pageHint ? { pageHint: target.pageHint } : {}) }
-                  },
-                  signal,
-                  trace
-                );
-                const match = findReplyLocation(page.items, target);
-                const matched = Boolean(match && match.floor === target.floor);
-                markDiagnosticStage(trace, 'apply', {
-                  state: matched ? 'refresh-success' : 'refresh-unconfirmed',
-                  hasTarget: true,
-                  isTargetMatched: matched,
-                  itemCount: page.items.length
-                });
-                if (!matched) throw new Error('回复已提交，但回读未找到该评论');
-                createdTarget = replyLocationTarget(match, page.currentPage);
-                return page;
-              }
-              if (reanchor && replyOrder === 'oldest' && hasKnownReplies) {
-                const tail = await loadReplyPage(refreshedDetail, 'newest', { kind: 'start' }, signal, trace);
-                const latest = tail.items[0];
-                createdTarget = replyLocationTarget(latest, tail.currentPage);
-                if (!createdTarget) {
-                  throw new Error('原站未返回可定位的最新回复');
-                }
-                return loadReplyPage(
-                  refreshedDetail,
-                  'oldest',
-                  { kind: 'target', target: createdTarget },
-                  signal,
-                  trace
-                );
-              }
-              const loaded = await loadReplyPage(refreshedDetail, replyOrder, position, signal, trace);
-              if (command.kind === 'created' && !loaded.items.length) {
-                throw new Error('原站未返回可确认的最新回复');
-              }
-              if (command.kind === 'created') {
-                createdTarget = replyLocationTarget(
-                  replyOrder === 'newest' ? loaded.items[0] : loaded.items.at(-1),
-                  loaded.currentPage
-                );
-              }
-              return loaded;
-            }
+            queryFn: ({ signal }: QueryFunctionContext) =>
+              readAfterReplyWrite(command, refreshedDetail, replyOrder, position, signal, trace, loadReplyPage)
           };
-          const page = resumedRead
+          const { page, createdTarget } = resumedRead
             ? await resumeTopicQuery(queryClient, queryOptions, resumedRead)
             : await queryClient.query(queryOptions);
           if (!ownsWindow()) {
@@ -1585,52 +1542,16 @@ export function useTopicController({
             return 'stale';
           }
 
-          const deleted = command.kind === 'deleted' ? command.target : undefined;
-          const edited =
-            command.kind === 'edited'
-              ? { commentId: command.target.commentId, contentMarkdown: command.contentMarkdown }
-              : undefined;
-          const refreshedPage = { ...page, items: removeRepliesForRefresh(page.items, deleted) };
           if (targetedCreatedCommand) setEntrySettled(true);
-          const pageParam: ReplyCursorPosition = {
-            kind: 'cursor',
-            page: page.requestedPage,
-            offset: page.requestedOffset
-          };
           const centered = reanchor && replyOrder === 'oldest';
-          const destination = centered ? scopedRepliesQueryKey : repliesQueryKey;
-          const confirmedEdit =
-            edited && isDiscourseSource(selectedTopic.source)
-              ? findReplyLocation(refreshedPage.items, { commentId: edited.commentId })
-              : undefined;
-          const replaceEditedBody =
-            edited && confirmedEdit
-              ? (items: Reply[]) =>
-                  replaceConfirmedReplyBody(items, edited.commentId, confirmedEdit, edited.contentMarkdown)
-              : undefined;
+          const { confirmedEdit, replaceEditedBody, updateWindow } = planReplyWriteUpdate(
+            command,
+            selectedTopic.source,
+            position,
+            page
+          );
           if (!replaceEditedBody)
-            queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(destination, (cached) => {
-              if (reanchor || !cached) return { pages: [refreshedPage], pageParams: [pageParam] };
-              const pages = cached.pages.slice();
-              const pageParams = cached.pageParams.slice();
-              const index = pages.findIndex(
-                (candidate) =>
-                  candidate.currentPage === pageNumber && (candidate.currentOffset ?? null) === (pageOffset ?? null)
-              );
-              if (index < 0) {
-                pages.push(refreshedPage);
-                pageParams.push(pageParam);
-              } else {
-                pages[index] = refreshedPage;
-                pageParams[index] = pageParam;
-              }
-              const update = deleted
-                ? (items: Reply[]) => removeRepliesForRefresh(items, deleted)
-                : shouldApplyEditedReplyFallback(refreshedPage.items, edited, selectedTopic.source)
-                  ? createEditedReplyUpdater(edited, selectedTopic.source)
-                  : undefined;
-              return { pages: update ? mapReplyPages(pages, update) : pages, pageParams };
-            });
+            queryClient.setQueryData(centered ? scopedRepliesQueryKey : repliesQueryKey, updateWindow);
           if (replaceEditedBody) {
             const quotePlan = readGateway.getReadPlan(selectedTopic.source, 'reply');
             const quoteKey =
@@ -1683,7 +1604,7 @@ export function useTopicController({
               state: 'refresh-unconfirmed',
               reason: normalizeDiagnosticReason(error)
             });
-          recordReplyWindowFailure('refresh', replyFailure(selectedTopic.source, error, refreshPosition, command));
+          recordReplyWindowFailure('refresh', replyFailure(selectedTopic.source, error, position, command));
           offerRecovery(error, refreshKey);
           return readOutcome(selectedTopic.source, error);
         } finally {
@@ -1693,7 +1614,12 @@ export function useTopicController({
         if (!ownsWindow()) return 'stale';
         recordReplyWindowFailure(
           'refresh',
-          replyFailure(selectedTopic.source, error, capturedPosition || { kind: 'start' }, command)
+          replyFailure(
+            selectedTopic.source,
+            error,
+            (command.kind !== 'created' && command.position) || { kind: 'start' },
+            command
+          )
         );
         offerRecovery(error, repliesQueryKey);
         return readOutcome(selectedTopic.source, error);
@@ -2068,7 +1994,7 @@ export function useTopicController({
             reusableReadingWindow ? repliesQueryKey : scopedRepliesQueryKey,
             {
               pages: [page],
-              pageParams: [{ kind: 'cursor', page: resolvedPage, offset: resolvedOffset }]
+              pageParams: [replyCursor(resolvedPage, resolvedOffset)]
             }
           );
           commitReplySnapshot(page.totalCount, page.replyWatermark);

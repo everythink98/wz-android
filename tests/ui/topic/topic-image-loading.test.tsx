@@ -7,7 +7,7 @@ import { mockFetchSvgDocument } from '../svgDocumentFixture';
 import { createImageTouch } from '../imageTouchFixture';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { useLayoutEffect } from 'react';
-import { Image, NativeModules, StyleSheet, Text, UIManager, View } from 'react-native';
+import { DeviceEventEmitter, Image, NativeModules, StyleSheet, Text, UIManager, View } from 'react-native';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import { ForumContentVideo } from '@/ui/content/ForumContentVideo';
@@ -36,6 +36,7 @@ import {
   type OpenImagePreview
 } from '@/platform/media/imagePreviewCatalog';
 import {
+  FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE,
   FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE,
   FORUM_STICKER_TAG,
   INLINE_FORUM_IMAGE_TAG
@@ -1083,7 +1084,11 @@ describe('topic block image loading', () => {
         configurable: true,
         enumerable: svgRendererDescriptor?.enumerable ?? true,
         writable: true,
-        value: { fetchSvgDocument: mockFetchSvgDocument, renderPoster: mockRenderSvgPoster }
+        value: {
+          fetchSvgDocument: mockFetchSvgDocument,
+          renderPoster: mockRenderSvgPoster,
+          cancelSvgRequest: jest.fn()
+        }
       },
       NetworkProxyModule: {
         configurable: true,
@@ -1873,6 +1878,45 @@ describe('topic block image loading', () => {
     }, 10_000));
 
   it.each([
+    { kind: 'audio', path: 'channel.m3u8?radio=1' },
+    { kind: 'audio', path: 'channel?radio=1', mime: 'application/x-mpegurl' },
+    { kind: 'audio', path: 'channel?radio=2', mime: 'application/vnd.apple.mpegurl; charset=utf-8', nested: true },
+    { kind: 'audio', path: 'channel?radio=3', mime: 'audio/mpegurl' },
+    { kind: 'video', path: 'live.mpd?stream=1' },
+    { kind: 'video', path: 'channel.M3U8?video=1' },
+    { kind: 'video', path: 'channel%2Em3u8?escaped=true' },
+    { kind: 'video', path: 'channel.ism/manifest(format=m3u8-aapl)' },
+    { kind: 'video', path: 'channel?video=1', mime: 'application/x-mpegurl' },
+    { kind: 'video', path: 'channel?video=2', mime: 'Audio/MpegURL; charset=utf-8', nested: true }
+  ])('keeps segment caching when Media3 opens $kind $path', async ({ kind, path, mime, nested }) => {
+    const url = `https://www.nodeseek.com/${path}`;
+    const mediaSource = `src="${url}"${mime ? ` type="${mime}"` : ''}`;
+    const raw = nested ? `<${kind}><source ${mediaSource}></${kind}>` : `<${kind} ${mediaSource}></${kind}>`;
+    const rendererKey = kind === 'video' ? FORUM_VIDEO_TAG : FORUM_AUDIO_TAG;
+    const content = sanitizeContentHtml(raw, 'https://www.nodeseek.com/post-123-1');
+    const node = parseForumContentHtml(content).querySelector(rendererKey)!;
+    const screen = await renderMediaRow(
+      'media-row',
+      <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={node.attributes} />
+    );
+    try {
+      await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+      expectLastMediaSource({
+        uri: url,
+        contentType: mime ? 'hls' : 'auto',
+        useCaching: true,
+        headers: {
+          'X-WZ-Forum-Media-Kind': 'video',
+          'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:4',
+          ...(mime ? { Accept: expect.stringContaining(mime.split(';')[0].toLowerCase()) } : {})
+        }
+      });
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it.each([
     { kind: 'audio', rendererKey: FORUM_AUDIO_TAG },
     { kind: 'video', rendererKey: FORUM_VIDEO_TAG }
   ])('waits for the actual browser identity before creating the first $kind player', async ({ kind, rendererKey }) => {
@@ -1892,7 +1936,7 @@ describe('topic block image loading', () => {
       expectLastMediaSource({
         uri: mediaUrl,
         useCaching: true,
-        headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'nodeseek:4' }
+        headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:4' }
       });
       expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1);
     } finally {
@@ -1933,7 +1977,7 @@ describe('topic block image loading', () => {
         await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
         expectLastMediaSource({
           uri: mediaUrl,
-          headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'nodeseek:5' }
+          headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:5' }
         });
       }
     } finally {
@@ -2293,7 +2337,7 @@ describe('topic block image loading', () => {
   it('keeps one loading indicator until the native image is displayed', async () => {
     const screen = await renderImageHarness();
     expect(progressBarCount(screen)).toBe(1);
-    expect(frameStyle(screen)).toMatchObject({ height: 240, width: 320 });
+    expect(frameStyle(screen)).toMatchObject({ height: 48, width: 320 });
     const imageProps = latestImageProps(imageUrl);
     await act(() => imageProps.onLoad?.(pngLoadEvent(imageUrl, 'none', { height: 600, width: 400 })));
     expect(frameStyle(screen)).toMatchObject({ height: 480, width: 320 });
@@ -2498,7 +2542,7 @@ describe('topic block image loading', () => {
     const firstImageProps = latestImageProps(lateImageUrl);
 
     await act(() => firstImageProps.onDisplay?.());
-    expect(frameStyle(screen)).toMatchObject({ height: 240, width: 320 });
+    expect(frameStyle(screen)).toMatchObject({ height: 48, width: 320 });
     expect(progressBarCount(screen)).toBe(1);
     await act(() => firstImageProps.onLoad?.(pngLoadEvent(lateImageUrl, 'memory', { height: 600, width: 400 })));
     expect(frameStyle(screen)).toMatchObject({ height: 480, width: 320 });
@@ -2542,7 +2586,7 @@ describe('topic block image loading', () => {
       mediaReferrer,
       topicSource: 'v2ex'
     });
-    expect(frameStyle(second)).toMatchObject({ height: 240, width: 320 });
+    expect(frameStyle(second)).toMatchObject({ height: 48, width: 320 });
   });
 
   it('records the body image attempt through decoding and display without logging its URL', async () =>
@@ -2874,7 +2918,7 @@ describe('topic block image loading', () => {
         Accept: 'audio/mpeg,audio/*,*/*;q=0.8',
         'User-Agent': 'saved-node-agent',
         Referer: 'https://www.nodeseek.com/',
-        'X-WZ-Forum-Media-Identity': 'nodeseek:4',
+        'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:4',
         'X-WZ-Forum-Media-Kind': 'video',
         'X-WZ-Forum-Media-Source': 'nodeseek'
       },
@@ -3182,12 +3226,15 @@ describe('topic block image loading', () => {
 
     for (const [size, aspectRatio] of [
       [{ height: 1024, width: 576 }, 9 / 16],
+      [{ height: 240, width: 1440 }, 6],
       [{ height: 1000, width: 360 }, 1 / 2],
       [{ height: 0, width: 576 }, 16 / 9]
     ] as const) {
       mockVideoTrack = { size };
       await screen.rerender(tree());
-      expect(frameStyle(screen, 'forum-content-video-frame')).toMatchObject({ aspectRatio });
+      const frame = frameStyle(screen, 'forum-content-video-frame');
+      expect(frame).toMatchObject({ aspectRatio });
+      if (aspectRatio === 6) expect(frame.minHeight).toBeGreaterThanOrEqual(88 + 48);
       expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1);
     }
   });
@@ -3198,6 +3245,7 @@ describe('topic block image loading', () => {
     const screen = await render(tree());
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
     const player = firstCreatedPlayer();
+    expect(player).toMatchObject({ preservesPitch: true });
     expect(player.replaceAsync).not.toHaveBeenCalled();
     await act(() => player.emit('playToEnd'));
     expect(progressBarCount(screen)).toBe(1);
@@ -3638,6 +3686,20 @@ describe('topic block image loading', () => {
     }
   });
 
+  it.each(['', '微笑'])('exposes the video sticker label to screen readers with title "%s"', async (title) => {
+    const screen = await render(
+      <NodeSeekCustomMediaHarness
+        rendererKey={FORUM_VIDEO_STICKER_TAG}
+        attributes={{
+          title,
+          src: 'https://www.nodeseek.com/static/image/sticker/emoji/13.webm',
+          'data-fallback-src': videoStickerFallbackUrl
+        }}
+      />
+    );
+    expect(screen.getByRole('image', { name: title || '表情' })).toBeTruthy();
+  });
+
   it('renders transparent NodeSeek video stickers in Chromium without native player churn', async () => {
     const screen = await render(<NodeSeekVideoStickerHarness />);
 
@@ -3728,7 +3790,7 @@ describe('topic block image loading', () => {
 
     const video = await render(React.createElement(firstRenderer, videoProps));
     expectLastMediaSource({
-      headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'yaohuo:1' },
+      headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'player-v2:yaohuo:1' },
       uri: videoUrl
     });
     expect(mockReplaceMediaSource.mock.calls.at(-1)?.[0]).not.toEqual(
@@ -3741,7 +3803,7 @@ describe('topic block image loading', () => {
     await video.rerender(React.createElement(secondRenderer, videoProps));
     await waitFor(() =>
       expectLastMediaSource({
-        headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'yaohuo:2' },
+        headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'player-v2:yaohuo:2' },
         uri: videoUrl
       })
     );
@@ -3768,7 +3830,7 @@ describe('topic block image loading', () => {
     const cachedImageUrl = 'https://img.example.com/portrait-cache.png';
     const attributes = { alt: '纵向图片', src: cachedImageUrl };
     const firstScreen = await renderImageHarness({ attributes });
-    expect(frameStyle(firstScreen)).toMatchObject({ height: 240, width: 320 });
+    expect(frameStyle(firstScreen)).toMatchObject({ height: 48, width: 320 });
 
     await loadAndDisplayImage(latestImageProps(cachedImageUrl), { height: 600, width: 400 });
     expect(frameStyle(firstScreen)).toMatchObject({ height: 480, width: 320 });
@@ -3839,6 +3901,50 @@ describe('topic block image loading', () => {
     expect(frameStyle(secondScreen)).toMatchObject(longImage.expected);
   });
 
+  it('lays out the header once without completing, caching, or restarting the download', async () => {
+    const src = 'https://img.example.com/tall-header.png';
+    const screen = await renderImageHarness({ attributes: { src } });
+    const initial = latestImageProps(src);
+    const headers = initial.source?.headers;
+    const sessionId = headers?.['X-WZ-Image-Session'];
+    const traceId = headers?.['X-WZ-Image-Trace'];
+    const emit = (session: string | undefined, width: number, height: number) =>
+      act(() => DeviceEventEmitter.emit('forumImageDimensions', { sessionId: session, traceId, width, height }));
+    await emit('other-session', 20, 80);
+    await emit(sessionId, 0, 8);
+    expect(mockFlashListLayout).not.toHaveBeenCalled();
+    await emit(sessionId, 1000, 5000);
+    expect(frameStyle(screen)).toMatchObject(longImage.expected);
+    expect(progressBarCount(screen)).toBe(1);
+    expect(cachedImageDisplayDimensions(String(initial.source?.cacheKey))).toBeUndefined();
+    const pending = latestImageProps(src);
+    expect(StyleSheet.flatten(pending.style)).toEqual(StyleSheet.flatten(initial.style));
+    expect(pending.source).toBe(initial.source);
+    expect(pending.recyclingKey).toBe(initial.recyclingKey);
+    await loadAndDisplayImage(pending, longImage.dimensions);
+    await emit(sessionId, 200, 100);
+    expect(frameStyle(screen)).toMatchObject(longImage.expected);
+    expect(mockFlashListLayout).toHaveBeenCalledTimes(1);
+    expect(progressBarCount(screen)).toBe(0);
+  });
+
+  it('corrects a provisional aspect ratio when the decoder returns a different orientation', async () => {
+    const src = 'https://img.example.com/rotated-header.jpg';
+    const screen = await renderImageHarness({ attributes: { src } });
+    const { headers } = latestImageProps(src).source!;
+    await act(() =>
+      DeviceEventEmitter.emit('forumImageDimensions', {
+        sessionId: headers?.['X-WZ-Image-Session'],
+        traceId: headers?.['X-WZ-Image-Trace'],
+        width: 600,
+        height: 400
+      })
+    );
+    expect(frameStyle(screen).height).toBe(Math.round((320 * 400) / 600));
+    await loadAndDisplayImage(latestImageProps(src), { width: 400, height: 600 });
+    expect(frameStyle(screen)).toMatchObject({ height: 480, width: 320 });
+  });
+
   it('updates both mounted rows when the same image establishes its natural height', async () => {
     const url = 'https://img.example.com/mounted-duplicate-natural-height.png';
     const attributes = { alt: '长图', src: url };
@@ -3848,7 +3954,7 @@ describe('topic block image loading', () => {
     const secondLoad = latestImageProps(url);
 
     await loadAndDisplayImage(firstLoad, longImage.dimensions);
-    expect(frameStyle(second)).toMatchObject({ height: 240 });
+    expect(frameStyle(second)).toMatchObject({ height: 48 });
     mockFlashListLayout.mockClear();
 
     await loadAndDisplayImage(secondLoad, longImage.dimensions);
@@ -3871,7 +3977,7 @@ describe('topic block image loading', () => {
     );
     const firstScreen = await render(renderImages());
     const recyclingKeys = new Map(images.map(({ url }) => [url, latestImageProps(url).recyclingKey]));
-    const expectedFrames = images.map(() => ({ height: 240, width: 320 }));
+    const expectedFrames = images.map(() => ({ height: 48, width: 320 }));
 
     for (const [step, index] of [2, 0, 3, 1].entries()) {
       const image = images[index]!;
@@ -3941,7 +4047,7 @@ describe('topic block image loading', () => {
       const stalledImageProps = latestImageProps(timeoutImageUrl);
 
       expect(progressBarCount(screen)).toBe(1);
-      expect(frameStyle(screen)).toMatchObject({ height: 240, width: 320 });
+      expect(frameStyle(screen)).toMatchObject({ height: 48, width: 320 });
       await advanceMediaTimers(60_000);
       expect(progressBarCount(screen)).toBe(0);
       expect(screen.getByText('图片加载失败，点按重试')).toBeTruthy();
@@ -3949,7 +4055,7 @@ describe('topic block image loading', () => {
       await act(() => stalledImageProps.onLoad?.(pngLoadEvent(timeoutImageUrl, 'none', { height: 400, width: 1_600 })));
       const retry = screen.getByLabelText('图片加载失败，点按重试');
       expect(flatStyle(retry.parent!)).toMatchObject({ justifyContent: 'flex-start' });
-      expect(flatStyle(retry)).toMatchObject({ height: 240, width: 320 });
+      expect(flatStyle(retry)).toMatchObject({ height: 48, width: 320 });
       expect(screen.getByText('图片加载失败，点按重试')).toBeTruthy();
       await screen.unmount();
       expectDiagnosticFinish(onDiagnosticFinish, { retryCount: 1, timeoutCount: 2, timerHighWater: 1 });
@@ -4150,7 +4256,7 @@ describe('topic block image loading', () => {
     expect(view.queryByTestId('topic-inline-image')).toBeNull();
     const idle = view.getByTestId('topic-image-idle');
     expect(flatStyle(idle.parent!)).toMatchObject({ marginBottom: 8, marginTop: 6 });
-    expect(flatStyle(idle)).toMatchObject({ borderRadius: readerRadii.content, height: 240, width: 320 });
+    expect(flatStyle(idle)).toMatchObject({ borderRadius: readerRadii.content, height: 48, width: 320 });
 
     await view.rerender(tree(false));
     expect(latestImageProps(attributes.src)).toMatchObject({ allowDownscaling: true, cachePolicy: 'disk' });
@@ -4207,7 +4313,7 @@ describe('topic block image loading', () => {
         topicSource: 'nodeseek'
       });
       expect(flatStyle(view.getByLabelText('测试图片'))).toMatchObject({ marginBottom: 8, marginTop: 6 });
-      expect(frameStyle(view)).toMatchObject({ borderRadius: readerRadii.content, height: 240, width: 320 });
+      expect(frameStyle(view)).toMatchObject({ borderRadius: readerRadii.content, height: 48, width: 320 });
       expect(latestImageProps(svgImageUrl)).toMatchObject({
         allowDownscaling: true,
         cachePolicy: 'disk',
@@ -4242,6 +4348,46 @@ describe('topic block image loading', () => {
     expect(view.getByTestId('topic-image-frame')).toBeTruthy();
   });
 
+  it('keeps a compact inline retry and ignores header and load events from earlier attempts', async () =>
+    withMockFetch(async (spy) => {
+      spy.mockImplementation(async () => new Response('not svg', { headers: { 'content-type': 'image/png' } }));
+      const src = 'https://img.example.com/photo-retry.jpg';
+      const view = await renderMediaRow(
+        'unsized-photo',
+        <TopicImageHarness
+          attributes={{ class: 'embedded_image', src }}
+          contentWidth={320}
+          rendererKey={INLINE_FORUM_IMAGE_TAG}
+        />
+      );
+      const frame = () => frameStyle(view, 'topic-inline-image-attachment');
+      const first = view.getByTestId('topic-inline-image');
+      const stale = first.props.onLoad;
+      const requestGeneration = first.props.internal_analyticTag;
+      const headers = first.props.source.headers;
+      expect(frame()).toMatchObject({ width: 24, height: 20 });
+      await act(() => first.props.onError({ nativeEvent: { requestGeneration } }));
+      await waitFor(() => expect(view.getByTestId('topic-inline-image')).not.toBe(first));
+      expect(frame().height).toBe(20);
+      const retry = view.getByTestId('topic-inline-image');
+      await act(() => retry.props.onError({ nativeEvent: { requestGeneration: retry.props.internal_analyticTag } }));
+      const failure = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
+      expect(flatStyle(failure).height).toBeGreaterThanOrEqual(48);
+      await fireEvent.press(failure);
+      await act(() =>
+        DeviceEventEmitter.emit('forumImageDimensions', {
+          sessionId: headers['X-WZ-Image-Session'],
+          traceId: headers['X-WZ-Image-Trace'],
+          width: 600,
+          height: 700
+        })
+      );
+      await act(() => stale({ nativeEvent: { requestGeneration, source: { width: 10, height: 10, uri: src } } }));
+      expect(frame().height).toBe(20);
+      await fireInlineLoad(view.getByTestId('topic-inline-image'), { width: 800, height: 400 }, src);
+      expect(frame()).toMatchObject({ width: 320, height: 158 });
+    }));
+
   it('keeps one standalone frame through failure, automatic retry, and explicit retry', async () =>
     withMockFetch(async (spy) => {
       spy.mockResolvedValue(new Response('not svg', { headers: { 'content-type': 'image/png' } }));
@@ -4256,10 +4402,10 @@ describe('topic block image loading', () => {
       await act(() => latestImageProps(failedUrl).onError?.({ error: 'automatic retry failed' }));
       const errorFrame = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
       expect(flatStyle(errorFrame.parent!)).toMatchObject({ marginBottom: 8, marginTop: 6 });
-      expect(flatStyle(errorFrame)).toMatchObject({ borderRadius: readerRadii.content, height: 240, width: 320 });
+      expect(flatStyle(errorFrame)).toMatchObject({ borderRadius: readerRadii.content, height: 48, width: 320 });
       await fireEvent.press(errorFrame);
       await waitFor(() => expect(view.getByTestId('topic-image-frame')).toBeTruthy());
-      expect(frameStyle(view)).toMatchObject({ borderRadius: readerRadii.content, height: 240, width: 320 });
+      expect(frameStyle(view)).toMatchObject({ borderRadius: readerRadii.content, height: 48, width: 320 });
     }));
 
   it('uses the table-cell width and authored alignment for a narrow standalone image', async () => {
@@ -4289,6 +4435,29 @@ describe('topic block image loading', () => {
       expect(flatStyle(view.getByLabelText('测试图片'))).toMatchObject({ justifyContent });
       await view.unmount();
     }
+  });
+
+  it('fits a Yaohuo face from its GIF header without enlarging it or moving the line at decode', async () => {
+    const src = 'https://www.yaohuo.me/face/frown.gif';
+    const view = await renderImageHarness({
+      attributes: { [FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE]: 'true', class: 'ubbimg', src },
+      rendererKey: INLINE_FORUM_IMAGE_TAG,
+      contentWidth: 320
+    });
+    const image = view.getByTestId('topic-inline-image');
+    const { headers } = image.props.source;
+    await act(() =>
+      DeviceEventEmitter.emit('forumImageDimensions', {
+        sessionId: headers['X-WZ-Image-Session'],
+        traceId: headers['X-WZ-Image-Trace'],
+        width: 70,
+        height: 92
+      })
+    );
+    expect(frameStyle(view, 'topic-inline-image-attachment')).toMatchObject({ width: 74, height: 92 });
+    await fireInlineLoad(image, { width: 70, height: 92 }, src);
+    expect(frameStyle(view, 'topic-inline-image-attachment')).toMatchObject({ width: 74, height: 92 });
+    expect(mockFlashListLayout).toHaveBeenCalledTimes(1);
   });
 
   it('reserves real inline attachment width without moving the emoji baseline', async () => {
@@ -4429,6 +4598,7 @@ describe('topic block image loading', () => {
       const view = await renderImageInRow('inline-timeout-row', {
         attributes: emojiAttributes('https://img.example.com/timeout-emoji.png')
       });
+      const geometry = frameStyle(view, 'topic-inline-image-attachment');
       const firstSpan = view.getByTestId('topic-inline-image');
       const stableUri = firstSpan.props.source.uri;
 
@@ -4439,6 +4609,10 @@ describe('topic block image loading', () => {
 
       await advanceMediaTimers(30_001);
       expect(view.queryByTestId('topic-inline-image')).toBeNull();
+      expect(frameStyle(view, 'topic-inline-image-attachment')).toEqual(geometry);
+      await fireEvent.press(view.getByRole('button', { name: '图片加载失败，点按重试' }));
+      expect(view.getByTestId('topic-inline-image').props.source.uri).toBe(stableUri);
+      expect(frameStyle(view, 'topic-inline-image-attachment')).toEqual(geometry);
     }));
 
   it('keeps the same attachment instance across an equal parent rerender', async () => {

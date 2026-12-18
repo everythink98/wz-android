@@ -4,13 +4,11 @@ import {
   type TopicDraft,
   topicEditConflict,
   validateTopicEdit,
-  type TopicEditContext,
   type TopicEditResult
 } from '@/domain/forum/topicComposer';
 import { fetchWithTimeout, withRequestBeforeSend } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import { categoryNames } from './normalization';
 import {
   extractYaohuoTopicParts,
   extractYaohuoUserIdFromHref,
@@ -23,14 +21,21 @@ import {
 } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 import {
-  findTopicForm,
+  parseYaohuoEditForm,
   readTopicFormPage,
   setTopicContent,
-  topicFormLimits,
+  yaohuoTopicReceiptTarget,
   type TopicFormOptions,
   type TopicFormPage
 } from './topicForm';
 import { yaohuoTopicControls } from './topicParser';
+import { matchesYaohuoPasswordForm } from './topicManagement';
+import {
+  parseYaohuoTopicPage,
+  yaohuoTopicPageUrl,
+  YaohuoEditPasswordRequired
+} from '@/domain/forum/yaohuoTopicManagement';
+export { loadYaohuoTopicManagement } from './topicManagement';
 
 const EDIT_PATH = '/bbs/book_view_mod.aspx';
 
@@ -46,6 +51,11 @@ function editFormPath(topic: TopicFormPage, topicId: string) {
     }
   }
 
+  for (const link of links) {
+    if (elementText(link) !== '管理') continue;
+    const managed = parseYaohuoTopicPage(link.getAttribute('href') || '', 'manage', topicId);
+    if (managed) return yaohuoTopicPageUrl({ ...managed, mode: 'edit' });
+  }
   let classId = yaohuoReplyForm(topic.root, topicId, topic.url)?.fields.get('classid');
   if (!classId) {
     let board;
@@ -75,43 +85,9 @@ async function editForm(options: TopicFormOptions & { topicId: string; identityK
   const authorId = extractYaohuoUserIdFromHref(authorHref);
   if (!authorId || identityKey !== `yaohuo:${authorId}`) throw new Error('只能编辑本人主帖');
   const formPage = await readTopicFormPage('edit', editFormPath(topic, topicId), options);
-  const { form, action, title, body } = findTopicForm(formPage, EDIT_PATH, { topicId });
-  const fields = new URLSearchParams();
-  for (const input of form.querySelectorAll('input[type="hidden"][name]')) {
-    const name = input.getAttribute('name')!;
-    if (!input.hasAttribute('disabled')) fields.append(name, input.getAttribute('value') || '');
-  }
-  const submit = form.querySelector(
-    'button[type="submit"][name], input[type="submit"][name], button[name]:not([type])'
-  );
-  if (submit && !submit.hasAttribute('disabled')) {
-    fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
-  }
-  const hasToken = Boolean(fields.get('__CSRFToken') || fields.get('token'));
-  if (fields.get('id') !== topicId || !hasToken) throw new Error('原站未返回目标帖子的完整修改表单');
-  const categoryId = fields.get('classid') || '';
-  const context: TopicEditContext = {
-    source: 'yaohuo',
-    topicId,
-    identityKey,
-    original: { title: title.getAttribute('value') || '', body: body.textContent.replace(/\r\n?/g, '\n'), categoryId },
-    permissions: {
-      title: true,
-      body: true,
-      categoryId: false,
-      rank: false,
-      tags: false,
-      additionalReward: Boolean(form.querySelector('[name="additionalReward"]'))
-    },
-    rules: {
-      source: 'yaohuo',
-      categories: [{ id: categoryId, name: categoryNames.get(categoryId) || categoryId }],
-      kinds: ['normal'],
-      allowedFileExtensions: [],
-      ...topicFormLimits('edit', title, body)
-    }
-  };
-  return { context, fields, action, formUrl: formPage.url };
+  const page = parseYaohuoTopicPage(formPage.url, 'edit', topicId);
+  if (page && matchesYaohuoPasswordForm(formPage.root, formPage.url)) throw new YaohuoEditPasswordRequired(page);
+  return parseYaohuoEditForm(formPage, topicId, identityKey);
 }
 
 export async function loadYaohuoTopicEditContext(options: TopicFormOptions & { topicId: string; identityKey: string }) {
@@ -128,8 +104,8 @@ export async function editYaohuoTopic(options: TopicFormOptions & { draft: Topic
   if (topicEditConflict(draft.edit.original, context.original))
     return { status: 'conflict', message: '原站内容已变化，请核对最新内容', latest: context.original };
   setTopicContent(fields, draft.title, draft.body);
-  if (draft.additionalReward) fields.set('additionalReward', draft.additionalReward);
-  const unknown = { status: 'unknown', message: '妖火未确认保存结果，请到原站核对；不要重复追加悬赏' } as const;
+  if (context.permissions.additionalReward) fields.set('additionalReward', draft.additionalReward || '');
+  const unknown = { status: 'unknown', message: '妖火未确认保存结果，请核对最新内容，避免重复追加悬赏' } as const;
   const dispatch = { mayHaveSent: false };
   let response: Response;
   let html: string;
@@ -168,6 +144,10 @@ export async function editYaohuoTopic(options: TopicFormOptions & { draft: Topic
   if (!onEditPage && !onTargetPage) return unknown;
   const root = parseHtml(html);
   const tip = yaohuoReceiptTip(root);
+  if (!tip && response.ok && onEditPage && !root.querySelector('form [name="book_title"]')) {
+    const topic = yaohuoTopicReceiptTarget(root, 'edit');
+    if (topic) return topic.id === target.topicId ? { status: 'saved', message: '修改已保存' } : unknown;
+  }
   const message =
     elementText(tip) ||
     (onEditPage && !root.querySelector('form, a[href], nav, blockquote, article') ? textContentFromHtml(html) : '');

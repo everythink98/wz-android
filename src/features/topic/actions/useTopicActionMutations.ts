@@ -16,7 +16,8 @@ import { useCallback, useMemo, useRef } from 'react';
 import type { TopicSessionController } from '../useTopicSessionController';
 import { siteBookmarkActionKey, siteBookmarkNeedsRead, topicPollVoteActionKey } from './actionHelpers';
 import { type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
-import { HandledMutationError, isRawUnauthorized, mutationFailure } from './topicActionDelivery';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
+import { HandledMutationError, mutationFailure } from './topicActionDelivery';
 import type {
   MutationCompletion,
   MutationInput,

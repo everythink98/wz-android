@@ -128,14 +128,16 @@ export function nodeImageAuthBridgeEvidenceMatchesPhase(
   }
 }
 
+type NodeImageAuthRuntime = {
+  identityKey: string;
+  identityTrust: string;
+  sessionEpoch: number;
+  sourceEnabled?: boolean;
+};
+
 export function nodeImageAuthFlowCanAcceptMessage(
   flow: Pick<NodeImageAuthFlow, 'credentialGeneration' | 'owner' | 'state'>,
-  runtime: {
-    identityKey: string;
-    identityTrust: string;
-    sessionEpoch: number;
-    sourceEnabled?: boolean;
-  },
+  runtime: NodeImageAuthRuntime,
   credentialGeneration: number
 ) {
   return (
@@ -167,12 +169,7 @@ export function claimNodeImageConnectAttempt(flow: Pick<NodeImageAuthFlow, 'stat
 export async function processNodeImageAuthMessage(
   flow: NodeImageAuthFlow,
   message: { data: string; sourceUrl: string },
-  runtime: {
-    identityKey: string;
-    identityTrust: string;
-    sessionEpoch: number;
-    sourceEnabled?: boolean;
-  },
+  runtime: NodeImageAuthRuntime,
   credentialGeneration: number,
   effects: {
     complete: (apiKey: string) => void | Promise<void>;

@@ -158,12 +158,9 @@ export async function materializePendingNodeSeekPolls(
         if (attempt.state.kind !== 'remote-known') throw new Error('NodeSeek 未确认投票 id');
         return attempt.state.id;
       } catch (error) {
-        const failure =
-          error && typeof error === 'object' ? (error as { reason?: unknown; serverRejected?: unknown }) : null;
-        if (
-          attempt.state.kind !== 'remote-known' &&
-          (attempt.state.kind === 'claimed-unsent' || failure?.reason === 'http-401' || failure?.serverRejected)
-        )
+        const rejected =
+          error && typeof error === 'object' && 'serverRejected' in error && error.serverRejected === true;
+        if (attempt.state.kind !== 'remote-known' && (attempt.state.kind === 'claimed-unsent' || rejected))
           await releaseNodeSeekPollJournalEntry(identityKey, intent);
         else if (attempt.state.kind !== 'remote-known')
           notify('投票创建结果未知。请先到 NodeSeek 原站确认，修改或移除投票后再发送。');

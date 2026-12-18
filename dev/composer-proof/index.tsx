@@ -46,7 +46,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
   const [transport] = useState(() =>
     createComposerTransport(
       scenario.outcome === 'enqueued' ? 'success' : scenario.outcome,
-      scenario.stress === 'settlement-new-draft',
+      scenario.stress === 'submission-lock',
       scenario.stress === 'delay' || scenario.stress === 'image-upload' ? 2000 : 0,
       scenario.stress === 'image-upload'
     )
@@ -54,6 +54,13 @@ function Proof({ scenario }: { scenario: Scenario }) {
   const [topicTransport] = useState(() =>
     createTopicProofTransport(scenario.outcome as TopicProofOutcome, scenario.stress === 'upload-ack')
   );
+  useEffect(() => {
+    if (scenario.stress !== 'submission-lock') return;
+    const listener = Linking.addEventListener('url', ({ url }) => {
+      if (url === `wzcomposerproof://${scenario.token}/confirm` && transport.requests.length === 1) transport.release();
+    });
+    return () => listener.remove();
+  }, [scenario, transport]);
   const [topicObservation, observeTopic] = useState<TopicProofObservation>();
   const [editTransport] = useState(() => {
     const value = createTopicEditTransport(scenario.source, String(parseInt(scenario.token.slice(0, 8), 16) + 1000));
@@ -106,9 +113,13 @@ function Proof({ scenario }: { scenario: Scenario }) {
         uploads: transport.uploads,
         requests: transport.requests.length,
         confirmations: transport.confirmations,
-        ...(scenario.stress.startsWith('ime-') || scenario.stress === 'settlement-new-draft'
+        ...(scenario.stress.startsWith('ime-') || scenario.stress === 'submission-lock'
           ? {
-              submittedContents: transport.requests.map(({ body }) => (JSON.parse(body) as { content: string }).content)
+              submittedContents: transport.requests.map(({ body }) =>
+                scenario.source === 'linuxdo'
+                  ? new URLSearchParams(body).get('raw')
+                  : (JSON.parse(body) as { content: string }).content
+              )
             }
           : {}),
         ...(['topic', 'topic-edit'].includes(scenario.entry) ? { topic: topicObservation } : {}),
@@ -147,7 +158,6 @@ function Proof({ scenario }: { scenario: Scenario }) {
                     transport={transport}
                     observe={observe}
                     reopenAfterSuccess={scenario.stress === 'reopen'}
-                    releaseOnEditedSnapshot={scenario.stress === 'settlement-new-draft'}
                   />
                 )}
               </Stack.Screen>
@@ -179,7 +189,7 @@ function App() {
     function accept(url: string) {
       if (!active || seen.current === url) return;
       const parsed = new URL(url);
-      if (parsed.protocol !== 'wzcomposerproof:') return;
+      if (parsed.protocol !== 'wzcomposerproof:' || parsed.pathname === '/confirm') return;
       const token = parsed.hostname;
       const source = parsed.searchParams.get('source') || 'nodeseek';
       const entry = parsed.searchParams.get('entry') || 'reply';

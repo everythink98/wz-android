@@ -31,7 +31,8 @@ export const mediaFrame = {
 } as const;
 
 export const videoStyles = StyleSheet.create({
-  frame: { ...mediaFrame, aspectRatio: DEFAULT_VIDEO_ASPECT_RATIO },
+  // Keep a 48 dp picture target above the bottom 88 dp of controls on ultrawide clips.
+  frame: { ...mediaFrame, aspectRatio: DEFAULT_VIDEO_ASPECT_RATIO, minHeight: 88 + 48 },
   video: fillSpace,
   videoState: { ...StyleSheet.absoluteFill, ...centered }
 });

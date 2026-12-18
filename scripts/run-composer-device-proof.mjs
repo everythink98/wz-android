@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import {
   captureComposerExpressionGeometry,
   assertComposerExpressionGeometry,
@@ -241,6 +242,7 @@ export function captureComposerImeDom(document, phase) {
     // Source-mode DOM can be virtualized. The receipt remains the full-document oracle.
     editors: roots().map((node) => ({
       className: node.className,
+      editable: node.isContentEditable,
       visible: node.getClientRects().length > 0,
       text: node.textContent,
       html: node.innerHTML
@@ -644,16 +646,18 @@ export const topicCreationCases = [
   { id: 'topic-linuxdo-pinyin', source: 'linuxdo', entry: 'topic', stress: 'pinyin' }
 ];
 export const composerCases = [
-  ...['rich', 'source'].map((mode) => ({
-    id: `settlement-nodeseek-${mode}-new-draft`,
-    source: 'nodeseek',
-    entry: 'reply',
-    mode,
-    presentation: 'fullscreen',
-    keyboard: 'shown',
-    stress: 'settlement-new-draft',
-    outcome: 'success'
-  })),
+  ...['nodeseek', 'linuxdo'].flatMap((source) =>
+    ['rich', 'source'].map((mode) => ({
+      id: `submission-lock-${source}-${mode}`,
+      source,
+      entry: 'reply',
+      mode,
+      presentation: 'fullscreen',
+      keyboard: 'shown',
+      stress: 'submission-lock',
+      outcome: 'success'
+    }))
+  ),
   {
     id: 'snapshot-nodeseek-source-over-limit',
     source: 'nodeseek',
@@ -930,23 +934,27 @@ export function assertComposerReceipt(receipt, expected) {
   )
     throw new Error('Submission did not settle exactly once into an empty closed composer');
 }
-export function assertComposerSettlementDraft(receipt, reply, expected) {
+export function assertComposerSubmissionLocked(receipt, reply, dom, expected) {
   assertComposerReceipt(receipt, expected);
+  const editors = dom.editors.filter((editor) => editor.visible);
   if (
     receipt.requests !== 1 ||
-    receipt.confirmations !== 1 ||
-    receipt.busy !== false ||
+    receipt.confirmations !== 0 ||
+    receipt.busy !== true ||
     receipt.visible !== true ||
+    !expected.submitted ||
+    receipt.content !== expected.submitted ||
     receipt.submittedContents?.[0] !== expected.submitted ||
+    editors.length !== 1 ||
+    editors[0].editable !== false ||
     reply?.type !== 'SNAPSHOT' ||
     reply.payload.requestId !== expected.requestId ||
     reply.payload.documentEpoch !== expected.documentEpoch ||
     reply.payload.snapshot.mode !== expected.mode ||
-    reply.payload.snapshot.revision <= expected.beforeRevision ||
-    reply.payload.snapshot.markdown !== receipt.content
+    reply.payload.snapshot.revision !== expected.beforeRevision ||
+    reply.payload.snapshot.markdown !== expected.submitted
   )
-    throw new Error('Confirmed submission lost the newer runtime draft or dispatched again');
-  assertComposerImeEdit(expected.before, reply.payload.snapshot.markdown, expected.input);
+    throw new Error('Pending submission must hold one unchanged, non-editable document');
 }
 export function assertComposerSnapshotLimit(reply, expected) {
   if (
@@ -1060,8 +1068,9 @@ export async function runComposerDeviceProof() {
     'Use a new .codex-tmp output directory'
   );
   mkdirSync(output, { recursive: true });
+  const env = unsignedReleaseChildEnv(process.env, {});
   const adb = (...args) =>
-    execFileSync('adb', ['-s', values.serial, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+    execFileSync('adb', ['-s', values.serial, ...args], { encoding: 'utf8', windowsHide: true, env }).trim();
   const avd = readProofAvd(adb);
   assertComposerProofAvd(avd);
   const before = readInstalledDeviceApk(adb, pkg);
@@ -1075,12 +1084,14 @@ export async function runComposerDeviceProof() {
   for (const patch of readdirSync(path.join(root, 'patches')).filter((name) => name.endsWith('.patch')))
     execFileSync('git', ['apply', '--reverse', '--check', '--whitespace=nowarn', path.join(root, 'patches', patch)], {
       cwd: root,
+      env,
       windowsHide: true
     });
   let apk = values.apk && path.resolve(values.apk);
   if (values.build) {
     execFileSync(process.execPath, ['scripts/build-composer-editor.mjs'], {
       cwd: root,
+      env,
       stdio: 'inherit',
       windowsHide: true
     });
@@ -1149,7 +1160,7 @@ export async function runComposerDeviceProof() {
         '--state-dir',
         path.join(output, 'agent')
       ],
-      { capture, echoCapture: false }
+      { capture, echoCapture: false, env }
     );
   const replay = (name, submitLabel, launcher = '打开测试回复', close = '收起回复') =>
     agent(composerReplayArgs({ name, avd, submitLabel, launcher, close }));
@@ -1159,6 +1170,7 @@ export async function runComposerDeviceProof() {
   };
   const capture = (directory, name) => {
     const image = execFileSync('adb', ['-s', values.serial, 'exec-out', 'screencap', '-p'], {
+      env,
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024
     });
@@ -1517,6 +1529,28 @@ export async function runComposerDeviceProof() {
             const expected = 'Z' + raw.slice(1);
             const rich = () => agent(['press', 'label="切换到可视化"']);
             const source = () => agent(['press', 'label="切换到源码"']);
+            const verifyPreview = async (dom, mode) => {
+              agent(['press', 'label="预览"']);
+              const deadline = Date.now() + 5000;
+              do {
+                const rendered = await dom.evaluate(`(() => {
+                  const preview = document.querySelector('[aria-label="帖子正文预览"]');
+                  return Boolean(preview?.clientHeight && preview.textContent.includes('B\\nC\\n') &&
+                    preview.querySelectorAll('.yaohuo-video-card').length === 2 &&
+                    preview.querySelector('pre code')?.textContent.includes('[movie]') &&
+                    !preview.querySelector('video, iframe, [contenteditable="true"]'));
+                })()`);
+                if (rendered) {
+                  capture(directory, 'preview-' + mode);
+                  await verify(dom, mode + '-preview', expected);
+                  agent(['press', 'label="继续编辑"']);
+                  await verify(dom, mode + '-resumed', expected);
+                  return;
+                }
+                await delay(100);
+              } while (Date.now() < deadline);
+              throw new Error('Yaohuo ' + mode + ' preview did not render static media and literal code');
+            };
             const verify = async (dom, step, expectedBody) => {
               let actual = '';
               const deadline = Date.now() + 3000;
@@ -1591,8 +1625,10 @@ export async function runComposerDeviceProof() {
                 !media.connect?.includes("connect-src 'none'")
               )
                 throw new Error('Static UBB video card or editor content security policy did not match');
+              await verifyPreview(dom, 'rich');
               source();
               await verify(dom, 'source', expected);
+              await verifyPreview(dom, 'source');
               rich();
               await verify(dom, 'rich-again', expected);
               await receipt(token, (value) => value.topic?.drafts.yaohuo?.body === expected);
@@ -2003,79 +2039,51 @@ export async function runComposerDeviceProof() {
             await verifyExpressions(scenario, token, directory, submitLabel);
             result.expressions = true;
           }
-          if (scenario.stress === 'settlement-new-draft') {
+          if (scenario.stress === 'submission-lock') {
             replay('submit', submitLabel);
             const posted = await receipt(token, (value) => value.requests === 1 && value.busy && value.visible);
-            assertComposerReceipt(posted, { token, buildId: artifact.buildId });
-            if (posted.confirmations !== 0 || !posted.submittedContents?.[0])
-              throw new Error('The synthetic POST must remain pending before editing');
-            writeFileSync(path.join(directory, 'posted.json'), JSON.stringify(posted));
-            let dom;
-            const evidence = { submitted: posted.submittedContents[0], edits: [] };
+            const dom = await connectComposerImeDom(adb);
             try {
-              dom = await connectComposerImeDom(adb);
               const initial = await dom.snapshot(`${token}-posted`);
-              if (
-                initial.type !== 'SNAPSHOT' ||
-                initial.payload.snapshot.markdown !== evidence.submitted ||
-                initial.payload.snapshot.mode !== scenario.mode
-              )
+              const submitted = posted.submittedContents?.[0];
+              if (initial.type !== 'SNAPSHOT' || initial.payload.snapshot.markdown !== submitted)
                 throw new Error('Posted body differs from the actual runtime document');
-              evidence.initial = initial;
-              let previous = initial.payload.snapshot;
-              for (const cycle of [901, 902]) {
-                agent(['press', 'id="structured-composer-webview"']);
-                await receipt(token, (value) => value.visible && value.keyboardShown);
-                if (adb('shell', 'settings', 'get', 'secure', 'default_input_method') !== ime)
-                  throw new Error('Settlement input switched away from the real keyboard');
-                const input = composerImeInput(cycle, 32);
-                const edit = { before: previous.markdown, input, beforeDom: await dom.capture('start') };
-                evidence.edits.push(edit);
-                edit.batches = injectComposerImeInput(adb, input);
-                edit.afterInputDom = await dom.capture('read');
-                const settled = await receipt(
-                  token,
-                  (value) => value.confirmations === 1 && !value.busy && value.visible && value.content.includes(input)
-                );
-                const requestId = `${token}-edited-${cycle}`;
-                edit.reply = await dom.snapshot(requestId);
-                edit.receipt = settled;
-                edit.settledDom = await dom.capture('stop');
-                assertComposerSettlementDraft(settled, edit.reply, {
-                  token,
-                  buildId: artifact.buildId,
-                  requestId,
-                  documentEpoch: initial.payload.documentEpoch,
-                  mode: scenario.mode,
-                  submitted: evidence.submitted,
-                  before: previous.markdown,
-                  beforeRevision: previous.revision,
-                  input
-                });
-                previous = edit.reply.payload.snapshot;
-              }
-              replay('manual-close', submitLabel, launcher, closeLabel);
-              await receipt(
+              agent(['press', 'id="structured-composer-webview"']);
+              injectComposerImeInput(adb, composerImeInput(901, 32));
+              const requestId = `${token}-locked`;
+              const reply = await dom.snapshot(requestId);
+              const observed = await dom.capture('read');
+              const pending = await receipt(token);
+              assertComposerSubmissionLocked(pending, reply, observed, {
                 token,
-                (value) => !value.visible && !value.keyboardShown && value.content === previous.markdown
-              );
-              snapshot(directory, 'retained-after-close');
-              capture(directory, 'retained-after-close');
-              result.settlement = {
-                inputMethod: 'Android InputManager ASCII keyevents with the real IME active',
-                compositionInputVerified: false,
-                release: 'First changed production autosnapshot releases the held synthetic POST',
-                retainedRevision: previous.revision,
-                retainedChars: previous.markdown.length,
-                subsequentEditVerified: true
-              };
-              result.passed = true;
+                buildId: artifact.buildId,
+                requestId,
+                documentEpoch: initial.payload.documentEpoch,
+                mode: scenario.mode,
+                submitted,
+                beforeRevision: initial.payload.snapshot.revision
+              });
+              writeFileSync(path.join(directory, 'locked.json'), JSON.stringify({ pending, reply, observed }));
             } finally {
-              dom?.close();
-              writeFileSync(path.join(directory, 'settlement.json'), JSON.stringify(evidence, null, 2));
+              dom.close();
             }
+            adb(
+              'shell',
+              'am',
+              'start',
+              '-n',
+              `${pkg}/.MainActivity`,
+              '-a',
+              'android.intent.action.VIEW',
+              '-d',
+              `wzcomposerproof://${token}/confirm`
+            );
+            const settled = await receipt(token, (value) => !value.busy && !value.visible && !value.keyboardShown);
+            assertComposerReceipt(settled, { token, buildId: artifact.buildId, closed: true });
+            await waitForClosed(directory, 'closed', before);
+            result.passed = true;
             persist();
-            console.log(`PASS ${scenario.id}: confirmed POST retained the newer editable runtime draft`);
+            console.log(`PASS ${scenario.id}: blocked input until confirmation and closed empty`);
             continue;
           }
           if (scenario.stress === 'snapshot-limit') {
@@ -2326,8 +2334,22 @@ export async function runComposerDeviceProof() {
             replay('open-editor', submitLabel, message ? '继续编辑私信草稿' : launcher);
             await receipt(token, (value) => value.keyboardShown);
             const retained = snapshot(directory, 'retained');
-            if (!retained.some((node) => node.label?.includes('Local mock reply; never sent.')))
-              throw new Error('Reopened failed draft is missing');
+            if (message && scenario.source === 'yaohuo') {
+              if (!retained.some((node) => node.label?.includes('Local mock reply; never sent.')))
+                throw new Error('Reopened failed draft is missing');
+            } else {
+              // Android sometimes exposes only the WebView node after reopening. Check its actual editor.
+              const frame = retained.find((node) => node.identifier === 'structured-composer-webview');
+              if (!frame?.rect?.height || frame.visibleToUser === false) throw new Error('Reopened editor is hidden');
+              const dom = await connectComposerImeDom(adb);
+              try {
+                const editor = (await dom.capture('read')).editors.find((node) => node.visible);
+                if (!editor?.editable || !editor.text.includes('Local mock reply; never sent.'))
+                  throw new Error('Reopened editor did not restore the editable draft');
+              } finally {
+                dom.close();
+              }
+            }
             replay('submit', submitLabel);
           }
           const settled = await receipt(

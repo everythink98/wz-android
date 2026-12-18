@@ -3,17 +3,15 @@ import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { createReadGateway } from '@/sources/readGateway';
+import { type Handoff, userActivityFixture } from './userActivityFixture';
 import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useUserController } from '@/features/user/useUserController';
 import { useAccountOverview } from '@/features/more/useAccountOverview';
 import { UserRoute } from '@/features/user/UserRoute';
-import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
+import { UserRouteRuntimeProvider } from '@/features/user/UserRouteRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import type { Source, UserReference } from '@/domain/forum/models';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
+import type { UserReference } from '@/domain/forum/models';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, render } from '../render';
@@ -23,53 +21,15 @@ import {
   createSiteSessionStates
 } from '../../helpers/accountSessions';
 
-import { createUserActivityResponse, laneFor } from '../../fixtures/userActivityEvidence';
+import { laneFor } from '../../fixtures/userActivityEvidence';
 import { testForumUser } from '../../helpers/topicFixtures';
 
-type Handoff = 'settled' | 'open' | 'resuming';
-
-function setup(
-  source: Source,
-  empty = false,
-  activityResponse?: (url: string, handoff: Handoff) => Response | Promise<Response> | undefined
-) {
-  let failure: 'topics' | 'replies' | undefined;
-  let handoff: Handoff = 'settled';
-  const responseFor = createUserActivityResponse(source, empty);
-  const urls: string[] = [];
-  const notify = jest.fn<(message: string) => void>();
-  const showNodeSeekVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-  const fetcher = async (url: string) => {
-    urls.push(url);
-    return activityResponse?.(url, handoff) ?? responseFor(url, failure);
-  };
-  const gateway = createReadGateway({
-    fetcher,
-    anonymousFetcher: fetcher,
-    nodeSeekUserAgent: () => 'test-agent',
-    getEnabledSources: () => [source],
-    readSessionRuntimeSnapshot: (site) => ({
-      source: site,
-      authenticated: true,
-      authSurfaceOpen: handoff !== 'settled',
-      ...(handoff === 'resuming' ? { foregroundReadDuringHandoff: true } : {}),
-      identityKey: `${site}:7`,
-      identityTrust: 'confirmed',
-      sessionEpoch: 0,
-      sourceEnabled: true
-    })
-  });
+function setup(...args: Parameters<typeof userActivityFixture>) {
+  const fixture = userActivityFixture(...args);
+  const [source] = args;
+  const { notify, gateway, showNodeSeekVerification } = fixture;
   return {
-    gateway,
-    notify,
-    urls,
-    showNodeSeekVerification,
-    setHandoff: (next: Handoff) => {
-      handoff = next;
-    },
-    fail: (lane: typeof failure) => {
-      failure = lane;
-    },
+    ...fixture,
     mount: (user: UserReference = { source, id: '7', username: 'alice', url: 'https://example.com/user-fixture' }) =>
       renderHook(
         () =>
@@ -325,23 +285,7 @@ describe('NodeSeek profile error recovery', () => {
         return new Response(JSON.stringify({ success: true, memberList: [{ member_id: 7, member_name: 'alice' }] }));
       }
     });
-    const data = createEmptyReaderData();
-    const runtime: UserRouteRuntimeValue = {
-      enabledSources: ['nodeseek'],
-      account: {
-        readGateway: fixture.gateway,
-        reconcileAccountStatus: async () => undefined,
-        openLogin: jest.fn(),
-        requestNodeSeekVerification: jest.fn(),
-        sessionEpochs: initialForumSessionEpochs,
-        showLinuxDoVerification: jest.fn(() => undefined),
-        showYaohuoLogin: jest.fn()
-      },
-      nodeSeekMessaging: { identityKey: 'nodeseek:123', available: true },
-      notify: jest.fn(),
-      topicStateIndex: createTopicListItemStateIndex(data),
-      reader: { data, dataRef: { current: data }, commit: jest.fn() }
-    };
+    const runtime = fixture.runtime;
     const navigationRef = createNavigationContainerRef<RootStackParamList>();
     const view = await render(
       <UserRouteRuntimeProvider value={runtime}>

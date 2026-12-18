@@ -8,9 +8,10 @@ import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { storeQueryKey, type StoreConnection } from './StoreContext';
 import { useStoreRouteRuntime } from './StoreRouteRuntime';
 
-export function useStoreConnection(owner: string, focused: boolean, setPendingSearch: (term: string) => void) {
+export function useStoreConnection(owner: string, focused: boolean, onLogin: (page: string) => void) {
   const {
     session: forum,
+    confirmed,
     notify,
     access,
     active: foreground,
@@ -22,7 +23,6 @@ export function useStoreConnection(owner: string, focused: boolean, setPendingSe
   const active = foreground && focused;
   const visit = useScopedVisit(active ? owner : null);
   const client = useQueryClient();
-  const confirmed = !!(forum.canWrite && forum.identityTrust === 'confirmed' && forum.currentUser);
   function initialConnection(): StoreConnection {
     if (guestFor === identity) return { phase: 'guest' };
     return confirmed ? { phase: 'restoring' } : { phase: 'awaiting-account', requested: false };
@@ -137,32 +137,32 @@ export function useStoreConnection(owner: string, focused: boolean, setPendingSe
     return () => clearTimeout(timer);
   }, [active, session, expire]);
 
-  const connect = useCallback(
-    (guestSearch?: string) => {
-      if (!lifetime.aborted)
-        set((previous) =>
-          previous.phase === 'guest' || (previous.phase === 'awaiting-account' && previous.requested)
-            ? { phase: 'prompt', guestSearch }
-            : previous
-        );
-    },
-    [lifetime]
-  );
+  const connect = useCallback(() => {
+    if (!lifetime.aborted)
+      set((previous) =>
+        previous.phase === 'guest' || (previous.phase === 'awaiting-account' && previous.requested)
+          ? { phase: 'prompt' }
+          : previous
+      );
+  }, [lifetime]);
   const skip = useVisitCallback(visit, () => {
     if (lifetime.aborted || phase !== 'prompt') return;
     setGuestFor(identity);
     set({ phase: 'guest' });
   });
-  const confirm = useVisitCallback(visit, () => {
-    if (lifetime.aborted || phase !== 'prompt') return;
-    if (!confirmed) {
-      if (connection.phase === 'prompt' && connection.guestSearch) setPendingSearch(connection.guestSearch);
+  const checkAccount = useVisitCallback(visit, (page: string) => {
+    if (lifetime.aborted || confirmed || (phase !== 'prompt' && phase !== 'connected')) return;
+    onLogin(page);
+    // An attached store stays blocked until the forum identity is confirmed.
+    if (phase === 'prompt') {
       setGuestFor(undefined);
       set({ phase: 'awaiting-account', requested: true });
-      login();
-      return;
     }
+    login();
+  });
+  const confirm = useVisitCallback(visit, () => {
+    if (lifetime.aborted || !confirmed || phase !== 'prompt') return;
     set((previous) => (previous.phase === 'prompt' ? { phase: 'connecting' } : previous));
   });
-  return { scope, lifetime, session, phase, confirmed, connect, disconnect, expire, skip, confirm };
+  return { scope, lifetime, session, phase, confirmed, connect, disconnect, expire, skip, checkAccount, confirm };
 }

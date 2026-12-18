@@ -17,6 +17,7 @@ const revision = 'b'.repeat(40);
 const enginesNode = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).engines.node as string;
 const packageText = `${JSON.stringify({ name: 'release-fixture', engines: { node: enginesNode }, scripts: {} })}\n`;
 const apkBytes = Buffer.from('synthetic release APK');
+const x86Bytes = Buffer.from('synthetic x86 APK');
 const lockBytes = Buffer.from('synthetic package lock');
 const nestedPatch = 'patches/vendor/fixture+1.0.0.patch';
 
@@ -50,10 +51,33 @@ function release(
     platform?: string;
     nodeVersion?: string;
     badgingMismatch?: { artifact: Artifact; field: BadgingField };
+    smokeAbi?: 'arm64-v8a' | 'x86_64';
+    publicationFailure?: 'manifest' | 'symbols' | 'package' | 'smoke';
+    overwrite?:
+      | 'release-signer'
+      | 'smoke'
+      | 'archive'
+      | 'snapshot'
+      | 'final-read'
+      | 'manifest-write'
+      | 'publish'
+      | 'staged-apk'
+      | 'smoke-dev'
+      | 'before-first'
+      | 'between-abis';
   } = {}
 ) {
   const files = new Map<string, Buffer>();
   const put = (name: string, value: string | Buffer) => files.set(path.resolve(root, name), Buffer.from(value));
+  const outputDir = path.join(root, 'android/app/build/outputs/apk/release');
+  const smokeAbi = options.smokeAbi || 'x86_64';
+  const sharedSmoke = path.join(root, 'dist/android/smoke', `app-${smokeAbi}-smoke-dev.apk`);
+  const symbolsRoot = path.join(root, 'diagnostic-symbols');
+  put(sharedSmoke, 'previous smoke');
+  let assemblyDir = outputDir;
+  let assemblyId: string | undefined;
+  let smokeInput: string | undefined;
+  const replaceOutput = (dir = outputDir) => put(path.join(dir, 'app-arm64-v8a-release.apk'), 'concurrent build');
   put(
     'app.json',
     JSON.stringify({
@@ -72,7 +96,6 @@ function release(
   put(nestedPatch, 'synthetic dependency patch');
   put('patches/vendor/README.md', 'synthetic patch notes');
   put('fixture-release.keystore', 'synthetic keystore');
-  put('android/app/debug.keystore', 'synthetic debug keystore');
   put('fixture-sdk/build-tools/36.0.0/lib/apksigner.jar', 'synthetic signer');
   const appTests = nativeTestTasks[':app:testReleaseUnitTest'];
   for (const owner of appTests.classes) {
@@ -81,10 +104,6 @@ function release(
     put(`tests/native/${name}.kt`, `package ${pkg}\nclass ${name} { @Test fun behavior() {} }`);
   }
   put(
-    'android/gradle/wrapper/gradle-wrapper.properties',
-    'distributionUrl=https://example.invalid/gradle-9.1.0-bin.zip'
-  );
-  put(
     '.env.release.local',
     [
       `WZ_ANDROID_KEYSTORE_PATH=${options.failure === 'keystore' ? 'missing.keystore' : 'fixture-release.keystore'}`,
@@ -92,7 +111,7 @@ function release(
       'WZ_ANDROID_KEY_ALIAS=fixture-release',
       'WZ_ANDROID_KEY_PASSWORD=fixture-key-password',
       'WZ_ANDROID_SMOKE_DEVICE=fixture-device',
-      'WZ_ANDROID_SMOKE_ABI=x86_64'
+      `WZ_ANDROID_SMOKE_ABI=${smokeAbi}`
     ].join('\n')
   );
   const commands: Command[] = [];
@@ -101,20 +120,61 @@ function release(
   const exitListeners = new Set<() => void>();
   let exitCode = 0;
   const stopped = new Error('fixture process exited');
+  const writeFailure = new Error('injected release write failure');
   const patchDir = path.join(root, 'patches');
   const children = (name: string) => [...files.keys()].filter((file) => file.startsWith(`${name}${path.sep}`));
   const fs = {
     mkdirSync() {},
     mkdtempSync: (prefix: string) => prefix + 'fixture',
+    copyFileSync(source: string, destination: string) {
+      if (destination === sharedSmoke && options.publicationFailure === 'smoke') throw writeFailure;
+      if (options.overwrite === 'before-first' && source.endsWith('app-arm64-v8a-release.apk')) replaceOutput();
+      if (options.overwrite === 'between-abis' && source.endsWith('app-x86_64-release.apk'))
+        put(path.join(outputDir, 'app-x86_64-release.apk'), 'concurrent smoke');
+      put(destination, fs.readFileSync(source));
+    },
+    renameSync(source: string, destination: string) {
+      if (path.dirname(destination) === path.join(root, 'dist/android')) {
+        if (options.overwrite === 'publish') replaceOutput();
+        if (options.publicationFailure === 'package') throw writeFailure;
+      }
+      if (path.dirname(destination) === symbolsRoot && options.publicationFailure === 'symbols') throw writeFailure;
+      if (destination === sharedSmoke && options.publicationFailure === 'smoke') throw writeFailure;
+      const moving = files.has(source) ? [source] : children(source);
+      if (!moving.length) throw new Error(`Missing source: ${source}`);
+      for (const file of moving) {
+        put(path.join(destination, path.relative(source, file)), files.get(file)!);
+        files.delete(file);
+      }
+    },
+    rmSync(directory: string) {
+      for (const file of children(directory)) files.delete(file);
+    },
     rmdirSync() {},
     readFileSync(name: string, encoding?: string) {
       const data = files.get(name);
       if (!data) throw new Error(`Unexpected fixture read: ${name}`);
+      if (
+        options.overwrite === 'final-read' &&
+        name === path.join(assemblyDir, 'app-x86_64-release.apk') &&
+        events.includes('archive')
+      )
+        replaceOutput();
       return encoding ? data.toString('utf8') : data;
     },
     writeFileSync(name: string, value: string) {
+      if (name.endsWith('release-manifest.json') && options.publicationFailure === 'manifest') throw writeFailure;
       files.set(name, Buffer.from(value));
-      if (name.endsWith('release-manifest.json')) events.push('manifest');
+      if (path.basename(name) === 'manifest.json') {
+        if (options.overwrite === 'archive') replaceOutput(assemblyDir);
+        events.push('archive');
+      }
+      if (name.endsWith('release-manifest.json')) {
+        if (options.overwrite === 'manifest-write') replaceOutput();
+        if (options.overwrite === 'staged-apk')
+          put(path.join(path.dirname(name), 'app-arm64-v8a-release.apk'), 'changed');
+        events.push('manifest');
+      }
     },
     existsSync: (name: string) => files.has(name) || children(name).length > 0,
     statSync: (name: string) => ({
@@ -162,6 +222,12 @@ function release(
     else if (command === 'npm' && args[0] === 'run' && args[1] === 'build:composer') stage = 'build-composer';
     else if (args.includes('prebuild')) {
       stage = 'prebuild';
+      if (args.includes('--clean')) fs.rmSync(path.join(root, 'android'));
+      put('android/app/debug.keystore', 'synthetic debug keystore');
+      put(
+        'android/gradle/wrapper/gradle-wrapper.properties',
+        'distributionUrl=https://example.invalid/gradle-9.1.0-bin.zip'
+      );
       put(
         'package.json',
         JSON.stringify({ name: 'release-fixture', engines: { node: enginesNode }, scripts: { ios: 'expo run:ios' } })
@@ -175,8 +241,21 @@ function release(
         );
     } else if (args.includes(':app:assembleRelease')) {
       stage = 'assemble';
-      for (const abi of ['arm64-v8a', 'x86_64'])
-        put(`android/app/build/outputs/apk/release/app-${abi}-release.apk`, apkBytes);
+      assemblyId = args
+        .find((argument) => argument.startsWith('-PwzReleaseBuildId='))
+        ?.slice('-PwzReleaseBuildId='.length);
+      const buildDir = args
+        .find((argument) => argument.startsWith('-PwzReleaseBuildDir='))
+        ?.slice('-PwzReleaseBuildDir='.length);
+      if (buildDir) assemblyDir = path.join(buildDir, 'outputs/apk/release');
+      const abis = args
+        .find((argument) => argument.startsWith('-PreleaseApkAbis='))!
+        .split('=')[1]!
+        .split(',');
+      for (const abi of abis)
+        put(path.join(assemblyDir, `app-${abi}-release.apk`), abi === 'arm64-v8a' ? apkBytes : x86Bytes);
+      put(path.join(buildDir!, 'generated/sourcemaps/react/release/index.android.bundle.map'), 'fixture source map');
+      put(path.join(buildDir!, 'outputs/mapping/release/mapping.txt'), 'fixture R8 mapping');
     } else if (/^aapt2(?:\.exe)?$/.test(path.basename(command))) {
       const apk = args[2]!;
       const artifact: Artifact = apk.endsWith('smoke-dev.apk')
@@ -189,10 +268,11 @@ function release(
       const packageName = badging === 'package' ? 'fixture.old.reader' : 'fixture.reader';
       const code = badging === 'versionCode' ? 41 : 42;
       const version = badging === 'versionName' ? '1.2.2' : '1.2.3';
-      const abi = badging === 'abi' ? 'armeabi-v7a' : artifact === 'release' ? 'arm64-v8a' : 'x86_64';
+      const abi = badging === 'abi' ? 'armeabi-v7a' : artifact === 'release' ? 'arm64-v8a' : smokeAbi;
       stdout = `package: name='${packageName}' versionCode='${code}' versionName='${version}'\nnative-code: '${abi}'`;
     } else if (args.includes('sign')) {
       stage = 'sign-smoke';
+      smokeInput = files.get(args.at(-1)!)?.toString();
       fs.writeFileSync(args[args.indexOf('--out') + 1]!, 'synthetic smoke APK');
     } else if (args.includes('--print-certs')) {
       const smoke = args.at(-1)!.endsWith('smoke-dev.apk');
@@ -203,9 +283,15 @@ function release(
           : 'built-smoke-signer';
       const digest = options.failure === stage ? (smoke ? signer : 'c'.repeat(64)) : smoke ? 'd'.repeat(64) : signer;
       stdout = `Signer #1 certificate SHA-256 digest: ${digest}`;
-    } else if (args.includes('smoke:android')) stage = 'smoke';
-    else throw new Error(`Unexpected fixture command: ${command} ${args.join(' ')}`);
+    } else if (args.includes('smoke:android')) {
+      stage = 'smoke';
+      if (options.overwrite === 'smoke-dev') put(args[args.indexOf('--') + 1]!, 'changed after smoke');
+      put('android/diagnostic-build.json', JSON.stringify({ buildId: 'b'.repeat(32) }));
+    } else throw new Error(`Unexpected fixture command: ${command} ${args.join(' ')}`);
     if (stage) events.push(stage);
+    if (options.overwrite === stage) replaceOutput(assemblyDir);
+    if (options.overwrite === 'snapshot' && stage === 'release-signer')
+      put(args.at(-1)!, 'changed during verification');
     return { status: options.failure === stage && !stage.endsWith('signer') ? 1 : 0, stdout, stderr: '' };
   };
   const modules = new Map<string, { exports: unknown }>();
@@ -229,7 +315,12 @@ function release(
         platform: options.platform || 'win32',
         execPath: path.join(root, 'fixture-node/node.exe'),
         versions: { node: options.failure === 'node' ? '25.2.1' : options.nodeVersion || '22.23.2' },
-        env: { ANDROID_HOME: path.join(root, 'fixture-sdk'), WZ_ANDROID_KEY_PASSWORD: 'inherited-fixture-password' },
+        env: {
+          ANDROID_HOME: path.join(root, 'fixture-sdk'),
+          WZ_ANDROID_KEY_PASSWORD: 'inherited-fixture-password',
+          JAVA_TOOL_OPTIONS: '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture',
+          JAVA_OPTS: '-Xmx1g'
+        },
         once: (_event: string, listener: () => void) => exitListeners.add(listener),
         removeListener: (_event: string, listener: () => void) => exitListeners.delete(listener),
         exit: (code: number) => {
@@ -247,11 +338,12 @@ function release(
             ...require('node:util'),
             parseArgs: (config: Parameters<typeof parseArgs>[0]) => parseArgs({ ...config, args: options.args || [] })
           };
-        if (['node:path', 'node:url', 'node:crypto', 'fast-xml-parser'].includes(name)) return require(name);
-        if (name === './diagnostic-symbols.mjs') return { archiveDiagnosticSymbols: () => events.push('archive') };
+        if (['node:path', 'node:url', 'node:crypto', 'node:module', 'fast-xml-parser'].includes(name))
+          return require(name);
         if (
           [
             './release-environment.mjs',
+            './diagnostic-symbols.mjs',
             './android-sdk.mjs',
             './apk-signing.cjs',
             './device-apk-signer.mjs',
@@ -267,23 +359,131 @@ function release(
   try {
     load(path.join(root, 'scripts/release-android.mjs'));
   } catch (error) {
-    if (error !== stopped) throw error;
+    if (error === writeFailure) exitCode = 1;
+    else if (error !== stopped) throw error;
   } finally {
     exitListeners.forEach((listener) => listener());
   }
-  const manifestPath = path.join(root, 'android/app/build/outputs/apk/release/release-manifest.json');
-  const manifest: unknown = files.has(manifestPath) ? JSON.parse(files.get(manifestPath)!.toString()) : undefined;
+  const manifestPath = [...files.keys()].find((file) => path.basename(file) === 'release-manifest.json');
+  const manifest = manifestPath && JSON.parse(files.get(manifestPath)!.toString());
+  const published = manifestPath && path.dirname(manifestPath);
+  const apk = published && files.get(path.join(published, manifest.apkName));
+  const archive = files.get(path.join(symbolsRoot, assemblyId ?? '', 'manifest.json'));
+  const symbolManifest = archive && JSON.parse(archive.toString());
   return {
     commands,
     events,
     output,
     exitCode,
+    remainingStagedFiles: [...files.keys()].filter((file) => file.includes(path.sep + '.verify-')),
+    published,
+    deliveredNames:
+      published &&
+      children(published)
+        .map((file) => path.relative(published, file))
+        .sort(),
+    deliveredDigest: apk && createHash('sha256').update(apk).digest('hex'),
+    gradleApk: files.get(path.join(outputDir, 'app-arm64-v8a-release.apk'))?.toString(),
+    gradleSmoke: files.get(path.join(outputDir, 'app-x86_64-release.apk'))?.toString(),
+    smokeInput,
+    archivedId: symbolManifest?.buildId,
+    archivedApks: symbolManifest?.apks,
+    symbolFiles: children(symbolsRoot),
+    sharedSmoke: files.get(sharedSmoke)?.toString(),
+    assemblyId,
     packageText: files.get(path.join(root, 'package.json'))!.toString(),
     manifest
   };
 }
 
 describe('release entry execution', () => {
+  it.each(['manifest', 'symbols', 'package', 'smoke'] as const)(
+    'preserves the previous smoke and leaves no release or symbols after a failed %s publication (RELEASE-01)',
+    (publicationFailure) => {
+      const result = release({ publicationFailure });
+      expect(result.exitCode).toBe(1);
+      expect(result.published).toBeUndefined();
+      expect(result.remainingStagedFiles).toEqual([]);
+      expect({ symbols: result.symbolFiles, smoke: result.sharedSmoke }).toEqual({
+        symbols: [],
+        smoke: 'previous smoke'
+      });
+    }
+  );
+
+  it.each(['arm64-v8a', 'x86_64'] as const)(
+    'uses one build identity and archives each distinct assembled ABI once for %s smoke (RELEASE-01)',
+    (smokeAbi) => {
+      const result = release({ smokeAbi });
+      expect(result.exitCode).toBe(0);
+      const abis = smokeAbi === 'arm64-v8a' ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64'];
+      const assembly = result.commands.find((command) => command.args.includes(':app:assembleRelease'))!;
+      expect(assembly.args).toContain(`-PreleaseApkAbis=${abis.join(',')}`);
+      expect(result.smokeInput).toBe((smokeAbi === 'arm64-v8a' ? apkBytes : x86Bytes).toString());
+      expect(result.sharedSmoke).toBe('synthetic smoke APK');
+      expect(result.archivedApks).toEqual(
+        abis.map((abi) => ({
+          name: `app-${abi}-release.apk`,
+          sha256: createHash('sha256')
+            .update(abi === 'arm64-v8a' ? apkBytes : x86Bytes)
+            .digest('hex')
+        }))
+      );
+      expect(result.archivedId).toBe(result.assemblyId);
+      expect(result.published).toBe(path.join(root, 'dist/android', `42-${result.assemblyId}`));
+      expect(result.manifest).toMatchObject({ builtAbis: abis, buildId: result.assemblyId });
+    }
+  );
+
+  it('binds the symbol archive to the assembled app if another prebuild runs during smoke (RELEASE-01)', () => {
+    const result = release();
+    expect(result.exitCode).toBe(0);
+    expect(result.archivedId).not.toBe('b'.repeat(32));
+    expect(result.assemblyId).toMatch(/^[a-f0-9]{32}$/);
+    expect(result.archivedId).toBe(result.assemblyId);
+  });
+
+  it.each(['before-first', 'between-abis'] as const)(
+    'uses one build for release and smoke even if another build writes %s (RELEASE-01)',
+    (overwrite) => {
+      const result = release({ overwrite });
+      expect(result.exitCode).toBe(0);
+      if (overwrite === 'before-first') expect(result.gradleApk).toBe('concurrent build');
+      else expect(result.gradleSmoke).toBe('concurrent smoke');
+      expect(result.deliveredDigest).toBe(createHash('sha256').update(apkBytes).digest('hex'));
+      expect(result.smokeInput).toBe(x86Bytes.toString());
+      expect(result.remainingStagedFiles).toEqual([]);
+    }
+  );
+
+  it.each(['final-read', 'manifest-write', 'publish'] as const)(
+    'delivers the verified APK and its manifest together even when Gradle replaces its output at %s (RELEASE-01)',
+    (overwrite) => {
+      const result = release({ overwrite });
+      expect(result.exitCode).toBe(0);
+      expect(result.gradleApk).toBe('concurrent build');
+      expect(result.deliveredDigest).toBe(createHash('sha256').update(apkBytes).digest('hex'));
+      expect(result.manifest).toMatchObject({ sha256: result.deliveredDigest });
+      expect(path.dirname(result.published!)).toBe(path.join(root, 'dist/android'));
+      expect(result.deliveredNames).toEqual(['app-arm64-v8a-release.apk', 'release-manifest.json']);
+      expect(result.remainingStagedFiles).toEqual([]);
+    }
+  );
+
+  it.each(['release-signer', 'smoke', 'archive', 'snapshot', 'staged-apk', 'smoke-dev'] as const)(
+    'refuses a concurrent APK replacement during %s',
+    (overwrite) => {
+      const result = release({ overwrite });
+      expect(result.exitCode).toBe(1);
+      expect(result.manifest).toBeUndefined();
+      expect(result.remainingStagedFiles).toEqual([]);
+      expect({ symbols: result.symbolFiles, smoke: result.sharedSmoke }).toEqual({
+        symbols: [],
+        smoke: 'previous smoke'
+      });
+    }
+  );
+
   it.each(['24.22.1', '26.12.1'])('runs the release workflow and records Node %s provenance', (nodeVersion) => {
     const result = release({ nodeVersion });
     expect(result.exitCode).toBe(0);
@@ -328,17 +528,21 @@ describe('release entry execution', () => {
         'manifest'
       ]);
       expect(result.packageText).toBe(packageText);
+      expect(result.remainingStagedFiles).toEqual([]);
       const assembly = result.commands.filter((command) => command.args.includes(':app:assembleRelease'));
       expect(assembly).toHaveLength(1);
       expect(assembly[0]!.args).toContain('-PreleaseApkAbis=arm64-v8a,x86_64');
       expect(assembly[0]!.env.WZ_ANDROID_KEYSTORE_PATH).toBe(path.join(root, 'fixture-release.keystore'));
       for (const command of result.commands) {
+        expect(command.env.JAVA_TOOL_OPTIONS).toBeUndefined();
+        expect(command.env.JAVA_OPTS).toBe('-Xmx1g');
         for (const key of RELEASE_SIGNING_ENV_NAMES) {
           if (command === assembly[0]) expect(command.env[key]).toBeTruthy();
           else expect(command.env).not.toHaveProperty(key);
         }
       }
       expect(result.manifest).toEqual({
+        buildId: result.assemblyId,
         apkName: 'app-arm64-v8a-release.apk',
         sha256: createHash('sha256').update(apkBytes).digest('hex'),
         packageName: 'fixture.reader',
@@ -373,6 +577,7 @@ describe('release entry execution', () => {
     expect(result.exitCode).toBe(1);
     expect(result.events.at(-1)).toBe(failure);
     expect(result.manifest).toBeUndefined();
+    expect(result.sharedSmoke).toBe('previous smoke');
     expect(result.packageText).toBe(packageText);
   });
 
@@ -421,7 +626,7 @@ describe('release entry execution', () => {
       'run',
       'smoke:android',
       '--',
-      path.join(root, 'android/app/build/outputs/apk/release/app-x86_64-smoke-dev.apk'),
+      path.join(root, 'dist/android/.verify-fixture/app-x86_64-smoke-dev.apk'),
       '--replay-directory',
       'fixture-replays'
     ]);

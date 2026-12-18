@@ -7,7 +7,7 @@ import { inactivePostInteractionActions } from '../topicInteractionFixture';
 import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import React, { type ReactNode, type RefObject } from 'react';
 import type { FlashListRef } from '@shopify/flash-list';
-import { Platform, StyleSheet, Text, ToastAndroid, View } from 'react-native';
+import { DeviceEventEmitter, Platform, StyleSheet, Text, ToastAndroid, View } from 'react-native';
 import type { PanGestureHandlerEventPayload } from 'react-native-gesture-handler';
 import { createGestureController, getByGestureTestId } from 'react-native-gesture-handler/jest-utils';
 import RenderHTML, {
@@ -20,6 +20,8 @@ import RenderHTML, {
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
 import { compileForumContent, prepareTopicContent, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
+import { normalizePostData, prepareNodeSeekOpeningWithPolls } from '@/sources/nodeseek/topicParser';
+import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import { TopicContentList } from '@/features/topic/components/TopicContentList';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
@@ -56,12 +58,21 @@ let mockRecycledGallerySlot = false;
 const mockCancelNativeSelection = jest.fn<() => Promise<void>>(() => Promise.resolve());
 const mockReadingImages = new Map<
   string,
-  { onDisplay?: () => void; onLoad?: (event: unknown) => void; originalUpgradeEnabled: boolean }
+  {
+    source?: { headers?: Record<string, string> };
+    onDisplay?: () => void;
+    onLoad?: (event: unknown) => void;
+    originalUpgradeEnabled: boolean;
+  }
 >();
 const mockReadingImageMounts = new Map<string, number>();
 jest.mock('expo-image', () => ({
   ...jest.requireActual<typeof import('expo-image')>('expo-image'),
-  Image: (props: { source?: { uri?: string }; onDisplay?: () => void; onLoad?: (event: unknown) => void }) => {
+  Image: (props: {
+    source?: { uri?: string; headers?: Record<string, string> };
+    onDisplay?: () => void;
+    onLoad?: (event: unknown) => void;
+  }) => {
     const { useOriginalImageUpgradeEnabled } =
       require('@/platform/media/originalImageLoading') as typeof import('@/platform/media/originalImageLoading');
     const originalUpgradeEnabled = useOriginalImageUpgradeEnabled();
@@ -437,6 +448,52 @@ function ProductionRichTextRow({
     />
   );
 }
+
+it.each([118, 320])(
+  'keeps all five emoji in one native text while the image queue advances at %i dp',
+  async (width) => {
+    const emoji = '<img class="emoji" alt=":sob:" src="https://img.example.com/sob.png" width="20" height="20">';
+    const { rows } = compileForumContent({ source: 'linuxdo', role: 'reply', html: `<p>前${emoji.repeat(5)}后</p>` });
+    const content = rows.map((row) =>
+      row.type === 'richText' ? (
+        <ProductionRichTextRow key={row.keySuffix} html={row.html} contentWidth={width} />
+      ) : null
+    );
+    const tree = (paused: boolean) => (
+      <TopicBodyMediaCoordinatorProvider active paused={paused} viewportRowKeys={['emoji']}>
+        <TopicBodyMediaRowBoundary rowKey="emoji">{content}</TopicBodyMediaRowBoundary>
+      </TopicBodyMediaCoordinatorProvider>
+    );
+    const screen = await render(tree(true));
+    function geometry() {
+      const attachments = screen.getAllByTestId('topic-inline-image-attachment');
+      expect(attachments).toHaveLength(5);
+      const owners = attachments.map((attachment) => {
+        let owner = attachment.parent;
+        while (owner && !owner.props.selectable) owner = owner.parent;
+        return owner;
+      });
+      expect(owners[0]).toBeTruthy();
+      expect(new Set(owners).size).toBe(1);
+      return attachments.map(flatStyle);
+    }
+    expect(screen.getAllByTestId('topic-inline-image-waiting')).toHaveLength(5);
+    const waiting = geometry();
+    await screen.rerender(tree(false));
+    for (let index = 0; index < 5; index++) {
+      expect(geometry()).toEqual(waiting);
+      const image = screen.getAllByTestId('topic-inline-image')[index]!;
+      await fireEvent(image, 'load', {
+        nativeEvent: {
+          requestGeneration: image.props.internal_analyticTag,
+          source: { width: 72, height: 72, uri: image.props.source.uri }
+        }
+      });
+    }
+    expect(screen.queryByTestId('topic-inline-image-waiting')).toBeNull();
+    expect(geometry()).toEqual(waiting);
+  }
+);
 
 it.each([
   { sizing: '', width: 320, expectedWidth: 320 },
@@ -839,6 +896,267 @@ function ProductionContentList({
     />
   );
 }
+
+describe('article and reply text flow (TOPIC-01/02/03)', () => {
+  const picture = (index: number) => `![图${index}](https://img.example.com/flow-${index}.jpg)`;
+  const markdownTopic = (markdown: string) =>
+    prepareTopicContent(
+      prepareNodeSeekOpeningWithPolls(
+        normalizePostData(
+          { title: '排版', comments: [{ markdown }, { markdown }], replyCount: 1 },
+          '42',
+          'https://www.nodeseek.com/post-42-1'
+        )
+      )
+    );
+  const paragraphs = (view: Awaited<ReturnType<typeof render>>) =>
+    view.getAllByTestId('p').map((p) => flatStyle(p).marginBottom);
+  const imageMargins = (view: Awaited<ReturnType<typeof render>>) =>
+    view.getAllByTestId(/^topic-image-(idle|frame)$/).map((frame) => {
+      const { marginTop, marginBottom } = flatStyle(frame.parent!);
+      return [marginTop, marginBottom];
+    });
+
+  async function receiveHeader(headers: Record<string, string> | undefined, width: number, height: number) {
+    const sessionId = headers?.['X-WZ-Image-Session'];
+    const traceId = headers?.['X-WZ-Image-Trace'];
+    expect(sessionId).toBeTruthy();
+    expect(traceId).toBeTruthy();
+    await act(() => DeviceEventEmitter.emit('forumImageDimensions', { sessionId, traceId, width, height }));
+  }
+
+  it.each([
+    [1000, 1500],
+    [32, 16]
+  ])('sizes an inline reply from its %i × %i header before decode and reuses it', async (width, height) => {
+    const uri = `https://img.example.com/no-size-${width}.jpg`;
+    const html = `<a href="${uri}"><img src="${uri}" class="embedded_image"></a>DSC04426.jpg`;
+    const topic = linuxDoTopic({ replies: [linuxDoReply(2, html), linuxDoReply(3, '<p>后续楼层</p>')] });
+    const tree = <ContentListFixture topic={topic} />;
+    const view = await render(tree);
+    const frame = () => flatStyle(view.getByTestId('topic-inline-image-attachment'));
+    const waiting = frame();
+    await showAllReadingRows();
+    expect(frame()).toEqual(waiting);
+    const image = view.getByTestId('topic-inline-image');
+    await receiveHeader(image.props.source.headers, width, height);
+    const beforeLoad = frame();
+    expect(beforeLoad.height).toBe(Math.round(((beforeLoad.width - 4) * height) / width));
+    if (width === 32) expect(beforeLoad).toMatchObject({ width: 36, height: 16 });
+    expect(view.getByTestId('topic-inline-image')).toBe(image);
+    expect(waiting.height).toBeLessThanOrEqual(48);
+    await fireEvent(image, 'load', {
+      nativeEvent: { requestGeneration: image.props.internal_analyticTag, source: { width, height, uri } }
+    });
+    const decoded = frame();
+    expect(decoded).toEqual(beforeLoad);
+    expect(view.getByText('DSC04426.jpg')).toBeTruthy();
+    expect(view.getByText('后续楼层')).toBeTruthy();
+    await view.unmount();
+    const revisit = await render(tree);
+    expect(flatStyle(revisit.getByTestId('topic-inline-image-attachment'))).toEqual(decoded);
+  });
+
+  it('settles an unknown block photo to its natural ratio without changing known image or emoji frames', async () => {
+    const src = 'https://img.example.com/no-size-wide.png';
+    const html = `<p><img src="${src}"></p><p><img width="120" height="60" src="https://img.example.com/known.jpg"></p><p>文<img class="emoji" width="20" height="20" src="https://img.example.com/smile.png"></p>`;
+    const view = await render(<ContentListFixture topic={linuxDoTopic({ contentHtml: html })} />);
+    const sizes = () => view.getAllByTestId(/^topic-image-(idle|frame)$/).map((node) => flatStyle(node).height);
+    const waiting = sizes();
+    await showAllReadingRows();
+    expect(sizes()).toEqual(waiting);
+    await receiveHeader(mockReadingImages.get(src)?.source?.headers, 2602, 278);
+    const width = flatStyle(view.getAllByTestId('topic-image-frame')[0]).width;
+    expect(sizes()[0]).toBeCloseTo((width * 278) / 2602);
+    expect(waiting[0]).toBeLessThanOrEqual(48);
+    const measured = sizes();
+    expect(measured[1]).toBe(60);
+    await displayReadingImage(src, 2602, 278);
+    expect(sizes()).toEqual(measured);
+    expect(mockReadingImageMounts.get(src)).toBe(1);
+    expect(flatStyle(view.getByTestId('topic-inline-image-attachment')).height).toBe(20);
+  });
+
+  it.each([2199, 2200])('keeps distinct paragraphs separated after %i characters', async (length) => {
+    const topic = markdownTopic(`${'文'.repeat(length)}\n\n下一段`);
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
+  });
+
+  it.each([2199, 2200])('collapses the margins of a paragraph and a heading across %i characters', async (length) => {
+    const topic = markdownTopic(`${'文'.repeat(length)}\n\n# 标题`);
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    const before = paragraphs(view);
+    expect(view.getAllByTestId('h1').map((heading, i) => before[i] + flatStyle(heading).marginTop)).toEqual([20, 20]);
+  });
+
+  it('ignores source indentation between nested paragraphs and headings across rows', async () => {
+    const image = (i: number) => `<img src="https://img.example.com/flow-${i}.png">`;
+    const pictures = Array.from({ length: 4 }, (_, i) => `<p>${image(i)}</p>`).join('\n');
+    const html = `<div>${pictures}\n  <h1>标题${image(4)}</h1></div>`;
+    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    const before = paragraphs(view);
+    expect(view.getAllByTestId('h1').map((heading, i) => before[i * 4 + 3] + flatStyle(heading).marginTop)).toEqual([
+      20, 20
+    ]);
+  });
+
+  it.each([
+    { count: 1, fontScale: 1, lineHeight: 'standard' },
+    { count: 2, fontScale: 1.3, lineHeight: 'compact' },
+    { count: 3, fontScale: 1.3, lineHeight: 'loose' }
+  ] as const)(
+    'preserves blank lines from $count breaks between linked images at $lineHeight spacing',
+    async ({ count, fontScale, lineHeight }) => {
+      const image =
+        '<span><a href="https://img.example.com/a.png"><img src="https://img.example.com/a.png"></a></span>';
+      const html = `<p>行高样本</p><p>${image}${'<br>'.repeat(count)}${image}</p>`;
+      const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+      const settings = { ...selectionReaderData.settings, fontScale, lineHeight };
+      const view = await render(
+        <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: selectionTheme }}>
+          <ContentListFixture settings={settings} topic={topic} />
+        </ReaderStyleProvider>
+      );
+      await showAllReadingRows();
+      const heights = view
+        .getAllByTestId('p')
+        .filter((p) => within(p).queryByText('行高样本') === null)
+        .map((p) =>
+          p.children.slice(1, -1).map((line) => {
+            const space = typeof line === 'string' ? undefined : line.children[0];
+            return space && typeof space !== 'string' ? flatStyle(space).height : undefined;
+          })
+        );
+      expect(heights).toEqual(
+        view.getAllByText('行高样本').map((text) => Array(count - 1).fill(flatStyle(text).lineHeight))
+      );
+    }
+  );
+
+  it('keeps both blank lines before an image at the beginning of a paragraph', async () => {
+    const html = '<p><br>\n<br><img src="https://img.example.com/line.png" alt="图"></p>';
+    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(view.getAllByTestId('p').map((p) => p.children.slice(0, -1).length)).toEqual([2, 2]);
+  });
+
+  it.each([
+    '前文<br><a href="https://img.example.com/a.png">图</a><br>后文',
+    '<strong>前文<br>图</strong><br>后文',
+    '前文<br>图<em><br>后文</em>'
+  ])('keeps image lines independent of inline formatting in %s', async (source) => {
+    const html = '<p>' + source.replace('图', '<img src="https://img.example.com/a.png" alt="图">') + '</p>';
+    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(imageMargins(view)).toEqual([
+      [6, 8],
+      [6, 8]
+    ]);
+    expect(view.getAllByText('后文')).toHaveLength(2);
+    expect(view.queryAllByText(/\n后文/, { normalizer: (text) => text })).toHaveLength(0);
+  });
+
+  it('leaves a single line break to the block image and keeps the following text on its first line', async () => {
+    const topic = markdownTopic(`前文\n${picture(1)}\n后文\n续行`);
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    const checkFlow = () => {
+      expect(imageMargins(view)).toEqual([
+        [6, 8],
+        [6, 8]
+      ]);
+      expect(view.getAllByText('后文\n续行', { normalizer: (text) => text })).toHaveLength(2);
+    };
+    checkFlow();
+    await displayReadingImage('https://img.example.com/flow-1.jpg', 1080, 720);
+    checkFlow();
+  });
+
+  it('uses only paragraph spacing for image paragraphs, including the fourth and fifth images', async () => {
+    const topic = markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n\n'));
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(imageMargins(view)).toEqual(Array(10).fill([0, 0]));
+    expect(paragraphs(view)).toEqual([18, 18, 18, 18, 18, 18, 18, 18, 18, 0]);
+  });
+
+  it('keeps the same line spacing inside a single paragraph split across image rows', async () => {
+    const topic = markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n'));
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    const block = [
+      [0, 0],
+      [6, 0],
+      [6, 0],
+      [6, 0],
+      [6, 0]
+    ];
+    expect(imageMargins(view)).toEqual([...block, ...block]);
+    expect(paragraphs(view)).toEqual([0, 18, 0, 0]);
+  });
+
+  it('keeps the gap between independent lightboxes across the four-image boundary', async () => {
+    const html = Array.from(
+      { length: 5 },
+      (_, i) =>
+        `<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example.com/full-${i}.png">` +
+        `<img src="https://img.example.com/flow-${i}.png" alt="图${i}"></a></div>`
+    ).join('<br>');
+    const preparedContent = prepareLinuxDoContent(html, [], { role: 'opening', topicId: '42' }).preparedContent;
+    const topic = linuxDoTopic({ id: '42', contentHtml: preparedContent.contentHtml, preparedContent });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(imageMargins(view)).toEqual([...Array(4).fill([6, 0]), [6, 8]]);
+  });
+
+  it('separates captions and lightboxes by one paragraph gap on both sides', async () => {
+    const photo =
+      '<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example.com/full.jpg"><img src="https://img.example.com/a.jpg"></a></div>';
+    const html = `<p>文档<br></p>${photo}<p>对比一下</p>${photo}<br>配图说明<img class="emoji" src="https://linux.do/images/emoji/twemoji/smile.png"><p>下一段</p>`;
+    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(imageMargins(view)).toEqual([
+      [0, 18],
+      [0, 8],
+      [0, 18],
+      [0, 8]
+    ]);
+    expect(view.getAllByTestId('p').map((p) => flatStyle(p).marginTop)).toEqual([0, 0, 18, 0, 0, 18]);
+    expect(paragraphs(view)).toEqual([18, 18, 18, 18, 18, 0]);
+  });
+
+  it('preserves the paragraphs around mixed stickers without separating lines in the same paragraph', async () => {
+    const sticker = '<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01">';
+    const html = `<p>一${sticker}</p><p>二${sticker}<br>三${sticker}</p>`;
+    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
+    expect(view.getAllByTestId('p').map((p) => p.children.length)).toEqual([1, 2, 1, 2]);
+  });
+
+  it('trims the same final reply paragraph after a quote or code block', async () => {
+    const topic = linuxDoTopic({
+      contentHtml: '<p>主楼</p>',
+      replies: [
+        linuxDoReply(2, '<p>结尾</p>'),
+        linuxDoReply(3, '<blockquote>引用</blockquote><p>结尾</p>'),
+        linuxDoReply(4, '<pre>代码</pre><p>结尾</p>')
+      ]
+    });
+    const view = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    expect(paragraphs(view)).toEqual([18, 0, 0, 0]);
+  });
+});
 
 describe('topic rich-text selection', () => {
   it('copies an all-image title without Android text anchors', async () => {
@@ -1813,6 +2131,74 @@ describe('topic rich-text selection', () => {
     surface.props.onAutoScroll({ nativeEvent: { ...identity, delta: -24 } });
     expect(scrollToOffset).toHaveBeenCalledTimes(1);
   });
+
+  it('exposes the same emoji names to screen readers and selection in the body', async () => {
+    const topic = linuxDoTopic({
+      contentHtml:
+        '<p>前<img class="emoji" src="https://img.example/a.png">' +
+        '<img class="emoji" title=":sob:" src="https://img.example/b.png">' +
+        '<img class="emoji" alt="微笑" title="备用" src="https://img.example/c.png">后</p>'
+    });
+    const screen = await render(<ContentListFixture topic={topic} />);
+    await showAllReadingRows();
+    const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
+    const row = rows.find((item) => item.selectionToken.includes('前后'));
+    const labels = ['表情', ':sob:', '微笑'];
+    expect(JSON.parse(row!.selectionToken).owners[0]).toMatchObject({
+      text: '前后',
+      tape: labels.map((text) => ({ at: 1, text }))
+    });
+    for (const name of labels) expect(screen.getByRole('image', { name })).toBeTruthy();
+  });
+
+  it.each(['details', 'callout'])(
+    'uses the same readable fallback for unlabelled emoji in the %s toggle and selection',
+    async (kind) => {
+      const title =
+        '前<img class="emoji" src="https://img.example/a.png"><img class="emoji" title=":sob:" src="https://img.example/b.png">后';
+      const topic = linuxDoTopic({
+        contentHtml:
+          kind === 'details'
+            ? `<details><summary>${title}</summary><p>展开正文</p></details>`
+            : `<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="collapsed"><div class="forum-callout-title forum-callout-tone-warning">${title}</div><div class="forum-callout-content"><p>展开正文</p></div></blockquote>`
+      });
+      const screen = await render(<ContentListFixture topic={topic} />);
+      expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(2);
+      const heading = screen.getByLabelText('前表情:sob:后');
+      const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
+      const row = rows.find((item) => item.selectionToken.includes('前后'));
+      expect(JSON.parse(row!.selectionToken).owners[0]).toMatchObject({
+        text: '前后',
+        tape: [
+          { at: 1, text: '表情' },
+          { at: 1, text: ':sob:' }
+        ]
+      });
+      await fireEvent.press(heading);
+      expect(selectionManifest(screen)).toContain('展开正文');
+    }
+  );
+
+  it.each(['details', 'callout'])(
+    'renders inline emoji in a %s heading and keeps its label and toggle',
+    async (kind) => {
+      const emoji = '<img class="emoji" alt=":sob:" src="https://img.example/sob.png" width="20" height="20">';
+      const title = `标题${emoji.repeat(6)}后`;
+      const label = `标题${':sob:'.repeat(6)}后`;
+      const topic = linuxDoTopic({
+        contentHtml:
+          kind === 'details'
+            ? `<details><summary>${title}</summary><p>展开正文</p></details>`
+            : `<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="collapsed"><div class="forum-callout-title forum-callout-tone-warning">${title}</div><div class="forum-callout-content"><p>展开正文</p></div></blockquote>`
+      });
+      const screen = await render(<ContentListFixture topic={topic} />);
+      expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(6);
+      expect(selectionManifest(screen)).not.toContain('展开正文');
+      await fireEvent.press(screen.getByLabelText(label));
+      expect(selectionManifest(screen)).toContain('展开正文');
+      expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(6);
+    }
+  );
 
   it('keeps opening selection and text after an inline image in compact bundled typography', async () => {
     const reply = linuxDoReply(1, '<p>reply body</p><pre>reply code</pre>', {

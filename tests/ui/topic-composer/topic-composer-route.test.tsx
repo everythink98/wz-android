@@ -1,4 +1,8 @@
 import { useState } from 'react';
+import { UserRoute } from '@/features/user/UserRoute';
+import { UserRouteRuntimeProvider } from '@/features/user/UserRouteRuntime';
+import { userActivityFixture } from '../user/userActivityFixture';
+import { createUserActivityResponse, laneFor } from '../../fixtures/userActivityEvidence';
 import { Button, Text } from 'react-native';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -13,7 +17,19 @@ import { pressTexts, act, fireEvent, render, waitFor } from '../render';
 
 const mockRuntime = {
   sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
-  sessions: { linuxdo: { site: 'linuxdo', status: 'logged-in', currentUser: { id: 'alice' } } },
+  sessions: {
+    linuxdo: { site: 'linuxdo', status: 'logged-in', currentUser: { id: 'alice' } },
+    yaohuo: {
+      site: 'yaohuo',
+      status: 'logged-in',
+      currentUser: {
+        source: 'yaohuo',
+        id: '7',
+        username: 'alice',
+        url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7'
+      }
+    }
+  },
   getReadPlan: (): ForumReadPlan => ({
     source: 'linuxdo',
     operation: 'topic',
@@ -48,10 +64,12 @@ jest.mock('@/features/topic-composer/TopicComposerScreen', () => {
     TopicComposerScreen: ({
       controller,
       onBack,
+      onOpenMyTopics,
       onManageSources
     }: {
       controller: { finish: () => void };
       onBack: () => void;
+      onOpenMyTopics: (identityKey: string) => void;
       onManageSources: () => void;
     }) => {
       mockComposerNavigation = { back: onBack, manage: onManageSources };
@@ -60,6 +78,8 @@ jest.mock('@/features/topic-composer/TopicComposerScreen', () => {
           <Button title="完成模拟保存" onPress={controller.finish} />
           <Button title="返回编辑前页面" onPress={onBack} />
           <Button title="管理内容来源" onPress={onManageSources} />
+          <Button title="核对本账号" onPress={() => onOpenMyTopics('yaohuo:7')} />
+          <Button title="核对旧账号" onPress={() => onOpenMyTopics('yaohuo:99')} />
         </>
       );
     }
@@ -94,7 +114,10 @@ function Topic({ open }: { open: (topicId: string) => void }) {
     </>
   );
 }
-function renderEditableTopic(navigationRef?: ReturnType<typeof createNavigationContainerRef<RootStackParamList>>) {
+function renderEditableTopic(
+  navigationRef?: ReturnType<typeof createNavigationContainerRef<RootStackParamList>>,
+  profile?: ReturnType<typeof userActivityFixture>
+) {
   return render(
     <QueryTestWrapper>
       <NavigationContainer ref={navigationRef}>
@@ -107,6 +130,15 @@ function renderEditableTopic(navigationRef?: ReturnType<typeof createNavigationC
             )}
           </Stack.Screen>
           <Stack.Screen name="TopicComposer" component={TopicComposerRoute} />
+          <Stack.Screen name="User">
+            {(props) =>
+              profile ? (
+                <UserRouteRuntimeProvider value={profile.runtime}>
+                  <UserRoute {...props} />
+                </UserRouteRuntimeProvider>
+              ) : null
+            }
+          </Stack.Screen>
           <Stack.Screen name="ReadingSettings">{() => <Text>阅读设置</Text>}</Stack.Screen>
           <Stack.Screen name="MainTabs">{() => <Text>我的</Text>}</Stack.Screen>
         </Stack.Navigator>
@@ -122,6 +154,34 @@ beforeEach(() => {
   mockLeave.mockReset().mockResolvedValue(true);
   mockComposerNavigation = undefined;
 });
+
+it.each([true, false])(
+  'reads a fresh first page when verifying a Yaohuo post, read succeeds=%s (WRITE-07)',
+  async (success) => {
+    const ref = createNavigationContainerRef<RootStackParamList>();
+    let published = false;
+    const updated = createUserActivityResponse('yaohuo', false);
+    const profile = userActivityFixture('yaohuo', true, (url) =>
+      published ? updated(url, success ? undefined : 'topics') : undefined
+    );
+    const view = await renderEditableTopic(ref, profile);
+    const user = mockRuntime.sessions.yaohuo.currentUser;
+    await fireEvent.press(view.getByText('编辑主帖'));
+    await fireEvent.press(view.getByText('核对旧账号'));
+    expect(ref.getCurrentRoute()?.name).toBe('TopicComposer');
+    await fireEvent.press(view.getByText('核对本账号'));
+    expect(ref.getCurrentRoute()).toMatchObject({ name: 'User', params: { user, initialTab: 'topics' } });
+    await view.findByText('暂无主题');
+    await act(() => ref.goBack());
+    published = true;
+    const firstVisit = profile.urls.length;
+    await fireEvent.press(view.getByText('核对本账号'));
+    if (success) await view.findByText('主题样本');
+    else await view.findByLabelText('重试主题');
+    expect(view.queryByText('暂无主题')).toBeNull();
+    expect(profile.urls.slice(firstVisit).map(laneFor)).toEqual(['topics']);
+  }
+);
 
 it.each([
   { action: 'back', label: '返回编辑前页面', destination: 'Topic' },

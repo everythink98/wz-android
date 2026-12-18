@@ -32,7 +32,7 @@ export type ReplyRefreshTarget = ReplyCommentIdRefreshTarget | { kind: 'delete-p
 
 export type ReplyRefreshCommand =
   | { kind: 'manual'; silent?: boolean }
-  | { kind: 'polls'; silent?: boolean }
+  | { kind: 'partial'; silent?: boolean }
   | {
       kind: 'created';
       createdTarget?: { floor: number; commentId?: number; pageHint?: number };

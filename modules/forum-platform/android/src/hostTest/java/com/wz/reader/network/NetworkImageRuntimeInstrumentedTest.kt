@@ -365,7 +365,7 @@ class NetworkImageRuntimeInstrumentedTest {
         val result = AtomicReference<ReadableMap>()
         val rejected = AtomicInteger()
         SvgRendererModule(BridgeReactContext(context)).fetchSvgDocument(
-          base + if (slow) "/slow.svg" else "/document.svg", JavaOnlyMap(), if (slow) 50.0 else 5000.0,
+          base + if (slow) "/slow.svg" else "/document.svg", JavaOnlyMap(), if (slow) 50.0 else 5000.0, "probe",
           PromiseImpl({ args -> result.set(args.firstOrNull() as? ReadableMap); done.countDown() }, { _ -> rejected.incrementAndGet(); done.countDown() }))
         assertTrue(done.await(10, TimeUnit.SECONDS))
         if (slow) assertEquals(1, rejected.get()) else { assertEquals(0, rejected.get()); assertNotNull(result.get()?.getString("base64")) }

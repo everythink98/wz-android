@@ -129,11 +129,16 @@ export function prepareDeferredRequestToSend(init?: RequestInit) {
   return { init: request.init, commitBeforeSend: request.commitBeforeSend };
 }
 
-async function isLinuxDoUnauthorizedChallenge(response: Response, signal?: AbortSignal | null) {
+async function isUnauthorizedChallenge(input: string, response: Response, signal?: AbortSignal | null) {
   if (isCloudflareChallengeResponse(response)) return true;
   if (!canContainCloudflareChallengePage(response.headers)) return false;
   const bodyText = await withAbortableTimeout(() => response.clone().text(), { signal }).catch(() => undefined);
-  return isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText });
+  return isCloudflareChallengeResponse({
+    status: response.status,
+    headers: response.headers,
+    bodyText,
+    url: response.url || input
+  });
 }
 
 export function isForumResponseOrigin(source: Source, input: string, response: Response) {
@@ -152,11 +157,17 @@ export async function classifyForumUnauthorizedResponse(
   signal?: AbortSignal | null
 ): Promise<'http-401' | 'verification-required' | undefined> {
   if (response.status !== 401 || signal?.aborted || !isForumResponseOrigin(source, input, response)) return;
-  const challenge =
-    source === 'linuxdo'
-      ? await isLinuxDoUnauthorizedChallenge(response, signal)
-      : isCloudflareChallengeResponse(response);
+  const challenge = await isUnauthorizedChallenge(input, response, signal);
   if (!signal?.aborted) return challenge ? 'verification-required' : 'http-401';
+}
+
+// An authentication failure can still contain a write receipt. Keep the body
+// available to the site adapter without including it in serialized errors.
+const UNAUTHORIZED_RESPONSE = Symbol('unauthorizedResponse');
+export function unauthorizedResponse(error: unknown): Response | undefined {
+  return error instanceof Error
+    ? (error as Error & { [UNAUTHORIZED_RESPONSE]?: Response })[UNAUTHORIZED_RESPONSE]
+    : undefined;
 }
 
 export function rejectUnauthorizedResponse(source: Source, fetcher: Fetcher): Fetcher {
@@ -166,14 +177,17 @@ export function rejectUnauthorizedResponse(source: Source, fetcher: Fetcher): Fe
     const reason = await classifyForumUnauthorizedResponse(source, input, response, init?.signal);
     if (reason === 'verification-required' && source === 'linuxdo') throw new LinuxDoCloudflareError(response);
     if (reason !== 'http-401') return response;
-    if (source === 'linuxdo') {
-      throw Object.assign(new Error('linux.do 登录状态暂时无法确认，请稍后重试'), {
+    const error = Object.assign(
+      new Error(source === 'linuxdo' ? 'linux.do 登录状态暂时无法确认，请稍后重试' : '登录状态已失效'),
+      {
         status: 401,
-        reason: 'http-401',
-        kind: 'ordinary'
-      });
-    }
-    throw Object.assign(new Error('登录状态已失效'), { status: 401, reason: 'http-401' });
+        reason,
+        ...(source === 'linuxdo' && { kind: 'ordinary' })
+      }
+    );
+    if (init?.method && !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase()))
+      Object.defineProperty(error, UNAUTHORIZED_RESPONSE, { value: response });
+    throw error;
   };
 }
 
@@ -213,13 +227,11 @@ type RequestInitWithTimeout = RequestInit & {
   [REQUEST_BODY_CLEANUP]?: (cleanup: () => void) => void;
 };
 
-interface FetchWithTimeoutOptions {
+export type RequestOptions = {
   fetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;
-}
-
-export type RequestOptions = Pick<FetchWithTimeoutOptions, 'fetcher' | 'signal' | 'timeoutMs'>;
+};
 
 function scheduleRequestTimeout(callback: () => void, timeoutMs: number) {
   const timer = setTimeout(callback, timeoutMs);
@@ -332,21 +344,17 @@ export async function withAbortableTimeout<T>(
   }
 }
 
-export function fetchWithTimeout(
-  input: string,
-  init?: RequestInit,
-  options?: FetchWithTimeoutOptions
-): Promise<Response>;
+export function fetchWithTimeout(input: string, init?: RequestInit, options?: RequestOptions): Promise<Response>;
 export function fetchWithTimeout<T>(
   input: string,
   init: RequestInit,
-  options: FetchWithTimeoutOptions,
+  options: RequestOptions,
   consumeResponse: (response: Response) => Promise<T>
 ): Promise<T>;
 export async function fetchWithTimeout(
   input: string,
   init: RequestInit = {},
-  { fetcher = fetch, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: FetchWithTimeoutOptions = {},
+  { fetcher = fetch, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: RequestOptions = {},
   consumeResponse?: (response: Response) => Promise<unknown>
 ) {
   let bodyCleanups: (() => void)[] | undefined = consumeResponse ? [] : undefined;

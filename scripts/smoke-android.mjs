@@ -11,20 +11,11 @@ import {
   selectedDeviceName
 } from './agent-device-runtime.mjs';
 import { inspectDeviceApk, installDeviceApk } from './device-apk-install.mjs';
+import { sharedSmokeApkPath } from './release-environment.mjs';
 import { matchingAndroidDevices, parseAgentDeviceList, runDeviceReplay } from './run-device-replay.mjs';
 
 const rootDir = projectRootFromScript(import.meta.url);
 const { appPackage } = readAndroidAppConfig(rootDir);
-const defaultApkPath = path.join(
-  rootDir,
-  'android',
-  'app',
-  'build',
-  'outputs',
-  'apk',
-  'release',
-  'app-x86_64-smoke-dev.apk'
-);
 const smokeSession = 'wz-apk-sanity';
 
 /** @typedef {{ kind: 'none' } | { kind: 'failed', error: unknown }} SmokeFailure */
@@ -131,8 +122,8 @@ function verifyFirstLaunchLogWindow(deviceId, marker, logcatStart, runAdbCommand
   assertNoRuntimeFailure(androidPackageLogWindow(output, appPackage, marker, currentPids), 'APK 首次启动日志');
 }
 
-function resolveApkPath(value) {
-  const apkPath = value ? path.resolve(rootDir, value) : defaultApkPath;
+export function resolveSmokeApkPath(value, project = rootDir) {
+  const apkPath = value ? path.resolve(project, value) : sharedSmokeApkPath(project);
   if (path.extname(apkPath).toLowerCase() !== '.apk' || !existsSync(apkPath)) {
     throw new Error(`未找到待 Smoke 的 APK：${apkPath}`);
   }
@@ -289,7 +280,7 @@ async function main() {
     allowPositionals: true,
     options: { 'replay-directory': { type: 'string' } }
   });
-  const apkPath = resolveApkPath(positionals[0]);
+  const apkPath = resolveSmokeApkPath(positionals[0]);
   const selectedDevice = selectedDeviceName(process.env.WZ_ANDROID_SMOKE_DEVICE || process.env.WZ_ANDROID_TEST_DEVICE);
   assertAgentDeviceVersion(rootDir);
   runAgentDevice(['doctor', '--platform', 'android'], { cwd: os.tmpdir() });

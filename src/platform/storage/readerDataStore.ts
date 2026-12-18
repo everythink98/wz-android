@@ -430,22 +430,26 @@ export function importReaderDataBackup(json: string, recovery = false) {
   });
 }
 
-async function readSettings(db: SQLiteDatabase, parse = parseStoredReaderSettings) {
+// A background task can run even if the foreground failed to load the rest of the library.
+// Only saved preferences can authorize sources, including on older SQLite schemas.
+function backgroundSettings(value: Record<string, unknown> | null): ReaderSettings {
+  return {
+    ...sanitizeReaderSettings(value),
+    contentSources: normalizeContentSourcePreferences(value?.contentSources, false)
+  };
+}
+
+async function readSettings(db: SQLiteDatabase, parse: (raw: string) => ReaderSettings) {
   assertUsable();
   const meta = await readReaderMeta(db);
   if (meta) {
     if (!['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整。');
     return parse(meta.settings);
   }
-  const legacy = await readLegacySettings();
-  // Before migration commits, only a saved source preference authorizes background access.
-  return {
-    ...sanitizeReaderSettings(legacy),
-    contentSources: normalizeContentSourcePreferences(legacy?.contentSources, false)
-  };
+  return backgroundSettings(await readLegacySettings());
 }
 
-function currentSettings(parse: typeof parseStoredReaderSettings) {
+function currentSettings(parse: (raw: string) => ReaderSettings) {
   // Headless startup borrows retained authority or owns a temporary connection, without migrating payloads.
   return enqueue(() =>
     connection.kind === 'retained'
@@ -468,7 +472,7 @@ export async function withReaderSettings<T>(run: (read: () => Promise<ReaderSett
   let previous: { raw: string; settings: ReaderSettings } | undefined;
   const parse = (raw: string) => {
     if (previous?.raw === raw) return previous.settings;
-    const settings = parseStoredReaderSettings(raw);
+    const settings = parseStoredReaderSettings(raw, backgroundSettings);
     for (const source of settings.contentSources) Object.freeze(source);
     Object.freeze(settings.contentSources);
     previous = { raw, settings: Object.freeze(settings) };

@@ -1,5 +1,6 @@
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { HLS_PLAYLIST_TYPES } from '@/domain/forum/mediaTypes';
 import {
   normalizeForumImageUrl,
   normalizeMediaReferrerPolicy,
@@ -27,6 +28,7 @@ const IMAGE_ACCEPT = 'image/avif,image/webp,image/*,*/*;q=0.8';
 const VIDEO_ACCEPT = 'video/webm,video/mp4,video/*,*/*;q=0.8';
 const AUDIO_ACCEPT = 'audio/mpeg,audio/*,*/*;q=0.8';
 const FORUM_MEDIA_KIND_HEADER = 'X-WZ-Forum-Media-Kind';
+const REFERRER_POLICY_HEADER = 'X-WZ-Forum-Media-Referrer-Policy';
 const READ_NETWORK_GENERATION_HEADER = 'X-WZ-Read-Network-Generation';
 const FALLBACK_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const DEFAULT_ACCEPT_LANGUAGE = defaultAcceptLanguage();
@@ -43,10 +45,12 @@ function httpUrl(value: string | URL) {
 }
 
 type ReferrerDocument = { origin: string; root: string; full: string; secure: boolean };
-type ImageRequestReferrerResolver = (url: string | URL, referrerPolicy?: MediaReferrerPolicy) => string | undefined;
+type ImageRequestReferrerResolver = (
+  url: string | URL,
+  referrerPolicy?: MediaReferrerPolicy
+) => Record<string, string> | undefined;
 
 const referrerDocumentCache = new Map<string, ReferrerDocument | null>();
-const defaultSourceOriginCache = new Map<string, string>();
 const referrerResolverCache = new WeakMap<
   ForumMediaRequestContext,
   {
@@ -79,48 +83,58 @@ function referrerDocument(value: string): ReferrerDocument | null {
   return parsed;
 }
 
+function referrerForTarget(document: ReferrerDocument, target: URL, policy: MediaReferrerPolicy) {
+  const sameOrigin = document.origin === target.origin;
+  const downgrade = document.secure && target.protocol === 'http:';
+  switch (policy) {
+    case 'no-referrer':
+      return undefined;
+    case 'no-referrer-when-downgrade':
+      return downgrade ? undefined : document.full;
+    case 'origin':
+      return document.root;
+    case 'origin-when-cross-origin':
+      return sameOrigin ? document.full : document.root;
+    case 'same-origin':
+      return sameOrigin ? document.full : undefined;
+    case 'strict-origin':
+      return downgrade ? undefined : document.root;
+    case 'strict-origin-when-cross-origin':
+      return sameOrigin ? document.full : downgrade ? undefined : document.root;
+    case 'unsafe-url':
+      return document.full;
+  }
+}
+
 function buildImageRequestReferrerResolver(
   mediaContext: ForumMediaRequestContext | undefined
 ): ImageRequestReferrerResolver {
   const context = mediaContext?.referrer;
-  const document = context && referrerDocument(context.documentUrl);
-  const documentPolicy = normalizeMediaReferrerPolicy(context?.documentPolicy) || DEFAULT_REFERRER_POLICY;
   const contentSource = mediaContext?.contentSource;
-  let defaultReferrer: string | undefined;
-  if (!context && contentSource) {
-    defaultReferrer = defaultSourceOriginCache.get(contentSource);
-    if (defaultReferrer === undefined) {
-      defaultReferrer = `${new URL(sourceCatalog[contentSource].baseUrl).origin}/`;
-      defaultSourceOriginCache.set(contentSource, defaultReferrer);
-    }
-  }
-  return (url: string | URL, referrerPolicy?: MediaReferrerPolicy) => {
-    if (!context) return httpUrl(url) ? defaultReferrer : undefined;
-    if (!document) return undefined;
+  const document = context
+    ? referrerDocument(context.documentUrl)
+    : contentSource
+      ? referrerDocument(sourceCatalog[contentSource].baseUrl)
+      : undefined;
+  const documentPolicy = normalizeMediaReferrerPolicy(context?.documentPolicy) || DEFAULT_REFERRER_POLICY;
+  return (url, referrerPolicy) => {
+    const target = document && httpUrl(url);
+    if (!document || !target) return undefined;
     const policy = normalizeMediaReferrerPolicy(referrerPolicy) || documentPolicy;
-    if (policy === 'no-referrer') return undefined;
-    // Only the sanitized document can become a Referer. The target is used for comparisons.
-    const target = httpUrl(url);
-    if (!target) return undefined;
-    const sameOrigin = document.origin === target.origin;
-    const downgrade = document.secure && target.protocol === 'http:';
-    switch (policy) {
-      case 'no-referrer-when-downgrade':
-        return downgrade ? undefined : document.full;
-      case 'origin':
-        return document.root;
-      case 'origin-when-cross-origin':
-        return sameOrigin ? document.full : document.root;
-      case 'same-origin':
-        return sameOrigin ? document.full : undefined;
-      case 'strict-origin':
-        return downgrade ? undefined : document.root;
-      case 'strict-origin-when-cross-origin':
-        return sameOrigin ? document.full : downgrade ? undefined : document.root;
-      case 'unsafe-url':
-        return document.full;
-    }
+    // Never send an unsanitized document to native. Additional hops can only disclose less.
+    const value = referrerForTarget(document, target, policy);
+    if (!value) return undefined;
+    const headers: Record<string, string> = { Referer: value };
+    // Once reduced to an origin, strict-origin has exactly the default's remaining permissions.
+    if (policy !== DEFAULT_REFERRER_POLICY && policy !== 'strict-origin') headers[REFERRER_POLICY_HEADER] = policy;
+    return headers;
   };
+}
+
+export function mediaReferrerIdentity(headers?: Record<string, string> | null) {
+  if (!headers?.Referer) return 'none';
+  const policy = headers[REFERRER_POLICY_HEADER];
+  return policy ? `${policy}:${headers.Referer}` : headers.Referer;
 }
 
 export function createImageRequestReferrerResolver(
@@ -163,13 +177,10 @@ function headersForNormalizedImageUrl(clean: string, options: ImageRequestOption
       Accept: IMAGE_ACCEPT,
       'Accept-Language': DEFAULT_ACCEPT_LANGUAGE,
       [FORUM_MEDIA_IDENTITY_HEADER]: forumMediaIdentityHeaderValue(options?.mediaContext),
-      [FORUM_MEDIA_SOURCE_HEADER]: forumMediaSourceHeaderValue(options?.mediaContext)
+      [FORUM_MEDIA_SOURCE_HEADER]: forumMediaSourceHeaderValue(options?.mediaContext),
+      ...createImageRequestReferrerResolver(options.mediaContext)(parsed, options.referrerPolicy)
     };
     const contentSource = options?.mediaContext?.contentSource;
-    const referrer = createImageRequestReferrerResolver(options.mediaContext)(parsed, options.referrerPolicy);
-    if (referrer) {
-      headers.Referer = referrer;
-    }
     const userAgent = contentSource === 'nodeseek' ? String(options?.nodeSeekUserAgent || '').trim() : '';
     if (userAgent) {
       headers['User-Agent'] = userAgent;
@@ -190,43 +201,48 @@ export function imageSourceFromUrl(url: string, options: ImageSourceOptions) {
   const headers = headersForNormalizedImageUrl(clean, options);
   const mediaSessionIdentity = options?.mediaContext?.sessionIdentity || '';
   if (mediaSessionIdentity && /^https?:\/\//i.test(clean)) {
-    const referrerIdentity = options.mediaContext.referrer ? `:referrer:${headers?.Referer || 'none'}` : '';
+    const referrerIdentity =
+      options.mediaContext.referrer || options.referrerPolicy ? `:referrer:${mediaReferrerIdentity(headers)}` : '';
     base.cacheKey = `${mediaSessionIdentity}:${clean}${referrerIdentity}`;
   }
   if (!headers) {
     return base;
   }
-  return {
-    ...base,
-    headers: {
-      ...(base.headers && typeof base.headers === 'object' && !Array.isArray(base.headers) ? base.headers : {}),
-      ...headers
+  if (base.headers && typeof base.headers === 'object' && !Array.isArray(base.headers)) {
+    // Reused renderer props may belong to a previous item. Only this request owns its referrer.
+    for (const [key, value] of Object.entries(base.headers)) {
+      const name = key.toLowerCase();
+      if (name === 'referer' || name === REFERRER_POLICY_HEADER.toLowerCase()) continue;
+      if (typeof value === 'string' && !Object.hasOwn(headers, key)) headers[key] = value;
     }
-  };
+  }
+  return { ...base, headers };
 }
 
 export async function forumMediaPlayerSourceFromUrl(
   url: string,
   options: ImageRequestOptions & { kind: 'audio' | 'video'; contentType?: 'hls'; runtimeGeneration: number }
 ) {
+  const accept = options.kind === 'audio' ? AUDIO_ACCEPT : VIDEO_ACCEPT;
   const headers: Record<string, string> = {
     ...(imageRequestHeadersForUrl(url, options) || {}),
-    Accept: options.kind === 'audio' ? AUDIO_ACCEPT : VIDEO_ACCEPT,
+    Accept: options.contentType === 'hls' ? `${HLS_PLAYLIST_TYPES.join(',')},${accept}` : accept,
     [FORUM_MEDIA_KIND_HEADER]: 'video',
     [READ_NETWORK_GENERATION_HEADER]: String(options.runtimeGeneration)
   };
+  // Expo can serve a full disk hit before the transport sees it. Isolate previous entries
+  // that may contain stale playlists or login pages, while retaining account isolation.
+  const identity = headers[FORUM_MEDIA_IDENTITY_HEADER];
+  if (identity) headers[FORUM_MEDIA_IDENTITY_HEADER] = `player-v2:${identity}`;
   if (isHttpOrHttpsUrl(url) && !headers['User-Agent']) {
     const userAgent = await getDefaultAndroidWebViewUserAgent();
     if (userAgent) headers['User-Agent'] = userAgent;
   }
   return {
     uri: url,
+    contentType: options.contentType ?? ('auto' as const),
     useCaching: true,
-    ...(Object.keys(headers).length ? { headers } : {}),
-    contentType:
-      options.kind === 'video' && (options.contentType === 'hls' || /\.m3u8$/i.test(url.split(/[?#]/, 1)[0]))
-        ? ('hls' as const)
-        : ('progressive' as const)
+    headers
   };
 }
 

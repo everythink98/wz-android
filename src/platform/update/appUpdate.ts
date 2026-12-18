@@ -193,15 +193,15 @@ function parseReleaseManifest(value: unknown, version: string): ReleaseManifest 
   };
 }
 
+function newerRelease(currentVersion: string, { tag_name: tag }: GitHubRelease) {
+  const version = cleanReleaseVersion(tag);
+  if (!version || typeof tag !== 'string') throw new Error('GitHub Release 版本格式不正确。');
+  return compareAppVersions(version, currentVersion) > 0 ? { version, tag } : null;
+}
+
 export function getReleaseManifestUrlFromRelease(currentVersion: string, release: GitHubRelease) {
-  const version = cleanReleaseVersion(release.tag_name);
-  if (!version || typeof release.tag_name !== 'string') {
-    throw new Error('GitHub Release 版本格式不正确。');
-  }
-  if (compareAppVersions(version, currentVersion) <= 0) {
-    return null;
-  }
-  return releaseAssetUrl(release, release.tag_name, UPDATE_MANIFEST_NAME);
+  const next = newerRelease(currentVersion, release);
+  return next ? releaseAssetUrl(release, next.tag, UPDATE_MANIFEST_NAME) : null;
 }
 
 export function getAppUpdateFromRelease(
@@ -209,15 +209,11 @@ export function getAppUpdateFromRelease(
   release: GitHubRelease,
   manifestValue: unknown
 ): AppUpdateInfo | null {
-  const version = cleanReleaseVersion(release.tag_name);
-  if (!version || typeof release.tag_name !== 'string') {
-    throw new Error('GitHub Release 版本格式不正确。');
-  }
-  if (compareAppVersions(version, currentVersion) <= 0) {
-    return null;
-  }
+  const next = newerRelease(currentVersion, release);
+  if (!next) return null;
+  const { tag, version } = next;
   const manifest = parseReleaseManifest(manifestValue, version);
-  const apkUrl = releaseAssetUrl(release, release.tag_name, manifest.apkName);
+  const apkUrl = releaseAssetUrl(release, tag, manifest.apkName);
   return appUpdateInfo(version, apkUrl, typeof release.body === 'string' ? release.body : '', manifest);
 }
 

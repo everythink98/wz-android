@@ -113,6 +113,7 @@ export interface NotificationMarkResult {
   confirmed: boolean;
   message?: string;
   remainingUnread?: boolean;
+  privateLastReadPostNumber?: number;
 }
 
 export type NotificationReplyResult = NotificationMarkResult;

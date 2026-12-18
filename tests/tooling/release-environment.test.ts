@@ -106,6 +106,41 @@ describe('Java version provenance', () => {
 });
 
 describe('release environment boundary', () => {
+  it.each(['JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GRADLE_OPTS', 'JAVA_OPTS', 'DEFAULT_JVM_OPTS'])(
+    'removes inherited signing overrides from %s without changing ordinary JVM options (RELEASE-01)',
+    (option) => {
+      const ordinary = { [option]: '-Xms128m -Dfile.encoding=UTF-8 -Dorg.gradle.project.unrelated=true' };
+      expect(unsignedReleaseChildEnv(ordinary, {})).toEqual(ordinary);
+      for (const key of Object.keys(signing)) {
+        for (const value of [
+          `-Dorg.gradle.project.${key}=fixture`,
+          `-Xmx1g "-Dorg.gradle.project.${key}=mixed fixture"`,
+          `-Dorg.gradle.jvmargs="-Dorg.gradle.project.${key}=nested"`
+        ]) {
+          const injected = { [option]: value, [option.toLowerCase()]: value };
+          expect(unsignedReleaseChildEnv(injected, {})).toEqual({});
+          expect(signingReleaseChildEnv(injected, signing)).toEqual(signing);
+        }
+      }
+    }
+  );
+
+  it('removes Gradle project-property aliases of all signing inputs before every child (RELEASE-01)', () => {
+    const overrides = Object.fromEntries(
+      Object.keys(signing).flatMap((key) => {
+        const property = `ORG_GRADLE_PROJECT_${key}`;
+        return [
+          [property, 'fixture'],
+          [property.toLowerCase(), 'fixture']
+        ];
+      })
+    );
+    const keep = { PATH: 'tools', ORG_GRADLE_PROJECT_unrelated: 'ok' };
+    const inherited = { ...keep, ...overrides, ...signing };
+    expect(unsignedReleaseChildEnv(inherited, {})).toEqual(keep);
+    expect(signingReleaseChildEnv(inherited, signing)).toEqual({ ...keep, ...signing });
+  });
+
   it('loads only release allowlist values without mutating the inherited environment', () => {
     const inherited = {
       PATH: 'tools',
@@ -262,7 +297,9 @@ describe('release environment boundary', () => {
   it.each([
     { ENTRY_FILE: 'dev/forum-selection-proof/index.tsx' },
     { ENTRY_FILE: '' },
-    { Entry_File: 'dev/visual-gallery/index.tsx' }
+    { Entry_File: 'dev/visual-gallery/index.tsx' },
+    { EXPO_OVERRIDE_METRO_CONFIG: 'dev/reader-storage-proof/metro.config.cjs' },
+    { Expo_Override_Metro_Config: 'other-config.cjs' }
   ])(
     'runs unsigned validation and signed production builds without inherited development entries: %j',
     (entryOverride) => {
@@ -275,6 +312,8 @@ describe('release environment boundary', () => {
         writeAppTestSources(directory);
         runReleaseBuildStages({
           androidDir,
+          appBuildDir: path.join(directory, 'isolated-app'),
+          buildId: 'a'.repeat(32),
           builtAbis: ['arm64-v8a', 'x86_64'],
           ordinaryEnv: ordinary,
           releaseEnv: signing,
@@ -294,11 +333,16 @@ describe('release environment boundary', () => {
           '-PreactNativeArchitectures=arm64-v8a,x86_64'
         ]);
         expect(calls[1]?.args).toContain(':app:assembleRelease');
+        expect(calls[1]?.args).toContain(`-PwzReleaseBuildDir=${path.join(directory, 'isolated-app')}`);
+        expect(calls[1]?.args).toContain(`-PwzReleaseBuildId=${'a'.repeat(32)}`);
+        expect(calls[0]?.args.some((arg) => arg.startsWith('-PwzReleaseBuildDir='))).toBe(false);
         for (const call of calls) {
           expect(call.args).toContain('-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false');
           expect(call.args).not.toContain('-PnewArchEnabled=true');
           expect(call.options.env.NODE_ENV).toBe('production');
-          expect(Object.keys(call.options.env).map((name) => name.toUpperCase())).not.toContain('ENTRY_FILE');
+          const names = Object.keys(call.options.env).map((name) => name.toUpperCase());
+          expect(names).not.toContain('ENTRY_FILE');
+          expect(names).not.toContain('EXPO_OVERRIDE_METRO_CONFIG');
         }
         for (const name of Object.keys(signing)) {
           expect(calls[0]?.options.env).not.toHaveProperty(name);
@@ -326,6 +370,8 @@ describe('release environment boundary', () => {
       expect(() =>
         runReleaseBuildStages({
           androidDir,
+          appBuildDir: path.join(directory, 'isolated-app'),
+          buildId: 'a'.repeat(32),
           builtAbis: ['arm64-v8a', 'x86_64'],
           ordinaryEnv: {},
           releaseEnv: signing,

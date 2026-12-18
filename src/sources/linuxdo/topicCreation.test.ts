@@ -238,22 +238,50 @@ describe('linux.do topic creation', () => {
   it.each([
     [200, { action: 'enqueued', success: true }, 'enqueued'],
     [200, { action: 'enqueued' }, 'unknown'],
-    [200, { action: 'enqueued', success: true, errors: ['发布失败'] }, 'rejected'],
+    [200, { action: 'enqueued', success: true, errors: ['发布失败'] }, 'unknown'],
     [200, { action: 'enqueued', success: false }, 'rejected'],
     [200, null, 'unknown'],
     [200, { success: true }, 'unknown'],
     [200, { post: { id: 2, topic_id: 3, post_number: 2 } }, 'unknown'],
-    [200, { errors: ['标题不合规'] }, 'rejected'],
+    [200, { post: { id: true, topic_id: 3, post_number: 1 } }, 'unknown'],
+    [200, { post: { id: 2, topic_id: [3], post_number: 1 } }, 'unknown'],
+    [200, { errors: ['标题不合规'] }, 'unknown'],
+    [200, { error: 'upstream timeout' }, 'unknown'],
+    [200, { errors: ['upstream timeout'] }, 'unknown'],
+    [200, { success: false, errors: ['标题不合规'] }, 'rejected'],
+    [200, { success: true, error: 'upstream timeout', post: { id: 2, topic_id: 3, post_number: 1 } }, 'unknown'],
+    [200, { errors: ['标题不合规'], post: { id: 2, topic_id: 3, post_number: 1 } }, 'unknown'],
     [408, {}, 'unknown'],
-    [408, { errors: ['标题不合规'] }, 'rejected'],
+    [408, { errors: ['标题不合规'] }, 'unknown'],
+    [408, { success: false, errors: ['标题不合规'] }, 'rejected'],
     [409, {}, 'unknown'],
-    [409, { errors: ['标题不合规'] }, 'rejected'],
-    [422, { action: 'enqueued', success: true }, 'rejected']
+    [409, { errors: ['标题不合规'] }, 'unknown'],
+    [409, { success: false, errors: ['标题不合规'] }, 'rejected'],
+    [499, {}, 'unknown'],
+    [499, { errors: [' '] }, 'unknown'],
+    [499, { error: 'upstream timeout' }, 'unknown'],
+    [499, { errors: ['upstream timeout'] }, 'unknown'],
+    [499, { success: true, errors: ['upstream timeout'] }, 'unknown'],
+    [499, { success: false }, 'rejected'],
+    [499, { success: false, post: { id: 2, topic_id: 3, post_number: 1 } }, 'unknown'],
+    [422, { errors: ['标题不合规'] }, 'rejected'],
+    [422, { errors: ['标题不合规'], post: { id: 2, topic_id: 3, post_number: 1 } }, 'unknown'],
+    [422, { action: 'enqueued', success: true }, 'unknown']
   ])('classifies HTTP %s publication response %j as %s without retrying', async (status, payload, expected) => {
     const fetcher = vi.fn(async (url: string) =>
       url.endsWith('/session/csrf') ? Response.json({ csrf: 'fresh' }) : Response.json(payload, { status })
     );
     expect(await createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty('status', expected);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not unlock resubmission after an empty HTTP 499 from publication (WRITE-07)', async () => {
+    const fetcher = vi.fn(async (url: string) =>
+      url.endsWith('/session/csrf') ? Response.json({ csrf: 'fresh' }) : new Response('', { status: 499 })
+    );
+    await expect(createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test' })).resolves.toMatchObject({
+      status: 'unknown'
+    });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 

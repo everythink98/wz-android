@@ -33,7 +33,7 @@ describe('compatible remote image sources', () => {
     expect(reads).toBe(2);
     expect(second?.documentDataUri).not.toBe(first?.documentDataUri);
     expect(cachedCompatibleSvgArtifact(source)).toBeNull();
-    expect(renderPoster).toHaveBeenCalledWith(expect.any(String), null, expect.any(Number));
+    expect(renderPoster).toHaveBeenCalledWith(expect.any(String), null, expect.any(Number), expect.any(AbortSignal));
     await refreshCompatibleSvgPoster(second!, { renderPoster });
     expect(cachedCompatibleSvgArtifact(source)).toBeNull();
   });
@@ -95,7 +95,8 @@ describe('compatible remote image sources', () => {
     expect(renderPoster).toHaveBeenCalledWith(
       Buffer.from(complexSvg, 'utf8').toString('base64'),
       expect.any(String),
-      expect.any(Number)
+      expect.any(Number),
+      expect.any(AbortSignal)
     );
     expect(cachedCompatibleSvgArtifact(source)).toEqual(artifact);
   });
@@ -147,7 +148,7 @@ describe('compatible remote image sources', () => {
       { fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }), renderPoster }
     );
     const encoded = Buffer.from(svg).toString('base64');
-    expect(renderPoster).toHaveBeenCalledWith(encoded, expect.any(String), expect.any(Number));
+    expect(renderPoster).toHaveBeenCalledWith(encoded, expect.any(String), expect.any(Number), expect.any(AbortSignal));
     expect(artifact?.documentDataUri).toBe(`data:image/svg+xml;base64,${encoded}`);
   });
 

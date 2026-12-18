@@ -35,6 +35,7 @@ describe('Discourse action requests', () => {
       { success: true },
       { action: 'enqueued', post },
       { success: false, post },
+      { post, errors: ['保存失败'] },
       { ...post, topic_id: 43 },
       { ...post, id: 0 },
       { ...post, id: '121' },
@@ -55,6 +56,7 @@ describe('Discourse action requests', () => {
 
     expect(request).toEqual({
       path: '/posts.json',
+      replyTopicId: '42',
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'topic_id=42&raw=++++hello+forum++%0A&reply_to_post_number=3'

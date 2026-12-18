@@ -215,7 +215,7 @@ class DiagnosticProcessExitTest {
     exit(2000, prior)
     for (syncFailure in listOf(true, false)) {
       val write = { target: File, text: String ->
-        atomicDiagnosticWrite(target, text,
+        atomicFileWrite(target, text.toByteArray(), "WZ.Diagnostics.Fsync",
           sync = { if (syncFailure) throw SyncFailedException("injected") else it.sync() },
           rename = { _, _ -> throw IOException("injected rename") }
         )

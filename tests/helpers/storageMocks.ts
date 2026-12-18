@@ -21,6 +21,24 @@ export function memorySecureStore(store = new Map<string, string>()) {
   };
 }
 
+export function memoryOrderJournal() {
+  const records = new Map<string, string>();
+  const read = vi.fn(async (uid: string) => records.get(uid) ?? null);
+  const replace = vi.fn(async (uid: string, expected: string | null, next: string) => {
+    if ((records.get(uid) ?? null) !== expected) throw new Error('Stale order journal');
+    records.set(uid, next);
+  });
+  return {
+    records,
+    read,
+    replace,
+    requireNativeModule(name: string) {
+      if (name !== 'StoreOrderJournal') throw new Error('Unexpected native module');
+      return { read, replace };
+    }
+  };
+}
+
 export function memoryAsyncStorage() {
   return createMemoryAsyncStorage(new Map<string, string>());
 }

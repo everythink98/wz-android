@@ -76,7 +76,7 @@ describe('render-ready forum image placement', () => {
         }),
         [FORUM_INLINE_MEDIA_LINE_TAG]: HTMLElementModel.fromCustomModel({
           tagName: FORUM_INLINE_MEDIA_LINE_TAG,
-          contentModel: HTMLContentModel.mixed,
+          contentModel: HTMLContentModel.block,
           isOpaque: false
         })
       };

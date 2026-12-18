@@ -23,8 +23,15 @@ import { useTopicSessionController } from '@/features/topic/useTopicSessionContr
 import type { TopicScreen } from '@/features/topic/TopicScreen';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { projectTestAccountSessions, createSiteSessionStates } from '../../helpers/accountSessions';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import {
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+import { managementPage, topicActions } from '../../helpers/yaohuoTopicManagement';
+import { parseYaohuoManagementAction } from '@/domain/forum/yaohuoTopicManagement';
 import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { saveImageUriToLibrary } from '@/platform/media/imageSave';
@@ -33,7 +40,7 @@ import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actRejectAndWait } from '../../helpers/actAndWait';
 import { expectNoCalls } from '../checks';
-import { createTestTopic } from '../../helpers/topicFixtures';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 const mockTopicScreen = jest.fn<(_props: ComponentProps<typeof TopicScreen>) => ReactNode>(() => null);
 let mockFocused = true;
@@ -109,7 +116,12 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     topicDetail,
     topicError: null,
     topicFavorite: false,
-    topicQueryKey: ['forum', routeTopic.source, 'topic'],
+    topicQueryKey: forumQueryKeys.topic({
+      source: routeTopic.source,
+      topicId: routeTopic.id,
+      scope: initialForumSessionEpochs,
+      readPlanScope: 'authenticated:0'
+    }),
     topicReplies: [],
     wholeTopicRevision: 0
   };
@@ -163,9 +175,14 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     transportIdentity = 'applied'
   ) => (
     <ForumSessionEpochProvider sessionEpochs={sessionEpochs} transportIdentity={transportIdentity}>
-      <TopicRouteRuntimeProvider value={value}>
-        <TopicRoute navigation={navigation} route={{ key: 'topic', name: 'Topic', params: { topic: currentTopic } }} />
-      </TopicRouteRuntimeProvider>
+      <QueryTestWrapper>
+        <TopicRouteRuntimeProvider value={value}>
+          <TopicRoute
+            navigation={navigation}
+            route={{ key: 'topic', name: 'Topic', params: { topic: currentTopic } }}
+          />
+        </TopicRouteRuntimeProvider>
+      </QueryTestWrapper>
     </ForumSessionEpochProvider>
   );
   return { controller, element, navigation, notify, runtime };
@@ -202,10 +219,52 @@ async function renderWarmTopic(
       </ForumSessionEpochProvider>
     );
   }
-  const view = await render(<WarmTopicNavigator />);
+  const view = await render(<WarmTopicNavigator />, { wrapper: QueryTestWrapper });
   const [[, onUrl]] = addEventListener.mock.calls;
   return { view, onUrl };
 }
+it('drops the cached opening, replies and list entry only after a confirmed Yaohuo deletion (WRITE-07)', async () => {
+  const owner = testForumUser('yaohuo', '42', 'alice');
+  const opening = {
+    ...detail,
+    ...createTestTopic('yaohuo', managementPage.topicId, {}),
+    authorId: owner.id,
+    yaohuoManagement: managementPage
+  };
+  const { controller, element, runtime, notify, navigation } = setup(opening, opening);
+  runtime.account.sessionViewModels = projectTestAccountSessions(
+    createSiteSessionStates({
+      yaohuo: createLoggedInSession('yaohuo', { currentUser: owner })
+    })
+  );
+  runtime.account.ensureWritableSession = async () => ({ source: 'yaohuo', identityKey: 'yaohuo:42', sessionEpoch: 0 });
+  runtime.account.isWritableSessionTicketCurrent = () => true;
+  runtime.fetcher = async () =>
+    new Response('<body><div>温馨提示</div><div>已删除</div><a>返回</a><a>返回首页</a></body>');
+  const scope = initialForumSessionEpochs;
+  const key = controller.topicQueryKey;
+  const replies = forumQueryKeys.replies(key, 'oldest', 'authenticated:0', 'visit');
+  const feed = forumQueryKeys.feed({ scope, source: 'all' });
+  const user = forumQueryKeys.userLane(forumQueryKeys.user({ scope, source: 'yaohuo', userId: owner.id }), 'topics');
+  const other = createTestTopic('nodeseek', opening.id, {});
+  appQueryClient.setQueryData(key, opening);
+  appQueryClient.setQueryData(replies, { pages: [{ items: [] }], pageParams: [null] });
+  appQueryClient.setQueryData(feed, { pages: [{ items: [other, opening] }], pageParams: [1] });
+  appQueryClient.setQueryData(user, { pages: [{ topics: [opening] }], pageParams: [null] });
+  const view = await render(element());
+  const [label, kind, query] = topicActions[5];
+  const action = parseYaohuoManagementAction('/bbs/book_view_' + kind + '.aspx?' + query, label, managementPage)!;
+  await act(() => latestScreen().chrome.yaohuo!.onSelect(action));
+  expect(appQueryClient.getQueryData(key)).toBeDefined();
+  await fireEvent.press(view.getByLabelText('确认删除'));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith('帖子已删除'));
+  expect(navigation.dispatch).toHaveBeenCalled();
+  expect(appQueryClient.getQueryData(key)).toBeUndefined();
+  expect(appQueryClient.getQueryData(replies)).toBeUndefined();
+  expect(appQueryClient.getQueryData(feed)).toMatchObject({ pages: [{ items: [other] }] });
+  expect(appQueryClient.getQueryData(user)).toMatchObject({ pages: [{ topics: [] }] });
+});
+
 it('keeps a topic image through a proxy change and closes it when the source session changes', async () => {
   const { controller, element, runtime } = setup(detail);
   jest.mocked(useTopicController).mockImplementation(

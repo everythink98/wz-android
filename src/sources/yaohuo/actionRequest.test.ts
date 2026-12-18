@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ownReplyDeletion } from '../../../tests/helpers/yaohuoReplyDelete';
 import {
   buildYaohuoDeleteFavoriteRequest,
   buildYaohuoDeleteReplyRequest,
@@ -51,6 +52,7 @@ describe('yaohuo action request builders', () => {
       content: '正文'
     });
     const deletion = buildYaohuoDeleteReplyRequest({
+      ...ownReplyDeletion,
       expectedTopicId: '798458',
       deletePath:
         '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458&sid=old'
@@ -72,10 +74,11 @@ describe('yaohuo action request builders', () => {
       path: '/bbs/book_re.aspx',
       method: 'POST',
       headers: {
-        'content-type': 'application/x-www-form-urlencoded'
+        'content-type': 'application/x-www-form-urlencoded;charset=utf-8;'
       }
     });
     expect(params.get('content')).toBe('第一行[br]$ (第二行)');
+    expect(params.has('face')).toBe(false);
     expect(params.has('sendmsg')).toBe(false);
     expect(params.get('action')).toBe('add');
     expect(params.get('id')).toBe('123');
@@ -160,20 +163,19 @@ describe('yaohuo action request builders', () => {
 
   it('builds a yaohuo own-reply delete request from the original delete link', () => {
     const request = buildYaohuoDeleteReplyRequest({
+      ...ownReplyDeletion,
       expectedTopicId: '798458',
       deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458'
     });
 
-    expect(request.method).toBe('GET');
-    expect(request.headers).toEqual({});
-    expect(request.path.startsWith('/bbs/Book_re_del.aspx?')).toBe(true);
-    const params = new URLSearchParams(request.path.split('?')[1] || '');
-    expect(params.get('action')).toBe('go');
-    expect(params.get('siteid')).toBe('1000');
-    expect(params.get('classid')).toBe('177');
-    expect(params.get('reid')).toBe('17080475');
-    expect(params.get('id')).toBe('798458');
-    expect(params.has('sid')).toBe(false);
+    expect(request.method).toBe('POST');
+    expect(request.path).toBe('/bbs/book_re_del.aspx?format=json');
+    expect(request.replyDeletion).toEqual({
+      ...ownReplyDeletion,
+      classId: '177',
+      topicId: '798458',
+      replyId: '17080475'
+    });
   });
 
   it('blocks a cached control for a different topic before calling the isolated transport', () => {
@@ -181,6 +183,7 @@ describe('yaohuo action request builders', () => {
     expect(() =>
       transport(
         buildYaohuoDeleteReplyRequest({
+          ...ownReplyDeletion,
           expectedTopicId: '456',
           deletePath: '/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123'
         })
@@ -192,6 +195,7 @@ describe('yaohuo action request builders', () => {
   it('rejects yaohuo reply delete links outside yaohuo or without required ids', () => {
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        ...ownReplyDeletion,
         expectedTopicId: '798458',
         deletePath: 'https://evil.example/bbs/Book_re_del.aspx?action=go&classid=177&reid=17080475&id=798458'
       })
@@ -199,6 +203,7 @@ describe('yaohuo action request builders', () => {
 
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        ...ownReplyDeletion,
         expectedTopicId: '798458',
         deletePath: '/bbs/Book_re_del.aspx?action=go&classid=177&id=798458'
       })
@@ -210,6 +215,7 @@ describe('yaohuo action request builders', () => {
     (duplicate) => {
       expect(() =>
         buildYaohuoDeleteReplyRequest({
+          ...ownReplyDeletion,
           expectedTopicId: '123',
           deletePath: `/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123&${duplicate}`
         })
@@ -220,6 +226,7 @@ describe('yaohuo action request builders', () => {
   it.each(['', 'action=&', 'action=+&'])('rejects a deletion URL without a clear action: %s', (action) => {
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        ...ownReplyDeletion,
         expectedTopicId: '123',
         deletePath: `/bbs/book_re_del.aspx?${action}classid=177&reid=9&id=123`
       })

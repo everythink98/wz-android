@@ -4,7 +4,12 @@ import type { CreateTopicInput, CreateTopicResult, TopicCreationContext } from '
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { NODESEEK_ACTION_HEADERS, runNodeSeekAction, unconfirmedNodeSeekVerification } from './actionClient';
+import {
+  isConfirmedNodeSeekAction,
+  NODESEEK_ACTION_HEADERS,
+  runNodeSeekAction,
+  unconfirmedNodeSeekVerification
+} from './actionClient';
 import { randomNodeSeekContentToken } from './actionRequest';
 import {
   parseNodeSeekPageDocument,
@@ -101,18 +106,19 @@ export async function createNodeSeekTopic({
   } catch (error) {
     const verification = unconfirmedNodeSeekVerification(error);
     if (verification) return verification;
-    if (isRecord(error) && [408, 409].includes(Number(error.status)) && error.serverRejected === false)
-      return { status: 'unknown', message: 'NodeSeek 未确认是否已发布，请到原站核对，勿直接重发' };
+    if (isRecord(error) && error.serverRejected === false) {
+      const status = Number(error.status);
+      if ((status >= 200 && status < 300) || status === 408 || status === 409)
+        return { status: 'unknown', message: 'NodeSeek 未确认是否已发布，请到原站核对，勿直接重发' };
+    }
     if (isRecord(error) && error.serverRejected === true)
       return { status: 'rejected', message: error instanceof Error ? error.message : 'NodeSeek 拒绝了发帖请求' };
     if (error instanceof Error && error.message === 'NodeSeek 返回内容格式不正确')
       return { status: 'unknown', message: 'NodeSeek 返回了无法确认的结果，请到原站核对' };
     throw error;
   }
-  if (!isRecord(data) || data.success !== true)
+  if (!isConfirmedNodeSeekAction(data))
     return { status: 'unknown', message: 'NodeSeek 未返回明确发布结果，请到原站核对' };
-  if (data.error || (Array.isArray(data.errors) ? data.errors.length > 0 : data.errors))
-    return { status: 'rejected', message: typeof data.error === 'string' ? data.error : 'NodeSeek 拒绝了发帖请求' };
   const linked = typeof data.redirect === 'string' ? parseForumTopicLink(data.redirect, NODESEEK_BASE_URL) : null;
   const topic =
     linked?.source === 'nodeseek' ? { ...linked, title: draft.title.trim(), categoryId: draft.categoryId } : undefined;

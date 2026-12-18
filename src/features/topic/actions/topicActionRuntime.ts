@@ -48,7 +48,6 @@ export type MutationInput = Omit<MutationVariables, keyof ActionCacheKeys | 'tic
 
 export type TopicActionsRuntime = {
   active: boolean;
-  openOriginalPage?: (url: string) => void;
   isRouteFocused?: () => boolean;
   sessionEpochs: ForumSessionEpochs;
   linuxDoUserAgent: () => string;

@@ -3,7 +3,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useIsFocused, usePreventRemove, StackActions, type NavigationAction } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import type { Topic, TopicDetail } from '@/domain/forum/models';
+import type { Topic } from '@/domain/forum/models';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import {
   dispatchFocusedRoute,
@@ -13,11 +13,13 @@ import {
 import { useTopicComposerRouteRuntime } from './TopicComposerRouteRuntime';
 import { useTopicComposerController } from './useTopicComposerController';
 import { TopicComposerScreen } from './TopicComposerScreen';
-import { isCancelledError, useQueryClient } from '@tanstack/react-query';
+import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
+import { yaohuoTopicOperationHandler } from '@/sources/topicActionGateway';
+import { useQueryClient } from '@tanstack/react-query';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
-import { getQueryEntry, markQueryStale } from '@/platform/query/queryEntry';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import { refreshEditedTopic } from './refreshEditedTopic';
+import { discardYaohuoUserTopics } from '@/platform/query/topicWriteCache';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps<RootStackParamList, 'TopicComposer'>) {
@@ -64,88 +66,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
   const accepted = useCallback(() => scheduleExit(StackActions.pop()), [scheduleExit]);
   const edited = useCallback(
     (source: TopicCreationSource, topicId: string) => {
-      const { getReadPlan, sessionEpochs, sessions } = runtimeRef.current;
-      const epoch = sessionEpochs[source];
-      const identityKey = siteSessionIdentityKey(sessions[source]);
-      const plan = getReadPlan(source, 'topic');
-      const isCurrent = () =>
-        runtimeRef.current.sessionEpochs[source] === epoch &&
-        siteSessionIdentityKey(runtimeRef.current.sessions[source]) === identityKey &&
-        runtimeRef.current.getReadPlan(source, 'topic').cacheScope === plan.cacheScope;
-      const detailKey = forumQueryKeys.topic({
-        source,
-        scope: sessionEpochs,
-        topicId,
-        readPlanScope: plan.cacheScope
-      });
-      const topicCache = getQueryEntry<TopicDetail>(queryClient, detailKey);
-      const previous = topicCache?.state.data;
-      if (plan.state === 'ready' && plan.lane === 'authenticated' && topicCache && previous) {
-        // linux.do's settled visit observer intentionally disables automatic detail refetches.
-        // Refresh the opening from the same authority while the reader retains its route and live data.
-        const refreshKey = [...detailKey, 'edit-refresh', identityKey];
-        queryClient.removeQueries({ queryKey: refreshKey, exact: true });
-        void queryClient
-          .fetchQuery({
-            queryKey: refreshKey,
-            gcTime: 0,
-            networkMode: 'always',
-            retry: false,
-            queryFn: async ({ signal }) => {
-              await queryClient.cancelQueries({ predicate: (query) => query === topicCache });
-              if (signal.aborted || !isCurrent()) return null;
-              const fresh = await runtimeRef.current.getTopic(
-                { source, id: topicId, topic: previous, trackVisit: false, signal },
-                { plan }
-              );
-              if (
-                signal.aborted ||
-                !isCurrent() ||
-                queryClient.getQueryCache().get(topicCache.queryHash) !== topicCache
-              )
-                return null;
-              queryClient.setQueryData<TopicDetail>(
-                detailKey,
-                (current) =>
-                  current && {
-                    ...current,
-                    title: fresh.title,
-                    category: fresh.category,
-                    categoryId: fresh.categoryId,
-                    tags: fresh.tags,
-                    contentHtml: fresh.contentHtml,
-                    preparedContent: fresh.preparedContent,
-                    excerpt: fresh.excerpt,
-                    mediaReferrer: fresh.mediaReferrer,
-                    accessRequirement: fresh.accessRequirement,
-                    polls: fresh.polls,
-                    policy:
-                      current.policy?.postId === fresh.policy?.postId &&
-                      current.policy?.version === fresh.policy?.version
-                        ? current.policy
-                        : fresh.policy
-                  }
-              );
-              return null;
-            }
-          })
-          .catch((error) => {
-            if (!isCancelledError(error) && isCurrent()) {
-              runtimeRef.current.notify('修改已保存，正文刷新失败，可在主题菜单刷新全文');
-            }
-          });
-      }
-      if (plan.state === 'ready' && plan.lane === 'authenticated') markQueryStale(queryClient, detailKey);
-      void queryClient.invalidateQueries({
-        predicate: ({ queryKey }) => {
-          if (queryKey[0] !== 'forum' || (queryKey[1] !== source && queryKey[1] !== 'all')) return false;
-          return (
-            ['feed', 'search', 'semantic-search'].includes(String(queryKey[2])) ||
-            (queryKey[2] === 'user' && queryKey[4] === 'topics')
-          );
-        },
-        refetchType: 'none'
-      });
+      refreshEditedTopic(queryClient, () => runtimeRef.current, source, topicId);
       scheduleExit(StackActions.pop());
     },
     [queryClient, runtimeRef, scheduleExit]
@@ -176,21 +97,54 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     }
     navigation.dispatch({ ...exitAction.action, source: route.key, target: navigation.getState().key });
   }, [exitAction, getTopRouteKey, navigation, route.key]);
+  let verification = null;
+  if (
+    focused &&
+    controller.editPasswordPage &&
+    runtime.sessions.yaohuo.currentUser &&
+    runtime.sessions.yaohuo.canWrite &&
+    runtime.enabledSources.includes('yaohuo')
+  ) {
+    const target = { kind: 'edit' as const, page: controller.editPasswordPage };
+    verification = (
+      <YaohuoTopicOperationSheet
+        key={JSON.stringify([target.page, runtime.sessionEpochs.yaohuo, runtime.sessions.yaohuo.currentUser.id])}
+        target={target}
+        onSubmit={yaohuoTopicOperationHandler(target, runtime.sessions.yaohuo.currentUser.id, runtime, runtime)}
+        onClose={controller.dismissEditPassword ?? accepted}
+        onComplete={(result) => {
+          if (typeof result === 'object' && result.kind === 'verified-edit') controller.resumeEditRead(result.context);
+        }}
+      />
+    );
+    if (!controller.dismissEditPassword) return verification;
+  }
   return (
-    <TopicComposerScreen
-      active={focused}
-      routeFocus={navigation}
-      editorEnabled={entered}
-      controller={controller}
-      sessions={runtime.sessions}
-      enabledSources={runtime.enabledSources}
-      onBack={() => goBackFromFocusedRoute(navigation)}
-      onOpenAccount={runtime.openAccount}
-      onCheckAccount={runtime.checkAccount}
-      onOpenOriginal={(url) => {
-        if (navigation.isFocused()) openHttpUrl(url, runtime.notify, WebBrowser.openBrowserAsync);
-      }}
-      onManageSources={() => openContentSourceSettings(navigation)}
-    />
+    <>
+      <TopicComposerScreen
+        active={focused}
+        routeFocus={navigation}
+        editorEnabled={entered}
+        controller={controller}
+        sessions={runtime.sessions}
+        enabledSources={runtime.enabledSources}
+        onBack={() => goBackFromFocusedRoute(navigation)}
+        onOpenAccount={runtime.openAccount}
+        onCheckAccount={runtime.checkAccount}
+        onOpenMyTopics={(identityKey) => {
+          const session = runtimeRef.current.sessions.yaohuo;
+          if (!navigation.isFocused() || !session.currentUser || siteSessionIdentityKey(session) !== identityKey)
+            return;
+          const user = session.currentUser;
+          discardYaohuoUserTopics(queryClient, runtimeRef.current.sessionEpochs, user.id);
+          navigation.push('User', { user, initialTab: 'topics' });
+        }}
+        onOpenOriginal={(url) => {
+          if (navigation.isFocused()) openHttpUrl(url, runtime.notify, WebBrowser.openBrowserAsync);
+        }}
+        onManageSources={() => openContentSourceSettings(navigation)}
+      />
+      {verification}
+    </>
   );
 }

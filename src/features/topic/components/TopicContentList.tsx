@@ -1749,6 +1749,7 @@ export const TopicContentList = memo(function TopicContentList({
       h4: ContentBoundarySpacingRenderer,
       h5: ContentBoundarySpacingRenderer,
       h6: ContentBoundarySpacingRenderer,
+      hr: ContentBoundarySpacingRenderer,
       ol: ContentBoundarySpacingRenderer,
       p: ContentBoundarySpacingRenderer,
       ul: ContentBoundarySpacingRenderer
@@ -1890,6 +1891,7 @@ export const TopicContentList = memo(function TopicContentList({
             query={context === 'topic' ? '' : replyHighlightQuery}
             row={contentItem.row}
             selectable={context === 'accepted' ? false : undefined}
+            trimTrailingBlockSpacing={options?.quoteBodyLast}
           />
         );
         const needsHtmlConfig =

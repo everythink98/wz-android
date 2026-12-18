@@ -45,7 +45,11 @@ import { runOnUISync, scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ResumableZoom, fitContainer, type ResumableZoomRefType } from 'react-native-zoom-toolkit';
 import { X } from 'lucide-react-native';
-import { imageRequestHeadersForUrl, imageSourceFromUrl } from '@/platform/media/imageRequestSource';
+import {
+  imageRequestHeadersForUrl,
+  imageSourceFromUrl,
+  mediaReferrerIdentity
+} from '@/platform/media/imageRequestSource';
 import { type ImagePreviewItem, type ImagePreviewList } from '@/platform/media/imagePreviewCatalog';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
@@ -2303,9 +2307,9 @@ function createPreviewRingState(
 }
 
 function previewResolutionIdentity(mediaContext: ForumMediaRequestContext, item: ImagePreviewItem) {
-  const referrer =
-    imageRequestHeadersForUrl(item.originalUri, { mediaContext, referrerPolicy: item.referrerPolicy })?.Referer ||
-    'none';
+  const referrer = mediaReferrerIdentity(
+    imageRequestHeadersForUrl(item.originalUri, { mediaContext, referrerPolicy: item.referrerPolicy })
+  );
   return `${mediaContext.sessionIdentity}\u0000${item.originalUri}\u0000referrer:${referrer}`;
 }
 

@@ -11,6 +11,9 @@ const MIGRATION_STORAGE_KEY = 'account-session.migration.v1';
 const PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY = 'account-session.linuxdo-otp-pending.v1';
 export const PENDING_LINUXDO_OTP_AUTH_TTL_MS = 15 * 60 * 1000;
 const operations = createKeyedSerialRunner<string>();
+// A failed cancellation still revokes the attempt, including a callback already decrypting outside the queue.
+// The next successful save replaces the only pending record and retires all earlier cancellations.
+const failedOtpCancellations = new Set<string>();
 
 export type PendingLinuxDoOtpAuth = {
   version: 1;
@@ -283,6 +286,7 @@ export function savePendingLinuxDoOtpAuth(pending: PendingLinuxDoOtpAuth, isCurr
     }
     try {
       await AsyncStorage.setItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, JSON.stringify(record));
+      failedOtpCancellations.clear();
       finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'persisted' });
       return record;
     } catch (error) {
@@ -302,7 +306,7 @@ export function loadPendingLinuxDoOtpAuth(now = Date.now()) {
         return null;
       }
       const record = parsePendingLinuxDoOtpAuth(raw);
-      if (!record || isPendingLinuxDoOtpAuthExpired(record, now)) {
+      if (!record || failedOtpCancellations.has(record.attemptId) || isPendingLinuxDoOtpAuthExpired(record, now)) {
         await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY).catch(() => undefined);
         finishDiagnosticTrace(trace, 'partial', {
           source: 'linuxdo',
@@ -348,14 +352,19 @@ function removeMatchingOtpAuth(attemptId: string, action: { kind: 'claim'; now: 
         });
         return false;
       }
-      if (action.kind === 'claim' && isPendingLinuxDoOtpAuthExpired(record, action.now)) {
+      if (
+        action.kind === 'claim' &&
+        (failedOtpCancellations.has(targetAttemptId) || isPendingLinuxDoOtpAuthExpired(record, action.now))
+      ) {
         finishDiagnosticTrace(trace, 'stale', { source: 'linuxdo', state: 'unchanged', reason: 'stale' });
         return false;
       }
       await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      failedOtpCancellations.delete(targetAttemptId);
       finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'cleared' });
       return true;
     } catch (error) {
+      if (action.kind === 'clear') failedOtpCancellations.add(targetAttemptId);
       finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
       throw error;
     }

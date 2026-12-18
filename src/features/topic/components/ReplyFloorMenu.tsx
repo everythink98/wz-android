@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowRight } from 'lucide-react-native';
 import type { Reply, Topic } from '@/domain/forum/models';
 import { IconButton } from '@/ui/controls/ButtonControls';
+import { observeKeyboardTop } from '@/ui/controls/useAndroidModalKeyboard';
 import { PopupMenu } from '@/ui/controls/PopupMenu';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createReplyFloorMenuStyles } from '../postStyles';
@@ -60,14 +61,7 @@ export function ReplyFloorMenu({
   const submit = () => {
     if (valid) onJump(floor);
   };
-  useEffect(() => {
-    const show = Keyboard.addListener('keyboardDidShow', (event) => setKeyboardTop(event.endCoordinates.screenY));
-    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardTop(undefined));
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
+  useEffect(() => observeKeyboardTop(setKeyboardTop), []);
 
   const layerWidth = layer?.width ?? width;
   const layerHeight = layer?.height ?? height;

@@ -5,7 +5,7 @@ import type { SearchResponse, Topic } from '@/domain/forum/models';
 import { isRecord, textExcerptFromPlainText, toIsoString } from '@/domain/forum/html';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { SOV2EX_URL, V2EX_BASE_URL as BASE_URL } from './protocol';
+import { isV2exCalendarDate, SOV2EX_URL, V2EX_BASE_URL as BASE_URL } from './protocol';
 import { fetchJson, type V2exOptions } from './reader';
 
 const SOV2EX_MAX_PAGE_SIZE = 50;
@@ -71,13 +71,7 @@ function publicationTime(value: unknown) {
   const date = value.match(/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/);
   if (!date) return '';
   const [, year, month, day] = date;
-  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
-  if (
-    calendar.getUTCFullYear() !== Number(year) ||
-    calendar.getUTCMonth() + 1 !== Number(month) ||
-    calendar.getUTCDate() !== Number(day)
-  )
-    return '';
+  if (!isV2exCalendarDate(year, month, day)) return '';
   return toIsoString(/\.\d+$/.test(value) ? `${value}Z` : value);
 }
 

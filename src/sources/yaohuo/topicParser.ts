@@ -36,8 +36,9 @@ import {
   yaohuoReplyForm,
   yaohuoUserUrl as userUrl
 } from './protocol';
-import { normalizeYaohuoReplyDeletePath } from './actionRequest';
+import { normalizeYaohuoReplyDeletePath, YAOHUO_REPLY_DELETE_PATH, type YaohuoReplyDeletion } from './actionRequest';
 import { isYaohuoExpressionImage } from '@/domain/forum/yaohuoUbbDocument';
+import { parseYaohuoTopicPage, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import {
   categoryNames,
   yaohuoCount,
@@ -449,13 +450,17 @@ function normalizeYaohuoStreams(root: HTMLElement) {
   });
 }
 
-function yaohuoViewerConfig(root: HTMLElement) {
+function replyDeleteScript(root: HTMLElement) {
   const body = root.querySelector('body') || root;
   const configs = body.children.filter(
     (node) => node.tagName === 'SCRIPT' && /^\s*window\.replyDeleteConfig\s*=\s*\{/.test(node.rawText)
   );
   if (configs.length !== 1) return;
-  const config = configs[0].rawText;
+  return configs[0].rawText;
+}
+
+function yaohuoViewerConfig(root: HTMLElement, config = replyDeleteScript(root)) {
+  if (!config) return;
   const userId = /\bmyUserId\s*:\s*['"]([1-9]\d*)['"]/.exec(config)?.[1];
   if (!userId) return;
   const value = (field: string) => {
@@ -797,12 +802,14 @@ export function yaohuoTopicCategoryId(root: HTMLElement, id: string, url?: strin
 function yaohuoReplyNavigation(root: HTMLElement, links: readonly HTMLElement[], id: string) {
   let latestReplyFloor = 0;
   let canEdit = false;
+  let yaohuoManagement: YaohuoTopicPage | undefined;
   let replyCount: number | undefined;
   const countPattern = /^更多回帖\s*[（(](\d+)[）)]$/;
   for (const link of links) {
     const href = link.getAttribute('href') || '';
     const text = elementText(link);
-    canEdit ||= /book_view_mod\.aspx/i.test(href) || text === '管理';
+    if (text === '管理') yaohuoManagement ??= parseYaohuoTopicPage(href, 'manage', id);
+    canEdit ||= Boolean(yaohuoManagement) || /book_view_mod\.aspx/i.test(href);
     const count = text.match(countPattern);
     if (count) replyCount ??= Number(count[1]);
     if ((!href.includes('tofloor=') && !href.includes('reply=')) || extractTopicParts(href).id !== id) continue;
@@ -819,7 +826,7 @@ function yaohuoReplyNavigation(root: HTMLElement, links: readonly HTMLElement[],
       }
     }
   }
-  return { canEdit, latestReplyFloor, replyCount: latestReplyFloor || replyCount };
+  return { canEdit, yaohuoManagement, latestReplyFloor, replyCount: latestReplyFloor || replyCount };
 }
 
 type TopicLocation = { id: string; url?: string };
@@ -847,7 +854,7 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
   const accessRequirement =
     siteNotices.map((notice) => accessRequirementFromPlainText(elementText(notice))).find(Boolean) ||
     yaohuoBodyAccessNotice(bbsContentElement, bbsContent);
-  const { canEdit, latestReplyFloor, replyCount } = yaohuoReplyNavigation(root, links, String(id));
+  const { canEdit, yaohuoManagement, latestReplyFloor, replyCount } = yaohuoReplyNavigation(root, links, String(id));
   const siteElements = (selector: string) =>
     root.querySelectorAll(selector).filter((node) => node.parentNode === root || node.parentNode?.tagName === 'BODY');
   const notices = siteElements('div.tipmini').map(elementText);
@@ -885,6 +892,7 @@ export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, 
     createdAt,
     closed,
     canEdit,
+    ...(yaohuoManagement && (!classId || yaohuoManagement.categoryId === classId) ? { yaohuoManagement } : {}),
     replyCount: emptyReplies ? 0 : replyCount,
     ...(emptyReplies || latestReplyFloor > 0 ? { replyWatermark: emptyReplies ? 0 : latestReplyFloor } : {}),
     viewCount: yaohuoCount(contentText.match(/\(阅\s*(\d+)\)/)?.[1]),
@@ -1116,6 +1124,72 @@ function yaohuoReplyHeader(row: HTMLElement) {
   };
 }
 
+function replyDeletionQuote(row: HTMLElement, viewer: ReturnType<typeof yaohuoViewerConfig>) {
+  const attachments = row.getAttribute('data-attach-count');
+  if (
+    !viewer?.fee ||
+    attachments === undefined ||
+    !/^\d+$/.test(attachments) ||
+    !Number.isSafeInteger(Number(attachments))
+  )
+    return;
+  return { userId: viewer.userId, ...viewer.fee, attachments: Number(attachments) };
+}
+
+export function yaohuoReplyDeletionBody(root: HTMLElement, pageUrl: string, target: YaohuoReplyDeletion) {
+  const { topicId, classId, replyId, floor, quote } = target;
+  const script = replyDeleteScript(root);
+  if (!script) throw new Error('无法读取妖火删除验证信息，请刷新原帖后重试');
+  const viewer = yaohuoViewerConfig(root, script);
+  if (!viewer || viewer.userId !== quote.userId) throw new Error('无法确认妖火账号，请刷新原帖后重试');
+  const endpoint = /\bendpoint\s*:\s*['"]([^'"\\\r\n]+)['"]/.exec(script)?.[1];
+  const token = /\btoken\s*:\s*['"]([^'"\\\r\n]+)['"]/.exec(script)?.[1];
+  if (
+    endpoint !== YAOHUO_REPLY_DELETE_PATH ||
+    !token?.trim() ||
+    ['endpoint', 'token', 'myUserId', 'unitMoney', 'unitExp', 'moneyName'].some(
+      (key) => script.split(new RegExp('\\b' + key + '\\s*:')).length !== 2
+    )
+  )
+    throw new Error('无法读取妖火删除验证信息，请刷新原帖后重试');
+
+  const rows = elementsOutsideContent(root, YAOHUO_REPLY_ROWS_SELECTOR, replyContent).filter(
+    (row) => row.getAttribute('data-reply-id') === replyId || row.getAttribute('data-floor') === String(floor)
+  );
+  const row = rows.length === 1 ? rows[0] : undefined;
+  const entry = row && yaohuoReplyHeader(row);
+  if (
+    !entry?.header ||
+    entry.authorId !== viewer.userId ||
+    entry.floor !== floor ||
+    String(entry.commentId) !== replyId
+  )
+    throw new Error('无法确认待删除的本人回复，请刷新原帖后重试');
+  const fresh = replyDeletionQuote(entry.row, viewer);
+  if (
+    !fresh ||
+    fresh.money !== quote.money ||
+    fresh.currency !== quote.currency ||
+    fresh.experience !== quote.experience ||
+    fresh.attachments !== quote.attachments
+  )
+    throw new Error('删除费用或附件数量已变化，请刷新原帖后重新确认');
+  const path = yaohuoReplyDeletePath(entry.row, floor, pageUrl);
+  const fields = new URL(path, pageUrl).searchParams;
+  if (
+    fields.get('action') !== 'go' ||
+    fields.get('siteid') !== '1000' ||
+    fields.get('classid') !== classId ||
+    fields.get('id') !== topicId ||
+    fields.get('reid') !== replyId
+  )
+    throw new Error('无法确认妖火删除链接，请刷新原帖后重试');
+  // ReplyDelete.js omits the moderator's sub option when the author deletes their own reply.
+  const body = new URLSearchParams({ action: 'godel', __CSRFToken: token });
+  for (const key of ['id', 'reid', 'siteid', 'classid', 'lpage', 'page']) body.set(key, fields.get(key) ?? '');
+  return body.toString();
+}
+
 export function parseYaohuoRepliesDocument(
   root: ReturnType<typeof parseHtml>,
   {
@@ -1166,15 +1240,7 @@ export function parseYaohuoRepliesDocument(
           '&id=' +
           topic.id
         : '');
-    const attachments = row.getAttribute('data-attach-count');
-    const quote =
-      own &&
-      viewer?.fee &&
-      attachments !== undefined &&
-      /^\d+$/.test(attachments) &&
-      Number.isSafeInteger(Number(attachments))
-        ? { userId: viewer.userId, ...viewer.fee, attachments: Number(attachments) }
-        : undefined;
+    const quote = own ? replyDeletionQuote(row, viewer) : undefined;
     const createdAt = parseYaohuoDate(
       entry.timeElement
         ? elementText(entry.timeElement)

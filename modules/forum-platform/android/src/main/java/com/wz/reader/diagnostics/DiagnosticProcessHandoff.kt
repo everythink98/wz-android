@@ -5,39 +5,12 @@ import android.app.Application
 import android.app.ApplicationExitInfo
 import android.os.Build
 import android.os.Process
-import android.os.Trace
 import androidx.annotation.DoNotInline
 import androidx.annotation.RequiresApi
 import java.io.File
-import java.io.FileDescriptor
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import org.json.JSONObject
-
-private fun pendingWrite(file: File) = File(file.parentFile, file.name + ".pending")
-
-internal fun atomicDiagnosticWrite(
-  file: File,
-  text: String,
-  sync: (FileDescriptor) -> Unit = FileDescriptor::sync,
-  rename: (File, File) -> Unit = { source, target ->
-    Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-  }
-) {
-  val pending = pendingWrite(file)
-  try {
-    FileOutputStream(pending).use { stream ->
-      stream.write(text.toByteArray())
-      Trace.beginSection("WZ.Diagnostics.Fsync")
-      try { sync(stream.fd) } finally { Trace.endSection() }
-    }
-    rename(pending, file)
-  } catch (error: Throwable) {
-    pending.delete()
-    throw error
-  }
-}
 
 internal fun installDiagnosticCrashHandler(
   persist: (Throwable) -> Unit,
@@ -85,7 +58,7 @@ internal class DiagnosticProcessHandoff(
     register: (ByteArray) -> Unit = { bytes ->
       if (Build.VERSION.SDK_INT >= 30) ProcessExitsApi30.register(application, bytes)
     },
-    write: (File, String) -> Unit = { file, text -> atomicDiagnosticWrite(file, text) }
+    write: (File, String) -> Unit = { file, text -> atomicFileWrite(file, text.toByteArray(), "WZ.Diagnostics.Fsync") }
   ) {
     try {
       // Only the random process ID goes to Android. A missing summary cannot authenticate a new marker.

@@ -117,6 +117,68 @@ class UserApiKeyCryptoModuleTest {
   }
 
   @Test
+  fun refusesCanceledCallbackAfterRestartWhenKeyDeletionFailed() {
+    val backend = FakeKeyBackend()
+    val metadata = FakeMetadataStore()
+    val alias = "${USER_API_KEY_ALIAS_PREFIX}attempt_canceled"
+    val activeAlias = "${USER_API_KEY_ALIAS_PREFIX}attempt_active"
+    val failingBackend = object : UserApiKeyBackend by backend {
+      override fun deleteAlias(alias: String) {
+        error("Keystore unavailable")
+      }
+    }
+    val store = UserApiKeyCryptoStore(failingBackend, metadata)
+    val publicKey = parsePemPublicKey(store.generateKeyPair(alias))
+    val activeKey = parsePemPublicKey(store.generateKeyPair(activeAlias))
+    fun encrypted(key: PublicKey, value: String) =
+      encryptToBase64(key, value.toByteArray(), "RSA/ECB/PKCS1Padding")
+
+    assertThrows(IllegalStateException::class.java) { store.deleteKeyAlias(alias) }
+    assertTrue(backend.entries.containsKey(alias))
+    assertFalse(metadata.timestamps.containsKey(alias))
+    val restarted = UserApiKeyCryptoStore(backend, metadata)
+    assertThrows(IllegalStateException::class.java) {
+      restarted.decryptCallback(alias, encrypted(publicKey, "payload"), encrypted(publicKey, "otp"))
+    }
+    val callback = restarted.decryptCallback(activeAlias, encrypted(activeKey, "payload"), encrypted(activeKey, "otp"))
+    assertEquals("payload", callback.payloadJson)
+  }
+
+  @Test
+  fun neverIssuesAnAuthorizationIfItsCreationRecordCouldNotBeSaved() {
+    val backend = FakeKeyBackend()
+    val metadata = FakeMetadataStore()
+    val failingMetadata = object : UserApiKeyAliasMetadataStore by metadata {
+      override fun recordCreatedAt(alias: String, createdAtMs: Long) {
+        metadata.recordCreatedAt(alias, createdAtMs)
+        error("Persistence unavailable")
+      }
+    }
+    val store = UserApiKeyCryptoStore(backend, failingMetadata)
+    val alias = "${USER_API_KEY_ALIAS_PREFIX}attempt_not_saved"
+    assertThrows(IllegalStateException::class.java) { store.generateKeyPair(alias) }
+    assertFalse(backend.entries.containsKey(alias))
+    assertFalse(metadata.timestamps.containsKey(alias))
+  }
+
+  @Test
+  fun restoredCallbackRequiresItsOriginalUnexpiredCreationRecord() {
+    var now = 1_700_000_000_000L
+    val backend = FakeKeyBackend()
+    val metadata = FakeMetadataStore()
+    val alias = "${USER_API_KEY_ALIAS_PREFIX}attempt_restored"
+    val publicKey = backend.generateRsaKeyPair(alias, now)
+    metadata.recordCreatedAt(alias, now)
+    val store = UserApiKeyCryptoStore(backend, metadata) { now }
+    val payload = encryptToBase64(publicKey, "payload".toByteArray(), "RSA/ECB/PKCS1Padding")
+    val otp = encryptToBase64(publicKey, "otp".toByteArray(), "RSA/ECB/PKCS1Padding")
+    now += DEFAULT_USER_API_KEY_MAX_AGE_MS - 1
+    assertEquals("payload", store.decryptCallback(alias, payload, otp).payloadJson)
+    now += 1
+    assertThrows(IllegalStateException::class.java) { store.decryptCallback(alias, payload, otp) }
+  }
+
+  @Test
   fun decryptCallbackSupportsOaepPaddingModesReadOnly() {
     val backend = FakeKeyBackend()
     val metadata = FakeMetadataStore()

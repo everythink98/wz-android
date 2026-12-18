@@ -14,7 +14,8 @@ import {
   yaohuoLineBreaks,
   yaohuoUbbAtoms,
   type YaohuoLineBreak,
-  type YaohuoUbbAtom
+  type YaohuoUbbAtom,
+  type YaohuoUbbNode
 } from '@/domain/forum/yaohuoUbbDocument';
 
 const atomNames = { image: 'yaohuoImage', video: 'yaohuoVideo', mention: 'yaohuoMention' } as const;
@@ -181,7 +182,7 @@ function previewImage(alt: string) {
   return image;
 }
 
-type EmojiLookup = (src: string) => boolean | Promise<boolean>;
+export type EmojiLookup = (src: string) => boolean | Promise<boolean>;
 function renderYaohuoImage(dom: HTMLElement, src: string, lookup: EmojiLookup) {
   const status = document.createElement('span');
   status.className = 'yaohuo-preview-status';
@@ -242,6 +243,17 @@ function renderYaohuoVideo(dom: HTMLElement, src: string, poster?: string) {
   dom.append(label, details);
 }
 
+export function yaohuoAtomView(atom: YaohuoUbbNode, lookup: EmojiLookup) {
+  const dom = document.createElement('span');
+  dom.dataset.composerNode = 'yaohuo-' + atom.kind;
+  dom.contentEditable = 'false';
+  dom.className = 'yaohuo-' + atom.kind + '-card';
+  if (atom.kind === 'mention') dom.textContent = '@' + atom.nick;
+  else if (atom.kind === 'image') renderYaohuoImage(dom, atom.src, lookup);
+  else renderYaohuoVideo(dom, atom.src, atom.poster);
+  return dom;
+}
+
 function yaohuoAtomNode(kind: YaohuoUbbAtom['kind'], lookup: EmojiLookup) {
   return TiptapNode.create({
     name: atomNames[kind],
@@ -255,15 +267,10 @@ function yaohuoAtomNode(kind: YaohuoUbbAtom['kind'], lookup: EmojiLookup) {
     addNodeView() {
       return ({ node }) => {
         const raw = ubbText(node);
-        const dom = document.createElement('span');
-        dom.dataset.composerNode = 'yaohuo-' + kind;
-        dom.contentEditable = 'false';
-        dom.className = 'yaohuo-' + kind + '-card';
         const atom = yaohuoUbbAtoms(raw)[0];
-        if (!atom || atom.raw !== raw) dom.textContent = raw;
-        else if (atom.kind === 'mention') dom.textContent = '@' + atom.nick;
-        else if (atom.kind === 'image') renderYaohuoImage(dom, atom.src, lookup);
-        else renderYaohuoVideo(dom, atom.src, atom.poster);
+        if (atom?.raw === raw && atom.kind === kind) return { dom: yaohuoAtomView(atom, lookup) };
+        const dom = document.createElement('span');
+        dom.textContent = raw;
         return { dom };
       };
     },

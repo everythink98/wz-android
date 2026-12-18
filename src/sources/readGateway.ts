@@ -8,6 +8,7 @@ import {
   type ReadPreparation
 } from './readAggregation';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
+import type { YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import type {
   getReply as getForumReply,
   getReplies as getForumReplies,
@@ -43,7 +44,7 @@ import {
   type Fetcher
 } from '@/platform/network/request';
 import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
-import { withManagedReadIntent, type ReadAttempt } from './readAttempt';
+import { withManagedReadIntent, type ReadAttempt, type TopicRecovery } from './readAttempt';
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 import {
   currentReadNetworkRuntimeGeneration,
@@ -224,6 +225,7 @@ type ReadGatewayDependencies = {
 type GetCategoriesOptions = NonNullable<Parameters<typeof getForumCategories>[0]>;
 type GetReplyOptions = Parameters<typeof getForumReply>[0];
 type ManagedReadKeys =
+  | 'topicRecovery'
   | 'diagnosticTrace'
   | 'discourseAuth'
   | 'fetcher'
@@ -397,6 +399,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     readOperation: ForumReadOperation,
     operation: (
       credentials: {
+        topicRecovery?: TopicRecovery;
         aggregateFeedScopes?: Partial<Record<Source, string>>;
         discourseAuth?: LinuxDoReadAuth;
         fetcher: Fetcher;
@@ -638,12 +641,29 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         isCredentialKnown: unavailablePlanSources.length === 0
       });
       if (!preparation) markDiagnosticStage(trace, 'transport', { source, channel: 'direct', state: 'start' });
+      const v2exTopic = source === 'v2ex' && readOperation === 'topic';
+      const interruptedByRotation = (attempt: ReadAttempt, error: unknown) =>
+        source !== 'all' &&
+        (attempt.interruptedRequests.has(error) ||
+          (error instanceof RequestCanceledError && attempt.interruptedRequests.has(error.cause))) &&
+        currentReadNetworkRuntimeGeneration(source) > expectedGeneration &&
+        attempt.requests === 'foreground-read';
+      const topicRecovery = (attempt?: ReadAttempt): TopicRecovery => ({
+        retainResponse() {
+          // A replay by the gateway has already spent the only retry.
+          if (!attempt || !recoveryCommitIsEligible()) return false;
+          attempt.retryOwner = 'source';
+          return true;
+        },
+        canRetryInterruption: (error) =>
+          attempt?.retryOwner === 'source' && interruptedByRotation(attempt, error) && recoveryCommitIsEligible()
+      });
       const ownFetcher = (fetcher: Fetcher, attempt?: ReadAttempt) =>
         withForumSourceReadEligibility(
           withManagedReadIntent(
             withDiagnosticFetcher(
               trace,
-              identityScoped || preparation
+              identityScoped || preparation || v2exTopic
                 ? withRequestBeforeSend(fetcher, () => {
                     if (!recoveryCommitIsEligible()) throw new RequestCanceledError();
                   })
@@ -660,6 +680,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             ...(aggregateFeedScopes ? { aggregateFeedScopes } : {}),
             discourseAuth,
             fetcher: ownFetcher(fetcher, attempt),
+            ...(v2exTopic ? { topicRecovery: topicRecovery(attempt) } : {}),
             ...(source === 'all'
               ? { fetcherForSource: (planSource: Source) => ownFetcher(sourcePlanFetcher(planSource), attempt) }
               : {}),
@@ -698,23 +719,17 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             )
           : runOperation(operationFetcher, attempt);
       const runReadAttempts = async () => {
-        const first: ReadAttempt = { requests: 'none', interruptedRequests: new Set() };
+        const first: ReadAttempt = { requests: 'none', interruptedRequests: new Set(), retryOwner: 'gateway' };
         let error: unknown;
         try {
           return await runReadAttempt(first);
         } catch (failure) {
           error = failure;
         }
-        const { requests, interruptedRequests } = first;
+        const { requests } = first;
         const runtimeAfterFailure = getReadNetworkRuntimeSnapshot();
-        const recoveryEligible = recoveryCommitIsEligible();
-        const retryAfterRotation =
-          source !== 'all' &&
-          (interruptedRequests.has(error) ||
-            (error instanceof RequestCanceledError && interruptedRequests.has(error.cause))) &&
-          currentReadNetworkRuntimeGeneration(source) > expectedGeneration &&
-          requests === 'foreground-read' &&
-          recoveryEligible;
+        const recoveryEligible = first.retryOwner === 'gateway' && recoveryCommitIsEligible();
+        const retryAfterRotation = recoveryEligible && interruptedByRotation(first, error);
         const recoverAfterTimeout =
           !retryAfterRotation &&
           error instanceof RequestTimeoutError &&
@@ -928,30 +943,31 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     }
   };
 
-  const readAccountData = <Options extends ManagedAccountDataOptions, T>(
-    source: SessionSource,
-    diagnosticOperation: 'getAccountOverview' | 'getAccountLedger' | 'attendance',
-    options: Options,
-    operation: (input: Options & { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string }) => Promise<T>,
-    context?: ReadGatewayReadContext
-  ) =>
-    read(
-      source,
-      diagnosticOperation,
-      'account-data',
-      (credentials) => {
-        if (dependencies.readSessionRuntimeSnapshot(source).identityKey !== `${source}:${options.userId}`) {
-          throw new RequestCanceledError();
-        }
-        const access =
-          source === 'linuxdo'
-            ? { fetcher: credentials.fetcher, userAgent: credentials.discourseAuth?.userAgent }
-            : credentials;
-        return operation({ ...options, ...access });
-      },
-      context,
-      options.signal
-    );
+  type AccountAccess = { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string };
+  const accountDataReader =
+    <Options extends ManagedAccountDataOptions, T>(
+      source: SessionSource,
+      diagnosticOperation: 'getAccountOverview' | 'getAccountLedger' | 'attendance',
+      operation: (input: Options & AccountAccess) => Promise<T>
+    ) =>
+    (options: Options, context?: ReadGatewayReadContext) =>
+      read(
+        source,
+        diagnosticOperation,
+        'account-data',
+        (credentials) => {
+          if (dependencies.readSessionRuntimeSnapshot(source).identityKey !== `${source}:${options.userId}`) {
+            throw new RequestCanceledError();
+          }
+          const access =
+            source === 'linuxdo'
+              ? { fetcher: credentials.fetcher, userAgent: credentials.discourseAuth?.userAgent }
+              : credentials;
+          return operation({ ...options, ...access });
+        },
+        context,
+        options.signal
+      );
 
   const readUserProfile = <Options extends ManagedUserDetailsOptions | ManagedUserActivityOptions, T>(
     options: Options,
@@ -999,22 +1015,6 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         signal
       )
   );
-
-  type AccountAccess = { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string };
-  const accountDataReader =
-    <Input extends ManagedAccountDataOptions & AccountAccess, T>(
-      source: SessionSource,
-      operation: 'getAccountOverview' | 'getAccountLedger' | 'attendance',
-      run: (input: Input) => Promise<T>
-    ) =>
-    (options: Omit<Input, keyof AccountAccess>, context?: ReadGatewayReadContext) =>
-      readAccountData(
-        source,
-        operation,
-        options,
-        run as (input: Omit<Input, keyof AccountAccess> & AccountAccess) => Promise<T>,
-        context
-      );
 
   return {
     reading: dependencies.reading,
@@ -1298,6 +1298,21 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         },
         context,
         options.signal
+      );
+    },
+    getYaohuoTopicManagement(page: YaohuoTopicPage, authorId: string, signal: AbortSignal) {
+      return read(
+        'yaohuo',
+        'getYaohuoTopicManagement',
+        'topic-edit-context',
+        async ({ fetcher }) =>
+          (await loadYaohuoTopicEditing()).loadYaohuoTopicManagement(page, authorId, {
+            fetcher,
+            userAgent: '',
+            signal
+          }),
+        undefined,
+        signal
       );
     },
     getTopicEditContext(

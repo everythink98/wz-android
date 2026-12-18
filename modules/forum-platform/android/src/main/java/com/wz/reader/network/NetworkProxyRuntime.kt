@@ -23,6 +23,11 @@ import okio.Timeout
 
 private const val BLOCKED_PROXY_PORT = 9
 
+// OkHttp 4 reports a call deadline as InterruptedIOException("timeout"). Other
+// interruptions include rejected executors and intentional account rechecks.
+internal fun Throwable.isImageNetworkTimeout(): Boolean =
+  this is java.net.SocketTimeoutException || this is java.io.InterruptedIOException && message == "timeout"
+
 internal data class ForumReadChannelRecovery(
   val rotated: Boolean,
   val previousGeneration: Long,
@@ -132,6 +137,7 @@ object NetworkProxyRuntime {
   private val imageCalls = mutableMapOf<Call, ReadNetworkRuntimeGeneration>()
   internal val frescoCallFactory = Call.Factory { request -> RuntimeImageCall(request, false) }
   internal val imageCallFactory = Call.Factory { request -> RuntimeImageCall(request, true) }
+  internal val imageDimensionListener = AtomicReference<((String, String, Int, Int) -> Unit)?>()
 
   // Consumers keep this factory for their entire lifetime; only execution takes a generation lease.
   private class RuntimeImageCall(
@@ -223,7 +229,14 @@ object NetworkProxyRuntime {
     private fun track(response: Response): Response {
       val body = response.body
       if (body == null) { release(); return response }
-      return response.newBuilder().body(ReleasingResponseBody(body, ::release)).build()
+      val tag = delegate?.request()?.tag(ImageDiagnosticTag::class.java)
+      val probe = if (response.code == 200 && tag?.sessionId != null && tag.traceId != null &&
+        (tag.consumer == "glide" || tag.consumer == "fresco") && imageDimensionListener.get() != null) {
+        ImageHeaderProbe { width, height ->
+          if (!isCanceled()) imageDimensionListener.get()?.invoke(tag.sessionId, tag.traceId, width, height)
+        }
+      } else null
+      return response.newBuilder().body(ReleasingResponseBody(body, probe?.let { it::onRead }, ::release)).build()
     }
 
     override fun execute(): Response {

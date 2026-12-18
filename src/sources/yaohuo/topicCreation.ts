@@ -1,5 +1,6 @@
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { createTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type {
   CreateTopicInput,
@@ -22,7 +23,14 @@ import {
   yaohuoReceiptTip
 } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
-import { findTopicForm, readTopicFormPage, setTopicContent, topicFormLimits, type TopicFormOptions } from './topicForm';
+import {
+  findTopicForm,
+  readTopicFormPage,
+  setTopicContent,
+  topicFormLimits,
+  yaohuoTopicReceiptTarget,
+  type TopicFormOptions
+} from './topicForm';
 
 const PATHS: Record<YaohuoTopicKind, string> = {
   normal: '/bbs/book_view_add.aspx',
@@ -31,7 +39,7 @@ const PATHS: Record<YaohuoTopicKind, string> = {
   resources: '/bbs/book_view_addurl.aspx',
   files: '/bbs/book_view_addfile.aspx'
 };
-const UNKNOWN = '妖火未返回明确发布结果，请到原站核对后再操作';
+const UNKNOWN = '妖火未返回明确发布结果，请在「我的帖子」中核对。';
 
 export async function loadYaohuoTopicCreationContext(options: TopicFormOptions): Promise<TopicCreationContext> {
   const entry = await readTopicFormPage('create', '/wapindex.aspx?classid=206', options);
@@ -100,10 +108,15 @@ export async function loadYaohuoTopicCreationContext(options: TopicFormOptions):
   };
 }
 
-function postingResult(html: string, response: Response, input: CreateTopicInput, action: string): CreateTopicResult {
+function postingResult(
+  html: string,
+  response: Response,
+  input: CreateTopicInput,
+  action: string,
+  root: ReturnType<typeof parseHtml>
+): CreateTopicResult {
   if (isYaohuoLoginRedirect(response, action) || yaohuoLoginRequirementReason(html, response.url))
     return { status: 'unknown', message: '妖火返回登录或访问验证页，发布结果待核对。请到原站核对后再操作。' };
-  const root = parseHtml(html);
   const receipt = new URL(response.url || action);
   const target = new URL(action);
   if (
@@ -114,6 +127,26 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
   )
     return { status: 'unknown', message: UNKNOWN };
   const tip = yaohuoReceiptTip(root);
+  if (tip?.closest('form') || tip?.querySelector('script, style, form, input, textarea'))
+    return { status: 'unknown', message: UNKNOWN };
+  // A validation response re-displays the posting form. Never apply another board's notice to this draft.
+  const returnedForm = root.querySelector('form [name="book_title"]');
+  if (returnedForm) {
+    try {
+      findTopicForm({ root, url: receipt.href }, target.pathname.toLowerCase(), { classId: input.draft.categoryId });
+    } catch {
+      return { status: 'unknown', message: UNKNOWN };
+    }
+  }
+  if (!tip && !returnedForm && response.ok) {
+    const topic = yaohuoTopicReceiptTarget(root, 'create');
+    if (topic && (!topic.categoryId || topic.categoryId === input.draft.categoryId))
+      return {
+        status: 'posted',
+        message: '发表主题成功！',
+        topic: { ...topic, title: input.draft.title.trim(), categoryId: input.draft.categoryId }
+      };
+  }
   const plainReceipt =
     !tip && !root.querySelector('a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata');
   const fullText = plainReceipt ? textContentFromHtml(html) : '';
@@ -122,6 +155,9 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
   if (hasRejection && /(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功|等待审核|待审核/.test(message))
     return { status: 'unknown', message: UNKNOWN };
   if (hasRejection && message.length <= 200 && (response.ok || tip)) return { status: 'rejected', message };
+  const reviewNotice =
+    tip && message && message.length <= 200 ? `妖火提示「${message}」，请在「我的帖子」中核对。` : undefined;
+  if (returnedForm && reviewNotice) return { status: 'unknown', message: reviewNotice };
   if (!response.ok) return { status: 'unknown', message: `妖火返回 HTTP ${response.status}，请到原站核对发布结果` };
   if (message && /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:.*等待审核.*|.*待审核.*)$/.test(message))
     return { status: 'enqueued', message };
@@ -142,7 +178,7 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
         : undefined;
     return { status: 'posted', message, ...(topic ? { topic } : {}) };
   }
-  return { status: 'unknown', message: UNKNOWN };
+  return { status: 'unknown', message: reviewNotice ?? UNKNOWN };
 }
 
 export async function createYaohuoTopic({
@@ -181,14 +217,25 @@ export async function createYaohuoTopic({
     const name = field.getAttribute('name');
     if (name && !field.hasAttribute('disabled')) fields.append(name, field.getAttribute('value') || '');
   }
+  const required = ['__CSRFToken', 'siteid', 'action', 'classid'];
+  if (draft.kind === 'files') required.push('request_id');
+  if (
+    required.some((name) => fields.getAll(name).length !== 1 || !fields.get(name)?.trim()) ||
+    fields.get('action') !== 'gomod' ||
+    !matchesYaohuoParameter(fields, 'classid', draft.categoryId) ||
+    !matchesYaohuoParameter(new URL(action).searchParams, 'classid', draft.categoryId, true)
+  )
+    throw new Error('妖火发帖表单不完整或版块已变更，请刷新后重试');
   setTopicContent(fields, draft.title.trim(), body);
+  // SubmitGuard disables the submitter before the browser constructs the form data.
   const submit = form.querySelector('button[type="submit"][name], input[type="submit"][name]');
-  if (submit) fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
+  if (submit && form.getAttribute('data-submit-guard') !== 'true' && !submit.hasAttribute('disabled'))
+    fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
   if (draft.kind === 'normal') fields.set('sendmoney', draft.reward.trim());
-  if (draft.kind === 'gift' || (draft.kind === 'poll' && draft.poll.giftEnabled)) {
-    const gift = draft.kind === 'gift' ? draft.gift : draft.poll;
-    fields.set('freemoney', gift.total.trim());
-    fields.set('freerule2', gift.perPerson.trim());
+  if (draft.kind === 'gift' || draft.kind === 'poll') {
+    const gift = draft.kind === 'gift' ? draft.gift : draft.poll.giftEnabled ? draft.poll : undefined;
+    fields.set('freemoney', gift?.total.trim() ?? '');
+    fields.set('freerule2', gift?.perPerson.trim() ?? '');
   }
   if (draft.kind === 'poll' || draft.kind === 'resources') {
     fields.set('displayNum', String(count));
@@ -235,18 +282,30 @@ export async function createYaohuoTopic({
     },
     { owner: 'write', priority: 'write' }
   );
+  const trace = createTrace('topic', 'createTopic');
   const response = await fetchWithTimeout(
     action,
     typeof requestBody === 'string' ? init : withUploadTransport(init, {}),
     options
   );
   const html = await response.text();
-  if (response.url) {
-    try {
-      requireYaohuoRequestUrl(response.url);
-    } catch {
-      return { status: 'unknown', message: UNKNOWN };
+  const root = parseHtml(html);
+  const result: CreateTopicResult =
+    response.url && !isYaohuoRequestUrl(response.url)
+      ? { status: 'unknown', message: UNKNOWN }
+      : postingResult(html, response, input, action, root);
+  finishDiagnosticTrace(
+    trace,
+    result.status === 'unknown' ? 'partial' : result.status === 'rejected' ? 'blocked' : 'success',
+    {
+      source: 'yaohuo',
+      status: response.status,
+      receiptStatus: result.status,
+      hasTip: Boolean(yaohuoReceiptTip(root)),
+      hasPostingForm: Boolean(root.querySelector('form [name="book_title"]')),
+      hasTopicEntry: root.querySelectorAll('a[href]').some((link) => elementText(link) === '进入主题'),
+      hasMetaRefresh: Boolean(root.querySelector('meta[http-equiv="refresh"]'))
     }
-  }
-  return postingResult(html, response, input, action);
+  );
+  return result;
 }

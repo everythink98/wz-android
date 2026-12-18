@@ -28,8 +28,24 @@ export const RELEASE_REQUIRED_TRACKED_INPUTS = Object.freeze([
   'vitest.config.mts'
 ]);
 
-const RELEASE_CHILD_EXCLUDED_ENV_NAMES = new Set([...RELEASE_SIGNING_ENV_NAMES, 'ENTRY_FILE']);
+const BUILD_OVERRIDE_NAMES = [...RELEASE_SIGNING_ENV_NAMES, 'ENTRY_FILE', 'EXPO_OVERRIDE_METRO_CONFIG'];
+const RELEASE_CHILD_EXCLUDED_ENV_NAMES = new Set(
+  BUILD_OVERRIDE_NAMES.flatMap((name) => [name, `ORG_GRADLE_PROJECT_${name}`])
+);
+const JVM_OPTIONS = new Set([
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'GRADLE_OPTS',
+  'JAVA_OPTS',
+  'DEFAULT_JVM_OPTS',
+  'ORG_GRADLE_PROJECT_ORG.GRADLE.JVMARGS'
+]);
 const RELEASE_ENV_NAMES = new Set([...RELEASE_SIGNING_ENV_NAMES, 'WZ_ANDROID_SMOKE_DEVICE', 'WZ_ANDROID_SMOKE_ABI']);
+
+export function sharedSmokeApkPath(rootDir, abi = 'x86_64') {
+  return path.join(rootDir, 'dist/android/smoke', `app-${abi}-smoke-dev.apk`);
+}
 
 function parseEnvValue(value) {
   const trimmed = value.trim();
@@ -64,9 +80,15 @@ export function unsignedReleaseChildEnv(inherited, release) {
   /** @type {Record<string, string | undefined>} */
   const child = {};
   for (const [name, value] of Object.entries({ ...inherited, ...release })) {
-    if (!RELEASE_CHILD_EXCLUDED_ENV_NAMES.has(name.toUpperCase())) {
-      child[name] = value;
+    const key = name.toUpperCase();
+    if (RELEASE_CHILD_EXCLUDED_ENV_NAMES.has(key)) continue;
+    if (JVM_OPTIONS.has(key) && typeof value === 'string') {
+      // The JVM may print the entire option string. Drop a contaminated string intact,
+      // including nested or quoted Gradle arguments. Preserve ordinary JVM settings.
+      const options = value.toUpperCase().replace(/['"\\^]/g, '');
+      if (BUILD_OVERRIDE_NAMES.some((field) => options.includes(field))) continue;
     }
+    child[name] = value;
   }
   return child;
 }
@@ -227,7 +249,8 @@ export function restorePackageJsonAfterPrebuild(packageJsonPath, originalContent
   }
 }
 
-export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, releaseEnv, run }) {
+export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtAbis, ordinaryEnv, releaseEnv, run }) {
+  if (!path.isAbsolute(appBuildDir)) throw new Error('An absolute release build directory is required.');
   const task = ':app:testReleaseUnitTest';
   const nativeTest = nativeTestTasks[task];
   const expected = nativeUnitTestCases(path.resolve(androidDir, '..'), nativeTest);
@@ -264,6 +287,8 @@ export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, rele
       ':app:assembleRelease',
       '-I',
       '../scripts/android-release-apk.gradle',
+      `-PwzReleaseBuildDir=${appBuildDir}`,
+      `-PwzReleaseBuildId=${buildId}`,
       ...commonArgs,
       `-PreleaseApkAbis=${builtAbis.join(',')}`
     ],

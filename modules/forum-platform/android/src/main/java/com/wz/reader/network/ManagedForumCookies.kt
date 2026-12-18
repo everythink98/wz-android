@@ -67,10 +67,12 @@ internal class ForumMediaRequestInterceptor(
       ?: return chain.proceed(
         if (
           request.header(FORUM_MEDIA_IDENTITY_HEADER) == null &&
+          request.header(FORUM_MEDIA_REFERRER_POLICY_HEADER) == null &&
           request.header(FORUM_MEDIA_KIND_HEADER) == null &&
           request.header(FORUM_MEDIA_GENERATION_HEADER) == null
         ) request else request.newBuilder()
           .removeHeader(FORUM_MEDIA_IDENTITY_HEADER)
+          .removeHeader(FORUM_MEDIA_REFERRER_POLICY_HEADER)
           .removeHeader(FORUM_MEDIA_KIND_HEADER)
           .removeHeader(FORUM_MEDIA_GENERATION_HEADER)
           .build()
@@ -81,11 +83,14 @@ internal class ForumMediaRequestInterceptor(
       !isPublicLinuxDoMedia(request.url.encodedPath) && cookieResponses.isMediaRechecking()
     ) throw java.io.InterruptedIOException("Forum media is paused during account verification")
     val policy = MediaRequestCookiePolicy(source.takeIf { it == firstTargetSource })
+    val referrer = request.header("Referer")?.let { ForumMediaReferrer(it, request.header(FORUM_MEDIA_REFERRER_POLICY_HEADER)) }
     val sanitized = request.newBuilder()
       .removeHeader(FORUM_MEDIA_SOURCE_HEADER)
       .removeHeader(FORUM_MEDIA_IDENTITY_HEADER)
       .removeHeader(FORUM_MEDIA_KIND_HEADER)
       .removeHeader(FORUM_MEDIA_GENERATION_HEADER)
+      .removeHeader(FORUM_MEDIA_REFERRER_POLICY_HEADER)
+      .removeHeader("Referer")
       .removeHeader("Cookie")
       .apply {
         if (request.header("User-Agent").isNullOrBlank()) {
@@ -98,11 +103,13 @@ internal class ForumMediaRequestInterceptor(
         }
       }
       .tag(ForumMediaRequestTag::class.java, ForumMediaRequestTag(source, kind))
+      .tag(ForumMediaReferrer::class.java, referrer)
       .cacheControl(NO_STORE_CACHE_CONTROL)
       .build()
-    return MediaRequestCookieContext.withPolicy(policy) {
+    val response = MediaRequestCookieContext.withPolicy(policy) {
       chain.proceed(sanitized)
     }
+    return if (kind == "video") response.forPlayerCache() else response
   }
 }
 
@@ -195,7 +202,7 @@ internal fun managedCookieSource(url: HttpUrl): String? =
     null
   }
 
-private val YAOHUO_SESSION_COOKIE_NAMES = listOf("sidyaohuo", "sidwww")
+internal val YAOHUO_SESSION_COOKIE_NAMES = listOf("sidyaohuo", "sidwww")
 
 internal fun hasActiveYaohuoLoginCookie(cookieHeader: String?): Boolean =
   cookieHeader.orEmpty()

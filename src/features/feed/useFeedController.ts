@@ -613,7 +613,7 @@ export function useFeedController({
   const [refreshIntent] = useState(createFeedRefreshIntent);
   const [manualRefreshing, setManualRefreshing] = useState(refreshIntent.refreshing);
   const queryErrors = feedQuery.isError ? sourceErrorsFromFeedError(feedSource, feedQuery.error) : {};
-  const { newTopics, beginRefresh: beginNewTopicsRefresh } = useLinuxDoNewTopics({
+  const newTopics = useLinuxDoNewTopics({
     active: feedActive && feedEnabled,
     paused: verificationActive || isLinuxDoVerify(queryErrors.linuxdo),
     categories: feedCategories,
@@ -657,15 +657,12 @@ export function useFeedController({
     )
       return;
     // Check the position again on completion so a slow response cannot replace a list the reader has scrolled.
-    const reconcileNewTopics = beginNewTopicsRefresh();
     void resumeInfiniteQueryPage(
       queryClient,
       feedOptions,
       { kind: 'first' },
       () => activeFeedRead.isCurrent() && canRefreshInPlace()
-    ).then((result) => {
-      if (result.kind === 'success') reconcileNewTopics?.();
-    });
+    );
   });
   const lastPage = pages.at(-1);
   const failedFeedSources = useMemo(
@@ -792,7 +789,6 @@ export function useFeedController({
         dismissalGroup: prompt.dismissalGroup,
         isCurrent,
         resume: async (signal): Promise<LinuxDoReadResumeOutcome> => {
-          const reconcileNewTopics = !pageParam && isCurrent() ? beginNewTopicsRefresh() : undefined;
           const res = await prompt.resume(() =>
             resumeInfiniteQueryPage(
               queryClient,
@@ -821,7 +817,6 @@ export function useFeedController({
           handledPartialErrorsRef.current = errs;
           if (errs.linuxdo) return sourceReadRecoveryOutcome('linuxdo', errs.linuxdo);
           if (feedSource === 'all' && !hasValidReceipt()) return 'failed';
-          reconcileNewTopics?.();
           completed = true;
           return 'completed';
         }
@@ -1089,20 +1084,17 @@ export function useFeedController({
       verification.refresh();
     }
     const refresh = refreshIntent.begin();
-    const reconcileNewTopics = beginNewTopicsRefresh();
     publishRefresh();
     try {
       await queryClient.cancelQueries({ queryKey: feedQueryKey, exact: true });
       if (!activeFeedRead.isCurrent() || !refreshIntent.owns(refresh)) return;
-      const [first] = await Promise.all([refreshFeedFirstPage(), refreshDirectory()]);
-      if (!first.isError && activeFeedRead.isCurrent() && refreshIntent.owns(refresh)) reconcileNewTopics?.();
+      await Promise.all([refreshFeedFirstPage(), refreshDirectory()]);
     } finally {
       refreshIntent.finished(refresh);
       publishRefresh();
     }
   }, [
     activeFeedRead,
-    beginNewTopicsRefresh,
     refreshFeedFirstPage,
     refreshDirectory,
     feedQueryKey,

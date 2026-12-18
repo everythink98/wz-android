@@ -815,7 +815,7 @@ describe('app runtime startup', () => {
         hasMore: false
       });
       await expect(list).resolves.toMatchObject({
-        items: [{ id: 'at-me:13', title: 'Recovered mention', unread: true }],
+        items: [{ id: 'at-me:row:13:832584:', remoteReadId: '13', title: 'Recovered mention', unread: true }],
         quality: 'complete'
       });
       expect(mockNetworkFetcher.mock.calls.map(([url]) => url)).toEqual([

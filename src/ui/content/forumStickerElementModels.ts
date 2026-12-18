@@ -18,7 +18,8 @@ export const FORUM_STICKER_ELEMENT_MODELS = {
   }),
   [FORUM_INLINE_MEDIA_LINE_TAG]: HTMLElementModel.fromCustomModel({
     tagName: FORUM_INLINE_MEDIA_LINE_TAG,
-    contentModel: HTMLContentModel.mixed,
+    // The contents flow inline, but each authored line must occupy a separate row.
+    contentModel: HTMLContentModel.block,
     isOpaque: false
   })
 };

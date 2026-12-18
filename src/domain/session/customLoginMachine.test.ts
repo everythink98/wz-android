@@ -949,8 +949,20 @@ describe('customLoginMachine explicit transitions & guards', () => {
       attemptId: 'w-1',
       proxyEnabled: false
     });
-    otp = reduceCustomLoginState(otp, { type: 'browser-otp-reopen', sessionId: 'otp-2', attemptId: 'w-2' });
+    const first = { sessionId: 'otp-2', attemptId: 'w-1' };
+    const second = { sessionId: 'otp-2', attemptId: 'w-2' };
+    const reopening = reduceCustomLoginState(otp, { type: 'browser-otp-reopen-started', ...first });
+    expect(reduceCustomLoginState(reopening, { type: 'browser-otp-claimed', ...first })).toBe(reopening);
+    expect(reduceCustomLoginState(reopening, { type: 'browser-otp-claimed', ...second })).toBe(reopening);
+    expect(reduceCustomLoginState(reopening, { type: 'browser-otp-cancel-wait', sessionId: 'otp-2' }).phase).toBe(
+      'custom_form'
+    );
+    const reopened = { type: 'browser-otp-reopen', ...first, nextAttemptId: second.attemptId } as const;
+    expect(reduceCustomLoginState(reopening, { ...reopened, attemptId: 'stale' })).toBe(reopening);
+    otp = reduceCustomLoginState(reopening, reopened);
     expect(otp.attemptId).toBe('w-2');
+    expect(reduceCustomLoginState(otp, { type: 'browser-otp-claimed', ...first })).toBe(otp);
+    expect(reduceCustomLoginState(otp, { type: 'browser-otp-claimed', ...second }).phase).toBe('browser_otp_prepare');
     expect(
       reduceCustomLoginState(otp, { type: 'browser-otp-switch-github', sessionId: 'otp-2', attemptId: 'gh-2' }).phase
     ).toBe('github_oauth');

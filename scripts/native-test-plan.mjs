@@ -57,6 +57,7 @@ export const nativeTestTasks = {
       file.startsWith('src/platform/storage/backup') ||
       file === 'src/platform/storage/credentialVault.ts' ||
       file === 'src/platform/storage/readerFonts.ts' ||
+      file === 'src/platform/storage/storeOrderJournal.ts' ||
       file === 'src/domain/reader/readerFonts.ts' ||
       file === 'src/features/more/useBackupStatusController.ts',
     args: [],
@@ -73,6 +74,7 @@ export const nativeTestTasks = {
       'NetworkUserAgentTest',
       'UserApiKeyCryptoBridgeTest',
       'UserApiKeyCryptoModuleTest',
+      'StoreOrderJournalTest',
       'SvgRendererPolicyTest',
       'SvgPosterWebViewTest',
       'BackupExportTest',
@@ -82,7 +84,9 @@ export const nativeTestTasks = {
       'WebmStickerTest',
       'StickerFrameStoreTest',
       'FullscreenPlayerActivityEarlyExitTest',
+      'ForumPlayerCacheTest',
       'TopicShareCaptureTest',
+      'TopicShareImageTest',
       'ApkInstallerSignerTest',
       'ForumSearchCustomTabUrlTest',
       'ForumSearchCustomTabModuleTest',

@@ -14,7 +14,7 @@ const unitOwners = nativeTestTasks[':forum-content-selection:testDebugUnitTest']
 const originalArgv = process.argv;
 
 interface Scenario {
-  mode?: 'unit' | 'instrumented';
+  mode?: 'unit' | 'instrumented' | 'related';
   avd?: string;
   sdk?: string;
   missingBefore?: boolean;
@@ -29,10 +29,12 @@ interface Scenario {
 }
 
 function runFixture(options: Scenario = {}) {
-  const unit = options.mode === 'unit';
+  const related = options.mode === 'related';
+  const unit = options.mode === 'unit' || related;
   const owners = unit ? unitOwners : ['example.SelectionTest'];
   let built = false;
-  const adb = vi.fn((command: string, args: string[]) => {
+  const exec = vi.fn((command: string, args: string[], _options: { env?: NodeJS.ProcessEnv }) => {
+    if (related && command === 'git') return 'modules/forum-content-selection/android/src/main/renamed.kt';
     if (command !== 'adb') throw Error('Unexpected process');
     if (args[0] === 'devices') return `List of devices attached\nemulator-5556\tdevice\n${serial}\tdevice\n`;
     if (args[0] !== '-s' || args[1] !== serial) throw Error('Unexpected device');
@@ -65,7 +67,7 @@ function runFixture(options: Scenario = {}) {
   const xml = `<testsuite name="Selection" tests="${rows.length}">${rows.join('')}</testsuite>`;
   const source = owners.map((name) => `class ${name.split('.').at(-1)} { @Test fun retainsRange() {} }`).join('\n');
   vi.resetModules();
-  vi.doMock('node:child_process', () => ({ execFileSync: adb, spawnSync: gradle }));
+  vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: gradle }));
   vi.doMock('node:fs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('node:fs')>()),
     mkdirSync: vi.fn(),
@@ -87,9 +89,13 @@ function runFixture(options: Scenario = {}) {
     }
   }));
   vi.stubEnv('ANDROID_SERIAL', serial);
-  process.argv = [process.execPath, 'scripts/run-forum-selection-native-tests.mjs', options.mode ?? 'instrumented'];
-  const completed = import('../../scripts/run-forum-selection-native-tests.mjs');
-  return { adb, gradle, completed };
+  process.argv = related
+    ? [process.execPath, 'scripts/run-related-native-tests.mjs', '--base', 'fixture']
+    : [process.execPath, 'scripts/run-forum-selection-native-tests.mjs', options.mode ?? 'instrumented'];
+  const completed = related
+    ? import('../../scripts/run-related-native-tests.mjs')
+    : import('../../scripts/run-forum-selection-native-tests.mjs');
+  return { exec, gradle, completed };
 }
 
 afterEach(() => {
@@ -101,6 +107,26 @@ afterEach(() => {
 });
 
 describe('forum selection native CLI', () => {
+  it.each(['unit', 'instrumented', 'related'] as const)(
+    'keeps signing inputs out of every %s native test subprocess (RELEASE-01)',
+    async (mode) => {
+      vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
+      vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
+      vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+      vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+      const { exec, gradle, completed } = runFixture({ mode });
+      await completed;
+      expect(gradle).toHaveBeenCalledOnce();
+      if (mode !== 'unit') expect(exec.mock.calls.length).toBeGreaterThan(0);
+      for (const [, , options] of [...gradle.mock.calls, ...exec.mock.calls]) {
+        const env = options.env ?? process.env;
+        expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
+        expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
+        expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
+        expect(env.JAVA_OPTS).toBe('-Xmx1g');
+      }
+    }
+  );
   it('pins Gradle to the selected emulator and disables both incompatible-package removal and final uninstall', async () => {
     const { gradle, completed } = runFixture({ readerAbsent: true });
     await completed;
@@ -137,9 +163,9 @@ describe('forum selection native CLI', () => {
     expect(gradle).toHaveBeenCalledOnce();
   });
   it('runs the JVM unit entry with its own reports and no device access', async () => {
-    const { completed, adb, gradle } = runFixture({ mode: 'unit' });
+    const { completed, exec, gradle } = runFixture({ mode: 'unit' });
     await completed;
-    expect(adb).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
     expect(gradle.mock.calls[0][1]).toEqual([':forum-content-selection:testDebugUnitTest', '--rerun', '--no-daemon']);
   });
 });

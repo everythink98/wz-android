@@ -43,8 +43,10 @@ import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
@@ -55,6 +57,8 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.Job
 import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
@@ -141,14 +145,15 @@ private class RenderRequest(
   val svgBase64: String,
   val cacheKey: String?,
   totalTimeoutMs: Long,
-  val promise: Promise
+  val promise: Promise,
+  val job: CompletableJob
 ) {
   val deadlineUptimeMs = SystemClock.uptimeMillis() + totalTimeoutMs
   // Only the main thread advances the request. The encoder reads its permission before publishing.
   @Volatile private var stage: SvgRenderStage = SvgRenderStage.Reserved
   private val page get() = stage as? SvgRenderStage.Page
   val expired: Boolean get() = SystemClock.uptimeMillis() >= deadlineUptimeMs
-  val canEncode: Boolean get() = page?.phase == SvgPagePhase.ENCODING && !expired
+  val canEncode: Boolean get() = job.isActive && page?.phase == SvgPagePhase.ENCODING && !expired
   val encodingFile: File? get() = page?.takeIf { it.phase == SvgPagePhase.ENCODING }?.prepared?.outputFile
   val expectedPageUrl: String? get() = page?.url
   var totalTimeout: Runnable? = null
@@ -165,7 +170,7 @@ private class RenderRequest(
   }
 
   fun load(prepared: PreparedPoster, url: String): Boolean {
-    if (stage !== SvgRenderStage.Preparing) return false
+    if (!job.isActive || stage !== SvgRenderStage.Preparing) return false
     stage = SvgRenderStage.Page(prepared, url, SvgPagePhase.LOADING)
     return true
   }
@@ -182,7 +187,7 @@ private class RenderRequest(
   // Each request loads one page. Duplicate or late callbacks cannot advance it twice.
   private fun advance(from: SvgPagePhase, to: SvgPagePhase): PreparedPoster? {
     val current = page ?: return null
-    if (current.phase != from) return null
+    if (!job.isActive || current.phase != from) return null
     stage = current.copy(phase = to)
     return current.prepared
   }
@@ -623,10 +628,13 @@ internal fun isSvgResponseContentType(value: String?): Boolean {
 private object SvgDocumentFetcherRuntime {
   private val mainHandler = Handler(Looper.getMainLooper())
 
-  fun fetch(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise, avatar: Boolean = false) {
+  fun fetch(
+    calls: Call.Factory, url: String, headers: ReadableMap, timeoutMs: Double,
+    promise: Promise, job: CompletableJob, avatar: Boolean = false
+  ) {
     val parsed = Uri.parse(url)
     if (parsed.scheme != "http" && parsed.scheme != "https") {
-      promise.reject("svg_invalid_url", "SVG 地址无效。")
+      if (job.complete()) promise.reject("svg_invalid_url", "SVG 地址无效。")
       return
     }
     val request = try {
@@ -643,19 +651,28 @@ private object SvgDocumentFetcherRuntime {
         }
         .build()
     } catch (error: Exception) {
-      promise.reject("svg_invalid_request", "SVG 请求无效。", error)
+      if (job.complete()) promise.reject("svg_invalid_request", "SVG 请求无效。", error)
       return
     }
-    val call = NetworkProxyRuntime.imageCallFactory.newCall(request)
+    val call = calls.newCall(request)
     val maxBytes = if (avatar) MAX_AVATAR_SVG_BYTES else MAX_SVG_BYTES
     call.timeout().timeout(boundedSvgFetchTimeoutMs(timeoutMs), TimeUnit.MILLISECONDS)
-    fun resolveOnMain(value: Any?) { mainHandler.post { promise.resolve(value) } }
-    fun rejectFetch(error: IOException) { mainHandler.post { promise.reject("svg_fetch_failed", "SVG 读取失败。", error) } }
+    job.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
+    if (!job.isActive) return
+    fun resolveOnMain(value: Any?) { mainHandler.post { if (job.complete()) promise.resolve(value) } }
+    fun rejectFetch(error: IOException) {
+      mainHandler.post {
+        if (!job.complete()) return@post
+        if (error.isImageNetworkTimeout()) promise.reject("svg_fetch_timeout", "SVG 读取超时。", error)
+        else promise.reject("svg_fetch_failed", "SVG 读取失败。", error)
+      }
+    }
     call.enqueue(object : Callback {
       override fun onFailure(call: Call, error: IOException) = rejectFetch(error)
 
       override fun onResponse(call: Call, response: Response) {
         response.use {
+          if (!job.isActive) return
           val contentType = response.header("Content-Type")
           val unspecified = avatar && (
             contentType.isNullOrBlank() || contentType.substringBefore(';').trim().equals("application/octet-stream", true)
@@ -669,6 +686,7 @@ private object SvgDocumentFetcherRuntime {
           } catch (error: IOException) {
             return rejectFetch(error)
           } ?: return resolveOnMain(null)
+          if (!job.isActive) return
           resolveOnMain(Arguments.createMap().apply {
             putString("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
             putBoolean("noStore", response.cacheControl.noStore)
@@ -717,16 +735,23 @@ internal class SvgPosterRenderer(
     return webView != null
   }
 
-  fun enqueue(context: Context, svgBase64: String, cacheKey: String?, timeoutMs: Long, promise: Promise) {
+  fun enqueue(
+    context: Context, svgBase64: String, cacheKey: String?, timeoutMs: Long,
+    promise: Promise, job: CompletableJob = Job()
+  ) {
     if (!tryAdmit()) {
-      promise.reject("svg_queue_full", "SVG 海报渲染队列已满。")
+      if (job.complete()) promise.reject("svg_queue_full", "SVG 海报渲染队列已满。")
       return
     }
     val request = RenderRequest(
       ids.getAndIncrement(), context, svgBase64, cacheKey,
-      timeoutMs.coerceIn(1L, TOTAL_RENDER_TIMEOUT_MS), promise
+      timeoutMs.coerceIn(1L, TOTAL_RENDER_TIMEOUT_MS), promise, job
     )
+    job.invokeOnCompletion { cause ->
+      if (cause != null) mainHandler.post { settle(request, success = false) {} }
+    }
     mainHandler.post {
+      if (!job.isActive) return@post
       val remainingMs = request.deadlineUptimeMs - SystemClock.uptimeMillis()
       if (remainingMs <= 0L) return@post timeout(request)
       val timeout = Runnable { timeout(request) }
@@ -750,6 +775,7 @@ internal class SvgPosterRenderer(
     check(Looper.myLooper() == Looper.getMainLooper())
     if (active != null || rendererLease is SvgRendererLease.Clearing) return
     val request = queue.pollFirst() ?: return
+    if (!request.job.isActive) return settle(request, success = false) {}
     request.prepare()
     active = request
     submitRequestWork(request, "svg_render_failed", "SVG 海报准备失败。") {
@@ -759,7 +785,7 @@ internal class SvgPosterRenderer(
       }
       val prepared = preparePoster(request)
       mainHandler.post {
-        if (active !== request) return@post
+        if (active !== request || !request.job.isActive) return@post
         if (prepared.cacheHit) {
           succeed(request, prepared, Uri.fromFile(checkNotNull(prepared.outputFile)).toString())
         } else {
@@ -776,7 +802,7 @@ internal class SvgPosterRenderer(
     cleanup: (() -> Unit)? = null,
     work: () -> Unit
   ) {
-    val accepted = submit {
+    val task = FutureTask {
       try {
         work()
       } catch (error: OutOfMemoryError) {
@@ -785,11 +811,19 @@ internal class SvgPosterRenderer(
         mainHandler.post { fail(request, error.code, error.message ?: fallbackMessage, error) }
       } catch (error: Exception) {
         mainHandler.post { fail(request, fallbackCode, error.message ?: fallbackMessage, error) }
+      }
+    }
+    val cancellation = request.job.invokeOnCompletion { cause -> if (cause != null) task.cancel(true) }
+    val accepted = submit {
+      try {
+        task.run()
       } finally {
+        cancellation.dispose()
         cleanup?.invoke()
       }
     }
     if (!accepted) {
+      cancellation.dispose()
       cleanup?.invoke()
       fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
     }
@@ -962,6 +996,7 @@ internal class SvgPosterRenderer(
         Uri.fromFile(file).toString()
       } ?: InlinePosterPng().use { png ->
         encodePng(bitmap, png)
+        if (!request.canEncode) return@submitRequestWork
         png.dataUri()
       }
       mainHandler.post { succeed(request, prepared, uri) }
@@ -995,6 +1030,7 @@ internal class SvgPosterRenderer(
     check(Looper.myLooper() == Looper.getMainLooper())
     val file = request.encodingFile
     if (!request.settle()) return
+    val completed = request.job.complete()
     request.totalTimeout?.let(mainHandler::removeCallbacks)
     request.visualTimeout?.let(mainHandler::removeCallbacks)
     request.totalTimeout = null
@@ -1004,10 +1040,11 @@ internal class SvgPosterRenderer(
     admittedRequests.decrementAndGet()
     if (file != null) {
       // A timeout can race rename or its receipt. Roll back on the serial worker before the next lookup.
-      if (success) publication.accept(file) else submit { publication.discardUnaccepted() }
+      if (success && completed) publication.accept(file) else submit { publication.discardUnaccepted() }
     }
-    if (wasActive || (active == null && queue.isEmpty())) releaseRendererAfterSettle()
-    notify()
+    if (wasActive && !completed) webView?.let(::destroyRenderer)
+    else if (wasActive || (active == null && queue.isEmpty())) releaseRendererAfterSettle()
+    if (completed) notify()
     startNext()
   }
 
@@ -1061,22 +1098,56 @@ internal fun enqueueSvgPosterForTest(
   timeoutMs: Long = TOTAL_RENDER_TIMEOUT_MS
 ) = svgPosterRenderer.enqueue(context.applicationContext, svgBase64, cacheKey, timeoutMs, promise)
 
-class SvgRendererModule(
-  private val reactContext: ReactApplicationContext
+class SvgRendererModule internal constructor(
+  private val reactContext: ReactApplicationContext,
+  private val calls: Call.Factory = NetworkProxyRuntime.imageCallFactory,
+  private val renderer: SvgPosterRenderer = svgPosterRenderer
 ) : ReactContextBaseJavaModule(reactContext) {
+  private val lifetime = Job()
+  private val requests = ConcurrentHashMap<String, CompletableJob>()
+
   override fun getName(): String = "SvgRendererModule"
 
-  @ReactMethod
-  fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) =
-    SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise)
+  override fun invalidate() {
+    lifetime.cancel()
+    super.invalidate()
+  }
+
+  private fun start(id: String, promise: Promise, run: (CompletableJob) -> Unit) {
+    val job = Job(lifetime)
+    if (requests.putIfAbsent(id, job) != null) {
+      job.cancel()
+      promise.reject("svg_duplicate_request", "SVG 请求编号重复。")
+      return
+    }
+    job.invokeOnCompletion { cause ->
+      requests.remove(id, job)
+      if (cause != null) promise.reject("svg_cancelled", "SVG 请求已取消。")
+    }
+    if (!job.isActive) return
+    try {
+      run(job)
+    } catch (error: Exception) {
+      if (job.complete()) promise.reject("svg_request_failed", "SVG 请求启动失败。", error)
+    }
+  }
 
   @ReactMethod
-  fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) =
-    SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise, avatar = true)
+  fun cancelSvgRequest(id: String) {
+    requests[id]?.cancel()
+  }
 
   @ReactMethod
-  fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise) =
-    svgPosterRenderer.enqueue(reactContext.applicationContext, svgBase64, cacheKey, timeoutMs.toLong(), promise)
+  fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, id: String, promise: Promise) =
+    start(id, promise) { SvgDocumentFetcherRuntime.fetch(calls, url, headers, timeoutMs, promise, it) }
+
+  @ReactMethod
+  fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, id: String, promise: Promise) =
+    start(id, promise) { SvgDocumentFetcherRuntime.fetch(calls, url, headers, timeoutMs, promise, it, avatar = true) }
+
+  @ReactMethod
+  fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, id: String, promise: Promise) =
+    start(id, promise) { renderer.enqueue(reactContext.applicationContext, svgBase64, cacheKey, timeoutMs.toLong(), promise, it) }
 }
 
 class SvgRendererPackage : BaseReactPackage() {

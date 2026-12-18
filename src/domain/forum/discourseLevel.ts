@@ -46,6 +46,18 @@ export interface DiscourseLevelProfile {
   fetchedAt: string;
 }
 
+export function formatDiscourseLevelValue(value: number | undefined, unit?: DiscourseLevelRequirement['unit']) {
+  if (value === undefined) return '—';
+  if (unit !== 'seconds') return String(value);
+  const minutes = Math.floor(value / 60);
+  if (minutes >= 60) {
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return rest ? `${hours}小时${rest}分` : `${hours}小时`;
+  }
+  return `${minutes}分`;
+}
+
 export function formatDiscourseLevelHeading({
   currentLevel,
   targetLevel,

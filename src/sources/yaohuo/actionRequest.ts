@@ -1,4 +1,5 @@
 import { isYaohuoContentHost } from '@/domain/forum/topicLinkIdentity.cjs';
+import type { Reply } from '@/domain/forum/models';
 import { YAOHUO_BASE_URL } from './protocol';
 import { YAOHUO_FILE_REPLY_PATH, YAOHUO_REPLY_FILE_LIMIT, type YaohuoReplyFile } from './replyFiles';
 
@@ -8,6 +9,16 @@ export interface YaohuoActionRequest {
   headers: Record<string, string>;
   body?: string;
   replyFiles?: readonly YaohuoReplyFile[];
+  replyDeletion?: YaohuoReplyDeletion;
+}
+
+export const YAOHUO_REPLY_DELETE_PATH = '/bbs/book_re_del.aspx?format=json';
+export interface YaohuoReplyDeletion {
+  topicId: string;
+  replyId: string;
+  classId: string;
+  floor: number;
+  quote: NonNullable<Reply['yaohuoDeleteQuote']>;
 }
 
 export const YAOHUO_MESSAGE_MAX_LENGTH = 2000;
@@ -97,7 +108,9 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
   const queryNames = [...url.searchParams.keys()].map((name) => name.toLowerCase());
   if (
     !/^(go|godel)$/i.test(url.searchParams.get('action') || '') ||
-    ['action', 'id', 'reid', 'classid'].some((name) => queryNames.filter((key) => key === name).length > 1)
+    ['action', 'id', 'reid', 'classid', 'siteid', 'lpage', 'page'].some(
+      (name) => queryNames.filter((key) => key === name).length > 1
+    )
   ) {
     throw new Error('妖火删除链接不正确');
   }
@@ -174,7 +187,6 @@ export function buildYaohuoReplyRequest({
     return { path: YAOHUO_FILE_REPLY_PATH, method: 'POST', headers: {}, body: params.toString(), replyFiles: files };
   }
   const params = new URLSearchParams({
-    face: String(face ?? '').trim(),
     content: normalizeYaohuoReplyContent(content),
     action: 'add',
     id: cleanPositiveInteger(topicId, '帖子 id'),
@@ -182,6 +194,7 @@ export function buildYaohuoReplyRequest({
     lpage: '1',
     g: '快速回复'
   });
+  if (face?.trim()) params.set('face', face.trim());
   if (notifyTopicAuthor) params.set('sendmsg', '1');
   if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
   if (Boolean(replyFloor) !== Boolean(toUserId)) throw new Error('妖火定向回复目标不完整');
@@ -194,7 +207,10 @@ export function buildYaohuoReplyRequest({
     path: '/bbs/book_re.aspx',
     method: 'POST',
     headers: {
-      'content-type': 'application/x-www-form-urlencoded'
+      accept: '*/*',
+      'content-type': 'application/x-www-form-urlencoded;charset=utf-8;',
+      'sec-fetch-dest': 'empty',
+      'sec-fetch-mode': 'cors'
     },
     body: params.toString()
   };
@@ -203,17 +219,31 @@ export function buildYaohuoReplyRequest({
 export function buildYaohuoDeleteReplyRequest({
   deletePath,
   expectedTopicId,
-  expectedReplyId
+  expectedReplyId,
+  floor,
+  quote
 }: {
   deletePath: string;
   expectedTopicId: string;
   expectedReplyId?: number;
+  floor: Reply['floor'];
+  quote: Reply['yaohuoDeleteQuote'];
 }): YaohuoActionRequest {
-  const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId, replyId: expectedReplyId?.toString() });
+  const { url, topicId, replyId } = yaohuoDeleteUrl(deletePath, {
+    topicId: expectedTopicId,
+    replyId: expectedReplyId?.toString()
+  });
+  if (!floor || !Number.isSafeInteger(floor) || floor < 1 || !quote) throw new Error('请刷新原帖核对删除楼层和费用');
   return {
-    path: `${url.pathname}${url.search}`,
-    method: 'GET',
-    headers: {}
+    path: YAOHUO_REPLY_DELETE_PATH,
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'sec-fetch-dest': 'empty',
+      'sec-fetch-mode': 'cors'
+    },
+    replyDeletion: { topicId, replyId, classId: url.searchParams.get('classid')!, floor, quote }
   };
 }
 

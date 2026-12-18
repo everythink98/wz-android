@@ -1,10 +1,13 @@
 import { HTMLElement } from 'node-html-parser';
 import { normalizeTopicId } from '@/domain/forum/numericValues';
+import { parseUrl } from '@/domain/forum/safeUrls';
+import { forumTopicIdentity } from '@/domain/forum/topicLinkIdentity.cjs';
 import { mergeTopics, TopicMerge } from '@/domain/forum/feed';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
   RequestCanceledError,
+  waitForNextRequest,
   withAbortableTimeout,
   type RequestOptions
 } from '@/platform/network/request';
@@ -55,12 +58,14 @@ import {
 } from './protocol';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { orientReplyWindow } from '@/sources/replyWindows';
+import type { TopicRecovery } from '@/sources/readAttempt';
 import { findReplyLocation, matchesReplyLocation } from '@/domain/forum/replyLocation';
 
 const HTML_LIST_PAGE_SIZE = 20;
 const V2EX_FEED_CURSOR_LIMIT = 200;
 const V2EX_LINKED_REPLY_PAGE_LIMIT = 100;
 const V2EX_REPLY_PAGE_SIZE = 100;
+const V2EX_TOPIC_JSON_GRACE_MS = 2_000;
 const V2EX_HTML_TIMEZONE = '+08:00';
 const V2EX_RELATIVE_TIME =
   /\b(?:(?:\d{1,4}\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|[smhdw])\s*){1,3}ago|just now|yesterday)\b|(?:\d{1,4}\s*(?:年|个月|周|天|小时|分钟|秒)\s*){1,3}前|刚刚|刚才|昨天|前天/i;
@@ -318,11 +323,8 @@ function v2exStructuredCounts(root: HTMLElement) {
       if (/ViewAction/i.test(type)) viewCount ??= v2exStructuredCount(stat.userInteractionCount);
     }
   }
-  return {
-    replyCount: replies ?? commentCount,
-    replyCountConflict: replies !== undefined && commentCount !== undefined && replies !== commentCount,
-    viewCount
-  };
+  const replyCountConflict = replies !== undefined && commentCount !== undefined && replies !== commentCount;
+  return { replyCount: replyCountConflict ? undefined : (replies ?? commentCount), replyCountConflict, viewCount };
 }
 
 function parseV2exTopicUpvoteCount(root: ReturnType<typeof parseHtml>) {
@@ -619,31 +621,19 @@ function v2exReplyPageIsComplete(
   currentPage: number,
   knownReplyCount?: number
 ) {
-  const declaredCount = detail.replyCount ?? knownReplyCount;
+  if (detail.replyCountConflict || detail.replyNodeCount !== replies.length) return false;
+  const count = knownReplyCount ?? detail.replyCount;
+  if (detail.replyCount !== undefined && count !== detail.replyCount) return false;
   const hasLaterPage = detail.linkedPages.some((page) => page > currentPage);
-  const expectedFirstFloor = (currentPage - 1) * V2EX_REPLY_PAGE_SIZE + 1;
-  const expectedLastFloor =
-    typeof declaredCount === 'number'
-      ? Math.min(currentPage * V2EX_REPLY_PAGE_SIZE, declaredCount)
-      : hasLaterPage
-        ? currentPage * V2EX_REPLY_PAGE_SIZE
-        : undefined;
-  const countAgrees =
-    (typeof declaredCount === 'number' || hasLaterPage) &&
-    !detail.replyCountConflict &&
-    (typeof detail.replyCount !== 'number' ||
-      typeof knownReplyCount !== 'number' ||
-      detail.replyCount === knownReplyCount) &&
-    (typeof declaredCount !== 'number' || !hasLaterPage || currentPage * V2EX_REPLY_PAGE_SIZE < declaredCount) &&
-    (typeof declaredCount !== 'number' || declaredCount <= currentPage * V2EX_REPLY_PAGE_SIZE || hasLaterPage);
+  const pageEnd = currentPage * V2EX_REPLY_PAGE_SIZE;
+  // A link proves a full page is expected. Only a count can confirm the last page.
+  const requiresNextPage = count === undefined || count > pageEnd;
+  if (hasLaterPage !== requiresNextPage) return false;
+  if (!replies.length) return detail.replyCount === 0;
+  const offset = pageEnd - V2EX_REPLY_PAGE_SIZE;
   return (
-    countAgrees &&
-    detail.replyNodeCount === replies.length &&
-    (replies.length === 0
-      ? detail.replyCount === 0
-      : typeof expectedLastFloor === 'number' &&
-        replies.length === expectedLastFloor - expectedFirstFloor + 1 &&
-        replies.every((reply, index) => reply.floor === expectedFirstFloor + index))
+    replies.length === Math.min(count ?? pageEnd, pageEnd) - offset &&
+    replies.every((reply, index) => reply.floor === offset + index + 1)
   );
 }
 
@@ -770,14 +760,22 @@ function nextV2exRecentPage(
   return { page: page + 1, firstId: descending ? tail.id : undefined };
 }
 
-export async function fetchJson<T>(url: string, options: V2exOptions = {}) {
-  const response = await fetchWithTimeout(
+function requestJson(url: string, options: V2exOptions, signal?: AbortSignal) {
+  return fetchWithTimeout(
     url,
     {
+      signal,
       headers: { Accept: 'application/json,text/plain,*/*', Referer: BASE_URL }
     },
     options
   );
+}
+
+export async function fetchJson<T>(url: string, options: V2exOptions = {}) {
+  return readJson<T>(await requestJson(url, options));
+}
+
+async function readJson<T>(response: Response) {
   const body = await response.text();
   if (!response.ok) {
     let payload: unknown;
@@ -801,14 +799,12 @@ export async function fetchJson<T>(url: string, options: V2exOptions = {}) {
   }
 }
 
+function htmlRequestInit() {
+  return { headers: { Accept: 'text/html,application/xhtml+xml,*/*', Referer: BASE_URL } };
+}
+
 export async function fetchText(url: string, options: V2exOptions = {}) {
-  const response = await fetchWithTimeout(
-    url,
-    {
-      headers: { Accept: 'text/html,application/xhtml+xml,*/*', Referer: BASE_URL }
-    },
-    options
-  );
+  const response = await fetchWithTimeout(url, htmlRequestInit(), options);
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
@@ -1156,27 +1152,102 @@ function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
   });
 }
 
+class V2exTopicMismatchError extends Error {
+  constructor() {
+    super('V2EX 返回的主题与请求不符');
+  }
+}
+
 function requestedV2exTopic(data: unknown, id: string) {
   const raw = Array.isArray(data) ? data[0] : undefined;
   const topic = normalizeApiTopic(raw);
   if (!isRecord(raw) || !topic) throw new Error('V2EX 主题不存在');
-  if (topic.id !== normalizeTopicId(id)) throw new Error('V2EX 返回的主题与请求不符');
+  if (topic.id !== normalizeTopicId(id)) throw new V2exTopicMismatchError();
   return { topic, raw };
 }
 
-export async function getV2exTopic(
+type TopicOptions = V2exOptions & { replyLimit?: number; topicRecovery?: TopicRecovery };
+
+async function requestTopicJson(
   id: string,
-  options: V2exOptions & { replyLimit?: number } = {}
-): Promise<TopicDetail> {
-  let detailHtmlFailed = false;
-  const [topicData, detailHtml] = await Promise.all([
-    fetchJson<unknown[]>(`${BASE_URL}/api/topics/show.json?id=${encodeURIComponent(id)}`, options),
-    fetchText(`${BASE_URL}/t/${encodeURIComponent(id)}`, options).catch(() => {
-      detailHtmlFailed = true;
-      return '';
-    })
-  ]);
-  const { topic, raw: rawTopic } = requestedV2exTopic(topicData, id);
+  resource: 'topics' | 'replies',
+  options: V2exOptions,
+  signal?: AbortSignal
+) {
+  const endpoint = new URL(`/api/${resource}/show.json`, BASE_URL);
+  const parameter = resource === 'topics' ? 'id' : 'topic_id';
+  endpoint.searchParams.set(parameter, id);
+  if (resource === 'replies') endpoint.searchParams.set('page', '1');
+  const response = await requestJson(endpoint.href, options, signal);
+  if (response.ok && response.url) {
+    const resolved = parseUrl(response.url);
+    const ids = resolved?.searchParams.getAll(parameter);
+    if (
+      resolved?.origin !== endpoint.origin ||
+      resolved.pathname !== endpoint.pathname ||
+      ids?.length !== 1 ||
+      ids[0] !== id
+    )
+      throw new V2exTopicMismatchError();
+  }
+  return response;
+}
+
+function requestTopicHtml(id: string, page: number, options: V2exOptions, signal?: AbortSignal) {
+  const url = `${BASE_URL}/t/${encodeURIComponent(id)}${page === 1 ? '' : `?p=${page}`}`;
+  return fetchWithTimeout(url, { ...htmlRequestInit(), signal }, options, async (response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (response.url) {
+      const resolved = parseUrl(response.url);
+      const identity = resolved && forumTopicIdentity(resolved);
+      if (identity?.source !== 'v2ex' || identity.id !== normalizeTopicId(id)) throw new V2exTopicMismatchError();
+    }
+    return response.text();
+  });
+}
+
+function requestTopic(id: string, options: TopicOptions) {
+  const html = new AbortController();
+  return withAbortableTimeout(
+    async (signal) => {
+      // Both JSON attempts share this deadline. HTML retains its own partial-result fallback.
+      const jsonOptions = { fetcher: options.fetcher, signal, timeoutMs: 0 };
+      const pending = new AbortController();
+      const first = requestTopicJson(id, 'topics', jsonOptions, pending.signal);
+      const page = requestTopicHtml(id, 1, options, html.signal).catch(() => undefined);
+      const grace = page.then(async (html) => {
+        // Once we have HTML, even a short deadline must not replay the whole topic.
+        if (
+          !html?.trim() ||
+          pending.signal.aborted ||
+          signal.aborted ||
+          options.topicRecovery?.retainResponse() === false
+        )
+          return first;
+        await waitForNextRequest(V2EX_TOPIC_JSON_GRACE_MS, pending.signal);
+      });
+      // Race receipt of the response, not parsing. Stop the loser before retrying.
+      const response = await Promise.race([first, grace])
+        .catch((error: unknown) => {
+          if (!options.topicRecovery?.canRetryInterruption(error)) throw error;
+        })
+        .finally(() => pending.abort());
+      if (signal.aborted) throw new RequestCanceledError();
+      if (response) options.topicRecovery?.retainResponse();
+      const topicData = await readJson<unknown[]>(response ?? (await requestTopicJson(id, 'topics', jsonOptions)));
+      return { ...requestedV2exTopic(topicData, id), page };
+    },
+    { signal: options.signal, timeoutMs: options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS }
+  ).catch((error: unknown) => {
+    html.abort();
+    throw error;
+  });
+}
+
+export async function getV2exTopic(id: string, options: TopicOptions = {}): Promise<TopicDetail> {
+  const { topic, raw: rawTopic, page: htmlRequest } = await requestTopic(id, options);
+  const detailHtml = await htmlRequest;
+  if (options.signal?.aborted) throw new RequestCanceledError();
   const page = detailHtml ? v2exReplyDocument(detailHtml, id) : null;
   const htmlDetail = page && parseV2exReplyDetail(page, id);
   const tags = page && parseV2exTags(page.root);
@@ -1190,15 +1261,11 @@ export async function getV2exTopic(
       ? v2exHtmlAccessRequirement(page.root)
       : undefined;
   const replies = visibleV2exHtmlReplyPage(htmlDetail, 1);
-  const htmlReplyCount = htmlDetail?.replyCountConflict ? undefined : htmlDetail?.replyCount;
+  const htmlReplyCount = htmlDetail?.replyCount;
   const htmlReplyNodeCount = htmlDetail?.replyNodeCount || 0;
   const replyNextPage = htmlDetail?.linkedPages.find((page) => page > 1) ?? null;
   const replyCount = credibleV2exReplyCount(htmlReplyCount ?? topic.replyCount, replies, replyNextPage !== null);
-  const replyWindowComplete = Boolean(
-    htmlDetail &&
-    v2exReplyPageIsComplete(htmlDetail, replies, 1, replyCount) &&
-    (replies.length > 0 || replyCount === 0)
-  );
+  const replyWindowComplete = htmlDetail && v2exReplyPageIsComplete(htmlDetail, replies, 1, replyCount);
   const parserVariant = replyWindowComplete
     ? typeof htmlReplyCount === 'number'
       ? 'html-topic'
@@ -1225,7 +1292,7 @@ export async function getV2exTopic(
     candidateCount: 1 + htmlReplyNodeCount,
     validCount: 1 + replies.length,
     droppedCount: Math.max(0, htmlReplyNodeCount - replies.length),
-    partialErrorCount: Number(detailHtmlFailed)
+    partialErrorCount: Number(detailHtml === undefined)
   });
 }
 
@@ -1260,14 +1327,7 @@ export async function getV2exReplies(
 ): Promise<RepliesResponse> {
   const order = options.order || 'oldest';
   const position = options.position || ({ kind: 'start' } as const);
-  const readHtmlPage = async (page: number) =>
-    v2exReplyDocument(
-      await fetchText(
-        page === 1 ? `${BASE_URL}/t/${encodeURIComponent(id)}` : `${BASE_URL}/t/${encodeURIComponent(id)}?p=${page}`,
-        options
-      ),
-      id
-    );
+  const readHtmlPage = async (page: number) => v2exReplyDocument(await requestTopicHtml(id, page, options), id);
   const replyWindow = (
     detail: V2exHtmlDetail,
     currentPage: number,
@@ -1275,13 +1335,7 @@ export async function getV2exReplies(
     knownPages: Iterable<number> = detail.linkedPages,
     knownReplyCount = options.replyCount
   ) => {
-    const declaredTotalCount =
-      detail.replyCountConflict ||
-      (typeof detail.replyCount === 'number' &&
-        typeof knownReplyCount === 'number' &&
-        detail.replyCount !== knownReplyCount)
-        ? knownReplyCount
-        : (detail.replyCount ?? knownReplyCount);
+    const declaredTotalCount = knownReplyCount ?? detail.replyCount;
     const complete = v2exReplyPageIsComplete(detail, replies, currentPage, knownReplyCount);
     const { previousPage, nextPage } = v2exReplyPageNeighbors(knownPages, currentPage);
     const totalCount = credibleV2exReplyCount(declaredTotalCount, replies, nextPage !== null);
@@ -1327,13 +1381,13 @@ export async function getV2exReplies(
   try {
     first = parseV2exReplyDetail(await readHtmlPage(1), id);
   } catch (error) {
-    if (options.signal?.aborted) throw error;
+    if (options.signal?.aborted || error instanceof V2exTopicMismatchError) throw error;
     first = null;
   }
   const target = position.kind === 'target' ? position.target : undefined;
   const firstReplies = visibleV2exHtmlReplyPage(first, 1, target);
-  if (first && (firstReplies.length > 0 || (!first.replyCountConflict && first.replyCount === 0))) {
-    const count = first.replyCountConflict ? options.replyCount : (first.replyCount ?? options.replyCount);
+  if (first && (firstReplies.length > 0 || first.replyCount === 0)) {
+    const count = first.replyCount ?? options.replyCount;
     const known = new Set([1, ...first.linkedPages]);
     if (target && !matchesV2exTarget(firstReplies, target)) {
       const visited = new Set([1]);
@@ -1370,15 +1424,9 @@ export async function getV2exReplies(
   }
 
   // No visible HTML replies were available. Preserve any off-page metadata for API rows.
-  const topicData = await fetchJson<unknown[]>(
-    `${BASE_URL}/api/topics/show.json?id=${encodeURIComponent(id)}`,
-    options
-  );
+  const topicData = await readJson<unknown[]>(await requestTopicJson(id, 'topics', options));
   const { topic } = requestedV2exTopic(topicData, id);
-  const replyData = await fetchJson<unknown>(
-    `${BASE_URL}/api/replies/show.json?topic_id=${encodeURIComponent(id)}&page=1`,
-    options
-  );
+  const replyData = await readJson<unknown>(await requestTopicJson(id, 'replies', options));
   if (!Array.isArray(replyData)) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
   const apiRows: unknown[] = replyData;
   const apiReplies = uniqueV2exReplies(

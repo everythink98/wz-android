@@ -241,7 +241,7 @@ export function useTopicAttachmentUploadController({
       const promise = (async () => {
         const markups: string[] = [];
         let pendingVerification: { message: string; ticket: WritableSessionTicket } | undefined;
-        const updateFile = async (uri: string, patch: Partial<TopicDraftAttachment>) => {
+        const changeFile = (uri: string, patch: Partial<TopicDraftAttachment>) => {
           const current = draftRef.current;
           if (!current || current.id !== value.id || current.identityKey !== value.identityKey)
             throw new Error('上传所属草稿已变化，请先核对上传结果');
@@ -251,11 +251,11 @@ export function useTopicAttachmentUploadController({
             updatedAt: Date.now(),
             attachments: current.attachments.map((file) => (file.uri === uri ? { ...file, ...patch } : file))
           };
-          // Account restoration waits for this promise. Persist the original owner's confirmed
-          // result even if its session was replaced or this screen has already unmounted.
           installDraft(next);
-          await persist(next);
+          return next;
         };
+        // Account restoration waits for this promise, including receipts that arrive after unmount.
+        const updateFile = (uri: string, patch: Partial<TopicDraftAttachment>) => persist(changeFile(uri, patch));
         try {
           const bed = requiresReview
             ? await confirmUploadRetry(
@@ -285,7 +285,13 @@ export function useTopicAttachmentUploadController({
               await updateFile(currentFile.uri, { status: unknown ? 'unknown' : 'failed', error: message });
               throw new Error(message);
             }
-            await updateFile(file.uri, { status: 'uploading', error: undefined });
+            try {
+              await updateFile(file.uri, { status: 'uploading', error: undefined });
+            } catch (error) {
+              // No transfer has started. Restore only this file in the latest draft, preserving concurrent edits.
+              changeFile(file.uri, { status: currentFile.status, error: currentFile.error });
+              throw error;
+            }
             const dispatchState: RequestDispatchState = { mayHaveSent: false };
             let confirmedMarkup: string | undefined;
             let placeholder: { editor: StructuredReplyComposerHandle; id: string } | undefined;

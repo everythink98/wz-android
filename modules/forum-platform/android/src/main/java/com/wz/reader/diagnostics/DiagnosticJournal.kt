@@ -337,9 +337,10 @@ object DiagnosticJournal {
   }
 
   @Synchronized private fun writeCrash(lines: String) {
-    require(lines.toByteArray().size <= MAX_CRASH_BYTES)
+    val bytes = lines.toByteArray()
+    require(bytes.size <= MAX_CRASH_BYTES)
     val directory = binding.directory ?: error("diagnostic storage unavailable")
-    atomicDiagnosticWrite(File(directory, "crash.jsonl"), lines)
+    atomicFileWrite(File(directory, "crash.jsonl"), bytes, "WZ.Diagnostics.Fsync")
   }
 
   fun appendJs(lines: String) {

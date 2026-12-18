@@ -890,41 +890,35 @@ describe('linux.do level profile', () => {
     expect((await getLinuxDoLevelProfile({ fetcher })).currentLevel).toBe(0);
   });
 
-  it('uses the current session trust level when my summary omits it', async () => {
-    const requests: string[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      requests.push(input);
-      if (input === 'https://linux.do/my/summary.json') {
-        return jsonResponse({
-          user_summary: {
-            user: { username: 'alice' },
-            days_visited: 1,
-            likes_given: 0,
-            likes_received: 0,
-            post_count: 0,
-            topics_entered: 1,
-            posts_read_count: 1,
-            time_read: 60
-          }
-        });
-      }
-      if (input === 'https://linux.do/session/current.json') {
-        return jsonResponse({
-          current_user: { username: 'alice', trust_level: 1 }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
+  it.each([
+    {
+      missing: 'trust level',
+      summary: { user: { username: 'alice' }, days_visited: 1, topics_entered: 1, posts_read_count: 1, time_read: 60 }
+    },
+    {
+      missing: 'username',
+      summary: { trust_level: 1, days_visited: 3, topics_entered: 6, posts_read_count: 40, time_read: 800 }
+    },
+    {
+      missing: 'trust level in the fallback summary',
+      fallback: true,
+      summary: { username: 'alice', topics_entered: 5, posts_read_count: 30, time_read: 600 }
+    }
+  ])('uses the current session when missing $missing', async ({ summary, fallback }) => {
+    const mine = 'https://linux.do/my/summary.json';
+    const current = 'https://linux.do/session/current.json';
+    const byName = 'https://linux.do/u/alice/summary.json';
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === current) return jsonResponse({ current_user: { username: 'alice', trust_level: 1 } });
+      if (fallback && url === mine)
+        return new Response('<html>not json</html>', { headers: { 'content-type': 'text/html' } });
+      if (url !== (fallback ? byName : mine)) throw new Error(`unexpected ${url}`);
+      return jsonResponse({
+        user_summary: fallback ? summary : { likes_given: 0, likes_received: 0, post_count: 0, ...summary }
+      });
     });
-
-    const profile = await getLinuxDoLevelProfile({
-      fetcher
-    });
-
-    expect(profile).toMatchObject({
-      username: 'alice',
-      currentLevel: 1,
-      targetLevel: 2
-    });
+    const profile = await getLinuxDoLevelProfile({ fetcher });
+    expect(profile).toMatchObject({ username: 'alice', currentLevel: 1, targetLevel: 2 });
     expect(profile.requirements.map((item) => item.key)).toEqual([
       'days_visited',
       'likes_given',
@@ -934,86 +928,6 @@ describe('linux.do level profile', () => {
       'posts_read_count',
       'time_read'
     ]);
-    expect(requests).toEqual(['https://linux.do/my/summary.json', 'https://linux.do/session/current.json']);
-  });
-
-  it('uses the current session username when my summary omits it', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://linux.do/my/summary.json') {
-        return jsonResponse({
-          user_summary: {
-            trust_level: 1,
-            days_visited: 3,
-            likes_given: 0,
-            likes_received: 0,
-            post_count: 0,
-            topics_entered: 6,
-            posts_read_count: 40,
-            time_read: 800
-          }
-        });
-      }
-      if (input === 'https://linux.do/session/current.json') {
-        return jsonResponse({
-          current_user: { username: 'alice', trust_level: 1 }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await getLinuxDoLevelProfile({
-      fetcher
-    });
-
-    expect(profile).toMatchObject({
-      username: 'alice',
-      currentLevel: 1,
-      targetLevel: 2
-    });
-  });
-
-  it('keeps the current session trust level when the fallback summary does not include it', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://linux.do/my/summary.json') {
-        return new Response('<html>not json</html>', {
-          headers: { 'content-type': 'text/html' }
-        });
-      }
-      if (input === 'https://linux.do/session/current.json') {
-        return jsonResponse({
-          current_user: { username: 'alice', trust_level: 1 }
-        });
-      }
-      if (input === 'https://linux.do/u/alice/summary.json') {
-        return jsonResponse({
-          user_summary: {
-            username: 'alice',
-            topics_entered: 5,
-            posts_read_count: 30,
-            time_read: 600
-          }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const profile = await getLinuxDoLevelProfile({
-      fetcher
-    });
-
-    expect(profile).toMatchObject({
-      username: 'alice',
-      currentLevel: 1,
-      targetLevel: 2
-    });
-    expect(profile.requirements.map((item) => item.key)).toEqual([
-      'days_visited',
-      'likes_given',
-      'likes_received',
-      'post_count',
-      'topics_entered',
-      'posts_read_count',
-      'time_read'
-    ]);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(fallback ? [mine, current, byName] : [mine, current]);
   });
 });

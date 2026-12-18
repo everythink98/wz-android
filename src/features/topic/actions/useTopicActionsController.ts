@@ -1,6 +1,6 @@
 import {
   readDiscoursePolicyWriteBlock,
-  recordDiscoursePolicyReceipt,
+  submitDiscoursePolicy,
   selectDiscoursePolicyWriteBlock,
   useDiscoursePolicyState
 } from '@/platform/query/discoursePolicyCache';
@@ -32,12 +32,7 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import {
-  rejectUnauthorizedResponse,
-  RequestCanceledError,
-  withFetchGuard,
-  withRequestBeforeSend
-} from '@/platform/network/request';
+import { rejectUnauthorizedResponse, RequestCanceledError, withFetchGuard } from '@/platform/network/request';
 import { markQueryStale } from '@/platform/query/queryEntry';
 import {
   forumQueryKeys,
@@ -54,7 +49,8 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ReplyRefreshCommand } from '../model/types';
 import { canEditNodeSeekReply, canSubmitReplyToTopic } from './actionHelpers';
 import { decideTopicAction, type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
-import { HandledMutationError, isLoginRequiredError, isRawUnauthorized } from './topicActionDelivery';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
+import { HandledMutationError, isLoginRequiredError } from './topicActionDelivery';
 import type { ActionCacheKeys, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
 import { canDeleteTopicReply } from './topicReplyWriteCache';
 import { useTopicActionMutations } from './useTopicActionMutations';
@@ -494,9 +490,6 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         if (!isCurrent()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
         assertWritableTicket(ticket);
         if (!beforeSend) return;
-        if (readDiscoursePolicyWriteBlock(queryClient, ticket, policy)) {
-          throw new HandledMutationError('操作已提交，请刷新公告核对阅读状态', 'blocked', 'permission_denied');
-        }
         const { topicDetail, topicReplies } = currentViewRef.current;
         const opening = topicDetail?.policy;
         const current =
@@ -528,26 +521,31 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
           task: async (ticket) => {
             assertCurrent(ticket, true);
             try {
-              const result = await setLinuxDoPolicyAcceptance({
+              const result = await submitDiscoursePolicy(
+                queryClient,
+                ticket,
                 policy,
                 accepted,
-                signal: controller.signal,
-                userAgent: linuxDoUserAgent(),
-                fetcher: withRequestBeforeSend(withDiagnosticFetcher(trace, authenticatedFetcher), () =>
-                  assertCurrent(ticket, true)
-                )
-              });
+                (assertOwner, dispatchState) =>
+                  setLinuxDoPolicyAcceptance({
+                    policy,
+                    accepted,
+                    signal: controller.signal,
+                    userAgent: linuxDoUserAgent(),
+                    fetcher: withDiagnosticFetcher(trace, authenticatedFetcher),
+                    dispatchState,
+                    assertCurrent: () => {
+                      assertOwner();
+                      assertCurrent(ticket, true);
+                    }
+                  })
+              );
               assertCurrent(ticket);
               if (!result.confirmed) {
                 const message = result.message || '操作结果尚未确认，请刷新公告核对';
                 notify(message);
                 throw new HandledMutationError(message, 'failure', 'invalid_response');
               }
-              recordDiscoursePolicyReceipt(queryClient, ticket, {
-                postId: policy.postId,
-                version: policy.version,
-                accepted
-              });
               return {
                 afterSuccess: async () => {
                   if (!isCurrent()) return false;
@@ -572,7 +570,9 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
                 isLinuxDoCloudflareError(error)
               )
                 throw error;
-              const message = errorMessage(error);
+              const message = readDiscoursePolicyWriteBlock(queryClient, ticket, policy)
+                ? '操作结果尚未确认，请刷新公告核对'
+                : errorMessage(error);
               if (isLoginRequiredError(error)) openLogin('linuxdo', message);
               else notify(message);
               throw new HandledMutationError(message, 'failure', normalizeDiagnosticReason(error));

@@ -26,7 +26,7 @@ import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
-import { discourseAccountCount } from '@/sources/discourse/level';
+import { activityFromSummary } from '@/sources/discourse/level';
 import { discourseDisplayName } from '@/sources/discourse/model';
 import {
   LINUXDO_BASE_URL as BASE_URL,
@@ -134,6 +134,7 @@ export async function getLinuxDoUserDetails(
   const displayName = discourseDisplayName(user) || resolvedUsername;
   const avatar = avatarUrl(user.avatar_template);
   const levelLabel = linuxDoLevelLabel(user);
+  const { postCount, ...activity } = activityFromSummary(summary);
   return annotateSourceDiagnosticSummary(
     {
       source: 'linuxdo',
@@ -148,15 +149,9 @@ export async function getLinuxDoUserDetails(
           : typeof user.bio_excerpt === 'string'
             ? user.bio_excerpt
             : undefined,
-      topicCount: discourseAccountCount(summary.topic_count),
+      ...activity,
       // Discourse counts regular non-first posts here; first posts belong to topic_count.
-      replyCount: discourseAccountCount(summary.post_count),
-      daysVisited: discourseAccountCount(summary.days_visited),
-      topicsEntered: discourseAccountCount(summary.topics_entered),
-      postsReadCount: discourseAccountCount(summary.posts_read_count),
-      timeRead: discourseAccountCount(summary.time_read),
-      likesGiven: discourseAccountCount(summary.likes_given),
-      likesReceived: discourseAccountCount(summary.likes_received),
+      replyCount: postCount,
       ...(levelLabel ? { levelLabel } : {})
     },
     { parserVariant: 'discourse-user', candidateCount: 1, validCount: hasProfile ? 1 : 0, isParseEmpty: !hasProfile }

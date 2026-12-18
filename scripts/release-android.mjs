@@ -1,12 +1,21 @@
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import apkSigning from './apk-signing.cjs';
 import { aapt2FromApkSigner, findApkSignerJar, parseApkBadging } from './device-apk-signer.mjs';
-import { archiveDiagnosticSymbols } from './diagnostic-symbols.mjs';
+import { archiveDiagnosticSymbols, diagnosticSymbolDirectory } from './diagnostic-symbols.mjs';
 import {
   RELEASE_SIGNING_ENV_NAMES,
   RELEASE_REQUIRED_TRACKED_INPUTS,
@@ -19,6 +28,7 @@ import {
   resolveReleaseKeystorePath,
   restorePackageJsonAfterPrebuild,
   runReleaseBuildStages,
+  sharedSmokeApkPath,
   unsignedReleaseChildEnv
 } from './release-environment.mjs';
 
@@ -33,12 +43,12 @@ const { values: releaseOptions } = parseArgs({
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const androidDir = path.join(rootDir, 'android');
 const packageJsonPath = path.join(rootDir, 'package.json');
-const releaseApkFileName = 'app-arm64-v8a-release.apk';
-const releaseApkPath = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', releaseApkFileName);
+const releaseAbi = 'arm64-v8a';
+const releaseApkName = (abi) => `app-${abi}-release.apk`;
 const supportedSmokeApkAbis = new Set(['arm64-v8a', 'x86_64']);
 const developmentKeystorePath = path.join(androidDir, 'app', 'debug.keystore');
 const releaseManifestFileName = 'release-manifest.json';
-const releaseManifestPath = path.join(path.dirname(releaseApkPath), releaseManifestFileName);
+const deliveryRoot = path.join(rootDir, 'dist', 'android');
 const releaseEnvPath = path.join(rootDir, '.env.release.local');
 const appConfig = JSON.parse(readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
 const expectedReleaseSignerSha256 = normalizeSignerSha256(appConfig.expo?.extra?.releaseSignerSha256);
@@ -194,20 +204,20 @@ function fileSha256(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
-function writeReleaseManifest({
-  sha256,
-  signerSha256,
-  gitSha,
-  packageLockSha256,
-  npmVersion,
-  javaVersion,
-  gradleVersion,
-  builtAbis
-}) {
+function requireUnchangedApk(file, digest) {
+  if (!existsSync(file) || fileSha256(file) !== digest)
+    failReleasePreflight(new Error(`验证期间构建产物已变化，已停止发布 ${path.basename(file)}`));
+}
+
+function writeReleaseManifest(
+  directory,
+  { buildId, sha256, signerSha256, gitSha, packageLockSha256, npmVersion, javaVersion, gradleVersion, builtAbis }
+) {
   const defaultReplayDirectory = path.join(rootDir, 'tests', 'device');
   const replayDirectory = path.resolve(rootDir, releaseOptions['replay-directory'] || defaultReplayDirectory);
   const manifest = {
-    apkName: releaseApkFileName,
+    buildId,
+    apkName: releaseApkName(releaseAbi),
     sha256,
     packageName: appConfig.expo.android.package,
     versionName: appConfig.expo.version,
@@ -223,8 +233,38 @@ function writeReleaseManifest({
     verificationScope:
       releaseOptions['skip-verify'] || path.relative(defaultReplayDirectory, replayDirectory) ? 'targeted' : 'full'
   };
-  writeFileSync(releaseManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  console.log(`release manifest: ${releaseManifestPath}`);
+  writeFileSync(path.join(directory, releaseManifestFileName), `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+function publishRelease({ buildId, delivery, symbols, smokeApk, sharedSmoke }) {
+  const published = path.join(deliveryRoot, `${appConfig.expo.android.versionCode}-${buildId}`);
+  const archive = diagnosticSymbolDirectory(rootDir, buildId);
+  mkdirSync(path.dirname(archive), { recursive: true });
+  mkdirSync(path.dirname(sharedSmoke), { recursive: true });
+  // Only build-specific directories can be rolled back. Replace the shared smoke APK last.
+  const moved = [];
+  try {
+    for (const [source, target] of [
+      [symbols, archive],
+      [delivery, published]
+    ]) {
+      renameSync(source, target);
+      moved.push([source, target]);
+    }
+    renameSync(smokeApk, sharedSmoke);
+    return published;
+  } catch (error) {
+    const errors = [error];
+    for (const [source, target] of moved.reverse()) {
+      try {
+        renameSync(target, source);
+      } catch (rollbackError) {
+        errors.push(rollbackError);
+      }
+    }
+    if (errors.length > 1) throw new AggregateError(errors, '发布失败，未能完整撤回本次构建产物。');
+    throw error;
+  }
 }
 
 function loadReleaseEnvFile() {
@@ -338,25 +378,7 @@ try {
 run('node', ['scripts/check-version.mjs', '--require-previous-release']);
 verifySmokeEnv(releaseEnv);
 const smokeApkAbi = requestedSmokeApkAbi(releaseEnv.WZ_ANDROID_SMOKE_ABI);
-const releaseApkAbis = [...new Set(['arm64-v8a', smokeApkAbi])];
-const builtSmokeApkPath = path.join(
-  androidDir,
-  'app',
-  'build',
-  'outputs',
-  'apk',
-  'release',
-  `app-${smokeApkAbi}-release.apk`
-);
-const smokeApkPath = path.join(
-  androidDir,
-  'app',
-  'build',
-  'outputs',
-  'apk',
-  'release',
-  `app-${smokeApkAbi}-smoke-dev.apk`
-);
+const releaseApkAbis = [...new Set([releaseAbi, smokeApkAbi])];
 
 if (releaseOptions['skip-verify']) {
   console.log('Explicit --skip-verify: using separately completed targeted regression; full verify is not run.');
@@ -380,8 +402,18 @@ try {
 }
 const gradleVersion = gradleWrapperVersion();
 
+// Own the outputs before assembly. Neither ABI nor its symbols may come from a concurrent build.
+mkdirSync(deliveryRoot, { recursive: true });
+const stagingPrefix = path.join(deliveryRoot, '.verify-');
+const staging = mkdtempSync(stagingPrefix);
+process.once('exit', () => rmSync(staging, { recursive: true, force: true }));
+const appBuildDir = path.join(staging, 'app');
+const buildId = randomUUID().replaceAll('-', '');
+const releaseDir = path.join(appBuildDir, 'outputs', 'apk', 'release');
 runReleaseBuildStages({
   androidDir,
+  appBuildDir,
+  buildId,
   builtAbis: releaseApkAbis,
   ordinaryEnv: ordinaryChildEnv,
   releaseEnv,
@@ -393,18 +425,40 @@ if (!apkSignerJar) {
   console.error('未找到 apksigner，请确认 ANDROID_HOME 或 ANDROID_SDK_ROOT 指向 Android SDK。');
   process.exit(1);
 }
-verifyReleaseApk(releaseApkPath, apkSignerJar, 'arm64-v8a');
-const signerSha256 = verifyReleaseApkSignature(releaseApkPath, apkSignerJar);
-verifyExpectedReleaseSigner(signerSha256);
-verifyReleaseApk(builtSmokeApkPath, apkSignerJar, smokeApkAbi);
-const builtSmokeSignerSha256 = verifyReleaseApkSignature(builtSmokeApkPath, apkSignerJar);
-verifyExpectedReleaseSigner(builtSmokeSignerSha256);
-signDevelopmentSmokeApk(builtSmokeApkPath, smokeApkPath, apkSignerJar);
+const delivery = path.join(staging, 'package');
+mkdirSync(delivery);
+const snapshots = releaseApkAbis.map((abi) => {
+  const output = path.join(releaseDir, releaseApkName(abi));
+  const snapshot = path.join(abi === releaseAbi ? delivery : staging, releaseApkName(abi));
+  copyFileSync(output, snapshot);
+  return { abi, output, snapshot, sha256: fileSha256(snapshot) };
+});
+const artifacts = snapshots.map(({ abi, output, snapshot, sha256 }) => {
+  verifyReleaseApk(snapshot, apkSignerJar, abi);
+  const signerSha256 = verifyReleaseApkSignature(snapshot, apkSignerJar);
+  verifyExpectedReleaseSigner(signerSha256);
+  requireUnchangedApk(snapshot, sha256);
+  return { abi, output, snapshot, sha256, signerSha256 };
+});
+const release = artifacts.find(({ abi }) => abi === releaseAbi);
+const smoke = artifacts.find(({ abi }) => abi === smokeApkAbi);
+const sharedSmoke = sharedSmokeApkPath(rootDir, smokeApkAbi);
+const smokeApkPath = path.join(staging, path.basename(sharedSmoke));
+signDevelopmentSmokeApk(smoke.snapshot, smokeApkPath, apkSignerJar);
+const smokeSha256 = fileSha256(smokeApkPath);
 verifyReleaseApk(smokeApkPath, apkSignerJar, smokeApkAbi);
 const smokeSignerSha256 = verifyReleaseApkSignature(smokeApkPath, apkSignerJar);
 if (smokeSignerSha256 === expectedReleaseSignerSha256) {
   console.error('smoke APK 仍是正式签名，拒绝安装到开发模拟器。');
   process.exit(1);
+}
+requireUnchangedApk(smokeApkPath, smokeSha256);
+function verifyStagedApks() {
+  requireUnchangedApk(smokeApkPath, smokeSha256);
+  for (const { snapshot, output, sha256 } of artifacts) {
+    requireUnchangedApk(snapshot, sha256);
+    requireUnchangedApk(output, sha256);
+  }
 }
 run('npm', [
   'run',
@@ -413,11 +467,18 @@ run('npm', [
   smokeApkPath,
   ...(releaseOptions['replay-directory'] ? ['--replay-directory', releaseOptions['replay-directory']] : [])
 ]);
-const sha256 = fileSha256(releaseApkPath);
-archiveDiagnosticSymbols({ rootDir, androidDir, apkPaths: [releaseApkPath, builtSmokeApkPath], gitSha });
-writeReleaseManifest({
-  sha256,
-  signerSha256,
+verifyStagedApks();
+const symbols = archiveDiagnosticSymbols({
+  rootDir: staging,
+  buildId,
+  appBuildDir,
+  apkPaths: artifacts.map(({ snapshot }) => snapshot),
+  gitSha
+});
+writeReleaseManifest(delivery, {
+  buildId,
+  sha256: release.sha256,
+  signerSha256: release.signerSha256,
   gitSha,
   packageLockSha256,
   npmVersion,
@@ -425,4 +486,14 @@ writeReleaseManifest({
   gradleVersion,
   builtAbis: releaseApkAbis
 });
-console.log(`release APK SHA-256: ${sha256}`);
+verifyStagedApks();
+const published = publishRelease({
+  buildId,
+  delivery,
+  symbols: symbols.directory,
+  smokeApk: smokeApkPath,
+  sharedSmoke
+});
+console.log(`release APK: ${path.join(published, releaseApkName(releaseAbi))}`);
+console.log(`release manifest: ${path.join(published, releaseManifestFileName)}`);
+console.log(`release APK SHA-256: ${release.sha256}`);

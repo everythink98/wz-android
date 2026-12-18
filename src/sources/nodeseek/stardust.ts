@@ -1,18 +1,14 @@
 import type { NodeSeekStardustPaymentPage } from '@/domain/forum/nodeSeekStardust';
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import { toIsoString } from '@/domain/forum/html';
+import { isRecord, toIsoString } from '@/domain/forum/html';
 import { optionalNonNegativeInteger, NODESEEK_BASE_URL } from './protocol';
-import { NODESEEK_ACTION_HEADERS, readNodeSeekActionPayload } from './actionClient';
+import { isConfirmedNodeSeekAction, NODESEEK_ACTION_HEADERS, readNodeSeekActionPayload } from './actionClient';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, RequestCanceledError, type Fetcher } from '@/platform/network/request';
 
-export function nodeSeekStardustReceiverName(value: unknown) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('获取支付基础信息失败');
-  }
-  const payload = value as Record<string, unknown>;
-  if (payload.success !== true) throw new Error('获取支付基础信息失败');
+export function nodeSeekStardustReceiverName(payload: unknown) {
+  if (!isRecord(payload) || payload.success !== true) throw new Error('获取支付基础信息失败');
   if (payload.allowedOrigin !== true) throw new Error('调用支付的网站未被授权');
   const receiverName = typeof payload.receiver_name === 'string' ? payload.receiver_name.trim() : '';
   if (!receiverName) throw new Error('获取支付基础信息失败');
@@ -23,28 +19,33 @@ function positiveId(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function parseStardustPaymentPage(value: unknown, beforeId?: number): NodeSeekStardustPaymentPage {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('NodeSeek Stardust 返回内容格式不正确');
-  }
-  const payload = value as Record<string, unknown>;
-  if (payload.success !== true) {
+function parseStardustPaymentPage(
+  payload: unknown,
+  { receive, beforeId, peerId }: PaymentPageRead
+): NodeSeekStardustPaymentPage {
+  if (!isRecord(payload)) throw new Error('NodeSeek Stardust 返回内容格式不正确');
+  if (!isConfirmedNodeSeekAction(payload)) {
     const message = typeof payload.message === 'string' ? payload.message.trim() : '';
     throw new Error(message || 'NodeSeek Stardust 返回内容格式不正确');
   }
-  if (
-    !Array.isArray(payload.records) ||
-    !payload.records.every((item) => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
-  ) {
-    throw new Error('NodeSeek Stardust 返回内容格式不正确');
-  }
+  if (!Array.isArray(payload.records)) throw new Error('NodeSeek Stardust 返回内容格式不正确');
   const cursor = positiveId(payload.cursor);
-  const records = (payload.records as Record<string, unknown>[]).map((record) => ({
-    id: positiveId(record.id),
-    payerId: positiveId(record.peer_id),
-    amount: optionalNonNegativeInteger(record.diff) || 0,
-    createdAt: toIsoString(record.created_at)
-  }));
+  const records: NodeSeekStardustPaymentPage['records'] = [];
+  for (const record of payload.records) {
+    if (!isRecord(record)) continue;
+    const payerId = positiveId(record.peer_id);
+    const amount = optionalNonNegativeInteger(record.diff);
+    if (amount === undefined) continue;
+    if (record.member_id !== undefined && positiveId(record.member_id) !== Number(receive.receiverMemberId)) continue;
+    if (record.ref_id !== undefined && positiveId(record.ref_id) !== receive.refId) continue;
+    if (peerId && record.peer_id !== undefined && payerId !== Number(peerId)) continue;
+    records.push({ id: positiveId(record.id), payerId, amount, createdAt: toIsoString(record.created_at) });
+  }
+  // A matching row can prove payment, but a page with discarded rows cannot complete a review.
+  if (records.length !== payload.records.length) {
+    if (!records.length) throw new Error('NodeSeek Stardust 返回内容格式不正确');
+    return { records, continuation: { kind: 'unavailable' } };
+  }
   return {
     records,
     continuation:
@@ -59,21 +60,17 @@ function parseStardustPaymentPage(value: unknown, beforeId?: number): NodeSeekSt
   };
 }
 
-async function fetchStardustList({
-  beforeId,
-  fetcher,
-  peerId,
-  receive,
-  signal,
-  userAgent
-}: {
-  beforeId?: number;
+export type NodeSeekStardustRead = {
   fetcher: Fetcher;
-  peerId?: string;
   receive: NodeSeekStardustReceive;
   signal?: AbortSignal;
   userAgent?: string;
-}) {
+  onPayment?: () => void;
+};
+
+type PaymentPageRead = NodeSeekStardustRead & { beforeId?: number; peerId?: string };
+
+async function fetchStardustList({ beforeId, fetcher, peerId, receive, signal, userAgent }: PaymentPageRead) {
   const params = new URLSearchParams({
     member_id: receive.receiverMemberId,
     ref_id: String(receive.refId),
@@ -105,10 +102,11 @@ async function fetchStardustList({
   return data;
 }
 
-export async function fetchNodeSeekStardustPaymentPage(
-  options: Parameters<typeof fetchStardustList>[0]
-): Promise<NodeSeekStardustPaymentPage> {
+export async function fetchNodeSeekStardustPaymentPage(options: PaymentPageRead): Promise<NodeSeekStardustPaymentPage> {
   const data = await fetchStardustList(options);
   if (options.signal?.aborted) throw new RequestCanceledError();
-  return parseStardustPaymentPage(data, options.beforeId);
+  const page = parseStardustPaymentPage(data, options);
+  // Either list proves payment immediately. The transfer owner reconciles all cards' one-time markers.
+  if (page.records.length) options.onPayment?.();
+  return page;
 }

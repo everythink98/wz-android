@@ -16,7 +16,8 @@ import {
   recordLinuxDoTemplateUse
 } from '@/sources/composerGateway';
 import { useCallback } from 'react';
-import { isLoginRequiredError, isRawUnauthorized } from './topicActionDelivery';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
+import { isLoginRequiredError } from './topicActionDelivery';
 import type { TopicActionContext } from './topicActionRuntime';
 
 export function useTopicEditorTools({

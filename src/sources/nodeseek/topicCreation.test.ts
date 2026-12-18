@@ -75,8 +75,9 @@ describe('NodeSeek topic creation', () => {
   it.each([
     [{ success: true }, 'posted'],
     [{ success: false, message: '等级不足' }, 'rejected'],
-    [{ success: true, errors: ['发帖失败'] }, 'rejected'],
-    [{ errors: ['标题过短'] }, 'rejected'],
+    [{ success: true, errors: ['发帖失败'] }, 'unknown'],
+    [{ errors: ['标题过短'] }, 'unknown'],
+    [{ success: false, errors: ['标题过短'] }, 'rejected'],
     [{ errors: [] }, 'unknown'],
     [{ redirect: '/post-123-1' }, 'unknown']
   ])('classifies response %j as %s without retrying', async (payload, status) => {

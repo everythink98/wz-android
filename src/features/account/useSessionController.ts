@@ -267,52 +267,44 @@ export function useSessionController({
     [dispatchSiteSessionEvent]
   );
 
-  const enqueueBrowserFetch = useCallback(
-    (source: BrowserSource, id: number, url: string, userAgent: string | undefined, init?: RequestInit) =>
-      new Promise<Response>((resolve, reject) => {
-        const browserFetchIntent = browserFetchIntentFromInit(init);
-        const inheritedTrace = diagnosticTraceForRequest(init);
-        const diagnosticTrace =
-          inheritedTrace ||
-          beginDiagnosticTrace('webview', 'browser-fetch', {
-            source,
-            channel: 'webview',
-            ...diagnosticBrowserIntent(browserFetchIntent)
-          });
-        const request: PendingBrowserFetchRequest = {
-          id,
-          url,
-          userAgent,
-          diagnosticTrace,
-          diagnosticOwnsTrace: !inheritedTrace,
-          resolve,
-          reject: (error) => {
-            finishBrowserFetchFailure(diagnosticTrace, !inheritedTrace, source, error);
-            reject(error);
-          },
-          credentialGeneration: credentialGates[source].generation,
-          browserFetchIntent,
-          beforeSend: () => prepareRequestToSend(init),
-          abortSignal: init?.signal || undefined
-        };
-        browserSessionRef.current.queues[source].enqueue(request);
-      }),
-    [browserSessionRef, credentialGates]
-  );
-
-  const nodeSeekFetchWithWebView: Fetcher = useCallback(
-    (input, init) => {
-      const url = String(input);
-      if (!isNodeSeekRequestUrl(url)) return defaultFetcher(input, init);
-      return enqueueBrowserFetch(
-        'nodeseek',
-        ++browserFetchIds.current.nodeseek,
-        url,
-        requestHeaderValue(init?.headers, 'User-Agent'),
-        init
-      );
-    },
-    [defaultFetcher, enqueueBrowserFetch]
+  const createBrowserFetcher = useCallback(
+    (source: BrowserSource): Fetcher =>
+      (input, init) => {
+        const url = String(input);
+        const accepts = source === 'nodeseek' ? isNodeSeekRequestUrl : isLinuxDoRequestUrl;
+        if (!accepts(url)) return defaultFetcher(input, init);
+        const id = ++browserFetchIds.current[source];
+        const userAgent = requestHeaderValue(init?.headers, 'User-Agent');
+        return new Promise<Response>((resolve, reject) => {
+          const browserFetchIntent = browserFetchIntentFromInit(init);
+          const inheritedTrace = diagnosticTraceForRequest(init);
+          const diagnosticTrace =
+            inheritedTrace ||
+            beginDiagnosticTrace('webview', 'browser-fetch', {
+              source,
+              channel: 'webview',
+              ...diagnosticBrowserIntent(browserFetchIntent)
+            });
+          const request: PendingBrowserFetchRequest = {
+            id,
+            url,
+            userAgent,
+            diagnosticTrace,
+            diagnosticOwnsTrace: !inheritedTrace,
+            resolve,
+            reject: (error) => {
+              finishBrowserFetchFailure(diagnosticTrace, !inheritedTrace, source, error);
+              reject(error);
+            },
+            credentialGeneration: credentialGates[source].generation,
+            browserFetchIntent,
+            beforeSend: () => prepareRequestToSend(init),
+            abortSignal: init?.signal || undefined
+          };
+          browserSessionRef.current.queues[source].enqueue(request);
+        });
+      },
+    [browserSessionRef, credentialGates, defaultFetcher]
   );
 
   const completeNodeSeekBrowserFetch = useCallback(
@@ -369,21 +361,6 @@ export function useSessionController({
     if (queue.active) queue.cancel(queue.active.id, '账号页面交接，请求已取消');
   }, [browserSessionRef, credentialGates]);
 
-  const linuxDoFetchWithWebView: Fetcher = useCallback(
-    (input, init) => {
-      const url = String(input);
-      if (!isLinuxDoRequestUrl(url)) return defaultFetcher(input, init);
-      return enqueueBrowserFetch(
-        'linuxdo',
-        ++browserFetchIds.current.linuxdo,
-        url,
-        requestHeaderValue(init?.headers, 'User-Agent'),
-        init
-      );
-    },
-    [defaultFetcher, enqueueBrowserFetch]
-  );
-
   const nodeSeekFetchWithWebViewFallback = useMemo(
     () =>
       ownBrowserFetch(
@@ -392,10 +369,10 @@ export function useSessionController({
           recoveryThreshold: nodeSeekRecoveryThreshold,
           recoverReadChannel: (expectedGeneration, trace) =>
             recoverReadNetworkRuntime('nodeseek', expectedGeneration, { trace }),
-          webViewFetcher: ownBrowserFetch(nodeSeekFetchWithWebView)
+          webViewFetcher: ownBrowserFetch(createBrowserFetcher('nodeseek'))
         })
       ),
-    [defaultFetcher, nodeSeekFetchWithWebView, nodeSeekRecoveryThreshold, ownBrowserFetch]
+    [defaultFetcher, createBrowserFetcher, nodeSeekRecoveryThreshold, ownBrowserFetch]
   );
 
   const forumFetchWithWebViewFallback = useMemo(
@@ -405,10 +382,10 @@ export function useSessionController({
           defaultFetcher: nodeSeekFetchWithWebViewFallback,
           recoverReadChannel: (expectedGeneration, trace) =>
             recoverReadNetworkRuntime('linuxdo', expectedGeneration, { trace }),
-          webViewFetcher: ownBrowserFetch(linuxDoFetchWithWebView)
+          webViewFetcher: ownBrowserFetch(createBrowserFetcher('linuxdo'))
         })
       ),
-    [linuxDoFetchWithWebView, nodeSeekFetchWithWebViewFallback, ownBrowserFetch]
+    [createBrowserFetcher, nodeSeekFetchWithWebViewFallback, ownBrowserFetch]
   );
 
   const completeLinuxDoBrowserFetch = useCallback(

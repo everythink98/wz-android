@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
+import { prepareRequestToSend, rejectUnauthorizedResponse } from '@/platform/network/request';
+import {
+  captureDiscoursePolicyRead,
+  readDiscoursePolicyWriteBlock,
+  submitDiscoursePolicy
+} from '@/platform/query/discoursePolicyCache';
 import { setLinuxDoPolicyAcceptance } from './policy';
 
 const policy: DiscoursePostPolicy = {
@@ -39,6 +46,62 @@ describe('linux.do policy acceptance', () => {
       });
     }
   );
+  it.each([
+    { success: true, errors: ['操作失败'] },
+    { success: 'OK', error: '操作失败' },
+    { success: true, failed: 'FAILED' },
+    { success: 'OK', errors: [{}] }
+  ])('waits for a fresh policy read after conflicting evidence %j (WRITE-03, NOTIFY-02)', async (body) => {
+    const client = new QueryClient();
+    const account = { identityKey: 'linuxdo:42', sessionEpoch: 1 };
+    const stale = captureDiscoursePolicyRead(client, account, '123');
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      prepareRequestToSend(init);
+      return Response.json(url.endsWith('/session/csrf') ? { csrf: 'fixture' } : body);
+    });
+    const submit = () =>
+      submitDiscoursePolicy(client, account, policy, true, (assertCurrent, dispatchState) =>
+        setLinuxDoPolicyAcceptance({ policy, accepted: true, fetcher, assertCurrent, dispatchState })
+      );
+    await expect(submit()).resolves.toMatchObject({ confirmed: false });
+    stale({ policy });
+    await expect(submit()).rejects.toThrow('公告状态已变化');
+    captureDiscoursePolicyRead(client, account, '123')({ policy });
+    expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeUndefined();
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+    client.clear();
+  });
+  it('keeps a conflicting 401 locked across policy entry points until a fresh read (WRITE-03, NOTIFY-02)', async () => {
+    const client = new QueryClient();
+    const account = { identityKey: 'linuxdo:42', sessionEpoch: 1 };
+    const send = vi.fn(async () => Response.json({ success: 'OK' }, { status: 401 }));
+    const fetcher = rejectUnauthorizedResponse('linuxdo', async (url, init) => {
+      prepareRequestToSend(init);
+      return url.endsWith('/session/csrf') ? Response.json({ csrf: 'fixture' }) : send();
+    });
+    const submit = () =>
+      submitDiscoursePolicy(client, account, policy, true, (assertCurrent, dispatchState) =>
+        setLinuxDoPolicyAcceptance({ policy, accepted: true, fetcher, assertCurrent, dispatchState })
+      );
+    await expect(submit()).rejects.toMatchObject({ reason: 'http-401', serverRejected: false });
+    await expect(submit()).rejects.toThrow('公告状态已变化');
+    expect(send).toHaveBeenCalledTimes(1);
+    captureDiscoursePolicyRead(client, account, '123')({ policy });
+    expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeUndefined();
+    client.clear();
+  });
+  it('tracks only the policy PUT as a dispatched write, independently of visit checks', async () => {
+    const dispatchState = { mayHaveSent: false };
+    const observed: boolean[] = [];
+    const fetcher = async (url: string, init?: RequestInit) => {
+      prepareRequestToSend(init);
+      observed.push(dispatchState.mayHaveSent);
+      return Response.json(url.endsWith('/session/csrf') ? { csrf: 'fixture' } : {});
+    };
+    await setLinuxDoPolicyAcceptance({ policy, accepted: true, dispatchState, fetcher });
+    expect(observed).toEqual([false, true]);
+  });
+
   it('sends nothing when the server did not grant the selected action', async () => {
     const fetcher = vi.fn();
     await expect(

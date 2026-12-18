@@ -225,7 +225,7 @@ export function replaceRichMarkdownDocument(editor: TiptapEditor | null, markdow
 }
 
 // Neither editor exposes a public synchronous DOM flush. Keep the pinned input-observer contract at this boundary.
-export function flushInputForClose(view: EditorView | TiptapEditor['view']) {
+export function flushEditorInput(view: EditorView | TiptapEditor['view']) {
   const source = view instanceof EditorView;
   const observer:
     | {

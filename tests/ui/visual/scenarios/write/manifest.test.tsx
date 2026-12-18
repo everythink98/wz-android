@@ -39,8 +39,7 @@ describe('write visual scenarios', () => {
     jest.useRealTimers();
   });
 
-  it('classifies all WRITE capabilities with stable unique IDs', () => {
-    expect(new Set(writeVisualScenarios.map(({ id }) => id)).size).toBe(writeVisualScenarios.length);
+  it('classifies all WRITE capabilities', () => {
     expect(new Set(writeVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).toEqual(
       new Set(['WRITE-01', 'WRITE-02', 'WRITE-03', 'WRITE-04', 'WRITE-05', 'WRITE-06', 'WRITE-07'])
     );

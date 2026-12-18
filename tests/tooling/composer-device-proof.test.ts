@@ -26,7 +26,7 @@ import {
   captureComposerSnapshotReply,
   captureComposerExpressionTarget,
   captureTopicFormatPanel,
-  assertComposerSettlementDraft,
+  assertComposerSubmissionLocked,
   assertComposerSnapshotLimit,
   assertComposerImeDom,
   composerCases,
@@ -282,7 +282,7 @@ describe('composer device evidence', () => {
       dom.window.close();
     }
   });
-  it('requires the retained runtime draft, exact native insertion and one original POST confirmation', () => {
+  it('checks that native typing cannot change an in-flight draft or create a second POST', () => {
     const expected = {
       token: 'run-a',
       buildId: 'build-a',
@@ -290,42 +290,44 @@ describe('composer device evidence', () => {
       documentEpoch: 7,
       mode: 'rich',
       submitted: 'old',
-      before: 'old',
-      beforeRevision: 1,
-      input: 'new'
+      beforeRevision: 1
     };
     const proof = {
       ...receipt,
       visible: true,
-      content: 'oldnew',
+      busy: true,
+      confirmations: 0,
+      content: 'old',
       submittedContents: ['old']
     };
+    const dom = { editors: [{ visible: true, editable: false }] };
     const reply = {
       type: 'SNAPSHOT',
       payload: {
         requestId: expected.requestId,
         documentEpoch: expected.documentEpoch,
-        snapshot: { mode: expected.mode, revision: 2, markdown: proof.content }
+        snapshot: { mode: expected.mode, revision: 1, markdown: proof.content }
       }
     };
-    expect(() => assertComposerSettlementDraft(proof, reply, expected)).not.toThrow();
-    for (const change of [{ visible: false }, { requests: 2 }, { submittedContents: ['oldnew'] }])
-      expect(() => assertComposerSettlementDraft({ ...proof, ...change }, reply, expected)).toThrow();
-    expect(() =>
-      assertComposerSettlementDraft(
-        proof,
-        { ...reply, payload: { ...reply.payload, snapshot: { ...reply.payload.snapshot, revision: 1 } } },
-        expected
-      )
-    ).toThrow();
-    expect(() => assertComposerSettlementDraft(proof, reply, { ...expected, documentEpoch: 8 })).toThrow();
-    expect(() =>
-      assertComposerSettlementDraft(
-        { ...proof, content: 'new' },
-        { ...reply, payload: { ...reply.payload, snapshot: { ...reply.payload.snapshot, markdown: 'new' } } },
-        expected
-      )
-    ).toThrow('preserve the complete');
+    expect(() => assertComposerSubmissionLocked(proof, reply, dom, expected)).not.toThrow();
+    for (const change of [
+      { visible: false },
+      { busy: false },
+      { requests: 2 },
+      { confirmations: 1 },
+      { content: 'oldnew' },
+      { submittedContents: ['oldnew'] }
+    ])
+      expect(() => assertComposerSubmissionLocked({ ...proof, ...change }, reply, dom, expected)).toThrow();
+    for (const editors of [[], [{ visible: true, editable: true }]])
+      expect(() => assertComposerSubmissionLocked(proof, reply, { editors }, expected)).toThrow();
+    for (const change of [{ revision: 2 }, { markdown: 'oldnew' }]) {
+      const snapshot = { ...reply.payload.snapshot, ...change };
+      expect(() =>
+        assertComposerSubmissionLocked(proof, { ...reply, payload: { ...reply.payload, snapshot } }, dom, expected)
+      ).toThrow();
+    }
+    expect(() => assertComposerSubmissionLocked(proof, reply, dom, { ...expected, documentEpoch: 8 })).toThrow();
   });
   it('requires a current request ERROR for oversized snapshots rather than a stale reply or snapshot', () => {
     const expected = { requestId: 'current-request', documentEpoch: 7, beforeRevision: 1 };
@@ -786,7 +788,7 @@ describe('composer device evidence', () => {
     compressed[2].rect.y = compressed[3].rect.y - 60;
     expect(() => assertTopicCreationKeyboardGeometry(compressed, windowInsets(true), true)).toThrow('editing space');
   });
-  it('covers every structured reply state, settlement draft and oversized snapshot exactly once', () => {
+  it('covers every structured reply state, submission lock and oversized snapshot exactly once', () => {
     const ids = composerCases.map((scenario) => scenario.id);
     expect(new Set(ids).size).toBe(ids.length);
     const expected = ['nodeseek', 'linuxdo'].flatMap((source) =>
@@ -802,10 +804,17 @@ describe('composer device evidence', () => {
     expect(
       new Set(
         composerCases
-          .filter((scenario) => 'stress' in scenario && scenario.stress === 'settlement-new-draft')
+          .filter((scenario) => 'stress' in scenario && scenario.stress === 'submission-lock')
           .map(({ id }) => id)
       )
-    ).toEqual(new Set(['settlement-nodeseek-rich-new-draft', 'settlement-nodeseek-source-new-draft']));
+    ).toEqual(
+      new Set([
+        'submission-lock-nodeseek-rich',
+        'submission-lock-nodeseek-source',
+        'submission-lock-linuxdo-rich',
+        'submission-lock-linuxdo-source'
+      ])
+    );
     expect(ids).toContain('snapshot-nodeseek-source-over-limit');
   });
   it('requires durable topic outcomes, one dispatch and independent drafts', () => {

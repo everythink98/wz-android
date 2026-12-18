@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { SearchX, ShoppingBag } from 'lucide-react-native';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactElement } from 'react';
 import { Keyboard, ScrollView, View, type FlatList } from 'react-native';
 import type { StoreFilters, StoreProduct, StoreSort } from '@/domain/store/catalog';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -14,25 +14,33 @@ import { createCatalogStyles } from './catalogStyles';
 import { useCatalogListing } from './useCatalogListing';
 import { StoreEmpty } from './StoreEmpty';
 
-export function CatalogScreen({
-  categoryName,
-  query = '',
-  onSearchChange
-}: {
+interface CatalogProps {
   categoryName?: string;
-  query?: string;
-  onSearchChange?: () => void;
-}) {
+  gate?: ReactElement | null;
+  search: string | null;
+  onSearchChange: (term: string | null) => void;
+}
+
+export function CatalogScreen({ gate, ...props }: CatalogProps) {
+  if (gate)
+    return (
+      <>
+        <CatalogTopBar />
+        {gate}
+      </>
+    );
+  return <CatalogResults {...props} />;
+}
+
+function CatalogResults({ categoryName, search, onSearchChange }: CatalogProps) {
   const { gateway, user, status, active, isCurrent, queryKey, connect } = useStore();
   const { styles } = useReaderThemeStyles(createCatalogStyles);
   const products = useRef<FlatList<StoreProduct>>(null);
   const canGrid = useCanGrid();
-  // null closes the search field. An empty string keeps it open without filtering.
-  const [search, setSearch] = useState(query.trim() || null);
   const [categoryId, setCategoryId] = useState<string>();
   const [sort, setSort] = useState<StoreSort>('default');
   const [filters, setFilters] = useState<CatalogFilters>({});
-  const [grid, setGrid] = useState(!query.trim());
+  const [grid, setGrid] = useState(!search);
   const readable = !!status?.features.publicBrowse && !!status.features.productListRead;
   const categories = useQuery({
     queryKey: [...queryKey, 'categories'],
@@ -54,9 +62,8 @@ export function CatalogScreen({
 
   function submit(term: string | null) {
     if (term === search) return list.onRefresh();
-    if (term || search) onSearchChange?.();
     if (!!term !== !!search) setGrid(!term);
-    setSearch(term);
+    onSearchChange(term);
   }
   function refreshCategories() {
     if (active && isCurrent() && readable) void categories.refetch({ cancelRefetch: false });
@@ -79,7 +86,7 @@ export function CatalogScreen({
       </>
     ) : undefined;
   const gate = needsConnection ? (
-    <RecoverableEmptyState message="连接士多后即可搜索商品" actionLabel="连接士多" onAction={() => connect(search)} />
+    <RecoverableEmptyState message="连接士多后即可搜索商品" actionLabel="连接士多" onAction={connect} />
   ) : missingCategory ? (
     categories.isPending ? (
       <LoadingState text="加载商品分类" />

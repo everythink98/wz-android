@@ -950,6 +950,141 @@ describe('Feed controller sessions', () => {
     }
   });
 
+  it('resumes a challenged subscription after a successful first-page reload on returning to an invalidated feed', async () => {
+    let reads = 0;
+    const { session, watch, listener } = await mountLinuxDoNewTopics({
+      getFeed: async ({ source }) =>
+        source === 'linuxdo' ? feedPage([feedTopic('linuxdo', String(++reads), '主题')]) : feedPage([])
+    });
+    const renew = jest.fn(async () => {});
+    try {
+      await act(() => listener.onBlocked?.(renew));
+      await session.update({ active: false });
+      const first = reads;
+      await act(async () => {
+        await appQueryClient.invalidateQueries({ queryKey: [...forumQueryKeys.source('linuxdo'), 'feed'] });
+      });
+      await session.update({ active: true });
+      await waitFor(() => expect(reads).toBeGreaterThan(first));
+      await waitFor(() => expect(session.items[0]?.id).toBe(String(reads)));
+      await waitFor(() => expect(watch).toHaveBeenCalledTimes(2));
+      expect(renew).not.toHaveBeenCalled();
+      expect(session.current.newTopics?.retryLabel).toBeUndefined();
+    } finally {
+      await session.unmount();
+    }
+  });
+
+  it('clears a challenge raised immediately before the first-page request starts in the same batch', async () => {
+    const refresh = Promise.withResolvers<FeedResponse>();
+    let reads = 0;
+    const { session, watch, listener } = await mountLinuxDoNewTopics({
+      getFeed: async ({ source }) =>
+        source === 'linuxdo' && ++reads === 2 ? refresh.promise : feedPage([feedTopic('linuxdo', '1', '原始')])
+    });
+    try {
+      const { pending } = await actStart(() => {
+        listener.onBlocked?.(jest.fn(async () => {}));
+        return appQueryClient.invalidateQueries({ queryKey: [...forumQueryKeys.source('linuxdo'), 'feed'] });
+      });
+      await waitFor(() => expect(reads).toBe(2));
+      expect(session.current.newTopics?.retryLabel).toBe('验证后接收新帖');
+      await resolveInAct(refresh, feedPage([feedTopic('linuxdo', '2', '已更新')]), pending);
+      await waitFor(() => expect(session.items[0]?.id).toBe('2'));
+      expect(session.current.newTopics?.retryLabel).toBeUndefined();
+      expect(watch).toHaveBeenCalledTimes(2);
+    } finally {
+      await session.unmount();
+    }
+  });
+
+  it.each([true, false])(
+    'orders a complete first-page read and a challenge in one render, challenge first = %s',
+    async (challengeFirst) => {
+      let reads = 0;
+      const { session, watch, listener } = await mountLinuxDoNewTopics({
+        getFeed: async ({ source }) =>
+          source === 'linuxdo' ? feedPage([feedTopic('linuxdo', String(++reads), '刷新')]) : feedPage([])
+      });
+      try {
+        const before = reads;
+        const challenge = () => listener.onBlocked?.(jest.fn(async () => {}));
+        await act(async () => {
+          if (challengeFirst) challenge();
+          const loading = appQueryClient.invalidateQueries({ queryKey: [...forumQueryKeys.source('linuxdo'), 'feed'] });
+          if (!challengeFirst) challenge();
+          await loading;
+        });
+        await waitFor(() => expect(reads).toBeGreaterThan(before));
+        await waitFor(() => expect(session.items[0]?.id).toBe(String(reads)));
+        expect(Boolean(session.current.newTopics?.retryLabel)).toBe(!challengeFirst);
+        await waitFor(() => expect(watch).toHaveBeenCalledTimes(challengeFirst ? 2 : 1));
+      } finally {
+        await session.unmount();
+      }
+    }
+  );
+
+  it('does not let an earlier first-page request dismiss a later challenge', async () => {
+    const refresh = Promise.withResolvers<FeedResponse>();
+    let reads = 0;
+    const { session, listener, watch } = await mountLinuxDoNewTopics({
+      getFeed: async ({ source }) =>
+        source === 'linuxdo' && ++reads === 2 ? refresh.promise : feedPage([feedTopic('linuxdo', '1', '原始')])
+    });
+    try {
+      const { pending } = await actStart(() => session.current.refreshFeed());
+      await waitFor(() => expect(reads).toBe(2));
+      await act(() => listener.onBlocked?.(jest.fn(async () => {})));
+      await resolveInAct(refresh, feedPage([feedTopic('linuxdo', '2', '已更新')]), pending);
+      await waitFor(() => expect(session.items[0]?.id).toBe('2'));
+      expect(session.current.newTopics?.retryLabel).toBe('验证后接收新帖');
+      expect(watch).toHaveBeenCalledTimes(1);
+    } finally {
+      await session.unmount();
+    }
+  });
+
+  it('keeps a challenged subscription blocked when only a later page arrives', async () => {
+    const { session, watch, listener } = await mountLinuxDoNewTopics({
+      getFeed: async ({ page }) =>
+        page === 1
+          ? firstFeedPage([feedTopic('linuxdo', '2', '首页')], 'second')
+          : feedPage([feedTopic('linuxdo', '1', '第二页')])
+    });
+    try {
+      await act(() => listener.onBlocked?.(jest.fn(async () => {})));
+      await session.loadMore();
+      await waitFor(() => expect(session.items).toHaveLength(2));
+      expect(session.current.newTopics?.retryLabel).toBe('验证后接收新帖');
+      expect(watch).toHaveBeenCalledTimes(1);
+    } finally {
+      await session.unmount();
+    }
+  });
+
+  it('inserts an already confirmed banner without unblocking a challenged subscription', async () => {
+    const { session, watch, listener } = await mountLinuxDoNewTopics({
+      getFeed: async () => feedPage([feedTopic('linuxdo', '1', '原有主题')])
+    });
+    const renew = jest.fn(async (_signal: AbortSignal) => {});
+    try {
+      await act(() => listener.onTopics([feedTopic('linuxdo', '42', '新帖')], 42));
+      await waitFor(() => expect(session.current.newTopics?.count).toBe(1));
+      await act(() => listener.onBlocked?.(renew));
+      expect(listener.signal.aborted).toBe(true);
+      await act(() => session.current.newTopics?.onPress());
+      await waitFor(() => expect(session.items).toHaveLength(2));
+      expect(watch).toHaveBeenCalledTimes(1);
+      expect(renew).not.toHaveBeenCalled();
+      expect(session.current.newTopics?.retryLabel).toBe('验证后接收新帖');
+      await session.refresh();
+      await waitFor(() => expect(watch).toHaveBeenCalledTimes(2));
+    } finally {
+      await session.unmount();
+    }
+  });
+
   it('waits for a successful feed refresh after a background or feed verification block', async () => {
     const old = feedTopic('linuxdo', '40', '旧主题');
     let blocked = false;

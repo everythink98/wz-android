@@ -27,6 +27,23 @@ it('does not classify ordinary articles by a waiting title or a passive detectio
   ).toBe(true);
 });
 
+it('ignores an embedded Turnstile without scripts while retaining separate challenge forms', () => {
+  const response = {
+    status: 200,
+    headers: new Headers({ 'content-type': 'text/html' }),
+    bodyText: '<form name="login"><div class="cf-turnstile"></div></form>'
+  };
+  expect(isCloudflareChallengeResponse(response)).toBe(true);
+  expect(isCloudflareChallengeResponse({ ...response, embeddedTurnstile: true })).toBe(false);
+  expect(
+    isCloudflareChallengeResponse({
+      ...response,
+      embeddedTurnstile: true,
+      bodyText: response.bodyText + '<form id="challenge-form"></form>'
+    })
+  ).toBe(true);
+});
+
 it('keeps article text between two ordinary scripts out of challenge recognition', () => {
   const response = { status: 200, headers: new Headers({ 'Content-Type': 'text/html' }) };
   expect(

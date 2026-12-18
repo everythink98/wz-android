@@ -149,6 +149,7 @@ describe('Native behavior test selection', () => {
       'NetworkProxyProfile',
       'NetworkUserAgent',
       'UserApiKeyCryptoModule',
+      'StoreOrderJournal',
       'ReaderFontsModule',
       'ReaderFontRendering',
       'ForumPlatformPackage'
@@ -199,6 +200,7 @@ describe('Native behavior test selection', () => {
       'src/platform/android/forumSearchCustomTab.ts',
       'src/platform/android/secureRandom.ts',
       'src/platform/storage/readerFonts.ts',
+      'src/platform/storage/storeOrderJournal.ts',
       'src/domain/reader/readerFonts.ts',
       'src/platform/notifications/notificationSystem.ts',
       'src/ui/media/PreviewRegionImage.tsx',
@@ -374,17 +376,21 @@ describe('image instrumentation runner mode isolation', () => {
       const originalArgv = process.argv;
       const registry = mode === '--registry-settlement';
       const installTransport = instrumentationInstallTransport();
-      const exec = vi.fn((command: string, args: readonly string[], _options?: { timeout?: number }) => {
-        const installation = installTransport(command, args);
-        if (installation !== undefined) return installation;
-        if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
-        if (args.includes('emu'))
-          return registry ? 'WZ_Performance_Isolated_20261201\nOK\n' : 'WZ_ImageRuntime_Test_API35\nOK\n';
-        if (args.includes('getprop')) return failure === 'wrong-sdk' ? '34' : '35';
-        if (args.includes('instrument')) return instrumentationReceipt(args[args.indexOf('class') + 1], failure);
-        return '';
-      });
-      const spawn = vi.fn((_command: string, _args: readonly string[]) => ({ status: 0 }));
+      const exec = vi.fn(
+        (command: string, args: readonly string[], _options?: { timeout?: number; env?: NodeJS.ProcessEnv }) => {
+          const installation = installTransport(command, args);
+          if (installation !== undefined) return installation;
+          if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
+          if (args.includes('emu'))
+            return registry ? 'WZ_Performance_Isolated_20261201\nOK\n' : 'WZ_ImageRuntime_Test_API35\nOK\n';
+          if (args.includes('getprop')) return failure === 'wrong-sdk' ? '34' : '35';
+          if (args.includes('instrument')) return instrumentationReceipt(args[args.indexOf('class') + 1], failure);
+          return '';
+        }
+      );
+      const spawn = vi.fn((_command: string, _args: readonly string[], _options: { env: NodeJS.ProcessEnv }) => ({
+        status: 0
+      }));
       const write = vi.fn<(file: string, contents: string) => void>();
       vi.resetModules();
       vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: spawn }));
@@ -404,6 +410,10 @@ describe('image instrumentation runner mode isolation', () => {
       const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
       const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
       try {
+        vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
+        vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
+        vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS', 'fixture');
+        vi.stubEnv('GRADLE_OPTS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
         process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...(mode ? [mode] : [])];
         const running = import('../../scripts/run-network-image-instrumented-tests.mjs');
         if (failure === 'wrong-sdk') {
@@ -462,6 +472,19 @@ describe('image instrumentation runner mode isolation', () => {
         expect(spawn.mock.calls[0][1].some((arg) => arg.includes(initFile))).toBe(true);
         expect(spawn.mock.calls.at(-1)?.[1]).toContain(':app:assembleRelease');
         expect(spawn.mock.calls.at(-1)?.[1].some((arg) => arg.includes(initFile))).toBe(false);
+        const childEnvironments = [
+          ...spawn.mock.calls.map(([, , options]) => options.env),
+          ...exec.mock.calls
+            .filter(([command]) => command === 'adb')
+            .map(([, , options]) => options?.env ?? process.env)
+        ];
+        for (const env of childEnvironments) {
+          expect(env.NODE_ENV).toBe('production');
+          expect(env.EXPO_OVERRIDE_METRO_CONFIG).toBeUndefined();
+          expect(env.ENTRY_FILE).toBeUndefined();
+          expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS).toBeUndefined();
+          expect(env.GRADLE_OPTS).toBeUndefined();
+        }
         if (mode === '--hardware-pressure') {
           const forceStop = exec.mock.calls.findIndex(([, args]) => args.includes('force-stop'));
           expect(forceStop).toBeGreaterThan(-1);
@@ -470,6 +493,7 @@ describe('image instrumentation runner mode isolation', () => {
         }
         expect(spawn).toHaveBeenCalledTimes(2);
       } finally {
+        vi.unstubAllEnvs();
         process.argv = originalArgv;
         log.mockRestore();
         output.mockRestore();

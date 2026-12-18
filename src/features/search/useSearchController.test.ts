@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RemoteSearchSourceResult } from './listItems';
-import { retainedSearchPage } from './useSearchController';
+import { retainedSearchPage } from './searchPages';
 
 describe('search pagination', () => {
   it('advances without reading buffered hits in completed page parameters', () => {

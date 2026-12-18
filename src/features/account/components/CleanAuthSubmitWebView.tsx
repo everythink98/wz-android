@@ -17,7 +17,7 @@ const ALLOW_ALL_ORIGINS = ['*'] as const;
 const EMPTY_SUBFRAME_ORIGINS: readonly string[] = [];
 const STAGE2_SHELL_TIMEOUT_MS = 35_000;
 
-export type CleanAuthSubmitRequest = Pick<CustomLoginStage2Request, 'site' | 'attemptId' | 'submitScript'>;
+export type CleanAuthSubmitRequest = CustomLoginStage2Request;
 
 type CleanAuthSubmitWebViewProps = {
   userAgent?: string;

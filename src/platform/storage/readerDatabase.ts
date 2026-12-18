@@ -91,10 +91,13 @@ export async function readReaderMeta(sql: ReaderSql) {
   return sql.getFirstAsync<ReaderMeta>('SELECT status, settings, bytes, nextOrdinal FROM reader_meta WHERE id = 1');
 }
 
-export function parseStoredReaderSettings(json: string) {
+export function parseStoredReaderSettings(
+  json: string,
+  decode: (value: Record<string, unknown>) => ReaderSettings = sanitizeReaderSettings
+) {
   const settings: unknown = JSON.parse(json);
   if (!isRecord(settings)) throw new Error('本机资料设置格式无效，未重置。');
-  return sanitizeReaderSettings(settings);
+  return decode(settings);
 }
 
 function decodeRecordRows(rows: Pick<RecordRow, 'key' | 'value'>[]): Record<string, unknown> {
@@ -477,7 +480,7 @@ function visitRecord(
     ...previous,
     topic: topic.isSummaryPlaceholder && known ? topicSummaryForStorage(known, topic) : topic,
     savedAt: command.at,
-    visitCount: (previous?.visitCount || 0) + 1
+    visitCount: Math.min(Number.MAX_SAFE_INTEGER, (previous?.visitCount ?? 0) + 1)
   };
 }
 

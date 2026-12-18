@@ -166,6 +166,7 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
       pendingNodeSeekPolls: z.array(pendingPollSchema).max(MAX_COMPOSER_POLL_COUNT),
       mode: composerModeSchema,
       readOnly: z.boolean().optional(),
+      preview: z.literal(true).optional(),
       nodeSeekMemberId: z.string().regex(/^\d+$/).optional(),
       yaohuoFace: z.string().max(80).optional(),
       discourseEmoji: z.array(discourseEmojiSchema).max(MAX_COMPOSER_EMOJI_COUNT).default([]),
@@ -217,7 +218,14 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
     ])
   }),
   z.strictObject({ type: z.literal('SET_MODE'), payload: z.strictObject({ mode: composerModeSchema }) }),
-  z.strictObject({ type: z.literal('SET_READ_ONLY'), payload: z.strictObject({ readOnly: z.boolean() }) }),
+  z.strictObject({
+    type: z.literal('SET_READ_ONLY'),
+    payload: z.strictObject({ readOnly: z.boolean(), preview: z.literal(true).optional() })
+  }),
+  z.strictObject({
+    type: z.literal('RELEASE_SUBMISSION'),
+    payload: z.strictObject({ requestId: z.string().min(1).max(80), documentEpoch: z.number().int().nonnegative() })
+  }),
   z.strictObject({
     type: z.literal('SET_YAOHUO_FACE'),
     payload: z.strictObject({ documentEpoch: z.number().int().nonnegative(), face: z.string().max(80) })

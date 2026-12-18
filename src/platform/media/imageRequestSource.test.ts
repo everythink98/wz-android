@@ -86,14 +86,21 @@ describe('image request source', () => {
     expect(getDefaultUserAgent).not.toHaveBeenCalled();
   });
 
-  it('uses the native HLS reader for an explicit stream without a file extension', async () => {
+  it('requests the declared HLS representation separately from old cached video bytes', async () => {
     const source = await forumMediaPlayerSourceFromUrl('https://www.yaohuo.me/video/play?id=9', {
       kind: 'video',
       contentType: 'hls',
       mediaContext: publicMediaContext,
       runtimeGeneration: 7
     });
-    expect(source.contentType).toBe('hls');
+    expect(source).toMatchObject({
+      contentType: 'hls',
+      useCaching: true,
+      headers: {
+        Accept: expect.stringContaining('application/vnd.apple.mpegurl'),
+        'X-WZ-Forum-Media-Identity': 'player-v2:public:0'
+      }
+    });
   });
 
   it.each(['file:///cache/audio.mp3', 'data:video/mp4;base64,AA=='])(
@@ -105,6 +112,7 @@ describe('image request source', () => {
         runtimeGeneration: 7
       });
       expect(source.headers).not.toHaveProperty('User-Agent');
+      expect(source.headers).not.toHaveProperty('X-WZ-Forum-Media-Identity');
       expect(getDefaultUserAgent).not.toHaveBeenCalled();
     }
   );
@@ -287,6 +295,48 @@ describe('image request source', () => {
     expect(headers?.Referer).toBe(expectedReferer);
   });
 
+  it('carries the effective redirect policy for images and HLS when the initial Referer is identical', async () => {
+    const mediaContext = {
+      ...nodeSeekMediaContext,
+      referrer: { documentUrl: 'https://same.test/t/42?q=1#reply', documentPolicy: 'same-origin' }
+    } as const;
+    const image = imageRequestHeadersForUrl('https://same.test/image', { mediaContext });
+    const video = await forumMediaPlayerSourceFromUrl('https://same.test/live.m3u8', {
+      kind: 'video',
+      runtimeGeneration: 7,
+      mediaContext,
+      referrerPolicy: 'origin-when-cross-origin'
+    });
+    expect(image).toMatchObject({
+      Referer: 'https://same.test/t/42?q=1',
+      'X-WZ-Forum-Media-Referrer-Policy': 'same-origin'
+    });
+    expect(video.headers).toMatchObject({
+      Referer: image?.Referer,
+      'X-WZ-Forum-Media-Referrer-Policy': 'origin-when-cross-origin'
+    });
+  });
+
+  it('does not reintroduce a stale document or policy from a reused native source', () => {
+    const baseSource = {
+      headers: {
+        referer: 'https://same.test/old',
+        'x-wz-forum-media-referrer-policy': 'unsafe-url',
+        'User-Agent': 'test'
+      }
+    };
+    const source = imageSourceFromUrl('https://same.test/new.png', {
+      baseSource,
+      mediaContext: nodeSeekMediaContext,
+      referrerPolicy: 'no-referrer'
+    });
+    expect(source.headers).toHaveProperty('User-Agent', 'test');
+    expect(source.headers).not.toHaveProperty('Referer');
+    expect(source.headers).not.toHaveProperty('referer');
+    expect(source.headers).not.toHaveProperty('x-wz-forum-media-referrer-policy');
+    expect(baseSource.headers.referer).toBe('https://same.test/old');
+  });
+
   it('falls back from an invalid element policy to the document policy', () => {
     expect(
       imageRequestHeadersForUrl('https://cdn.example.com/media.png', {
@@ -303,7 +353,7 @@ describe('image request source', () => {
     ).not.toHaveProperty('Referer');
   });
 
-  it('separates image cache identity by the effective Referer header', () => {
+  it('separates image cache identity by the effective Referer and its permissions on redirects', () => {
     const url = 'https://i.imgur.com/PxlOHiu.jpeg';
     const mediaContext = {
       contentSource: 'v2ex',
@@ -314,8 +364,11 @@ describe('image request source', () => {
     expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'no-referrer' })).toMatchObject({
       cacheKey: `public:0:${url}:referrer:none`
     });
-    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'origin' })).toMatchObject({
+    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'strict-origin' })).toMatchObject({
       cacheKey: `public:0:${url}:referrer:https://www.v2ex.com/`
+    });
+    expect(imageSourceFromUrl(url, { mediaContext, referrerPolicy: 'origin' })).toMatchObject({
+      cacheKey: `public:0:${url}:referrer:origin:https://www.v2ex.com/`
     });
   });
 

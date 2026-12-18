@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import apkSigning from './apk-signing.cjs';
 import { androidSdkRoot } from './android-sdk.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
 export function findApkSignerJar() {
   const sdk = androidSdkRoot();
@@ -20,7 +21,11 @@ export function findApkSignerJar() {
 
 export function deviceApkSignerSha256(signer, apk) {
   return apkSigning.singleApkSignerSha256(
-    execFileSync('java', ['-jar', signer, 'verify', '--print-certs', apk], { encoding: 'utf8', windowsHide: true })
+    execFileSync('java', ['-jar', signer, 'verify', '--print-certs', apk], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: unsignedReleaseChildEnv(process.env, {})
+    })
   );
 }
 

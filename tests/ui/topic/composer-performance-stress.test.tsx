@@ -76,6 +76,7 @@ describe('large composer documents under repeated interaction', () => {
           .filter((message) => message.type === 'REQUEST_SNAPSHOT');
         snapshotRequests += requests.length;
         expect(requests).toHaveLength(1);
+        expect(requests[0]!.payload.submission).toEqual({ documentEpoch });
         const markdown = `round-${round}\n${'Pressure test document\n'.repeat(6500)}`.slice(0, 128 * 1024);
         const snapshot = {
           revision: 1,
@@ -92,16 +93,14 @@ describe('large composer documents under repeated interaction', () => {
         expect(composerProofState(view)).toEqual({ visible: true, content: markdown, busy: true });
         const body = transport.requests[round]!.body;
         expect(source === 'nodeseek' ? JSON.parse(body).content : new URLSearchParams(body).get('raw')).toBe(markdown);
-        await act(async () => transport.release());
-        await waitFor(() =>
-          expect(messages().findLast((message) => message.type === 'REQUEST_SNAPSHOT')?.payload.submission).toEqual({
-            documentEpoch
-          })
-        );
-        const settlement = messages().findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
         const submittedDocumentHandler = webView.props.onMessage;
-        await act(async () => send('SNAPSHOT', { requestId: settlement.payload.requestId, snapshot }));
+        await act(async () => transport.release());
         await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
+        expect(
+          messages()
+            .slice(start)
+            .filter((message) => message.type === 'REQUEST_SNAPSHOT')
+        ).toHaveLength(1);
         await act(async () => {
           for (let late = 0; late < 100; late++)
             send('SNAPSHOT', { snapshot: { ...snapshot, revision: late + 2 } }, submittedDocumentHandler);

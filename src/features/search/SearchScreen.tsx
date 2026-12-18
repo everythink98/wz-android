@@ -45,7 +45,7 @@ import { type SourceSearchFilter } from '@/domain/forum/searchFilters';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { AuthNoticeBox, EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
+import { AuthNoticeBox, EmptyText, LoadingState, NoContentSourcesState } from '@/ui/controls/FeedbackStates';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
 import { NativeListIcon } from '@/ui/list/NativeListIcon';
@@ -781,11 +781,7 @@ export const SearchScreen = memo(function SearchScreen({
         ListFooterComponent={null}
         ListEmptyComponent={
           allSourcesDisabled ? (
-            <RecoverableEmptyState
-              message="尚未启用内容源"
-              actionLabel="前往更多管理"
-              onAction={onManageContentSources}
-            />
+            <NoContentSourcesState onManage={onManageContentSources} />
           ) : showSearchGroups ? null : searchBusy && hasSubmittedQuery ? (
             <TopicListPlaceholder label="搜索中" animating={active} />
           ) : !hasSubmittedQuery ? null : (

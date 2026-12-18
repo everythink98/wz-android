@@ -210,6 +210,7 @@ type CustomLoginGitHubOAuthState = CustomLoginBaseState & {
 
 type CustomLoginBrowserOtpWaitState = CustomLoginBaseState & {
   phase: 'browser_otp_wait';
+  substage: 'awaiting-callback' | 'reopening';
   attemptId: string;
   fallbackVisible: boolean;
 };
@@ -350,7 +351,8 @@ type LoginAttemptEvent =
   | { type: 'github-oauth-landed'; initialized?: boolean }
   | { type: 'start-browser-otp'; proxyEnabled: boolean }
   | { type: 'browser-otp-foreground-timeout' }
-  | { type: 'browser-otp-reopen' }
+  | { type: 'browser-otp-reopen-started' }
+  | { type: 'browser-otp-reopen'; nextAttemptId: string }
   | { type: 'browser-otp-claimed'; restoredBaseline?: InitialAuthBaseline }
   | { type: 'browser-otp-switch-github' }
   | { type: 'browser-otp-prepare-ready' }
@@ -666,6 +668,12 @@ export function getCustomLoginPrimaryButtonLabel(state: CustomLoginState): strin
 
 export function isCustomLoginAttemptCurrent(state: CustomLoginState, sessionId: string, attemptId?: string): boolean {
   return state.sessionId === sessionId && (attemptId === undefined || state.attemptId === attemptId);
+}
+
+export function awaitsBrowserOtpCallback(
+  state: CustomLoginState | null
+): state is CustomLoginBrowserOtpWaitState & { substage: 'awaiting-callback' } {
+  return state?.phase === 'browser_otp_wait' && state.substage === 'awaiting-callback';
 }
 
 export function createCustomLoginState({
@@ -1117,6 +1125,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         return {
           ...baseFields(state),
           phase: 'browser_otp_wait',
+          substage: 'awaiting-callback',
           attemptId,
           fallbackVisible: false,
           notice: null,
@@ -1266,12 +1275,20 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'browser-otp-foreground-timeout') {
         return matchesEventAttempt(state, event) ? { ...state, fallbackVisible: true } : state;
       }
+      if (event.type === 'browser-otp-reopen-started') {
+        return awaitsBrowserOtpCallback(state) && matchesEventAttempt(state, event)
+          ? { ...state, substage: 'reopening' }
+          : state;
+      }
       if (event.type === 'browser-otp-reopen') {
-        const attemptId = trimNonEmpty(event.attemptId);
-        return attemptId ? { ...state, attemptId, fallbackVisible: false, notice: null } : state;
+        if (state.substage !== 'reopening' || !matchesEventAttempt(state, event)) return state;
+        const attemptId = trimNonEmpty(event.nextAttemptId);
+        return attemptId && attemptId !== state.attemptId
+          ? { ...state, substage: 'awaiting-callback', attemptId, fallbackVisible: false, notice: null }
+          : state;
       }
       if (event.type === 'browser-otp-claimed') {
-        return matchesEventAttempt(state, event)
+        return awaitsBrowserOtpCallback(state) && matchesEventAttempt(state, event)
           ? toBrowserOtpPrepare(state, state.attemptId, {
               baseline: resolveBaseline(state, event.restoredBaseline),
               notice: null

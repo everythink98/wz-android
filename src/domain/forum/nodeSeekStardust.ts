@@ -18,10 +18,41 @@ type StardustTotals = {
 };
 
 export type NodeSeekStardustStatus = StardustTotals & {
-  paid: boolean;
+  paid: boolean | null;
   closed: boolean;
-  firstPage?: NodeSeekStardustPaymentPage;
+  pages?: readonly NodeSeekStardustPaymentPage[];
 };
+
+export function reconcileNodeSeekStardustStatus(previous: NodeSeekStardustStatus | null, next: NodeSeekStardustStatus) {
+  if (!previous) return next;
+  return {
+    ...next,
+    closed: previous.closed || next.closed,
+    paid: next.paid ?? previous.paid
+  };
+}
+
+export function nodeSeekStardustStatus({
+  pages,
+  currentMemberId,
+  oneTime,
+  peerPage
+}: {
+  pages: readonly NodeSeekStardustPaymentPage[];
+  currentMemberId?: string;
+  oneTime: boolean;
+  peerPage?: NodeSeekStardustPaymentPage;
+}): NodeSeekStardustStatus {
+  const { records, totals } = summarizeNodeSeekStardustPaymentPages(pages);
+  const payerId = Number(currentMemberId);
+  const paid = Boolean(peerPage?.records.length) || records.some((record) => record.payerId === payerId);
+  return {
+    ...totals,
+    pages,
+    paid: !paid && currentMemberId && !peerPage ? null : paid,
+    closed: oneTime && (records.length > 0 || paid)
+  };
+}
 
 export function summarizeNodeSeekStardustPaymentPages(pages: readonly NodeSeekStardustPaymentPage[]) {
   const recordIds = new Set<number>();

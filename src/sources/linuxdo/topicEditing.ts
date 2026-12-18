@@ -1,29 +1,31 @@
 import { isRecord } from '@/domain/forum/html';
+import { discourseActionResponseMessage, discourseWriteEvidence } from '@/sources/discourse/actionRequest';
+import { discoursePostId, discoursePostStream } from '@/sources/discourse/model';
 import { collectForumReadResponses } from '@/sources/forumSourceReadAttempt';
 import {
   type TopicDraft,
   type TopicTag,
   hasLinuxDoTopicMetadataConflict,
+  sameTopicTag,
   topicEditChanges,
   validateTopicEdit,
   type TopicEditContext,
   type TopicEditableFields,
   type TopicEditResult
 } from '@/domain/forum/topicComposer';
-import {
-  isDefinitiveHttpRejection,
-  withRequestBeforeSend,
-  type Fetcher,
-  type RequestDispatchState
-} from '@/platform/network/request';
+import { withRequestBeforeSend, type Fetcher, type RequestDispatchState } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { runLinuxDoAction } from './actionClient';
+import { isLinuxDoActionRejection, runLinuxDoAction } from './actionClient';
 import { loadLinuxDoTopicCreationContext } from './topicCreation';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
 type TopicEditSaveState = {
   confirmed: Partial<TopicEditableFields>;
-} & ({ kind: 'preparing' } | { kind: 'checkpointing' } | { kind: 'checkpointed' } | { kind: 'checkpoint-failed' });
+  kind: 'preparing' | 'verifying-category' | 'checkpointing' | 'checkpointed';
+};
+
+const unconfirmedCategory = { status: 'unknown', message: 'linux.do 未确认版块的保存结果，请刷新核对' } as const;
+
 function tags(value: unknown): TopicTag[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((tag) =>
@@ -35,29 +37,139 @@ function tags(value: unknown): TopicTag[] {
   );
 }
 
+// Discourse TextCleaner replaces non-ASCII spaces before PostRevisor strips
+// trailing whitespace. Leading and internal Markdown whitespace is significant.
+function normalizeDiscourseSpaces(text: string) {
+  return text.replace(/[\u00a0\u1680\u180e\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g, ' ');
+}
+
+function normalizedRaw(text: string) {
+  const raw = normalizeDiscourseSpaces(text);
+  // Ruby's String#rstrip does not remove U+FEFF. Scan once, even for long Markdown.
+  let end = raw.length;
+  while (end && /[ \t\r\n\f\v]/.test(raw[end - 1])) end--;
+  return raw.slice(0, end);
+}
+
+function matchesTitle(value: unknown, submitted: string): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  if (value === submitted) return true;
+  const plain = normalizedRaw(submitted.replace(/ +/g, ' '))
+    .replace(/^[ \t\r\n\f\v]+/, '')
+    .replace(/\u200b/g, '');
+  if (value === plain || value === plain.replace(/\.{3}/g, '…')) return true;
+  // Title prettification is optional. Compare only transformations of the
+  // submitted title, never arbitrary text returned under the same topic ID.
+  const matchesPunctuation = (title: string) => value === title || value === title.replace(/\s+([!?])$/, '$1');
+  let pretty = plain.replace(/([!?])\1+/g, '$1').replace(/\.+$/, '');
+  if (!/[a-z]/.test(pretty) && pretty === pretty.toUpperCase()) {
+    if (matchesPunctuation(pretty)) return true;
+    pretty = pretty.toLowerCase();
+  }
+  const first = pretty.split(' ', 1)[0];
+  if (first === first.toLowerCase()) pretty = pretty.charAt(0).toUpperCase() + pretty.slice(1);
+  return matchesPunctuation(pretty);
+}
+
+function matchesId(value: unknown, expected: string) {
+  return value === expected || (Number.isSafeInteger(value) && String(value) === expected);
+}
+
+function matchedTags(value: unknown, expected: TopicTag[]) {
+  if (!Array.isArray(value) || value.length !== expected.length) return;
+  const received = tags(value);
+  if (received.length !== value.length) return;
+  const remaining = [...received];
+  for (const tag of expected) {
+    const index = remaining.findIndex((actual) =>
+      tag.id !== undefined && actual.id !== undefined ? tag.id === actual.id : sameTopicTag(tag, actual)
+    );
+    if (index < 0) return;
+    remaining.splice(index, 1);
+  }
+  return received;
+}
+
+function confirmedEditFields(
+  result: unknown,
+  context: TopicEditContext,
+  submitted: Partial<TopicEditableFields>
+): Partial<TopicEditableFields> | 'mixed' | undefined {
+  if (!isRecord(result)) return;
+  if (submitted.body !== undefined) {
+    const { post } = result;
+    if (!isRecord(post) || !context.postId || discoursePostId(post.id) !== context.postId) return;
+    if (post.topic_id !== undefined && !matchesId(post.topic_id, context.topicId)) return;
+    if (post.post_number !== undefined && discoursePostId(post.post_number) !== 1) return;
+    if (post.raw === submitted.body || post.raw === normalizedRaw(submitted.body)) return { body: post.raw };
+    return;
+  }
+  const topic = result.basic_topic === undefined ? result : result.basic_topic;
+  if (!isRecord(topic) || !matchesId(topic.id, context.topicId)) return;
+  const confirmed: Partial<TopicEditableFields> = {};
+  if (submitted.title !== undefined && matchesTitle(topic.title, submitted.title)) confirmed.title = topic.title;
+  if (submitted.categoryId !== undefined && matchesId(topic.category_id, submitted.categoryId))
+    confirmed.categoryId = submitted.categoryId;
+  if (submitted.tags !== undefined) {
+    const received = matchedTags(result.tags, submitted.tags);
+    if (received) confirmed.tags = received;
+  }
+  // A missing category can be verified by reading the topic. A returned but
+  // conflicting field makes a partially matching receipt unsafe to retry.
+  const verifyCategory = submitted.categoryId !== undefined && topic.category_id === undefined;
+  const matched = Object.keys(confirmed).length;
+  if (matched + Number(verifyCategory) === Object.keys(submitted).length) return confirmed;
+  return matched ? 'mixed' : undefined;
+}
+
+function editReceipt(result: unknown, context: TopicEditContext, submitted: Partial<TopicEditableFields>) {
+  const confirmed = confirmedEditFields(result, context, submitted);
+  if (confirmed === 'mixed') return { confirmed: undefined, evidence: 'unknown' } as const;
+  if (confirmed && Object.keys(confirmed).length)
+    return { confirmed, evidence: discourseWriteEvidence(result, 'applied') } as const;
+
+  // A 2xx error without an unchanged, identified version of the edited fields
+  // gives no assurance that a gateway delivered the request or its response.
+  const previous = Object.fromEntries(
+    Object.entries(context.original).filter(([key]) => Object.hasOwn(submitted, key))
+  );
+  const echoed = confirmedEditFields(result, context, previous);
+  const unchanged =
+    echoed &&
+    echoed !== 'mixed' &&
+    Object.keys(echoed).length === Object.keys(submitted).length &&
+    (echoed.title === undefined || echoed.title === context.original.title) &&
+    (echoed.body === undefined || echoed.body === context.original.body);
+  return { confirmed, evidence: discourseWriteEvidence(result, unchanged ? 'unchanged' : undefined) } as const;
+}
+
+function readEditResource(options: Options, path: string) {
+  return runLinuxDoAction({
+    ...options,
+    browserFetchIntent: { owner: 'topic', priority: 'foreground' },
+    request: { path, method: 'GET', headers: {} }
+  });
+}
+
+async function readEditTopic(options: Options, topicId: string) {
+  const data = await readEditResource(options, `/t/${topicId}.json`);
+  if (!isRecord(data)) throw new Error('linux.do 未返回主帖身份');
+  if (data.archetype === 'private_message') throw new Error('主帖编辑入口不支持私信');
+  const first = discoursePostStream(data).embeddedPosts.find((post) => isRecord(post) && post.post_number === 1);
+  if (!isRecord(first) || !matchesId(data.id, topicId) || !Number.isSafeInteger(first.id))
+    throw new Error('linux.do 未返回主帖身份');
+  return { data, first };
+}
+
 export async function loadLinuxDoTopicEditContext(
   options: Options & { topicId: string; identityKey: string }
 ): Promise<TopicEditContext> {
   const { topicId, identityKey } = options;
   if (!/^\d+$/.test(topicId)) throw new Error('帖子 ID 不正确');
   const required = collectForumReadResponses(options.fetcher);
-  const read = (path: string) =>
-    runLinuxDoAction({
-      ...options,
-      fetcher: required.fetcher,
-      browserFetchIntent: { owner: 'topic', priority: 'foreground' },
-      request: { path, method: 'GET', headers: {} }
-    });
-  const data = await read(`/t/${topicId}.json`);
-  if (!isRecord(data)) throw new Error('linux.do 未返回主帖身份');
-  if (data.archetype === 'private_message') throw new Error('主帖编辑入口不支持私信');
-  const stream = isRecord(data.post_stream) ? data.post_stream : {};
-  const first = Array.isArray(stream.posts)
-    ? stream.posts.find((post) => isRecord(post) && post.post_number === 1)
-    : null;
-  if (!isRecord(first) || String(data.id) !== topicId || !Number.isSafeInteger(first.id))
-    throw new Error('linux.do 未返回主帖身份');
-  const post = await read(`/posts/${first.id}.json`);
+  const readOptions = { ...options, fetcher: required.fetcher };
+  const { data, first } = await readEditTopic(readOptions, topicId);
+  const post = await readEditResource(readOptions, `/posts/${first.id}.json`);
   if (
     !isRecord(post) ||
     post.id !== first.id ||
@@ -113,36 +225,40 @@ export async function editLinuxDoTopic(
     return { status: 'conflict', message: '原站分类或标签已变化，请核对最新内容', latest: context.original };
   const errors = validateTopicEdit(draft, context);
   if (Object.keys(errors).length) return { status: 'rejected', message: Object.values(errors).join('；') };
-  const save: { state: TopicEditSaveState } = { state: { kind: 'preparing', confirmed: {} } };
+  const save: TopicEditSaveState = { kind: 'preparing', confirmed: {} };
   let dispatch: RequestDispatchState = { mayHaveSent: false };
   const request = async ({
     path,
     payload,
-    openingPostEdit
+    submitted,
+    checksOriginal
   }: {
     path: string;
     payload: Record<string, unknown>;
-    openingPostEdit?: true;
+    submitted: Partial<TopicEditableFields>;
+    checksOriginal: boolean;
   }) => {
     dispatch = { mayHaveSent: false };
     const sendWithReceipt = withRequestBeforeSend(options.fetcher, () => undefined, dispatch);
-    return runLinuxDoAction({
+    const receipt = await runLinuxDoAction({
       ...options,
       fetcher: (url, init) => (init?.method === 'PUT' ? sendWithReceipt : options.fetcher)(url, init),
-      openingPostEdit,
+      openingPostEdit: { checksOriginal, evidence: (data) => editReceipt(data, context, submitted).evidence },
       request: { path, method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
     });
+    const { confirmed, evidence } = editReceipt(receipt, context, submitted);
+    if (isRecord(receipt) && evidence === 'rejected') {
+      throw Object.assign(new Error(discourseActionResponseMessage(receipt, 'linux.do 拒绝了修改')), {
+        serverRejected: true
+      });
+    }
+    if (evidence === 'success' || evidence === 'unmarked') return confirmed;
   };
   const record = async (fields: Partial<TopicEditableFields>) => {
-    const confirmed = { ...save.state.confirmed, ...fields };
-    save.state = { kind: 'checkpointing', confirmed };
-    try {
-      await checkpoint(confirmed);
-      save.state = { kind: 'checkpointed', confirmed };
-    } catch (error) {
-      save.state = { kind: 'checkpoint-failed', confirmed };
-      throw error;
-    }
+    save.confirmed = { ...save.confirmed, ...fields };
+    save.kind = 'checkpointing';
+    await checkpoint(save.confirmed);
+    save.kind = 'checkpointed';
   };
   try {
     const { body, ...metadata } = changes;
@@ -157,61 +273,61 @@ export async function editLinuxDoTopic(
         payload.tags = metadata.tags;
         payload.original_tags = draft.edit.original.tags || [];
       }
-      const result = await request({
+      let confirmed = await request({
         path: context.permissions.title ? `/t/-/${draft.edit.topicId}.json` : `/t/${draft.edit.topicId}/tags`,
         payload,
-        ...(context.permissions.title && (metadata.title !== undefined || metadata.tags !== undefined)
-          ? { openingPostEdit: true as const }
-          : {})
+        submitted: metadata,
+        checksOriginal: context.permissions.title && (metadata.title !== undefined || metadata.tags !== undefined)
       });
-      const topic = isRecord(result) && isRecord(result.basic_topic) ? result.basic_topic : result;
-      if (!isRecord(result) || !isRecord(topic) || String(topic.id) !== draft.edit.topicId)
-        return { status: 'unknown', message: 'linux.do 未确认主题属性的保存结果' };
-      await record({
-        ...metadata,
-        ...(topic && typeof topic.title === 'string' && metadata.title !== undefined ? { title: topic.title } : {}),
-        ...(metadata.tags !== undefined && Array.isArray(result.tags) ? { tags: tags(result.tags) } : {})
-      });
+      // BasicTopicSerializer does not normally include category_id. Verify
+      // the move against the same opening post before advancing the edit.
+      if (confirmed && metadata.categoryId !== undefined && confirmed.categoryId === undefined) {
+        save.kind = 'verifying-category';
+        const { data, first } = await readEditTopic(options, context.topicId);
+        const readback = editReceipt(data, context, metadata);
+        confirmed = readback.confirmed;
+        if (first.id !== context.postId || !confirmed?.categoryId || readback.evidence !== 'success')
+          return { ...unconfirmedCategory };
+      }
+      if (!confirmed) return { status: 'unknown', message: 'linux.do 未确认主题属性的保存结果' };
+      await record(confirmed);
     }
     if (body !== undefined) {
-      save.state = { kind: 'preparing', confirmed: save.state.confirmed };
-      const result = await request({
+      save.kind = 'preparing';
+      const confirmed = await request({
         path: `/posts/${draft.edit.postId}.json`,
         payload: { post: { raw: body, original_text: draft.edit.original.body } },
-        openingPostEdit: true
+        submitted: { body },
+        checksOriginal: true
       });
-      if (
-        !isRecord(result) ||
-        !isRecord(result.post) ||
-        result.post.id !== draft.edit.postId ||
-        typeof result.post.raw !== 'string'
-      )
-        return { status: 'unknown', message: 'linux.do 未确认正文的保存结果', confirmed: save.state.confirmed };
-      await record({ body: result.post.raw });
+      if (!confirmed) return { status: 'unknown', message: 'linux.do 未确认正文的保存结果', confirmed: save.confirmed };
+      await record(confirmed);
     }
-    return { status: 'saved', message: '修改已保存', confirmed: save.state.confirmed };
+    return { status: 'saved', message: '修改已保存', confirmed: save.confirmed };
   } catch (error) {
     const status = isRecord(error) ? Number(error.status) : 0;
-    const { confirmed } = save.state;
+    const { confirmed, kind } = save;
+    const partial = Object.keys(confirmed).length > 0;
+    if (kind === 'verifying-category')
+      return {
+        ...unconfirmedCategory,
+        ...(error instanceof LinuxDoCloudflareError ? { verificationRequired: true } : {})
+      };
     if (error instanceof LinuxDoCloudflareError) {
       const uncertain = dispatch.mayHaveSent && status !== 403;
       return {
-        status: uncertain ? 'unknown' : Object.keys(confirmed).length ? 'partial' : 'rejected',
+        status: uncertain ? 'unknown' : partial ? 'partial' : 'rejected',
         message: uncertain ? `${error.message}；保存结果未知，请到原站核对` : error.message,
         verificationRequired: true,
         confirmed
       };
     }
     const conflict = dispatch.mayHaveSent && isRecord(error) && error.editConflict === true;
-    const known =
-      save.state.kind !== 'checkpoint-failed' &&
-      (!dispatch.mayHaveSent ||
-        isDefinitiveHttpRejection(status) ||
-        (isRecord(error) && error.serverRejected === true));
+    const known = kind !== 'checkpointing' && (!dispatch.mayHaveSent || isLinuxDoActionRejection(error));
     const message = error instanceof Error ? error.message : '保存失败';
     return {
-      status: !known ? 'unknown' : Object.keys(confirmed).length ? 'partial' : conflict ? 'conflict' : 'rejected',
-      message: `${Object.keys(confirmed).length ? '部分修改已保存；' : ''}${!known ? '保存结果未知，请到原站核对' : message}`,
+      status: !known ? 'unknown' : partial ? 'partial' : conflict ? 'conflict' : 'rejected',
+      message: `${partial ? '部分修改已保存；' : ''}${!known ? '保存结果未知，请到原站核对' : message}`,
       confirmed
     };
   }

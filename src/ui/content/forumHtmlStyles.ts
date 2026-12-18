@@ -15,6 +15,7 @@ import {
 } from '@/ui/theme/tokens';
 import { DISCOURSE_CALLOUT_TITLE_CLASS, DISCOURSE_CALLOUT_TONE_CLASS_PREFIX } from '@/domain/forum/callouts';
 import { isLocalReaderFontFamily } from '@/domain/reader/readerFonts';
+import type { ForumProseTag } from '@/domain/forum/topicContentSplit';
 
 type HtmlProps = ComponentProps<typeof RenderHTML>;
 type HtmlAllowedStyles = NonNullable<HtmlProps['allowedStyles']>;
@@ -31,6 +32,17 @@ export const HTML_ALLOWED_INLINE_STYLES: HtmlAllowedStyles = [
   'textDecorationLine'
 ];
 const HTML_REPLY_CONTENT_CLASS = 'forum-reply-content';
+export const FORUM_IMAGE_SPACING = { marginTop: 6, marginBottom: 8 } as const;
+export const FORUM_PROSE_SPACING = {
+  p: { marginTop: 0, marginBottom: 18 },
+  h1: { marginTop: 20, marginBottom: 8 },
+  h2: { marginTop: 16, marginBottom: 8 },
+  h3: { marginTop: 14, marginBottom: 8 },
+  h4: { marginTop: 16, marginBottom: 8 },
+  h5: { marginTop: 12, marginBottom: 6 },
+  h6: { marginTop: 14, marginBottom: 6 },
+  hr: { marginTop: 8, marginBottom: 8 }
+} satisfies Record<ForumProseTag, { marginTop: number; marginBottom: number }>;
 const FORUM_HTML_FONTS = {
   systemFonts: [READER_APP_FONT_FAMILY, 'sans-serif', 'serif', 'monospace'],
   fallbackFonts: { 'sans-serif': 'sans-serif', serif: 'serif', monospace: 'monospace' }
@@ -68,13 +80,12 @@ export function buildHtmlRenderingStyles({
   });
   const linkColor = readerLinkColor(theme);
   const htmlBaseStyle: HtmlBaseStyle = { color: theme.ink, fontFamily: fontFamilyValue(settings.fontFamily), ...base };
-  const heading = (
-    size: number,
-    height: number,
-    fontWeight: '600' | '700',
-    marginTop: number,
-    marginBottom: number
-  ) => ({ fontSize: scale(size), lineHeight: scale(height), fontWeight, marginTop, marginBottom });
+  const heading = (tag: ForumProseTag, size: number, height: number, fontWeight: '600' | '700') => ({
+    fontSize: scale(size),
+    lineHeight: scale(height),
+    fontWeight,
+    ...FORUM_PROSE_SPACING[tag]
+  });
   const bold = { fontWeight: '700' } as const;
   const strike = { textDecorationLine: 'line-through' } as const;
   const list = { marginBottom: 10, marginTop: 6, paddingLeft: scale(28) };
@@ -109,17 +120,17 @@ export function buildHtmlRenderingStyles({
   };
   const htmlTagsStyles: HtmlTagsStyles = {
     body: { backgroundColor: 'transparent' },
-    p: { marginBottom: 18, marginTop: 0 },
-    h1: heading(24, 32, '700', 20, 8),
-    h2: heading(20, 28, '700', 16, 8),
-    h3: heading(18, 26, '600', 14, 8),
-    h4: heading(16, 24, '600', 16, 8),
-    h5: heading(15, 22, '600', 12, 6),
-    h6: heading(14, 21, '600', 12, 6),
+    p: FORUM_PROSE_SPACING.p,
+    h1: heading('h1', 24, 32, '700'),
+    h2: heading('h2', 20, 28, '700'),
+    h3: heading('h3', 18, 26, '600'),
+    h4: heading('h4', 16, 24, '600'),
+    h5: heading('h5', 15, 22, '600'),
+    h6: heading('h6', 14, 21, '600'),
     strong: bold,
-    hr: { ...bottomDivider(theme), marginBottom: 8, marginTop: 8 },
+    hr: { ...bottomDivider(theme), ...FORUM_PROSE_SPACING.hr },
     a: { color: linkColor },
-    img: { borderRadius: readerRadii.content, marginBottom: 8, marginTop: 6 },
+    img: { borderRadius: readerRadii.content, ...FORUM_IMAGE_SPACING },
     li: { marginBottom: 2 },
     ul: list,
     ol: list,

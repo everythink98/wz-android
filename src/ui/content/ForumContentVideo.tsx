@@ -5,7 +5,7 @@ import { useEvent } from 'expo';
 import { VideoView, createVideoPlayer, type VideoPlayer } from 'expo-video';
 import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
-import { forumMediaPlayerSourceFromUrl } from '@/platform/media/imageRequestSource';
+import { forumMediaPlayerSourceFromUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
   MediaPlaybackSession,
@@ -58,6 +58,7 @@ const UNMANAGED_MEDIA_ADMISSION: ForumContentMediaAdmission = {
 };
 
 export type ForumContentMediaSource = {
+  contentType?: 'hls';
   mediaContext: ForumMediaRequestContext;
   nodeSeekMediaUserAgent?: string;
   referrerPolicy?: MediaReferrerPolicy;
@@ -70,7 +71,6 @@ export type ForumContentMediaProps = ForumContentMediaSource & {
 };
 
 type ForumContentVideoProps = ForumContentMediaProps & {
-  contentType?: 'hls';
   admission?: ForumContentMediaAdmission;
   poster?: ReactNode;
 };
@@ -90,7 +90,7 @@ class VideoRuntimeLease {
   constructor(
     readonly key: string,
     readonly generation: number,
-    private profile: ForumContentMediaSource & { contentType?: 'hls' },
+    private profile: ForumContentMediaSource,
     private admission: ForumContentMediaAdmission,
     private publish: (snapshot: VideoRuntimeLeaseSnapshot) => void,
     private retryGeneration: (generation: number) => void
@@ -398,6 +398,7 @@ function ForumContentVideoPlayer({ lease, ...props }: ForumContentVideoPlayerPro
   const [resource, setResource] = useState<InlinePlayerResource | null>(null);
   useEffect(() => {
     const player = createVideoPlayer(null);
+    player.preservesPitch = true;
     player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL_SECONDS;
     const releaseLease = lease.retainPlayer();
     let playbackHandle: MediaPlaybackHandle | undefined;
@@ -462,7 +463,7 @@ function BoundVideoPlayer({
   const routePlayback = useMediaPlaybackSession();
   const [fallbackPlayback] = useState(() => new MediaPlaybackSession());
   const playback = routePlayback || fallbackPlayback;
-  const mediaIdentity = JSON.stringify([mediaContext.sessionIdentity, src, source.headers?.Referer || 'none']);
+  const mediaIdentity = JSON.stringify([mediaContext.sessionIdentity, src, mediaReferrerIdentity(source.headers)]);
   useLayoutEffect(() => {
     const handle = playback.attach(player, mediaIdentity, 'video', {
       onTimeout: () => statusCallback.current('error', new Error('Video buffering timed out'))

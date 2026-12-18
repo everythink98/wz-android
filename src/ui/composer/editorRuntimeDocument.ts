@@ -22,11 +22,13 @@ export function editorRuntimeDocumentSite(document: EditorRuntimeDocumentState):
 export function createEditorRuntimeDocument(initialSite?: Site, send?: (request: ComposerHostActionRequest) => void) {
   let document: EditorRuntimeDocumentState = { kind: 'empty', site: initialSite };
   let generation = 0;
+  let submission: { requestId: string; phase: 'syncing' | 'locked' } | null = null;
   let lastText: { id: string; markdown: string } | undefined;
   const pendingPolls = new Map<string, PendingNodeSeekPoll>();
   const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   function retireRequests() {
     generation += 1;
+    submission = null;
     lastText = undefined;
     for (const request of requests.values()) request.reject(new Error('编辑文档已关闭'));
     requests.clear();
@@ -54,6 +56,24 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
       return generation;
     },
     retireRequests,
+    get submissionLocked() {
+      return submission?.phase === 'locked';
+    },
+    beginSubmission(requestId: string) {
+      if (submission || document.kind !== 'ready' || document.config.readOnly) return false;
+      submission = { requestId, phase: 'syncing' };
+      return true;
+    },
+    lockSubmission(requestId: string) {
+      if (submission?.requestId !== requestId || submission.phase !== 'syncing') return false;
+      submission.phase = 'locked';
+      return true;
+    },
+    releaseSubmission(requestId: string) {
+      if (submission?.requestId !== requestId) return false;
+      submission = null;
+      return true;
+    },
     requestHostAction(config: Config | null, action: ComposerHostActionRequest['action'], data?: unknown) {
       if (
         !send ||
@@ -95,9 +115,9 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
     installed() {
       if (document.kind === 'installing') document = { kind: 'ready', config: document.config };
     },
-    readOnlyChanged(readOnly: boolean) {
+    readOnlyChanged(readOnly: boolean, preview?: true) {
       if (document.kind !== 'ready') return null;
-      const config = { ...document.config, readOnly };
+      const config = { ...document.config, readOnly, preview };
       document = { kind: 'ready', config };
       return config;
     },

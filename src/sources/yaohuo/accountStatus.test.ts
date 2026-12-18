@@ -5,7 +5,27 @@ vi.mock('expo-secure-store', emptySecureStore);
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
 import { readYaohuoAccountStatus } from './accountStatus';
-import { yaohuoLoginRequirementReason } from './sessionParser';
+import { readYaohuoJsonResponse, yaohuoLoginRequirementReason } from './sessionParser';
+import { htmlResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
+import { yaohuoLoginWithTurnstile } from '../../../tests/helpers/yaohuoLogin';
+
+it.each([200, 401])(
+  'distinguishes embedded Turnstile from a full challenge on a Yaohuo login page (%i)',
+  async (status) => {
+    const url = 'https://www.yaohuo.me/waplogin.aspx?siteid=1000';
+    const read = (extra: string) =>
+      readYaohuoJsonResponse(
+        withResponseUrl(htmlResponse(yaohuoLoginWithTurnstile + extra, { status }), url),
+        url,
+        'invalid'
+      );
+    await expect(read('')).rejects.toMatchObject({ reason: 'expired' });
+    await expect(read('<form id="challenge-form"></form>')).rejects.toMatchObject({ reason: 'cloudflare' });
+    await expect(read('<form id = "challenge-form"></form>')).rejects.toMatchObject({ reason: 'cloudflare' });
+    await expect(read('<form id=challenge-form></form>')).rejects.toMatchObject({ reason: 'cloudflare' });
+    await expect(read('<!-- <form id="challenge-form"></form> -->')).rejects.toMatchObject({ reason: 'expired' });
+  }
+);
 
 it('matches the actual Yaohuo login form with canonical or reordered return parameters', () => {
   const form =

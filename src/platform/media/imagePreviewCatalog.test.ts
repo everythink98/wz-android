@@ -145,6 +145,19 @@ describe('image preview catalog', () => {
     });
   });
 
+  it('keeps two same-origin originals separate if only one may send a Referer after a redirect', () => {
+    const source = 'https://www.v2ex.com/full.jpg';
+    const context = {
+      contentSource: 'v2ex',
+      referrer: { documentUrl: 'https://www.v2ex.com/t/42' },
+      sessionIdentity: 'v2ex:1'
+    } as const;
+    const result = catalog([{ source }, { source, referrerPolicy: 'same-origin' }], 300, 2, context);
+    expect(result.items).toHaveLength(2);
+    expect(result.indexForUrl(source)).toBe(0);
+    expect(result.indexForUrl(source, 'same-origin')).toBe(1);
+  });
+
   it('does not reuse an explicit policy when the tapped image uses the document policy', () => {
     const imageUrl = 'https://i.imgur.com/shared.png';
     const referrer = { documentUrl: 'https://www.v2ex.com/t/1233346' } as const;
@@ -170,16 +183,18 @@ describe('image preview catalog', () => {
       referrer: { documentUrl: 'https://www.v2ex.com/t/42' },
       sessionIdentity: 'v2ex:1'
     } as const;
-    const first = { source, originalSource, referrerPolicy: 'origin' } as const;
+    const first = { source, originalSource, referrerPolicy: 'strict-origin' } as const;
     const result = catalog([first], 300, 2, context);
     expect(result.indexForUrl(source)).toBe(0);
     expect(result.indexForUrl(source, undefined, originalSource)).toBeUndefined();
-    expect(result.indexForUrl(source, 'origin', originalSource)).toBe(0);
+    expect(result.indexForUrl(source, 'strict-origin', originalSource)).toBe(0);
+    // With origin, even the external thumbnail could send a Referer on an HTTPS to HTTP redirect.
+    expect(result.indexForUrl(source, 'origin')).toBeUndefined();
 
     const mixed = catalog([first, { source, originalSource }], 300, 2, context);
     expect(mixed.items).toHaveLength(2);
-    expect(mixed.indexForUrl(source, 'origin')).toBe(1);
-    expect(mixed.indexForUrl(source, 'origin', originalSource)).toBe(0);
+    expect(mixed.indexForUrl(source, 'strict-origin')).toBe(1);
+    expect(mixed.indexForUrl(source, 'strict-origin', originalSource)).toBe(0);
     expect(mixed.indexForUrl(source, undefined, originalSource)).toBe(1);
   });
 

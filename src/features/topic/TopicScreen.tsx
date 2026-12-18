@@ -25,7 +25,7 @@ import { createTopicStyles } from './styles';
 import { ReplyComposerSheet } from './components/ReplyComposerSheet';
 import { ReplyFloorMenu } from './components/ReplyFloorMenu';
 import { TopicContentList, type TopicContentProps } from './components/TopicContentList';
-import { TopicMenu } from './components/TopicMenu';
+import { TopicMenu, type YaohuoTopicMenuProps } from './components/TopicMenu';
 import { LinuxDoPostInteractionsProvider } from './components/LinuxDoPostInteractions';
 import { readableTopicError } from './model/topicError';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
@@ -44,6 +44,7 @@ export const TopicScreen = memo(function TopicScreen({
   closeReplyComposerRequest?: RefObject<(() => void) | null>;
   chrome: {
     editTopic?: () => void;
+    yaohuo?: YaohuoTopicMenuProps;
     favorite: boolean;
     getDiscourseEmojiUrls: ReadGateway['getEmojiUrls'];
     back: () => void;
@@ -342,6 +343,7 @@ export const TopicScreen = memo(function TopicScreen({
       ) : null}
       <TopicMenu
         onEditTopic={chrome.editTopic}
+        yaohuo={chrome.yaohuo}
         onOpenOpening={() => chrome.openTopic(item, { kind: 'opening' })}
         onOpenOriginal={chrome.openOriginal}
         onOpenReadingSettings={chrome.openReadingSettings}

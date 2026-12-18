@@ -13,22 +13,39 @@ function readEditContext(transport: ReturnType<typeof createTopicEditTransport>)
   });
 }
 
-describe('linux.do own opening edits', () => {
-  it('retains a definite HTTP 401 rejection when the authenticated transport classifies the write before parsing', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-    const context = await loadLinuxDoTopicEditContext(options);
-    transport.respond(() => Response.json({}, { status: 401 }));
-    const result = await editLinuxDoTopic({
-      ...options,
+async function prepareEdit(transport = createTopicEditTransport('linuxdo')) {
+  const context = await readEditContext(transport);
+  const checkpoint = vi.fn(async (_fields: Partial<typeof context.original>) => {});
+  const save = (change: Partial<typeof context.original>, fetcher = transport.fetcher) =>
+    editLinuxDoTopic({
+      fetcher,
+      userAgent: 'test',
       context,
-      fetcher: rejectUnauthorizedResponse('linuxdo', transport.fetcher),
-      draft: { ...draftFromTopicEdit(context), body: '新正文' },
-      checkpoint: async () => {}
+      draft: { ...draftFromTopicEdit(context), ...change },
+      checkpoint
     });
-    expect(result.status).toBe('rejected');
-    expect(transport.writes()).toHaveLength(1);
-  });
+  return { transport, context, checkpoint, save };
+}
+
+describe('linux.do own opening edits', () => {
+  it.each([
+    { receipt: {}, status: 'rejected' },
+    {
+      receipt: { post: { id: 789, topic_id: 123, post_number: 1, raw: '已提交的正文' }, errors: ['保存失败'] },
+      status: 'unknown'
+    }
+  ])(
+    'treats HTTP 401 as $status after checking the authenticated edit receipt (WRITE-07)',
+    async ({ receipt, status }) => {
+      const { transport, save, checkpoint } = await prepareEdit();
+      transport.respond(() => Response.json(receipt, { status: 401 }));
+      const result = await save({ body: '已提交的正文' }, rejectUnauthorizedResponse('linuxdo', transport.fetcher));
+      expect(result.status).toBe(status);
+      expect(checkpoint).not.toHaveBeenCalled();
+      expect(transport.writes()).toHaveLength(1);
+    }
+  );
+
   it.each([null, undefined, 0])(
     'keeps an absent or invalid category %j empty in the edit baseline',
     async (category) => {
@@ -48,10 +65,8 @@ describe('linux.do own opening edits', () => {
     }
   );
   it.each([false, true])('classifies transport rejection before the PUT with saved metadata = %s', async (metadata) => {
-    const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
-    const context = await loadLinuxDoTopicEditContext(options);
-    const draft = { ...draftFromTopicEdit(context), ...(metadata ? { title: '新标题' } : {}), body: '新正文' };
+    const { transport, save } = await prepareEdit();
+    const draft = { ...(metadata ? { title: '新标题' } : {}), body: '新正文' };
     const fetcher: typeof transport.fetcher = (url, init) => {
       if (url.endsWith('/posts/789.json') && init?.method === 'PUT') {
         let ready = true;
@@ -67,7 +82,7 @@ describe('linux.do own opening edits', () => {
       }
       return transport.fetcher(url, init);
     };
-    const result = await editLinuxDoTopic({ ...options, fetcher, context, draft, checkpoint: async () => {} });
+    const result = await save(draft, fetcher);
     expect(transport.writes()).toHaveLength(metadata ? 1 : 0);
     expect(result).toMatchObject({ status: metadata ? 'partial' : 'rejected' });
   });
@@ -120,45 +135,89 @@ describe('linux.do own opening edits', () => {
     expect(await edit(draft)).toHaveProperty('status', 'saved');
   });
 
+  it.each(['stale', 'missing', 'other-topic', 'other-post', 'denied', 'challenge'] as const)(
+    'does not checkpoint or continue the body edit when category readback is %s (WRITE-07)',
+    async (failure) => {
+      const { transport, context, checkpoint, save } = await prepareEdit();
+      const draft = { categoryId: '5', body: '待核对的新正文' };
+      if (failure === 'stale')
+        transport.respond((path) =>
+          path === '/t/-/123.json'
+            ? Response.json({ basic_topic: { id: 123, title: context.original.title } })
+            : undefined
+        );
+      const fetcher: typeof transport.fetcher = async (url, init) => {
+        const response = await transport.fetcher(url, init);
+        if (!url.endsWith('/t/123.json') || failure === 'stale') return response;
+        if (failure === 'denied') return Response.json({ errors: ['无权查看'] }, { status: 403 });
+        if (failure === 'challenge') return new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+        const topic = await response.json();
+        if (failure === 'missing') delete topic.category_id;
+        if (failure === 'other-topic') topic.id = 456;
+        if (failure === 'other-post') topic.post_stream.posts[0].id = 987;
+        return Response.json(topic);
+      };
+      const result = await save(draft, fetcher);
+      expect(result.status).toBe('unknown');
+      if (failure === 'challenge') expect(result).toMatchObject({ verificationRequired: true });
+      expect(checkpoint).not.toHaveBeenCalled();
+      expect(transport.writes().map(({ path }) => path)).toEqual(['/t/-/123.json']);
+      expect(transport.requests.filter(({ path }) => path === '/t/123.json')).toHaveLength(2);
+    }
+  );
+
+  it.each(['omitted', 'echoed', 'conflicting'] as const)(
+    'reads the topic only when the submitted category is omitted from the edit receipt (%s, WRITE-07)',
+    async (shape) => {
+      const { transport, context, checkpoint, save } = await prepareEdit();
+      const draft = { categoryId: '5' };
+      if (shape !== 'omitted')
+        transport.respond(() =>
+          Response.json({
+            basic_topic: { id: 123, title: context.original.title, category_id: shape === 'echoed' ? 5 : 4 }
+          })
+        );
+      const result = await save(draft);
+      expect(result.status).toBe(shape === 'conflicting' ? 'unknown' : 'saved');
+      expect(transport.writes()).toHaveLength(1);
+      expect(transport.requests.filter(({ path }) => path === '/t/123.json')).toHaveLength(shape === 'omitted' ? 2 : 1);
+      if (shape === 'conflicting') expect(checkpoint).not.toHaveBeenCalled();
+      else expect(checkpoint).toHaveBeenCalledWith({ categoryId: '5' });
+    }
+  );
+
+  it('does not read back or advance an explicitly rejected move without a category echo (WRITE-07)', async () => {
+    const { transport, context, checkpoint, save } = await prepareEdit();
+    transport.respond(() => Response.json({ success: false, basic_topic: { id: 123, title: context.original.title } }));
+    const result = await save({ categoryId: '5' });
+    expect(result.status).toBe('rejected');
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(transport.requests.filter(({ path }) => path === '/t/123.json')).toHaveLength(1);
+  });
+
   it('retains the checkpoint and marks a challenge on the body as needing verification', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
-    const context = await loadLinuxDoTopicEditContext(options);
+    const { transport, save } = await prepareEdit();
     transport.respond((path) =>
       path === '/posts/789.json'
         ? new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
         : undefined
     );
-    const result = await editLinuxDoTopic({
-      ...options,
-      draft: { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' },
-      context,
-      checkpoint: async () => {}
-    });
+    const result = await save({ title: '新标题', body: '新正文' });
     expect(result).toMatchObject({ status: 'partial', confirmed: { title: '新标题' }, verificationRequired: true });
     expect(transport.writes()).toHaveLength(2);
   });
 
   it('holds the body PUT until the confirmed metadata checkpoint finishes', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
+    const { transport, checkpoint, save } = await prepareEdit();
     vi.useFakeTimers();
     const pending = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
-    const draft = { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' };
-    let checkpoints = 0;
-    const result = editLinuxDoTopic({
-      ...transport,
-      userAgent: 'test',
-      context,
-      draft,
-      checkpoint: async () => {
-        if (++checkpoints === 1) {
-          entered.resolve();
-          await pending.promise;
-        }
-      }
+    const draft = { title: '新标题', body: '新正文' };
+    checkpoint.mockImplementationOnce(async () => {
+      entered.resolve();
+      await pending.promise;
     });
+    const result = save(draft);
     try {
       await entered.promise;
       expect(transport.writes().map((row) => row.path)).toEqual(['/t/-/123.json']);
@@ -175,40 +234,23 @@ describe('linux.do own opening edits', () => {
   });
 
   it('retains confirmed metadata as partial when the body is rejected before dispatch', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
-    const draft = { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' };
+    const { transport, save } = await prepareEdit();
+    const draft = { title: '新标题', body: '新正文' };
     const fetcher = vi.fn(transport.fetcher).mockImplementation(async (url, init) => {
       if (new URL(url).pathname === '/session/csrf' && transport.writes().length > 0)
         throw new Error('body preparation failed');
       return transport.fetcher(url, init);
     });
-    const result = await editLinuxDoTopic({
-      ...transport,
-      fetcher,
-      userAgent: 'test',
-      context,
-      draft,
-      checkpoint: async () => {}
-    });
+    const result = await save(draft, fetcher);
     expect(result).toMatchObject({ status: 'partial', confirmed: { title: draft.title } });
     expect(transport.writes().map((row) => row.path)).toEqual(['/t/-/123.json']);
   });
 
   it('retains both confirmed receipts as unknown when the body checkpoint cannot be persisted', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
-    const draft = { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' };
-    let checkpoints = 0;
-    const result = await editLinuxDoTopic({
-      ...transport,
-      userAgent: 'test',
-      context,
-      draft,
-      checkpoint: async () => {
-        if (++checkpoints === 2) throw new Error('body checkpoint failed');
-      }
-    });
+    const { transport, checkpoint, save } = await prepareEdit();
+    const draft = { title: '新标题', body: '新正文' };
+    checkpoint.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('body checkpoint failed'));
+    const result = await save(draft);
     expect(result).toMatchObject({ status: 'unknown', confirmed: { title: draft.title, body: draft.body } });
     expect(transport.writes().map((row) => row.path)).toEqual(['/t/-/123.json', '/posts/789.json']);
   });
@@ -258,6 +300,115 @@ describe('linux.do own opening edits', () => {
     transport.state.owner = '84';
     await expect(readEditContext(transport)).rejects.toThrow('本人');
     expect(transport.writes()).toHaveLength(0);
+  });
+
+  it.each([
+    { path: '/t/-/123.json', rejection: { success: false }, expected: 'rejected' },
+    { path: '/t/-/123.json', rejection: { errors: ['主题未保存'] }, expected: 'rejected' },
+    { path: '/posts/789.json', rejection: { success: false, errors: ['正文未保存'] }, expected: 'partial' },
+    { path: '/posts/789.json', rejection: { error: '正文未保存' }, expected: 'partial' }
+  ])(
+    'does not checkpoint a rejected HTTP 200 edit at $path with $rejection (WRITE-07)',
+    async ({ path, rejection, expected }) => {
+      const { transport, context, checkpoint, save } = await prepareEdit();
+      const draft = { title: '新的主帖标题', body: '新的正文' };
+      const metadataSaved = expected === 'partial';
+      const previous = metadataSaved
+        ? { post: { id: 789, raw: context.original.body } }
+        : { basic_topic: { id: 123, title: context.original.title } };
+      transport.respond((url) => (url === path ? Response.json({ ...previous, ...rejection }) : undefined));
+      const result = await save(draft);
+      expect(result.status).toBe(expected);
+      expect(result.confirmed).toEqual(metadataSaved ? { title: draft.title } : {});
+      expect(checkpoint.mock.calls).toEqual(metadataSaved ? [[{ title: draft.title }]] : []);
+      expect(transport.writes().map((row) => row.path)).toEqual(metadataSaved ? ['/t/-/123.json', path] : [path]);
+      expect(transport.state.body).toBe(context.original.body);
+    }
+  );
+
+  const titleChange = { title: '本机新标题' };
+  const bodyChange = { body: '本机新正文' };
+  const categoryChange = { categoryId: '5' };
+  const opening = { id: 789, topic_id: 123, post_number: 1, raw: bodyChange.body };
+
+  it.each([
+    [200, titleChange, { errors: ['未返回保存结果'] }],
+    [200, titleChange, { errors: ['错误'], basic_topic: { id: 456, title: '原有主帖标题' } }],
+    [200, bodyChange, { error: '未返回保存结果' }],
+    [200, bodyChange, { error: '错误', post: { id: 789, raw: '其他正文' } }],
+    [200, titleChange, { basic_topic: { id: 123, title: '原有主帖标题' } }],
+    [200, titleChange, { basic_topic: { id: 123, title: '不同标题' } }],
+    [200, titleChange, { basic_topic: { id: 123 } }],
+    [200, titleChange, { success: true, errors: ['失败'], basic_topic: { id: 123, ...titleChange } }],
+    [200, titleChange, { errors: ['失败'], basic_topic: { id: 123, ...titleChange } }],
+    [200, categoryChange, { basic_topic: { id: 123, category_id: 4 } }],
+    [200, { tags: [] }, { id: 123, tags: [{ id: 12, name: '技术' }] }],
+    [200, bodyChange, { post: { id: 789, raw: '其他正文' } }],
+    [200, bodyChange, { success: false, post: { id: 789, raw: bodyChange.body } }],
+    [200, bodyChange, { post: { ...opening, topic_id: 456 } }],
+    [200, bodyChange, { post: { ...opening, post_number: 2 } }],
+    [200, bodyChange, { success: 'OK', error: '失败', post: { id: 789, raw: bodyChange.body } }],
+    [422, titleChange, { basic_topic: { id: 123, ...titleChange } }],
+    [422, { ...titleChange, ...categoryChange }, { basic_topic: { id: 123, ...titleChange, category_id: 4 } }],
+    [422, { ...titleChange, ...categoryChange }, { basic_topic: { id: 123, title: '旧标题', category_id: 5 } }],
+    [422, { ...titleChange, tags: [] }, { id: 123, title: '旧标题', tags: [] }],
+    [422, categoryChange, { basic_topic: { id: 123, category_id: 5 } }],
+    [422, { tags: [] }, { id: 123, tags: [] }],
+    [422, bodyChange, { post: { ...opening, id: '789' } }],
+    [422, bodyChange, { post: { ...opening, post_number: '1' } }],
+    [422, bodyChange, { post: opening }]
+  ])('keeps an edit unconfirmed for HTTP %i, change %j, receipt %j (WRITE-07)', async (status, change, receipt) => {
+    const { transport, checkpoint, save } = await prepareEdit();
+    transport.respond(() => Response.json(status === 422 ? { ...receipt, errors: ['保存失败'] } : receipt, { status }));
+    const result = await save(change);
+    expect(result.status).toBe('unknown');
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(transport.writes()).toHaveLength(1);
+  });
+
+  it.each([
+    ['LINUX  DO!!!', 'LINUX DO!'],
+    ['LINUX  DO!!!', 'Linux do!'],
+    ['linux  topic ???', 'Linux topic?']
+  ])('accepts Discourse title prettification from %s to %s (WRITE-07)', async (title, canonical) => {
+    const { transport, checkpoint, save } = await prepareEdit();
+    transport.respond(() => Response.json({ basic_topic: { id: 123, title: canonical } }));
+    const result = await save({ title });
+    expect(result.status).toBe('saved');
+    expect(checkpoint).toHaveBeenCalledWith({ title: canonical });
+  });
+
+  it.each([
+    ['旧正文\n ', 'saved'],
+    ['  旧正文', 'unknown'],
+    ['旧正 文', 'unknown'],
+    ['旧正文\ufeff', 'unknown']
+  ])(
+    'accepts an unchanged raw echo only for PostRevisor whitespace normalization (%j, WRITE-07)',
+    async (body, status) => {
+      const transport = createTopicEditTransport('linuxdo');
+      transport.state.body = '旧正文';
+      const { context, checkpoint, save } = await prepareEdit(transport);
+      transport.respond(() => Response.json({ post: { id: 789, raw: context.original.body } }));
+      const result = await save({ body });
+      expect(result.status).toBe(status);
+      expect(checkpoint).toHaveBeenCalledTimes(status === 'saved' ? 1 : 0);
+    }
+  );
+
+  it('checkpoints the title and post as normalized by Discourse, including an unchanged trimmed title (WRITE-07)', async () => {
+    const { transport, context, checkpoint, save } = await prepareEdit();
+    const title = context.original.title;
+    transport.respond((path) =>
+      Response.json(
+        path === '/t/-/123.json'
+          ? { basic_topic: { id: 123, title } }
+          : { post: { id: 789, post_number: 1, topic_id: 123, raw: '本机 新正文' } }
+      )
+    );
+    const result = await save({ title: title + ' ', body: '本机\u00a0新正文 \n' });
+    expect(result.status).toBe('saved');
+    expect(checkpoint.mock.calls).toEqual([[{ title }], [{ title, body: '本机 新正文' }]]);
   });
 
   it('checkpoints metadata before body and retries only unfinished changes after a rejection', async () => {
@@ -314,16 +465,9 @@ describe('linux.do own opening edits', () => {
   });
 
   it.each([409, 500])('keeps HTTP %s conflicts or unknown results without retrying', async (status) => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
+    const { transport, save } = await prepareEdit();
     transport.respond(() => Response.json({ error_type: 'edit_conflict', errors: ['changed'] }, { status }));
-    const result = await editLinuxDoTopic({
-      ...transport,
-      userAgent: 'test',
-      context,
-      draft: { ...draftFromTopicEdit(context), body: '更改内容' },
-      checkpoint: async () => {}
-    });
+    const result = await save({ body: '更改内容' });
     expect(result.status).toBe(status === 409 ? 'conflict' : 'unknown');
     expect(transport.writes()).toHaveLength(1);
   });
@@ -331,11 +475,8 @@ describe('linux.do own opening edits', () => {
   it.each([false, true])(
     'recognizes the deployed body conflict receipt with confirmed metadata = %s',
     async (metadata) => {
-      const transport = createTopicEditTransport('linuxdo');
-      const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-      const context = await loadLinuxDoTopicEditContext(options);
+      const { transport, context, checkpoint, save } = await prepareEdit();
       const draft = {
-        ...draftFromTopicEdit(context),
         ...(metadata ? { title: '新的主帖标题' } : {}),
         body: '本机正文'
       };
@@ -343,8 +484,7 @@ describe('linux.do own opening edits', () => {
       transport.respond((path) =>
         path === '/posts/789.json' ? Response.json({ errors: [message] }, { status: 409 }) : undefined
       );
-      const checkpoint = vi.fn(async (_fields: Partial<typeof context.original>) => {});
-      const result = await editLinuxDoTopic({ ...options, context, draft, checkpoint });
+      const result = await save(draft);
       expect(result).toMatchObject({
         status: metadata ? 'partial' : 'conflict',
         message: expect.stringContaining(message),
@@ -363,15 +503,12 @@ describe('linux.do own opening edits', () => {
     ['title', { title: '新的主帖标题' }],
     ['tags', { tags: [] }]
   ])('classifies deployed TopicsController#update HTTP 409 conflict on %s as conflict (#7)', async (_field, change) => {
-    const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-    const context = await loadLinuxDoTopicEditContext(options);
-    const draft = { ...draftFromTopicEdit(context), ...change };
+    const { transport, save } = await prepareEdit();
     const message = '此主题已被其他用户编辑，请重新加载后再试。';
     transport.respond((path) =>
       path === '/t/-/123.json' ? Response.json({ errors: [message] }, { status: 409 }) : undefined
     );
-    const result = await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} });
+    const result = await save(change);
     expect(result).toMatchObject({ status: 'conflict', message: expect.stringContaining(message) });
     expect(transport.writes().map((request) => request.path)).toEqual(['/t/-/123.json']);
   });
@@ -396,18 +533,13 @@ describe('linux.do own opening edits', () => {
     ['body PUT with blank errors', '/posts/789.json', { body: '本机正文' }, { errors: [' '] }],
     ['body PUT with a timeout', '/posts/789.json', { body: '本机正文' }, null]
   ])('keeps an unverified result for %s unknown', async (_case, path, change, payload) => {
-    const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-    const context = await loadLinuxDoTopicEditContext(options);
-    const draft = { ...draftFromTopicEdit(context), ...change };
+    const { transport, save } = await prepareEdit();
     transport.respond((requestPath) => {
       if (requestPath !== path) return undefined;
       if (!payload) throw new RequestTimeoutError();
       return Response.json(payload, { status: 409 });
     });
-    expect(await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} })).toMatchObject({
-      status: 'unknown'
-    });
+    expect(await save(change)).toMatchObject({ status: 'unknown' });
     expect(transport.writes().map((request) => request.path)).toEqual([path]);
   });
 
@@ -415,13 +547,11 @@ describe('linux.do own opening edits', () => {
     const transport = createTopicEditTransport('linuxdo');
     transport.state.canEditTopic = false;
     transport.state.canEditBody = false;
-    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-    const context = await loadLinuxDoTopicEditContext(options);
-    const draft = { ...draftFromTopicEdit(context), tags: [] };
+    const { save } = await prepareEdit(transport);
     transport.respond((path) =>
       path === '/t/123/tags' ? Response.json({ errors: ['编辑冲突'] }, { status: 409 }) : undefined
     );
-    expect(await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} })).toMatchObject({
+    expect(await save({ tags: [] })).toMatchObject({
       status: 'unknown'
     });
     expect(transport.writes().map((request) => request.path)).toEqual(['/t/123/tags']);
@@ -430,37 +560,22 @@ describe('linux.do own opening edits', () => {
   it.each(['csrf', 'body'] as const)(
     'does not label an empty HTTP 409 for %s as a confirmed edit conflict',
     async (stage) => {
-      const transport = createTopicEditTransport('linuxdo');
-      const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
-      const context = await loadLinuxDoTopicEditContext(options);
+      const { transport, save } = await prepareEdit();
       if (stage === 'body') transport.respond(() => new Response('', { status: 409 }));
-      const result = await editLinuxDoTopic({
-        ...options,
-        context,
-        draft: { ...draftFromTopicEdit(context), body: '新正文' },
-        fetcher: (url, init) =>
-          stage === 'csrf' && new URL(url).pathname === '/session/csrf'
-            ? Promise.resolve(new Response('', { status: 409 }))
-            : transport.fetcher(url, init),
-        checkpoint: async () => {}
-      });
+      const result = await save({ body: '新正文' }, (url, init) =>
+        stage === 'csrf' && new URL(url).pathname === '/session/csrf'
+          ? Promise.resolve(new Response('', { status: 409 }))
+          : transport.fetcher(url, init)
+      );
       expect(result.status).toBe(stage === 'csrf' ? 'rejected' : 'unknown');
       expect(transport.writes()).toHaveLength(stage === 'csrf' ? 0 : 1);
     }
   );
 
   it('stops before body if the metadata receipt cannot be persisted', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
-    const result = await editLinuxDoTopic({
-      ...transport,
-      userAgent: 'test',
-      context,
-      draft: { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' },
-      checkpoint: async () => {
-        throw new Error('disk full');
-      }
-    });
+    const { transport, checkpoint, save } = await prepareEdit();
+    checkpoint.mockRejectedValueOnce(new Error('disk full'));
+    const result = await save({ title: '新标题', body: '新正文' });
     expect(result.status).toBe('unknown');
     expect(transport.writes()).toHaveLength(1);
   });

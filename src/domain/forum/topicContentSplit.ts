@@ -55,18 +55,19 @@ import {
 import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
 import {
   FORUM_CONTENT_BLOCK_TAGS,
-  FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE,
   FORUM_INLINE_MEDIA_LINE_TAG,
   FORUM_STICKER_ROW_TAG,
   INLINE_FORUM_IMAGE_TAG,
   FORUM_STICKER_TAG,
+  createForumImageUrlResolver,
   forumImagePreviewDescriptorsFromHtmlFallback,
   isInlineForumImage,
   normalizeForumContentMediaNodes,
+  type ForumImageUrlResolver,
   type ForumImagePreviewDescriptor
 } from './forumContentMedia';
 
-const MAX_MEDIA_PER_PLANNED_ROW = 4;
+const MAX_NON_INLINE_MEDIA_PER_ROW = 4;
 const MAX_PLANNED_ELEMENT_DEPTH = 64;
 const MAX_SEMANTIC_ANCESTOR_REFERENCES = 16_384;
 const SEMANTIC_ANCESTOR_TAGS = new Set(['blockquote', 'details', 'ol', 'ul', 'li', FORUM_TERMINAL_TAB_TAG]);
@@ -92,6 +93,7 @@ type ForumContentMaterializationBudget = {
 };
 
 export type ForumContentPart = 'only' | 'first' | 'middle' | 'last';
+export type ForumProseTag = 'p' | 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6' | 'hr';
 
 type ForumContentFrameBase = {
   readonly part: ForumContentPart;
@@ -160,10 +162,11 @@ type ForumSelectionAtom =
 
 type ForumSelectionUnit =
   | { readonly atom: ForumSelectionAtom; readonly kind: 'atom' }
-  | { readonly kind: 'boundary' }
+  | { readonly kind: 'boundary'; readonly startsLine?: true }
   | { readonly kind: 'owner'; readonly owner: ForumSelectionOwner };
 
 const SELECTION_BOUNDARY: ForumSelectionUnit = { kind: 'boundary' };
+const SELECTION_IMAGE_BOUNDARY: ForumSelectionUnit = { kind: 'boundary', startsLine: true };
 const SELECTION_NEWLINE: ForumSelectionUnit = { atom: { kind: 'separator', text: '\n' }, kind: 'atom' };
 
 const EMPTY_FORUM_SELECTION_PAYLOAD: ForumSelectionTokenPayload = { owners: [], prefix: [], version: 1 };
@@ -230,11 +233,17 @@ type ForumSemanticRowBase = {
 
 type ForumHtmlSemanticRowBase = ForumSemanticRowBase & {
   readonly html: string;
+  readonly inlineImages?: number;
 };
 
 export type CompiledForumContentRow =
   | (ForumSemanticRowBase & { readonly slides: readonly [string, ...string[]]; readonly type: 'imageGallery' })
-  | (ForumHtmlSemanticRowBase & { readonly type: 'richText' })
+  | (ForumHtmlSemanticRowBase & {
+      readonly type: 'richText';
+      // The list's part describes the entire group. Only a reopened prose element shares its margins.
+      readonly prosePart?: Exclude<ForumContentPart, 'only'>;
+      readonly previousSiblingTag?: ForumProseTag;
+    })
   | (ForumHtmlSemanticRowBase & {
       readonly columns: number;
       readonly type: 'table';
@@ -258,7 +267,7 @@ export type CompiledForumContentRow =
       readonly defaultExpanded: boolean;
       readonly disclosureKind: 'callout' | 'details';
       readonly hasBody: boolean;
-      readonly titleHtml: string;
+      readonly titleHtml?: string;
       readonly titleLabel: string;
       readonly type: 'disclosureHeader';
     })
@@ -414,6 +423,8 @@ function sourceSemanticNodes(nodes: readonly PlanningNode[], role: ForumContentC
 
 type FragmentMetrics = {
   domNodes: number;
+  // A subset of mediaSlots. These attachments follow the text and still count towards markup limits.
+  inlineImages: number;
   mediaSlots: number;
   serializedChars: number;
   textChars: number;
@@ -435,18 +446,22 @@ function createForumContentMaterializationBudget(metrics: NodeMetrics | null, re
 function addNodeMetrics(total: NodeMetrics, current: NodeMetrics) {
   total.domNodes += current.domNodes;
   total.elementDepth = Math.max(total.elementDepth, current.elementDepth);
+  total.inlineImages += current.inlineImages;
   total.mediaSlots += current.mediaSlots;
   total.serializedChars += current.serializedChars;
   total.textChars += current.textChars;
 }
 
 function emptyNodeMetrics(): NodeMetrics {
-  return { domNodes: 0, elementDepth: 0, mediaSlots: 0, serializedChars: 0, textChars: 0 };
+  return { domNodes: 0, elementDepth: 0, inlineImages: 0, mediaSlots: 0, serializedChars: 0, textChars: 0 };
 }
 
 type HtmlFragment = FragmentMetrics & {
   html: string;
   selectionUnits?: readonly ForumSelectionUnit[];
+  // Only the planner holds source nodes. Reopening a wrapper need not reopen a paragraph.
+  leadingBlock?: PlanningNode;
+  trailingBlock?: PlanningNode;
 };
 type HtmlFragmentReserve = Pick<FragmentMetrics, 'domNodes' | 'serializedChars'>;
 
@@ -468,6 +483,7 @@ function fragmentFromMetrics(
   return {
     domNodes: metrics.domNodes,
     html,
+    inlineImages: metrics.inlineImages,
     mediaSlots: metrics.mediaSlots,
     selectionUnits,
     serializedChars,
@@ -600,10 +616,13 @@ function completeForumSelectionUnits(units: readonly ForumSelectionUnit[]) {
     const unit = units[i];
     if (unit?.kind !== 'atom' || unit.atom.kind === 'separator') {
       if (start < i) {
+        const breakBeforeImage = unit?.kind === 'boundary' && unit.startsLine && (text.length || tape.length);
         if (trimEnd) text = text.slice(0, -1);
         if (text) completed.push({ kind: 'owner', owner: { tape, text, trailing: [] } });
         // Leave media-only runs for the surrounding block.
         else for (let j = start; j < i; j++) completed.push(units[j]);
+        // The renderer collapses the final break in the preceding text, even inside a link or emphasis.
+        if (breakBeforeImage) completed.push(SELECTION_NEWLINE);
         text = '';
         tape = [];
         collapseSpace = true;
@@ -662,15 +681,9 @@ function nodeSelectionUnits(node: PlanningNode, tagName = nodeTagName(node)): re
   if (FORUM_SELECTION_MEDIA_TAGS.has(tagName)) {
     const label = nodeAttribute(node, 'alt') || nodeAttribute(node, 'title');
     const media: ForumSelectionUnit = { atom: { kind: 'media', text: label }, kind: 'atom' };
-    if (tagName === 'img' && nodeAttribute(node, FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE) === 'standalone') {
-      return [media, SELECTION_BOUNDARY];
-    }
-    if (
-      tagName === 'img' ||
-      tagName === FORUM_STICKER_TAG ||
-      tagName === FORUM_VIDEO_STICKER_TAG ||
-      tagName === FORUM_VIDEO_TAG
-    ) {
+    // Block images are separate views. Keep their label and line ending outside the native text offsets.
+    if (tagName === 'img') return [SELECTION_IMAGE_BOUNDARY, media, SELECTION_NEWLINE];
+    if (tagName === FORUM_STICKER_TAG || tagName === FORUM_VIDEO_STICKER_TAG || tagName === FORUM_VIDEO_TAG) {
       return [SELECTION_BOUNDARY, media, SELECTION_BOUNDARY];
     }
     if (ownMediaSlots(node, tagName)) return [media];
@@ -704,6 +717,7 @@ function collectChildSelectionUnits(children: readonly PlanningNode[]): readonly
 
 function analyzeNodes(
   postorder: readonly PlanningNode[],
+  resolveImageUrl: ForumImageUrlResolver,
   typedDirectiveFromNode: (node: PlanningNode, tagName: string) => TypedForumContentDirective | null
 ) {
   const isBlockCodeNode = createBlockCodeClassifier();
@@ -713,10 +727,19 @@ function analyzeNodes(
     const tagName = nodeTagName(node);
     const textChars = tagName ? 0 : node instanceof TextNode ? node.rawText.length : node.toString().length;
     const directive = tagName || children.length ? typedDirectiveFromNode(node, tagName) : null;
+    const mediaSlots = tagName ? ownMediaSlots(node, tagName) : 0;
+    // Mixed photos also use forum-inline-image, but can expand to the full content width.
+    const inlineImages =
+      tagName === FORUM_INLINE_IMAGE_TAG &&
+      mediaSlots &&
+      isInlineForumImage(htmlElementAttributes(node), resolveImageUrl)
+        ? mediaSlots
+        : 0;
     const info: AnalyzedNode = {
       domNodes: 1,
       elementDepth: 0,
-      mediaSlots: tagName ? ownMediaSlots(node, tagName) : 0,
+      inlineImages,
+      mediaSlots,
       serializedChars: tagName ? tagName.length * 2 + String(node.rawAttrs || '').length + 5 : textChars,
       textChars,
       directive,
@@ -738,6 +761,12 @@ function analyzeNodes(
     // Postorder gives each parent all its children's metrics and directives in one pass.
     for (const child of children) {
       const childInfo = analysis.get(child)!;
+      // The inline renderer replaces the whole element. Its escaped fallback label
+      // costs markup bytes but never creates a second text run.
+      if (inlineImages && children.length === 1 && child instanceof TextNode) {
+        info.serializedChars += childInfo.serializedChars;
+        continue;
+      }
       addNodeMetrics(info, childInfo);
       info.containsSemantic ||= childInfo.containsSemantic;
       info.containsTypedDirective ||= childInfo.containsTypedDirective;
@@ -751,9 +780,20 @@ function analyzeNodes(
 function fragmentFitsRow(metrics: FragmentMetrics, reserved: HtmlFragmentReserve = EMPTY_FRAGMENT_RESERVE) {
   return (
     reserved.domNodes + metrics.domNodes <= MAX_DOM_NODES_PER_PLANNED_ROW &&
-    metrics.mediaSlots <= MAX_MEDIA_PER_PLANNED_ROW &&
+    metrics.mediaSlots - metrics.inlineImages <= MAX_NON_INLINE_MEDIA_PER_ROW &&
     reserved.serializedChars + metrics.serializedChars <= MAX_SERIALIZED_CHARS_PER_PLANNED_ROW &&
     metrics.textChars <= MAX_UNSPLIT_TEXT_CHARS
+  );
+}
+
+// Like continuous prose, text with small attachments can exceed the text target.
+// Still bound the rendered nodes and all markup, including image URLs and labels.
+function fitsInlineProse(metrics: FragmentMetrics, reserved: HtmlFragmentReserve) {
+  return (
+    metrics.inlineImages > 0 &&
+    metrics.inlineImages === metrics.mediaSlots &&
+    reserved.domNodes + metrics.domNodes <= MAX_DOM_NODES_PER_PLANNED_ROW &&
+    reserved.serializedChars + metrics.serializedChars - metrics.textChars <= MAX_SERIALIZED_CHARS_PER_PLANNED_ROW
   );
 }
 
@@ -899,6 +939,7 @@ function textFragment(html: string): HtmlFragment {
   return {
     domNodes: 1,
     html,
+    inlineImages: 0,
     mediaSlots: 0,
     selectionUnits: [selectionTextUnit(new TextNode(html).text)],
     serializedChars: html.length,
@@ -1023,6 +1064,7 @@ function fallbackMediaFragments(html: string) {
     fragments.push({
       domNodes: currentMediaSlots + 1,
       html: currentHtml,
+      inlineImages: 0,
       mediaSlots: currentMediaSlots,
       serializedChars: currentHtml.length,
       textChars: currentHtml.replace(/<[^>]+>/g, '').length
@@ -1037,7 +1079,7 @@ function fallbackMediaFragments(html: string) {
     const tag = match[0];
     const mediaSlots = fallbackMediaSlots(match);
     currentHtml += prefix;
-    if (currentHtml && currentMediaSlots > 0 && currentMediaSlots + mediaSlots > MAX_MEDIA_PER_PLANNED_ROW) {
+    if (currentHtml && currentMediaSlots > 0 && currentMediaSlots + mediaSlots > MAX_NON_INLINE_MEDIA_PER_ROW) {
       flush();
     }
     currentHtml += tag;
@@ -1053,6 +1095,7 @@ function fallbackNoticeFragment(html = CONTENT_TOO_COMPLEX_NOTICE_HTML): HtmlFra
   return {
     domNodes: 2,
     html,
+    inlineImages: 0,
     mediaSlots: 0,
     selectionUnits: forumSelectionUnitsForBlockText('内容过于复杂，请在原站查看。'),
     serializedChars: html.length,
@@ -1076,6 +1119,7 @@ function failClosedFallbackFragments(fragment: HtmlFragment) {
     const mediaFragment = {
       domNodes: 1,
       html,
+      inlineImages: 0,
       mediaSlots: fallbackMediaSlots(match),
       serializedChars: html.length,
       textChars: 0
@@ -1103,6 +1147,7 @@ function planForumContentFallback(clean: string): Pick<HtmlFragment, 'html' | 'm
       ? innerFragments.map((fragment) => ({
           domNodes: fragment.domNodes + 1,
           html: `${outer[0]}${fragment.html}${closing[0]}`,
+          inlineImages: 0,
           mediaSlots: fragment.mediaSlots,
           serializedChars: outer[0].length + fragment.serializedChars + closing[0].length,
           textChars: fragment.textChars
@@ -1115,33 +1160,45 @@ function packFragments(fragments: HtmlFragment[], reserved: HtmlFragmentReserve 
   if (fragments.length === 1 && fragments[0].html) return fragments;
   const groups: HtmlFragment[] = [];
   for (let index = 0; index < fragments.length;) {
+    let leading = index;
     const first = fragments[index++];
-    let { domNodes, html, mediaSlots, serializedChars, textChars } = first;
+    let metrics: FragmentMetrics = first;
+    let html = first.html;
     const selectionUnits: ForumSelectionUnit[] = [];
     if (first.selectionUnits) selectionUnits.push(...first.selectionUnits);
     while (index < fragments.length) {
       const next = fragments[index];
       const combined = {
-        domNodes: domNodes + next.domNodes,
-        mediaSlots: mediaSlots + next.mediaSlots,
-        serializedChars: serializedChars + next.serializedChars,
-        textChars: textChars + next.textChars
+        domNodes: metrics.domNodes + next.domNodes,
+        inlineImages: metrics.inlineImages + next.inlineImages,
+        mediaSlots: metrics.mediaSlots + next.mediaSlots,
+        serializedChars: metrics.serializedChars + next.serializedChars,
+        textChars: metrics.textChars + next.textChars
       };
-      if (html && (textChars >= TARGET_TEXT_CHARS_PER_PLANNED_ROW || !fragmentFitsRow(combined, reserved))) break;
+      if (
+        html &&
+        (metrics.textChars >= TARGET_TEXT_CHARS_PER_PLANNED_ROW || !fragmentFitsRow(combined, reserved)) &&
+        !fitsInlineProse(combined, reserved)
+      )
+        break;
       index++;
       html += next.html;
-      ({ domNodes, mediaSlots, serializedChars, textChars } = combined);
+      metrics = combined;
       if (next.selectionUnits) selectionUnits.push(...next.selectionUnits);
     }
-    if (html)
+    if (html) {
+      // The HTML renderer drops formatting whitespace around blocks, not explicit breaks.
+      let trailing = index - 1;
+      while (leading < trailing && /^[\t\n\f\r ]*$/.test(fragments[leading].html)) leading++;
+      while (trailing > leading && /^[\t\n\f\r ]*$/.test(fragments[trailing].html)) trailing--;
       groups.push({
-        domNodes,
+        ...metrics,
         html,
-        mediaSlots,
-        ...(selectionUnits.length ? { selectionUnits } : {}),
-        serializedChars,
-        textChars
+        leadingBlock: fragments[leading].leadingBlock,
+        trailingBlock: fragments[trailing].trailingBlock,
+        ...(selectionUnits.length ? { selectionUnits } : {})
       });
+    }
   }
   return groups;
 }
@@ -1173,6 +1230,10 @@ function flattenDescendantsAtDepthLimit(node: PlanningNode, analysis: NodeAnalys
   return packFragments(fragments);
 }
 
+function isProseTag(tag: string): tag is ForumProseTag {
+  return /^(?:p|h[1-6]|hr)$/.test(tag);
+}
+
 function fragmentNode(
   node: PlanningNode,
   analysis: NodeAnalysis,
@@ -1185,8 +1246,10 @@ function fragmentNode(
   const tagName = nodeTagName(node);
   const fits = metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve);
   const numberedItem = tagName === 'li' && orderedListValue !== undefined;
+  const block = isProseTag(tagName) ? { leadingBlock: node, trailingBlock: node } : undefined;
   if (fits && tagName && !numberedItem) {
-    return fragmentFromMetrics(node.toString(), nodeMetrics, nodeSelectionUnits(node, tagName));
+    const fragment = fragmentFromMetrics(node.toString(), nodeMetrics, nodeSelectionUnits(node, tagName));
+    return block ? { ...fragment, ...block } : fragment;
   }
   if (tagName === 'summary' || PLANNED_ISLAND_TAGS.has(tagName)) {
     return fallbackNoticeFragment(tagName === 'summary' ? CONTENT_TOO_COMPLEX_SUMMARY_HTML : undefined);
@@ -1195,13 +1258,14 @@ function fragmentNode(
   const wrapperSerializedChars = tagName.length * 2 + rawAttrs.length + 5;
   // Keep continuous selectable prose intact even beyond the target row size.
   if (
-    nodeMetrics.mediaSlots === 0 &&
+    (nodeMetrics.mediaSlots === 0 || fitsInlineProse(nodeMetrics, preservedParentReserve)) &&
     preservedParentDepth + nodeMetrics.elementDepth <= MAX_PLANNED_ELEMENT_DEPTH &&
     (!tagName || wrapperSerializedChars < MAX_SERIALIZED_CHARS_PER_PLANNED_ROW)
   ) {
     const html = node.toString();
     if (!/^\s*(?:<(?:!--|!|\/)|&lt;!--|<p\b[^>]*>\s*&lt;!--)/i.test(html)) {
-      return fragmentFromMetrics(html, nodeMetrics, nodeSelectionUnits(node, tagName));
+      const fragment = fragmentFromMetrics(html, nodeMetrics, nodeSelectionUnits(node, tagName));
+      return block ? { ...fragment, ...block } : fragment;
     }
   }
   if (!tagName) return textFragments(node.toString());
@@ -1279,6 +1343,7 @@ function fragmentNode(
     }
     return {
       ...group,
+      ...block,
       domNodes: group.domNodes + 1,
       html: elementHtmlWithChildren(node, group.html, groupRawAttrs),
       serializedChars: group.serializedChars + tagName.length * 2 + groupRawAttrs.length + 5
@@ -1375,6 +1440,7 @@ function compileFallbackSegments({
         htmlCompileSegment({
           domNodes: structure.domNodes,
           html: row.html,
+          inlineImages: 0,
           mediaSlots: row.mediaSlots,
           serializedChars: row.html.length,
           textChars: row.html.replace(/<[^>]+>/g, '').length
@@ -1419,7 +1485,8 @@ function tableElementCount(html: string) {
 
 function nodeMetricsFromRenderedHtml(
   html: string,
-  kind: 'content' | 'table' = 'content',
+  kind: 'content' | 'table',
+  inlineImages = 0,
   mediaSlots?: number
 ): NodeMetrics | null {
   const structure = fallbackStructureMetrics(html);
@@ -1428,15 +1495,16 @@ function nodeMetricsFromRenderedHtml(
     domNodes:
       kind === 'table' ? (structure.hasComment ? tableElementCount(html) : structure.elementCount) : structure.domNodes,
     elementDepth: structure.elementDepth,
+    inlineImages,
     mediaSlots: mediaSlots ?? renderedHtmlMediaSlots(html),
     serializedChars: html.length,
     textChars: html.replace(/<[^>]+>/g, '').length
   };
 }
 
-function boundedRenderedMetrics(html: string, kind: 'content' | 'table' = 'content') {
+function boundedRenderedMetrics(html: string, kind: 'content' | 'table' = 'content', inlineImages = 0) {
   if (html.length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW) return null;
-  const metrics = nodeMetricsFromRenderedHtml(html, kind);
+  const metrics = nodeMetricsFromRenderedHtml(html, kind, inlineImages);
   return metrics && metricsFitRow(metrics) ? metrics : null;
 }
 
@@ -1587,9 +1655,12 @@ function boundedSemanticContentNodes(nodes: PlanningNode[]) {
 }
 
 function semanticPart(index: number, length: number): ForumContentPart {
-  if (length <= 1) return 'only';
-  if (index === 0) return 'first';
-  return index === length - 1 ? 'last' : 'middle';
+  return contentPart(index > 0, index + 1 < length);
+}
+
+function contentPart(continuesPrevious: boolean, continuesNext: boolean): ForumContentPart {
+  if (continuesPrevious) return continuesNext ? 'middle' : 'last';
+  return continuesNext ? 'first' : 'only';
 }
 
 function semanticRowBase({
@@ -1639,10 +1710,13 @@ function prependAncestorFrame(
 
 function semanticRowMetrics(row: CompiledForumContentRow): NodeMetrics | null {
   if (row.type !== 'codeBlock')
-    return 'html' in row ? nodeMetricsFromRenderedHtml(row.html, 'content', row.networkMediaCount) : null;
+    return 'html' in row
+      ? nodeMetricsFromRenderedHtml(row.html, 'content', row.inlineImages, row.networkMediaCount)
+      : null;
   return {
     domNodes: row.runs.length + 1,
     elementDepth: 2,
+    inlineImages: 0,
     mediaSlots: 0,
     serializedChars: row.text.length + JSON.stringify(row.runs.map((run) => run.style || null)).length,
     textChars: row.text.length
@@ -1678,6 +1752,7 @@ function codeRowsForNode(
 type SemanticTableRow = {
   readonly domNodes: number;
   readonly html: string;
+  readonly inlineImages: number;
   readonly mediaSlots: number;
   readonly sectionAttrs: string;
   readonly sectionTag: '' | 'tbody' | 'tfoot' | 'thead';
@@ -1728,6 +1803,7 @@ function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
       records.push({
         domNodes: tableElementCount(rowHtml),
         html: rowHtml,
+        inlineImages: analysis.get(row)?.inlineImages ?? 0,
         mediaSlots: renderedHtmlMediaSlots(rowHtml),
         sectionAttrs,
         sectionTag,
@@ -1782,7 +1858,7 @@ function nextTableSegment(
   continuationIndex: number
 ) {
   // The table consumes one element before adding any rows or section wrappers.
-  const budget = { domNodes: 1, mediaSlots: 0, serializedChars: 0, textChars: 0 };
+  const budget = { domNodes: 1, inlineImages: 0, mediaSlots: 0, serializedChars: 0, textChars: 0 };
   const breaks: number[] = [];
   let connectedUntil = start;
   for (let index = start; index < rows.length; index++) {
@@ -1795,6 +1871,7 @@ function nextTableSegment(
       budget.domNodes++;
     }
     budget.domNodes += row.domNodes;
+    budget.inlineImages += row.inlineImages;
     budget.mediaSlots += row.mediaSlots;
     budget.textChars += row.textChars;
     if (!fragmentFitsRow(budget)) break;
@@ -1805,8 +1882,12 @@ function nextTableSegment(
   while (breaks.length) {
     const segment = rows.slice(start, breaks.pop()!);
     const html = tableHtmlForRows(table, segment, continuationIndex);
-    const metrics = boundedRenderedMetrics(html, 'table');
-    if (metrics) return { html, mediaSlots: metrics.mediaSlots, rows: segment };
+    const metrics = boundedRenderedMetrics(
+      html,
+      'table',
+      segment.reduce((sum, row) => sum + row.inlineImages, 0)
+    );
+    if (metrics) return { html, metrics, rows: segment };
   }
   return null;
 }
@@ -1827,8 +1908,9 @@ function tableRowsForNode(
   }
   const semanticId = `node-${nodePath}`;
   const columns = tableColumnCount(node);
-  return segments.map(({ html, mediaSlots, rows: segment }, index) => ({
-    ...semanticRowBase({ index, length: segments.length, networkMediaCount: mediaSlots, semanticId }),
+  return segments.map(({ html, metrics, rows: segment }, index) => ({
+    ...semanticRowBase({ index, length: segments.length, networkMediaCount: metrics.mediaSlots, semanticId }),
+    ...(metrics.inlineImages ? { inlineImages: metrics.inlineImages } : {}),
     columns,
     html,
     selectionToken: forumSelectionTokenFromUnits(segment.flatMap((row) => row.selectionUnits)),
@@ -1881,6 +1963,7 @@ function plainSemanticRows(
   );
   const groups = packFragments(fragments, reserve);
   const semanticId = `node-${entries[0].path}`;
+  const hasProseWrapper = wrappers.some(({ node }) => isProseTag(nodeTagName(node)));
   return groups.map((group, index): CompiledForumContentRow => {
     // Keep compiler-owned dynamic-image ids until materialization has produced
     // every deterministic media variant. They are stripped below before any
@@ -1895,9 +1978,31 @@ function plainSemanticRows(
       semanticId
     });
     const selectionToken = forumSelectionTokenFromUnits(group.selectionUnits || []);
-    return video
-      ? { ...base, ...video, html, selectionToken, type: 'video' }
-      : { ...base, html, selectionToken, type: 'richText' };
+    if (video) return { ...base, ...video, html, selectionToken, type: 'video' };
+
+    // A row limit can fall inside a paragraph or between two complete siblings.
+    // Only the former duplicates a paragraph's margins on both sides of the cut.
+    const previous = groups[index - 1]?.trailingBlock;
+    const next = groups[index + 1]?.leadingBlock;
+    const prosePart = hasProseWrapper
+      ? base.part
+      : contentPart(!!previous && previous === group.leadingBlock, !!next && next === group.trailingBlock);
+    const previousSiblingTag =
+      previous &&
+      group.leadingBlock &&
+      previous !== group.leadingBlock &&
+      previous.parentNode === group.leadingBlock.parentNode
+        ? nodeTagName(previous)
+        : undefined;
+    return {
+      ...base,
+      ...(prosePart !== 'only' ? { prosePart } : {}),
+      ...(previousSiblingTag && isProseTag(previousSiblingTag) ? { previousSiblingTag } : {}),
+      html,
+      ...(group.inlineImages ? { inlineImages: group.inlineImages } : {}),
+      selectionToken,
+      type: 'richText'
+    };
   });
 }
 
@@ -1950,47 +2055,68 @@ function createBlockCodeClassifier() {
   };
 }
 
-function innerHtml(node: PlanningNode | undefined) {
-  return node ? (node.childNodes || []).map((child) => child.toString()).join('') : '';
-}
-
-function nodeText(node: PlanningNode | undefined) {
-  return planningNodeText(node).replace(/\s+/g, ' ').trim();
-}
-
-function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string) {
-  const html = innerHtml(node);
-  const label = nodeText(node) || fallback;
+function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string, analysis: NodeAnalysis) {
+  const plain = (label: string) => ({
+    titleLabel: label,
+    networkMediaCount: 0,
+    selectionToken: forumSelectionTokenForBlockText(label)
+  });
+  if (!node) return plain(fallback);
+  const html = (node.childNodes || []).map((child) => child.toString()).join('');
+  const label = planningNodeText(node).replace(/\s+/g, ' ').trim() || fallback;
+  const inlineImages = analysis.get(node)?.inlineImages ?? 0;
   if (
     label.length > MAX_UNSPLIT_TEXT_CHARS ||
     JSON.stringify({ html, label }).length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW ||
-    (html && !boundedRenderedMetrics(html))
+    (html && !boundedRenderedMetrics(html, 'content', inlineImages))
   ) {
-    return { html: '内容过于复杂，请在原站查看。', label: '内容过于复杂，请在原站查看。' };
+    return plain('内容过于复杂，请在原站查看。');
   }
-  return { html: html || fallback, label };
+  if (!inlineImages) return plain(label);
+
+  // The whole header toggles the disclosure. Keep only text and semantic inline
+  // images inside it, never nested actions or full-size media.
+  const parts: PlanningNode[] = [];
+  function append(child: PlanningNode) {
+    const tag = nodeTagName(child);
+    if (
+      child instanceof TextNode ||
+      tag === 'br' ||
+      (tag === FORUM_INLINE_IMAGE_TAG && analysis.get(child)?.inlineImages)
+    ) {
+      parts.push(child);
+    } else {
+      child.childNodes?.forEach(append);
+    }
+  }
+  node.childNodes?.forEach(append);
+  return {
+    titleHtml: parts.map((part) => (part instanceof TextNode ? escapeHtmlText(part.text) : part.toString())).join(''),
+    titleLabel: label,
+    networkMediaCount: inlineImages,
+    selectionToken: forumSelectionTokenFromUnits(forumSelectionUnitsWithBlockBreak(collectChildSelectionUnits(parts)))
+  };
 }
 
 function appendDisclosureRows(
   rows: CompiledForumContentRow[],
   body: readonly CompiledForumContentRow[],
   title: PlanningNode | undefined,
+  analysis: NodeAnalysis,
   frame: Extract<ForumContentAncestorFrameSeed, { kind: 'callout' | 'details' }>
 ) {
   const framedBody = prependAncestorFrame(body, frame, true);
   const fallback = frame.kind === 'callout' ? DISCOURSE_CALLOUT_REGISTRY[frame.calloutType].title : '详情';
-  const { html, label } = boundedDisclosureTitle(title, fallback);
+  const { networkMediaCount, ...heading } = boundedDisclosureTitle(title, fallback, analysis);
   const hasBody = body.length > 0;
   rows.push(
     {
-      ...semanticRowBase({ index: 0, length: hasBody ? 2 : 1, networkMediaCount: 0, semanticId: frame.semanticId }),
+      ...semanticRowBase({ index: 0, length: hasBody ? 2 : 1, networkMediaCount, semanticId: frame.semanticId }),
+      ...heading,
       ...(frame.kind === 'callout' ? { calloutType: frame.calloutType } : {}),
       defaultExpanded: frame.defaultExpanded,
       disclosureKind: frame.kind,
       hasBody,
-      selectionToken: forumSelectionTokenForBlockText(label),
-      titleHtml: html,
-      titleLabel: label,
       type: 'disclosureHeader'
     },
     ...framedBody
@@ -2160,7 +2286,7 @@ function compileSemanticEntries(
       const summary = children.find((child) => nodeTagName(child) === 'summary');
       const bodyEntries = semanticChildren(children, path).filter((child) => child.node !== summary);
       const bodyRows = compileSemanticEntries(bodyEntries, wrappers, context);
-      appendDisclosureRows(rows, bodyRows, summary, {
+      appendDisclosureRows(rows, bodyRows, summary, context.byNode, {
         defaultExpanded: nodeHasAttribute(node, 'open'),
         kind: 'details',
         semanticId: `node-${path}`
@@ -2177,7 +2303,7 @@ function compileSemanticEntries(
         wrappers,
         context
       );
-      appendDisclosureRows(rows, bodyRows, title, {
+      appendDisclosureRows(rows, bodyRows, title, context.byNode, {
         calloutType: nodeAttribute(node, DISCOURSE_CALLOUT_TYPE_ATTRIBUTE) as DiscourseCalloutType,
         defaultExpanded: nodeAttribute(node, DISCOURSE_CALLOUT_FOLD_ATTRIBUTE) !== 'collapsed',
         kind: 'callout',
@@ -2368,6 +2494,7 @@ function compileParsedForumContent({
   const { asides, links, media } = elements;
   const extractsQuotes = role !== 'signature' && isDiscourseSource(source) && asides.length > 0;
   let previewImages: readonly ForumImagePreviewDescriptor[] = [];
+  const resolveImageUrl = createForumImageUrlResolver();
   try {
     let quotesByNode: WeakMap<object, QuotedPostMetadata | null> | undefined;
     if (extractsQuotes) {
@@ -2389,7 +2516,7 @@ function compileParsedForumContent({
       const rebuilt =
         source === 'nodeseek' && links && markNodeSeekReplyReferenceNodes(body, `${sourceCatalog.nodeseek.baseUrl}/`);
       if (source === 'v2ex') markV2exReplyReferenceNodes(body, topicId);
-      if (media || rebuilt) previewImages = normalizeForumContentMediaNodes(body).previewImages;
+      if (media || rebuilt) previewImages = normalizeForumContentMediaNodes(body, resolveImageUrl).previewImages;
     }
     const bounded = boundedSemanticContentNodes(
       (body?.childNodes || []).filter(planningNodeHasContent) as PlanningNode[]
@@ -2399,7 +2526,7 @@ function compileParsedForumContent({
     // Depth planning includes the compact wrapper. Its children supply the rows and selection.
     const wrappers: SemanticHtmlWrapper[] = [];
     if (nodes !== bounded.nodes) wrappers.push({ node: bounded.postorder.pop()! });
-    const analysis = analyzeNodes(bounded.postorder, (node, tagName) => {
+    const analysis = analyzeNodes(bounded.postorder, resolveImageUrl, (node, tagName) => {
       if (marker && tagName === marker.tag) {
         const poll = marker.polls?.get(nodeAttribute(node, marker.attribute));
         if (poll) (matchedPolls ??= new Set()).add(poll);

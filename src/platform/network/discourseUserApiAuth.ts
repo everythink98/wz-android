@@ -114,7 +114,8 @@ function getDefaultUserApiKeyCryptoAdapter(): UserApiKeyCryptoAdapter {
       return { payloadJson, otp };
     },
     async deleteKeyAlias(keyAlias: string) {
-      await nativeModule?.deleteKeyAlias?.(keyAlias);
+      if (!nativeModule?.deleteKeyAlias) throw new Error('当前安装包不支持删除浏览器授权密钥。');
+      await nativeModule.deleteKeyAlias(keyAlias);
     },
     async cleanupExpiredKeyAliases(maxAgeMs = PENDING_LINUXDO_OTP_AUTH_TTL_MS) {
       return nativeModule?.cleanupExpiredKeyAliases?.(maxAgeMs);
@@ -410,9 +411,15 @@ export async function cancelLinuxDoBrowserOtpAuth(
   const cleanAttemptId = trimString(attemptId);
   if (!cleanAttemptId) return false;
   const targetKeyAlias = trimString(keyAlias) || buildLinuxDoOtpKeyAlias(cleanAttemptId);
-  const cleared = await clearPendingLinuxDoOtpAuthIfMatch(cleanAttemptId);
-  await crypto.deleteKeyAlias(targetKeyAlias).catch(() => undefined);
-  return cleared;
+  // A cold start needs both the matching record and the private key. Retire each independently.
+  const [record, key] = await Promise.allSettled([
+    clearPendingLinuxDoOtpAuthIfMatch(cleanAttemptId),
+    crypto.deleteKeyAlias(targetKeyAlias)
+  ]);
+  if (record.status === 'rejected' && key.status === 'rejected') {
+    throw new Error('浏览器授权记录和密钥均未能清除，请关闭浏览器授权页。');
+  }
+  return record.status === 'fulfilled' && record.value;
 }
 
 export async function revokeDiscourseUserApiKey(

@@ -1,6 +1,7 @@
 import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import type { CredentialSite } from './sessionContracts';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { YAOHUO_LOGIN_FORM } from './yaohuoLogin';
 
 type LoginCredentials = {
   account: string;
@@ -62,12 +63,7 @@ const LOGIN_FORM_CONFIGS = {
   },
   yaohuo: {
     site: 'yaohuo',
-    loginUrl: `${sourceCatalog.yaohuo.baseUrl}/waplogin.aspx?siteid=1000`,
-    accountSelector: '#logname[name="logname"]',
-    passwordSelector: '#password[name="logpass"]',
-    formName: 'login',
-    formMethod: 'post',
-    acceptQueryless: true
+    ...YAOHUO_LOGIN_FORM
   }
 } as const satisfies Record<CredentialSite, LoginFormConfig>;
 

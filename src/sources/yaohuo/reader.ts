@@ -85,7 +85,7 @@ async function requestYaohuoHtml(url: string, fetcher: Fetcher | undefined, opti
   );
   const html = await response.text();
   const responseUrl = requireYaohuoRequestUrl(response.url || safeUrl, safeUrl);
-  checkYaohuoChallenge(response, html);
+  checkYaohuoChallenge(response, html, responseUrl);
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status}`);
     Object.assign(error, {

@@ -14,7 +14,7 @@ jest.mock('@shopify/flash-list', () =>
 );
 
 import capabilitiesRegistry from '../../contracts/capabilities.json';
-import type { AppCapabilityId } from '../../contracts/capabilities';
+import { createTheme } from '@/ui/theme/tokens';
 import { visualScenarioCatalog, VisualScenarioView } from './catalog';
 import { dataVisualScenarios } from './scenarios/data/manifest';
 import { feedVisualScenarios } from './scenarios/feed/manifest';
@@ -24,9 +24,17 @@ import { navVisualScenarios } from './scenarios/nav/manifest';
 import { notificationVisualScenarios } from './scenarios/notifications/manifest';
 import { searchVisualScenarios } from './scenarios/search/manifest';
 import { userVisualScenarios } from './scenarios/user/manifest';
-import type { VisualScenarioDefinition } from './types';
+import type { VisualScenarioMeta } from './types';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
 import { layoutEvent } from '../../helpers/nativeEvents';
+
+function preview(id: string, theme: 'light' | 'dark' = 'light') {
+  return (
+    <GestureHandlerRootView>
+      <VisualScenarioView appearance={{ theme }} id={id} />
+    </GestureHandlerRootView>
+  );
+}
 
 function renderGallery(top = 0, bottom = 0) {
   return render(
@@ -89,153 +97,96 @@ describe('visual scenario catalog', () => {
     expect(view.getByText('本地会话消息 80：保留上下文，检查草稿编辑与返回。')).toBe(lastMessage);
   });
 
-  it('classifies exactly the App capabilities declared in the capability registry', () => {
-    const expected = [...(capabilitiesRegistry.app as readonly AppCapabilityId[])].sort();
-    expect(expected.length).toBeGreaterThan(0);
-    expect([...new Set(visualScenarioCatalog.flatMap((scenario) => scenario.capabilityIds))].sort()).toEqual(expected);
-  });
-
   it('shows the linux.do latest banner in the feed selection and paging scenarios', async () => {
     const id = 'feed.source.new-topics';
     expect(visualScenarioCatalog.find((scene) => scene.id === id)?.capabilityIds).toEqual(
       expect.arrayContaining(['FEED-02', 'FEED-04'])
     );
-    const view = await render(
-      <GestureHandlerRootView>
-        <VisualScenarioView id={id} />
-      </GestureHandlerRootView>
-    );
+    const view = await render(preview(id));
     await fireEvent(view.getByTestId('feed-outcome-data-linuxdo-latest', { includeHiddenElements: true }), 'load');
     expect(view.getByRole('button', { name: '查看 5 个新帖' })).toBeVisible();
   });
 
-  it.each([
-    ['nav.exit-hint', '再返回一次即可退出阅坛'],
-    ['write.upload.retry-dialog', '已核对，重新上传']
-  ])('reaches the populated preview of %s', async (id, label) => {
-    const view = await render(
-      <GestureHandlerRootView>
-        <VisualScenarioView id={id} />
-      </GestureHandlerRootView>
-    );
-    expect(await view.findByText(label)).toBeVisible();
-  });
-
   it('shows an inline emoji and keeps a technical identifier readable in the title preview', async () => {
-    const view = await render(
-      <GestureHandlerRootView>
-        <VisualScenarioView id="nav.topic-entry.emoji" />
-      </GestureHandlerRootView>
-    );
+    const view = await render(preview('nav.topic-entry.emoji'));
     expect(view.getByLabelText(':smile:')).toBeVisible();
     expect(view.getByText(/redis:key:value/)).toBeVisible();
   });
 
-  it('uses unique stable scenario and capability ids', () => {
-    const ids = visualScenarioCatalog.map((scenario) => scenario.id);
-    expect(new Set(ids).size).toBe(ids.length);
-    for (const scenario of visualScenarioCatalog) {
-      expect(scenario.id).toMatch(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/);
-      expect(scenario.capabilityIds.length).toBeGreaterThan(0);
-      expect(scenario.capabilityIds.every((id) => /^[A-Z]+-\d{2}$/.test(id))).toBe(true);
+  it('uses unique stable scenario IDs and covers the registered App capabilities', () => {
+    const covers = (scenes: readonly VisualScenarioMeta[], ...families: string[]) => {
+      const expected = capabilitiesRegistry.app.filter((id) => !families.length || families.includes(id.split('-')[0]));
+      expect(new Set(scenes.flatMap((scene) => scene.capabilityIds))).toEqual(new Set(expected));
+    };
+    expect(new Set(visualScenarioCatalog.map(({ id }) => id)).size).toBe(visualScenarioCatalog.length);
+    for (const { id, capabilityIds } of visualScenarioCatalog) {
+      expect(id).toMatch(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/);
+      expect(capabilityIds.length).toBeGreaterThan(0);
     }
-  });
-
-  it('keeps data background semantics non-visual and the system picker device-only', () => {
-    expect(Array.from(new Set(dataVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
-      'DATA-01',
-      'DATA-02',
-      'DATA-03'
-    ]);
-    expect(dataVisualScenarios.find(({ id }) => id === 'data.reader.persistence')?.kind).toBe('non-visual');
-    expect(dataVisualScenarios.find(({ id }) => id === 'data.reader.migration')?.kind).toBe('non-visual');
-    expect(dataVisualScenarios.find(({ id }) => id === 'data.backup.system-picker')?.kind).toBe('device-only');
-  });
-
-  it('classifies every Library capability with stable ids', () => {
-    expect(Array.from(new Set(libraryVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
-      'LIBRARY-01',
-      'LIBRARY-02',
-      'LIBRARY-03'
-    ]);
-    expect(libraryVisualScenarios.every(({ id }) => id.startsWith('library.'))).toBe(true);
-    expect(libraryVisualScenarios.every(({ kind }) => kind === 'rendered')).toBe(true);
-  });
-
-  it('classifies every More capability and keeps system UI out of rendered scenes', () => {
-    expect(Array.from(new Set(moreVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
-      'MORE-01',
-      'MORE-02',
-      'MORE-03',
-      'MORE-04',
-      'MORE-05'
-    ]);
-    expect(moreVisualScenarios.every(({ id }) => id.startsWith('more.'))).toBe(true);
-    expect(moreVisualScenarios.find(({ id }) => id === 'more.update.system-installer')?.kind).toBe('device-only');
-    expect(moreVisualScenarios.find(({ id }) => id === 'more.sources.talkback-drag')?.kind).toBe('device-only');
-  });
-
-  it('classifies every assigned content surface capability with unique ids', () => {
-    const contentSurfaceScenarios: readonly VisualScenarioDefinition[] = [
-      ...navVisualScenarios,
-      ...feedVisualScenarios,
-      ...searchVisualScenarios,
-      ...userVisualScenarios,
-      ...notificationVisualScenarios
-    ];
-    const expected = [
-      'FEED-01',
-      'FEED-02',
-      'FEED-03',
-      'FEED-04',
-      'NAV-01',
-      'NAV-02',
-      'NAV-03',
-      'NOTIFY-01',
-      'NOTIFY-02',
-      'NOTIFY-03',
-      'SEARCH-01',
-      'SEARCH-02',
-      'SEARCH-03',
-      'SEARCH-04',
-      'USER-01',
-      'USER-02'
-    ];
-    const actual = Array.from(new Set(contentSurfaceScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort();
-    const ids = contentSurfaceScenarios.map(({ id }) => id);
-
-    expect(actual).toEqual(expected);
-    expect(new Set(ids).size).toBe(ids.length);
-  });
-
-  it.each(
-    visualScenarioCatalog
-      .filter(({ kind }) => kind === 'rendered')
-      .flatMap(({ id }) => (['light', 'dark'] as const).map((theme) => ({ id, theme })))
-  )('renders $id in the $theme theme', async ({ id, theme }) => {
-    const view = await render(
-      <GestureHandlerRootView>
-        <VisualScenarioView appearance={{ theme }} id={id} />
-      </GestureHandlerRootView>
+    covers(visualScenarioCatalog);
+    covers(dataVisualScenarios, 'DATA');
+    covers(libraryVisualScenarios, 'LIBRARY');
+    covers(moreVisualScenarios, 'MORE');
+    covers(
+      [
+        ...navVisualScenarios,
+        ...feedVisualScenarios,
+        ...searchVisualScenarios,
+        ...userVisualScenarios,
+        ...notificationVisualScenarios
+      ],
+      'NAV',
+      'FEED',
+      'SEARCH',
+      'USER',
+      'NOTIFY'
     );
-    if (id.startsWith('write.composer.')) {
-      const panel = view.getByTestId('composer-bottom-sheet');
-      if (id.includes('.yaohuo.')) {
-        await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(390, 320));
-      }
-      await waitFor(() => expect(getNativeAnimatedStyle(panel).opacity).toBe(1));
-      expect(within(panel).getByTestId('structured-composer-webview')).toBeOnTheScreen();
-    } else {
-      // This gallery wrapper has no text of its own. Portal content also belongs to the scenario.
-      const visibleText = view.queryAllByText(/\S/).find((text) => {
-        for (let node: TestInstance | null = text; node; node = node.parent) {
-          if (StyleSheet.flatten(node.props.style)?.opacity === 0) return false;
-        }
-        return true;
-      });
-      expect(visibleText).toBeVisible();
-    }
   });
+
+  it('keeps library previews rendered and system or background operations out of the gallery', () => {
+    expect(libraryVisualScenarios.every(({ id, kind }) => id.startsWith('library.') && kind === 'rendered')).toBe(true);
+    expect(moreVisualScenarios.every(({ id }) => id.startsWith('more.'))).toBe(true);
+    const kind = (id: string) => visualScenarioCatalog.find((scene) => scene.id === id)?.kind;
+    expect(kind('data.reader.persistence')).toBe('non-visual');
+    expect(kind('data.reader.migration')).toBe('non-visual');
+    expect(kind('data.backup.system-picker')).toBe('device-only');
+    expect(kind('more.update.system-installer')).toBe('device-only');
+    expect(kind('more.sources.talkback-drag')).toBe('device-only');
+  });
+
+  it.each(visualScenarioCatalog.filter((scene) => scene.kind === 'rendered'))(
+    'keeps $id visible when switching from light to dark',
+    async ({ id }) => {
+      const view = await render(preview(id));
+      for (const theme of ['light', 'dark'] as const) {
+        if (theme === 'dark') await view.rerender(preview(id, theme));
+        const { ink, muted, primary, accent, danger, surface } = createTheme({ theme });
+        if (id.startsWith('write.composer.')) {
+          const panel = view.getByTestId('composer-bottom-sheet');
+          if (id.includes('.yaohuo.')) {
+            await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(390, 320));
+          }
+          await waitFor(() => expect(getNativeAnimatedStyle(panel).opacity).toBe(1));
+          expect(panel).toHaveStyle({ backgroundColor: surface });
+          expect(within(panel).getByTestId('structured-composer-webview')).toBeOnTheScreen();
+          continue;
+        }
+        if (id === 'nav.exit-hint') expect(await view.findByText('再返回一次即可退出阅坛')).toBeVisible();
+        if (id === 'write.upload.retry-dialog') expect(await view.findByText('已核对，重新上传')).toBeVisible();
+
+        // Portal text belongs to the scene too. A blank frame or an unstyled placeholder cannot prove the theme changed.
+        const visibleText = view.queryAllByText(/\S/).find((text) => {
+          if (![ink, muted, primary, accent, danger].includes(StyleSheet.flatten(text.props.style)?.color))
+            return false;
+          for (let node: TestInstance | null = text; node; node = node.parent) {
+            if (StyleSheet.flatten(node.props.style)?.opacity === 0) return false;
+          }
+          return true;
+        });
+        expect(visibleText).toBeVisible();
+      }
+    }
+  );
 
   it.each(['search.aggregate.partial', 'user.profile.long'])(
     'keeps %s dates stable across capture days',
@@ -244,11 +195,7 @@ describe('visual scenario catalog', () => {
       try {
         for (const day of ['2026-09-17T12:00:00Z', '2026-10-17T12:00:00Z']) {
           clock.mockReturnValue(Date.parse(day));
-          const view = await render(
-            <GestureHandlerRootView>
-              <VisualScenarioView id={id} />
-            </GestureHandlerRootView>
-          );
+          const view = await render(preview(id));
           expect(view.getAllByText('2026-08-29').length).toBeGreaterThan(0);
           await view.unmount();
         }

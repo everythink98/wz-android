@@ -225,7 +225,7 @@ internal class ReadNetworkRuntimeGeneration(
         it is CookieResponseContextInterceptor
     }
     builder.networkInterceptors().removeAll {
-      it is CookieResponseInterceptor || it is ForumReadClearanceInterceptor ||
+      it is CookieResponseInterceptor || it is ForumReadClearanceInterceptor || it === ForumMediaReferrerInterceptor ||
         it === HoldYaohuoHistoryRedirect || it is SingleShotUploadNetworkGuard ||
         it is ImageRuntimeGuardInterceptor
     }
@@ -234,7 +234,8 @@ internal class ReadNetworkRuntimeGeneration(
       .addInterceptor(ForumMediaRequestInterceptor())
       .addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
     if (lane == "forum") builder.addInterceptor(SingleShotUploadInterceptor())
-    builder.addNetworkInterceptor(ForumReadClearanceInterceptor())
+    builder.addNetworkInterceptor(ForumMediaReferrerInterceptor)
+      .addNetworkInterceptor(ForumReadClearanceInterceptor())
     if (lane == "forum") {
       builder.addNetworkInterceptor(HoldYaohuoHistoryRedirect)
         .addNetworkInterceptor(SingleShotUploadNetworkGuard())

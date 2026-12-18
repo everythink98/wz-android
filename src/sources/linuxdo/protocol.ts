@@ -23,18 +23,21 @@ export function linuxDoSessionLogoutEvidence(response: Response, text: string, p
   return undefined;
 }
 
+export function linuxDoAccountRecheckError(accountEvidence?: ReturnType<typeof linuxDoSessionLogoutEvidence>) {
+  return Object.assign(new Error('需要重新核对当前 L 站账号'), {
+    source: 'linuxdo',
+    kind: 'login-required',
+    reason: 'account-recheck-required',
+    loginRequired: true,
+    ...(accountEvidence ? { accountEvidence } : {})
+  });
+}
+
 export function assertLinuxDoCurrentSession(response: Response, text: string, parsed?: unknown) {
   if (response.url && response.url.split(/[?#]/, 1)[0] !== `${LINUXDO_BASE_URL}/session/current.json`)
     throw new Error('linux.do 当前账号接口返回了其他页面');
   const evidence = linuxDoSessionLogoutEvidence(response, text, parsed);
-  if (evidence)
-    throw Object.assign(new Error('需要重新核对当前 L 站账号'), {
-      source: 'linuxdo',
-      kind: 'login-required',
-      reason: 'account-recheck-required',
-      loginRequired: true,
-      accountEvidence: evidence
-    });
+  if (evidence) throw linuxDoAccountRecheckError(evidence);
   if (!response.ok) throw linuxDoRequestError(`L 站账号核对失败：HTTP ${response.status}`, response.status);
 }
 

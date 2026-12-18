@@ -215,7 +215,7 @@ const preview: StoreContextValue = {
 export const storeVisualScenarios: readonly VisualScenarioDefinition[] = [
   createRenderedVisualScenario('store', 'store.catalog', 'LD 士多 · 游客首页', ['STORE-01'], ['catalog'], () => (
     <StorePageProvider value={{ ...preview, user: undefined }}>
-      <CatalogScreen />
+      <CatalogScreen search={null} onSearchChange={noop} />
     </StorePageProvider>
   )),
   createRenderedVisualScenario('store', 'store.product', 'LD 士多 · 商品详情', ['STORE-01'], ['product'], () => (

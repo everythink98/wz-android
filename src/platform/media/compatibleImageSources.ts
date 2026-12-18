@@ -4,10 +4,11 @@ import { decodeLooseBase64, decodeResponseUtf8, decodeStandardBase64 } from '@/p
 import { hasNoStoreDirective, isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, RequestTimeoutError, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
 import { fetchBoundedSvgDocument, renderSvgPoster, type SvgPosterRenderResult } from './svgPosterRenderer';
 import { MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRendererResult';
 import { isImageDiagnosticHeader } from './imageLoadDiagnostics';
+import { SharedSvgRequest } from './sharedSvgRequest';
 
 const COMPATIBLE_SVG_ARTIFACT_CACHE_LIMIT = 32;
 const COMPATIBLE_SVG_MAX_WORK_ITEMS = 32;
@@ -17,12 +18,9 @@ const COMPATIBLE_SVG_TIMEOUT_MS = 10_000;
 const compatibleSvgArtifactCache = new LRUCache<string, CompatibleSvgArtifact>({
   max: COMPATIBLE_SVG_ARTIFACT_CACHE_LIMIT
 });
-const compatibleSvgArtifactRequests = new Map<string, CompatibleSvgSharedRequest<CompatibleSvgArtifact | null>>();
-const compatibleSvgPosterRefreshes = new Map<
-  CompatibleSvgArtifact,
-  CompatibleSvgSharedRequest<CompatibleSvgArtifact>
->();
-const compatibleSvgWorkQueue: CompatibleSvgWorkItem[] = [];
+const compatibleSvgArtifactRequests = new Map<string, SharedSvgRequest<CompatibleSvgArtifact | null>>();
+const compatibleSvgPosterRefreshes = new Map<CompatibleSvgArtifact, SharedSvgRequest<CompatibleSvgArtifact>>();
+const compatibleSvgWorkQueue: (() => Promise<void>)[] = [];
 let activeCompatibleSvgWorkItems = 0;
 let nextPosterRevision = 1;
 
@@ -40,37 +38,10 @@ type CompatibleSvgArtifactWithoutPoster = Omit<CompatibleSvgArtifact, 'posterRev
 
 type CompatibleSvgArtifactOptions = Readonly<{
   fetcher?: Fetcher;
-  renderPoster?: (svgBase64: string, cacheKey: string | null, timeoutMs: number) => Promise<SvgPosterRenderResult>;
+  renderPoster?: typeof renderSvgPoster;
   signal?: AbortSignal;
+  onTimeout?: () => void;
 }>;
-
-type CompatibleSvgConsumer<T> = {
-  abortListener?: () => void;
-  reject: (error: unknown) => void;
-  resolve: (value: T) => void;
-  signal?: AbortSignal;
-};
-
-type CompatibleSvgSharedRequest<T> = {
-  consumers: Set<CompatibleSvgConsumer<T>>;
-  onEmpty: () => void;
-  settled: boolean;
-};
-
-type CompatibleSvgSettlement<T> = { error: unknown } | { value: T };
-
-type CompatibleSvgScheduledWork = Readonly<{
-  cancel: () => void;
-  promise: Promise<CompatibleSvgArtifact | null>;
-}>;
-
-type CompatibleSvgWorkItem = {
-  abortController: AbortController;
-  deadlineAt: number;
-  reject: (error: unknown) => void;
-  resolve: (artifact: CompatibleSvgArtifact | null) => void;
-  run: (deadlineAt: number, signal: AbortSignal) => Promise<CompatibleSvgArtifact | null>;
-};
 
 export function compatibleImageRequestIdentity(source: ImageURISource) {
   const { uri, cacheKey, headers } = source as ImageURISource & { cacheKey?: unknown };
@@ -108,13 +79,11 @@ export function recoverCompatibleSvgArtifact(
   return runCompatibleSvgRequest(
     compatibleSvgArtifactRequests,
     requestIdentity,
-    options.signal,
+    options,
     () => null,
     (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal),
-    (artifact, request) => {
-      if (artifact && request.consumers.size > 0 && compatibleSvgArtifactRequests.get(requestIdentity) === request) {
-        rememberCompatibleSvgArtifact(requestIdentity, artifact);
-      }
+    (artifact) => {
+      if (artifact) rememberCompatibleSvgArtifact(requestIdentity, artifact);
       return artifact;
     }
   );
@@ -122,13 +91,13 @@ export function recoverCompatibleSvgArtifact(
 
 export function refreshCompatibleSvgPoster(
   artifact: CompatibleSvgArtifact,
-  options: Pick<CompatibleSvgArtifactOptions, 'renderPoster' | 'signal'> = {}
+  options: Omit<CompatibleSvgArtifactOptions, 'fetcher'> = {}
 ): Promise<CompatibleSvgArtifact> {
   if (options.signal?.aborted) return Promise.reject(new Error('SVG 海报重建已取消'));
   return runCompatibleSvgRequest(
     compatibleSvgPosterRefreshes,
     artifact,
-    options.signal,
+    options,
     () => {
       throw new Error('SVG 海报重建已取消');
     },
@@ -136,17 +105,18 @@ export function refreshCompatibleSvgPoster(
       if (signal.aborted) return null;
       const svgBase64 = svgBase64FromDocumentDataUri(artifact.documentDataUri);
       const remainingMs = remainingCompatibleSvgTime(deadlineAt);
-      if (remainingMs <= 0) return null;
+      if (remainingMs <= 0) throw new RequestTimeoutError();
       const poster = await (options.renderPoster || renderSvgPoster)(
         svgBase64,
         artifact.noStore ? null : stableSvgPosterKey(artifact.requestIdentity),
-        remainingMs
+        remainingMs,
+        signal
       );
-      return artifactWithPoster(artifact, poster);
+      return signal.aborted ? null : artifactWithPoster(artifact, poster);
     },
-    (refreshed, request) => {
+    (refreshed) => {
       if (!refreshed) throw new Error('SVG 海报重建超时');
-      if (request.consumers.size > 0 && compatibleSvgArtifactCache.peek(artifact.requestIdentity) === artifact) {
+      if (compatibleSvgArtifactCache.peek(artifact.requestIdentity) === artifact) {
         rememberCompatibleSvgArtifact(artifact.requestIdentity, refreshed);
       }
       return refreshed;
@@ -155,40 +125,47 @@ export function refreshCompatibleSvgPoster(
 }
 
 function runCompatibleSvgRequest<Key, T>(
-  requests: Map<Key, CompatibleSvgSharedRequest<T>>,
+  requests: Map<Key, SharedSvgRequest<T>>,
   key: Key,
-  signal: AbortSignal | undefined,
+  { signal, onTimeout }: Pick<CompatibleSvgArtifactOptions, 'signal' | 'onTimeout'>,
   canceledValue: () => NoInfer<T>,
-  run: CompatibleSvgWorkItem['run'],
-  onResult: (result: CompatibleSvgArtifact | null, request: CompatibleSvgSharedRequest<T>) => T
+  run: (deadlineAt: number, signal: AbortSignal) => Promise<CompatibleSvgArtifact | null>,
+  onResult: (result: CompatibleSvgArtifact | null) => T
 ) {
   const pending = requests.get(key);
-  if (pending && !pending.settled) return subscribeCompatibleSvgRequest(pending, signal, canceledValue);
+  if (pending) return pending.subscribe(signal, onTimeout);
+  if (activeCompatibleSvgWorkItems + compatibleSvgWorkQueue.length >= COMPATIBLE_SVG_MAX_WORK_ITEMS) {
+    return Promise.reject(new Error('SVG 兼容队列已满'));
+  }
+  const controller = new AbortController();
+  const deadlineAt = Date.now() + SVG_POSTER_TIMEOUT_MS;
   const remove = () => {
     if (requests.get(key) === request) requests.delete(key);
   };
-  // The last consumer can leave synchronously during subscription or while the work starts.
-  let cancelWork: (() => void) | undefined;
-  const request: CompatibleSvgSharedRequest<T> = {
-    consumers: new Set(),
-    settled: false,
-    onEmpty: () => {
-      remove();
-      cancelWork?.();
-    }
-  };
-  const subscription = subscribeCompatibleSvgRequest(request, signal, canceledValue);
+  const request = new SharedSvgRequest<T>(() => {
+    remove();
+    controller.abort();
+    const queuedIndex = compatibleSvgWorkQueue.indexOf(start);
+    if (queuedIndex >= 0) compatibleSvgWorkQueue.splice(queuedIndex, 1);
+  }, canceledValue);
+  const start = () =>
+    request.run(async () => {
+      try {
+        const timeoutMs = remainingCompatibleSvgTime(deadlineAt);
+        if (timeoutMs <= 0) throw new RequestTimeoutError();
+        const result = await withAbortableTimeout((workSignal) => run(deadlineAt, workSignal), {
+          signal: controller.signal,
+          timeoutMs
+        });
+        return controller.signal.aborted ? canceledValue() : onResult(result);
+      } finally {
+        remove();
+      }
+    });
   requests.set(key, request);
-  const work = scheduleCompatibleSvgWork(run);
-  cancelWork = work.cancel;
-  if (!request.consumers.size) request.onEmpty();
-  void work.promise
-    .then((result) => onResult(result, request))
-    .then(
-      (value) => settleCompatibleSvgRequest(request, { value }),
-      (error: unknown) => settleCompatibleSvgRequest(request, { error })
-    )
-    .finally(remove);
+  compatibleSvgWorkQueue.push(start);
+  const subscription = request.subscribe(signal, onTimeout);
+  drainCompatibleSvgWorkQueue();
   return subscription;
 }
 
@@ -208,10 +185,10 @@ async function loadCompatibleSvgArtifact(
     Accept: 'image/svg+xml,image/*,*/*;q=0.8'
   };
   const fetchTimeoutMs = Math.min(COMPATIBLE_SVG_TIMEOUT_MS, remainingCompatibleSvgTime(deadlineAt));
-  if (fetchTimeoutMs <= 0) {
-    return null;
-  }
-  const nativeDocument = options.fetcher ? undefined : await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs);
+  if (fetchTimeoutMs <= 0) throw new RequestTimeoutError();
+  const nativeDocument = options.fetcher
+    ? undefined
+    : await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs, signal);
   if (signal.aborted) {
     return null;
   }
@@ -233,14 +210,14 @@ async function loadCompatibleSvgArtifact(
   const svgBase64 =
     standard && (!tail || encoded.endsWith(fromByteArray(bytes.subarray(-tail)))) ? encoded : fromByteArray(bytes);
   const remainingMs = remainingCompatibleSvgTime(deadlineAt);
-  if (signal.aborted || remainingMs <= 0) {
-    return null;
-  }
+  if (remainingMs <= 0) throw new RequestTimeoutError();
   const poster = await (options.renderPoster || renderSvgPoster)(
     svgBase64,
     document.noStore ? null : stableSvgPosterKey(requestIdentity),
-    remainingMs
+    remainingMs,
+    signal
   );
+  if (signal.aborted) return null;
   return artifactWithPoster(
     {
       animated: isAnimatedSvg(decodeResponseUtf8(bytes)),
@@ -301,110 +278,16 @@ function artifactWithPoster(
   };
 }
 
-function subscribeCompatibleSvgRequest<T>(
-  request: CompatibleSvgSharedRequest<T>,
-  signal: AbortSignal | undefined,
-  canceledValue: () => T
-): Promise<T> {
-  if (signal?.aborted) {
-    try {
-      return Promise.resolve(canceledValue());
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  }
-  return new Promise<T>((resolve, reject) => {
-    const consumer: CompatibleSvgConsumer<T> = { reject, resolve, signal };
-    const abortListener = () => {
-      if (!request.consumers.delete(consumer)) return;
-      signal?.removeEventListener('abort', abortListener);
-      try {
-        resolve(canceledValue());
-      } catch (error) {
-        reject(error);
-      }
-      if (request.consumers.size === 0) {
-        request.onEmpty();
-      }
-    };
-    consumer.abortListener = abortListener;
-    request.consumers.add(consumer);
-    signal?.addEventListener('abort', abortListener, { once: true });
-    if (signal?.aborted) {
-      abortListener();
-    }
-  });
-}
-
-function settleCompatibleSvgRequest<T>(request: CompatibleSvgSharedRequest<T>, settlement: CompatibleSvgSettlement<T>) {
-  if (request.settled) return;
-  request.settled = true;
-  for (const consumer of request.consumers) {
-    if (consumer.abortListener) {
-      consumer.signal?.removeEventListener('abort', consumer.abortListener);
-    }
-    if ('error' in settlement) {
-      consumer.reject(settlement.error);
-    } else {
-      consumer.resolve(settlement.value);
-    }
-  }
-  request.consumers.clear();
-}
-
-function scheduleCompatibleSvgWork(run: CompatibleSvgWorkItem['run']): CompatibleSvgScheduledWork {
-  if (activeCompatibleSvgWorkItems + compatibleSvgWorkQueue.length >= COMPATIBLE_SVG_MAX_WORK_ITEMS) {
-    return {
-      cancel: () => undefined,
-      promise: Promise.reject(new Error('SVG 兼容队列已满'))
-    };
-  }
-  let item!: CompatibleSvgWorkItem;
-  const promise = new Promise<CompatibleSvgArtifact | null>((resolve, reject) => {
-    item = {
-      abortController: new AbortController(),
-      deadlineAt: Date.now() + SVG_POSTER_TIMEOUT_MS,
-      reject,
-      resolve,
-      run
-    };
-    compatibleSvgWorkQueue.push(item);
-    drainCompatibleSvgWorkQueue();
-  });
-  return {
-    cancel: () => {
-      item.abortController.abort();
-      const queuedIndex = compatibleSvgWorkQueue.indexOf(item);
-      if (queuedIndex < 0) return;
-      compatibleSvgWorkQueue.splice(queuedIndex, 1);
-      item.resolve(null);
-    },
-    promise
-  };
-}
-
 function drainCompatibleSvgWorkQueue() {
   while (activeCompatibleSvgWorkItems < COMPATIBLE_SVG_WORK_CONCURRENCY && compatibleSvgWorkQueue.length > 0) {
-    const item = compatibleSvgWorkQueue.shift();
-    if (!item) {
-      return;
-    }
-    if (item.abortController.signal.aborted) {
-      item.resolve(null);
-      continue;
-    }
-    if (remainingCompatibleSvgTime(item.deadlineAt) <= 0) {
-      item.resolve(null);
-      continue;
-    }
+    const start = compatibleSvgWorkQueue.shift();
+    if (!start) return;
     activeCompatibleSvgWorkItems += 1;
-    void item
-      .run(item.deadlineAt, item.abortController.signal)
-      .then(item.resolve, item.reject)
-      .finally(() => {
-        activeCompatibleSvgWorkItems -= 1;
-        drainCompatibleSvgWorkQueue();
-      });
+    // Notify every subscriber first. A timeout may withdraw the rest of its preview from this queue.
+    void start().finally(() => {
+      activeCompatibleSvgWorkItems -= 1;
+      drainCompatibleSvgWorkQueue();
+    });
   }
 }
 

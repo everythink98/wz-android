@@ -70,7 +70,48 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
         } else {
           const time = typeof event.time === 'string' ? Date.parse(event.time) : NaN;
           if (!Number.isFinite(time)) continue;
-          if (
+          const topicReceipt = event.area === 'topic' && event.operation === 'createTopic' && event.phase === 'finish';
+          const replyReceipt =
+            event.area === 'reply' && event.operation === 'submit' && event.phase === 'parse' && !!event.receiptStatus;
+          if (event.source === 'yaohuo' && (topicReceipt || replyReceipt)) {
+            const status = event.receiptStatus;
+            const action = replyReceipt ? '回复' : '发布';
+            const result =
+              status === 'posted'
+                ? action + '成功'
+                : status === 'enqueued'
+                  ? '等待审核'
+                  : status === 'rejected'
+                    ? action + '被拒绝'
+                    : '待核对';
+            const structure = (
+              replyReceipt
+                ? [
+                    Number.isInteger(event.status) &&
+                      event.status >= 100 &&
+                      event.status <= 599 &&
+                      `HTTP ${event.status}`,
+                    event.isJson && 'JSON',
+                    ['OK', 'CSRFERR', 'NEED_LOGIN'].includes(event.replyCode) && event.replyCode,
+                    event.hasReplyFloor && '已返回楼层'
+                  ]
+                : [
+                    event.hasTip && '提示',
+                    event.hasPostingForm && '表单',
+                    event.hasTopicEntry && '主题链接',
+                    event.hasMetaRefresh && '跳转'
+                  ]
+            )
+              .filter(Boolean)
+              .join(replyReceipt ? ' · ' : '、');
+            entries.push({
+              time,
+              site,
+              stage: action + '回执',
+              result: structure ? result + ' · ' + structure : result,
+              failed: status !== 'posted' && status !== 'enqueued'
+            });
+          } else if (
             event.area === 'network' &&
             event.operation === 'test' &&
             event.phase === 'finish' &&

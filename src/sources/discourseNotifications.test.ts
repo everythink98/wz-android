@@ -2053,6 +2053,7 @@ describe('Discourse notifications', () => {
     await expect(adapter.replyToConversation(item, '保留草稿', access)).rejects.toThrow('没有此主题的回复权限');
     await expect(adapter.markRead(item, detail, access, { topicTime: 1524, timings: { 2: 1524 } })).resolves.toEqual({
       confirmed: true,
+      privateLastReadPostNumber: 2,
       remainingUnread: true
     });
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);

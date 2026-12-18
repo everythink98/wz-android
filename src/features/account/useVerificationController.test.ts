@@ -380,6 +380,24 @@ describe('linux.do visible verification coordinator', () => {
     );
   });
 
+  function expectNativeCloseFailure({
+    controller,
+    linuxDoWebViewRef
+  }: Pick<ReturnType<typeof createController>, 'controller' | 'linuxDoWebViewRef'>) {
+    const nativeFailure = new Error('native stop failed');
+    linuxDoWebViewRef.current.stopLoading.mockImplementationOnce(() => {
+      throw nativeFailure;
+    });
+    let thrown: unknown;
+    try {
+      controller.closeLinuxDoPanel();
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBe(nativeFailure);
+  }
+
   it.each(['visible', 'result'] as const)(
     'finishes a %s close and permits another login when the native stop command throws',
     async (surface) => {
@@ -405,18 +423,7 @@ describe('linux.do visible verification coordinator', () => {
       }
       const previousCloses = onLinuxDoSurfaceClosed.mock.calls.length;
       const previousOpens = onLinuxDoSurfaceOpened.mock.calls.length;
-      const nativeFailure = new Error('native stop failed');
-      linuxDoWebViewRef.current.stopLoading.mockImplementationOnce(() => {
-        throw nativeFailure;
-      });
-      let thrown: unknown;
-      try {
-        controller.closeLinuxDoPanel();
-      } catch (error) {
-        thrown = error;
-      }
-
-      expect(thrown).toBe(nativeFailure);
+      expectNativeCloseFailure({ controller, linuxDoWebViewRef });
       expect(showLinuxDoPanelRef.current).toBe(false);
       expect(setMountLinuxDoWebView).toHaveBeenLastCalledWith(false);
       expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(previousCloses + Number(surface === 'visible'));
@@ -446,20 +453,9 @@ describe('linux.do visible verification coordinator', () => {
     controller.closeLinuxDoPanel();
     const reading = createReadingRecovery(8123905);
     const queued = controller.showLinuxDoVerification('queued reading', reading);
-    const nativeFailure = new Error('repeated native stop failed');
-    linuxDoWebViewRef.current.stopLoading.mockImplementationOnce(() => {
-      throw nativeFailure;
-    });
     setMountLinuxDoWebView.mockClear();
     setLinuxDoWebViewError.mockClear();
-    let thrown: unknown;
-    try {
-      controller.closeLinuxDoPanel();
-    } catch (error) {
-      thrown = error;
-    }
-
-    expect(thrown).toBe(nativeFailure);
+    expectNativeCloseFailure({ controller, linuxDoWebViewRef });
     await expect(queued).resolves.toBe(false);
     expect(reading.cancel).toHaveBeenCalledTimes(1);
     expect(reading.resume).not.toHaveBeenCalled();
@@ -583,17 +579,22 @@ describe('linux.do visible verification coordinator', () => {
     }
   );
 
+  async function returnFromChallenge() {
+    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      fetcher: vi.fn<Fetcher>()
+    });
+    await controller.showLinuxDoVerification();
+    const key = linuxDoWebViewSessionRef.current;
+    controller.observeLinuxDoForumDocument(key, 'challenge-return');
+    return { controller, key, reconcileAccountStatus };
+  }
+
   it.each(['unknown', 'logged-in'] as const)(
     'preserves the returned document across Android history loading callbacks while initially %s',
     async (initialStatus) => {
       vi.useFakeTimers();
       const { probe, settle: settleProbe } = createPendingProbe();
-      const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
-        fetcher: vi.fn<Fetcher>()
-      });
-      await controller.showLinuxDoVerification();
-      const key = linuxDoWebViewSessionRef.current;
-      controller.observeLinuxDoForumDocument(key, 'challenge-return');
+      const { controller, key, reconcileAccountStatus } = await returnFromChallenge();
       const ready = (status: string) =>
         sendWebViewPage(controller, key, {
           documentKey: 'https://linux.do/latest:1',
@@ -618,12 +619,7 @@ describe('linux.do visible verification coordinator', () => {
     'does not automatically check an authorized document with %s evidence',
     async (evidence) => {
       vi.useFakeTimers();
-      const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
-        fetcher: vi.fn<Fetcher>()
-      });
-      await controller.showLinuxDoVerification();
-      const key = linuxDoWebViewSessionRef.current;
-      controller.observeLinuxDoForumDocument(key, 'challenge-return');
+      const { controller, key, reconcileAccountStatus } = await returnFromChallenge();
       const ready = (trusted: boolean) =>
         sendWebViewPage(controller, key, {
           documentKey: 'https://linux.do/latest:1',

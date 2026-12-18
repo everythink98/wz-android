@@ -184,7 +184,7 @@ export type PreparedForumContent<ContentPlan = unknown> = {
 
 export type ReplyWindowPosition =
   | { kind: 'start' }
-  | { kind: 'cursor'; page: number; offset: number | null }
+  | { kind: 'cursor'; page: number; offset: number | null; endOffset?: number; requireComplete?: true }
   | { kind: 'target'; target: ReplyLocationTarget };
 
 interface ForumPost {
@@ -306,7 +306,15 @@ export interface TopicPoll {
   options: TopicPollOption[];
 }
 
+export type YaohuoTopicPage = {
+  mode: 'manage' | 'edit';
+  topicId: string;
+  categoryId: string;
+  page: string;
+};
+
 export interface TopicDetail extends Topic, ForumPost {
+  yaohuoManagement?: YaohuoTopicPage;
   editHistory?: { author: string; authorId: string; time: string }[];
   postType?: Reply['postType'];
   mediaReferrer?: MediaReferrerContext;
@@ -320,6 +328,7 @@ export interface TopicDetail extends Topic, ForumPost {
   replyHasMore?: boolean;
   replyNextPage?: number | null;
   replyNextOffset?: number | null;
+  replyPreview?: RepliesResponse['preview'];
   collectionCount?: number;
   collected?: boolean;
 }
@@ -388,8 +397,16 @@ export interface RepliesResponse {
   nodeSeekPendingPollIds?: string[];
   items: Reply[];
   completeness?: ReplyCompleteness;
+  /** Edge that must reload this sparse embedded window before paging past it. */
+  preview?: {
+    edge: 'start' | 'end';
+    /** Already visible anchor rows beyond the first indexed page. */
+    beyond?: { commentId: number; offset: number }[];
+  };
   currentPage?: number;
   currentOffset?: number | null;
+  /** Exclusive end of the chronological stream interval, including deleted slots. */
+  streamEndOffset?: number;
   previousPage?: number | null;
   previousOffset?: number | null;
   hasMore: boolean;

@@ -3,7 +3,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { AppState, Platform, Share, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
+import { useQueryClient } from '@tanstack/react-query';
+import { removeDeletedYaohuoTopic } from '@/platform/query/topicWriteCache';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
+import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
+import type { YaohuoManagementAction } from '@/domain/forum/yaohuoTopicManagement';
+import { yaohuoTopicOperationHandler } from '@/sources/topicActionGateway';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { FlashListRef } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
@@ -103,6 +108,7 @@ export function TopicRoute({ navigation, route }: TopicRouteProps) {
 }
 
 function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { runtime: TopicRouteRuntimeValue }) {
+  const queryClient = useQueryClient();
   const focused = useIsFocused();
   const active = focused && runtime.appActive;
   const topic = route.params.topic;
@@ -276,6 +282,25 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     [navigation, runtime.notify]
   );
   const currentDetail = topicDetail?.id === topic.id && topicDetail.source === topic.source ? topicDetail : null;
+  const authorId = currentDetail?.authorId;
+  const management =
+    currentDetail?.source === 'yaohuo' &&
+    authorId &&
+    runtime.account.sessionViewModels.yaohuo.canWrite &&
+    runtime.account.sessionViewModels.yaohuo.currentUser?.id === authorId
+      ? currentDetail.yaohuoManagement
+      : undefined;
+  const managementScope = focused && management ? JSON.stringify([accountScope, management]) : null;
+  const [openManagement, setOpenManagement] = useState<{ scope: string; action: YaohuoManagementAction } | null>(null);
+  const selectionExpired =
+    openManagement?.scope !== managementScope || (openManagement?.action.kind === 'end' && currentDetail?.closed);
+  const operation =
+    management && openManagement && !selectionExpired
+      ? { kind: 'manage' as const, page: management, action: openManagement.action }
+      : null;
+  useEffect(() => {
+    if (openManagement && selectionExpired) setOpenManagement(null);
+  }, [selectionExpired, openManagement]);
   const readableDetail = useMemo(
     () => (currentDetail && !isTopicAccessNotice(currentDetail) ? currentDetail : null),
     [currentDetail]
@@ -351,7 +376,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     };
   }, [active, previewOrigin?.floor, previewOrigin?.topicId, readingRuntime, readingScope, topic.id, topic.source]);
   const actions = useTopicActionsController({
-    openOriginalPage: openOriginalUrl,
     active,
     isRouteFocused: navigation.isFocused,
     sessionEpochs: runtime.account.sessionEpochs,
@@ -458,6 +482,19 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   ...(topicDetail?.source === 'yaohuo' ? { yaohuoBookmarked: topicDetail.bookmarked } : {})
                 }}
                 chrome={{
+                  ...(managementScope && management && authorId
+                    ? {
+                        yaohuo: {
+                          page: management,
+                          authorId,
+                          closed: currentDetail.closed,
+                          load: runtime.account.readGateway.getYaohuoTopicManagement,
+                          onSelect: (action: YaohuoManagementAction) => {
+                            if (navigation.isFocused()) setOpenManagement({ scope: managementScope, action });
+                          }
+                        }
+                      }
+                    : {}),
                   ...(topicDetail &&
                   topicDetail.source !== 'v2ex' &&
                   !(topicDetail.source === 'linuxdo' && topicDetail.isPrivateMessage) &&
@@ -523,6 +560,35 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                       ? () => setShareSelection({ kind: 'image', topic: imageShareDetail, scope: sharingTopic.scope })
                       : undefined
                   }
+                />
+              ) : null}
+              {operation && authorId ? (
+                <YaohuoTopicOperationSheet
+                  key={managementScope}
+                  target={operation}
+                  title={currentDetail.title}
+                  onSubmit={yaohuoTopicOperationHandler(operation, authorId, runtime.account, runtime)}
+                  onClose={(uncertain) => {
+                    setOpenManagement(null);
+                    if (uncertain && navigation.isFocused()) void stableRefreshWholeTopic();
+                  }}
+                  onComplete={(result) => {
+                    setOpenManagement(null);
+                    if (!navigation.isFocused()) return;
+                    if (result === 'deleted') {
+                      removeDeletedYaohuoTopic(
+                        queryClient,
+                        runtime.account.sessionEpochs,
+                        operation.page.topicId,
+                        authorId
+                      );
+                      runtime.notify('帖子已删除');
+                      goBackFromFocusedRoute(navigation);
+                    } else if (result === 'ended') {
+                      runtime.notify('帖子已结束');
+                      void stableRefreshWholeTopic();
+                    }
+                  }}
                 />
               ) : null}
               {sharingTopic?.kind === 'image' ? (

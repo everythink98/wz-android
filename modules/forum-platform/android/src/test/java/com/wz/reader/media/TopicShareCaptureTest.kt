@@ -8,14 +8,68 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import java.util.zip.DeflaterOutputStream
 import java.util.zip.InflaterInputStream
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
 class TopicShareCaptureTest {
+  @Test fun closingPreviewInterruptsBlockedLoadsAndDiscardsQueuedWorkBeforeNewPreview() = runBlocking {
+    val loads = ShareImageLoads()
+    val entered = CountDownLatch(2)
+    val waiting = CountDownLatch(1)
+    val queuedRan = AtomicBoolean()
+    val ids = List(4) { loads.create() }
+    val old = ids.mapIndexed { index, id ->
+      async(start = CoroutineStart.UNDISPATCHED) {
+        loads.load(id) {
+          if (index >= 2) queuedRan.set(true)
+          entered.countDown()
+          waiting.await()
+        }
+      }
+    }
+    try {
+      assertTrue(entered.await(5, TimeUnit.SECONDS))
+      ids.reversed().forEach(loads::cancel)
+      val next = withTimeout(5_000L) {
+        List(5) { index -> async { loads.load(loads.create()) { index } } }.awaitAll()
+      }
+      assertEquals((0..4).toList(), next)
+      old.forEach { it.join(); assertTrue(it.isCancelled) }
+      assertFalse(queuedRan.get())
+    } finally {
+      waiting.countDown()
+      loads.close()
+    }
+  }
+
+  @Test fun previewDeadlineInterruptsAWaitEvenWithoutNetworkReadTimeout() = runBlocking {
+    val loads = ShareImageLoads(timeoutMs = 500L)
+    val released = AtomicBoolean()
+    val value = withTimeout(5_000L) {
+      loads.load(loads.create()) {
+        try {
+          CountDownLatch(1).await(4, TimeUnit.SECONDS)
+        } finally {
+          released.set(true)
+        }
+      }
+    }
+    assertNull(value)
+    assertTrue(released.get())
+    assertEquals("ready", loads.load(loads.create()) { "ready" })
+  }
+
   @Test fun correlatedImagePixelsCompressWithoutLosingDetail() = runBlocking {
     val directory = Files.createTempDirectory("topic-share-compression-test").toFile()
     val width = 1080

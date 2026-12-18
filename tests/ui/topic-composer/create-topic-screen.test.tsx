@@ -308,6 +308,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     submit: jest.fn(async () => undefined),
     discard: jest.fn(async () => undefined),
     acknowledgeUnknown: jest.fn(async () => undefined),
+    editPasswordPage: undefined,
     searchTags: jest.fn(async () => ({ tags: [] })),
     pickAttachments: jest.fn(async () => undefined),
     uploadFiles: jest.fn(async () => undefined),
@@ -322,6 +323,8 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     },
     reloadContext: jest.fn(),
     retryDraft: jest.fn(),
+    dismissEditPassword: undefined,
+    resumeEditRead: jest.fn(),
     changeCategory: jest.fn(async () => undefined),
     ...overrides
   };
@@ -335,6 +338,7 @@ function Harness({
   topInset = 24,
   onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>(),
   onCheckAccount = jest.fn(),
+  onOpenMyTopics = jest.fn(),
   onOpenOriginal = jest.fn()
 }: {
   active?: boolean;
@@ -346,6 +350,7 @@ function Harness({
   onOpenAccount?: ComponentProps<typeof TopicComposerScreen>['onOpenAccount'];
   onCheckAccount?: (source: TopicCreationSource) => void;
   onOpenOriginal?: (url: string) => void;
+  onOpenMyTopics?: (identityKey: string) => void;
 }) {
   const [draft, setDraft] = useState(initialDraft);
   const stable = useRef(controllerFor(initialDraft));
@@ -367,6 +372,7 @@ function Harness({
         onOpenAccount={onOpenAccount}
         onCheckAccount={onCheckAccount}
         onOpenOriginal={onOpenOriginal}
+        onOpenMyTopics={onOpenMyTopics}
         onManageSources={jest.fn()}
       />
     </SafeAreaProvider>
@@ -2392,6 +2398,59 @@ describe('Create topic screen', () => {
     expect(within(view.getByRole('button', { name: '帖子设置' })).getByText('外站资源')).toBeTruthy();
   });
 
+  it('shows the saved Yaohuo receipt once when returning to an unresolved publication', async () => {
+    const draft = draftFor('yaohuo');
+    const message = '妖火提示「请核实内容后再操作」，请先到原站核对发布结果';
+    const onOpenMyTopics = jest.fn();
+    const onOpenOriginal = jest.fn();
+    const acknowledgeUnknown = jest.fn<Controller['acknowledgeUnknown']>(async () => undefined);
+    const view = await render(
+      <Harness
+        initialDraft={draft}
+        onOpenMyTopics={onOpenMyTopics}
+        onOpenOriginal={onOpenOriginal}
+        overrides={{
+          acknowledgeUnknown,
+          attempt: {
+            id: 'unknown-post',
+            source: draft.source,
+            identityKey: draft.identityKey,
+            draftId: draft.id,
+            revision: draft.revision,
+            startedAt: 1,
+            status: 'unknown',
+            result: { status: 'unknown', message }
+          }
+        }}
+      />
+    );
+    expect(view.getAllByText('妖火提示「请核实内容后再操作」，请在「我的帖子」中核对。')).toHaveLength(1);
+    expect(view.queryByText('上次发布结果尚未确认，请先到原站核对。')).toBeNull();
+    expect(view.getByLabelText('发布')).toBeDisabled();
+    await press(view.getByLabelText('我的帖子'));
+    expect(onOpenMyTopics).toHaveBeenCalledWith(draft.identityKey);
+    expect(onOpenOriginal).not.toHaveBeenCalled();
+    expect(acknowledgeUnknown).not.toHaveBeenCalled();
+    await press(view.getByLabelText('已发布'));
+    expect(acknowledgeUnknown).toHaveBeenCalledWith('posted');
+    expect(view.getByLabelText('未发布')).toBeEnabled();
+  });
+
+  it('opens the Yaohuo preview from the page and returns to the same editor with the same draft', async () => {
+    const draft = draftFor('yaohuo');
+    draft.body = '[b]原文[/b]';
+    const view = await renderDraft(draft);
+    const editor = view.getByTestId('topic-rich-editor');
+    await press(view.getByLabelText('预览'));
+    expect(mockStructuredProps).toMatchObject({ readOnly: true, preview: true, content: draft.body });
+    expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
+    expect(view.getByLabelText('发布')).toBeEnabled();
+    await press(view.getByLabelText('继续编辑'));
+    expect(view.getByTestId('topic-rich-editor')).toBe(editor);
+    expect(mockStructuredProps).toMatchObject({ readOnly: false, content: draft.body });
+    expect(view.getByLabelText('帖子标题').props.editable).toBe(true);
+  });
+
   it('locks title, body and special settings during publication', async () => {
     const initialDraft = draftFor('yaohuo');
     const view = await renderDraft(initialDraft);
@@ -2616,7 +2675,7 @@ describe('Create topic screen', () => {
       </ReaderStyleProvider>
     );
     expect(StyleSheet.flatten(view.getByLabelText('帖子标题').props.style).fontSize).toBe(26);
-    expect(view.queryByLabelText('预览')).toBeNull();
+    expect(view.getByLabelText('预览')).toBeEnabled();
     await press(view.getByLabelText('帖子设置'));
     expect(StyleSheet.flatten(view.getByLabelText('悬赏妖晶（选填，至少 1000）').props.style).fontSize).toBe(20);
   });

@@ -126,6 +126,18 @@ const notificationAccess = {
 
 type NotificationRequestAccess = NotificationAdapterAccess & { fetcher: Fetcher };
 
+function trackNotificationWrite(
+  access: NotificationRequestAccess,
+  dispatchState?: RequestDispatchState
+): NotificationRequestAccess {
+  if (!dispatchState) return access;
+  const write = withRequestBeforeSend(access.fetcher, () => assertNotAborted(access.signal), dispatchState);
+  return {
+    ...access,
+    fetcher: (url, init) => (/^(GET|HEAD)$/i.test(init?.method ?? 'GET') ? access.fetcher : write)(url, init)
+  };
+}
+
 function linuxDoRequestOptions(access: NotificationRequestAccess, signal?: AbortSignal) {
   return { fetcher: access.fetcher, signal, userAgent: access.userAgent || '' };
 }
@@ -471,7 +483,8 @@ export function createNotificationGateway({
       expectedIdentityKey: string,
       signal?: AbortSignal,
       assertPolicyCurrent?: () => void,
-      expectedSessionEpoch?: number
+      expectedSessionEpoch?: number,
+      dispatchState?: RequestDispatchState
     ) {
       return runWithAccess(
         item.source,
@@ -489,7 +502,8 @@ export function createNotificationGateway({
             ...access,
             policy,
             accepted,
-            fetcher: assertPolicyCurrent ? withRequestBeforeSend(access.fetcher, assertPolicyCurrent) : access.fetcher
+            assertCurrent: assertPolicyCurrent,
+            dispatchState
           });
         },
         confirmationSummary
@@ -502,13 +516,15 @@ export function createNotificationGateway({
       expectedIdentityKey: string,
       signal?: AbortSignal,
       privateTopicTimings?: Parameters<NotificationAdapter['markRead']>[3],
-      expectedSessionEpoch?: number
+      expectedSessionEpoch?: number,
+      dispatchState?: RequestDispatchState
     ) {
       return runWithAccess(
         item.source,
         'notification-mark-read',
         { signal, expectedIdentityKey, expectedSessionEpoch },
-        (access, adapter) => adapter.markRead(item, detail, access, privateTopicTimings),
+        (access, adapter) =>
+          adapter.markRead(item, detail, trackNotificationWrite(access, dispatchState), privateTopicTimings),
         confirmationSummary
       );
     },
@@ -528,12 +544,7 @@ export function createNotificationGateway({
         async (access, adapter) => {
           if (!content.trim()) throw new Error('请输入回复内容');
           assertNotAborted(signal);
-          const fetcher = access.fetcher;
-          const trackedWrite = withRequestBeforeSend(fetcher, () => assertNotAborted(signal), dispatchState);
-          return adapter.replyToConversation(item, content, {
-            ...access,
-            fetcher: (url, init) => (init?.method?.toUpperCase() === 'POST' ? trackedWrite : fetcher)(url, init)
-          });
+          return adapter.replyToConversation(item, content, trackNotificationWrite(access, dispatchState));
         },
         confirmationSummary
       );

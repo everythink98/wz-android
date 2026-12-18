@@ -1,7 +1,19 @@
 import { StyleSheet } from 'react-native';
-import { centeredSquare, fillSpace, outlinedSurface, row, screenSurface, wrappedRow } from '@/ui/theme/layout';
 import {
+  avatarFrame,
+  bodyColumn,
+  centered,
+  centeredSquare,
+  fillSpace,
+  outlinedSurface,
+  row,
+  screenSurface,
+  wrappedRow
+} from '@/ui/theme/layout';
+import {
+  alphaColor,
   createReaderTypography,
+  createTheme,
   createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
@@ -32,6 +44,16 @@ export function createTopicShareOptionsStyles(theme: ReaderTheme, settings: Read
   });
 }
 
+export const sharePaper = createTheme({ theme: 'light' });
+const frameInset = 12;
+const postInset = 18;
+export const sharePaperInset = frameInset + postInset;
+
+export const shareImageStyles = StyleSheet.create({
+  block: { maxWidth: '100%', alignSelf: 'stretch', alignItems: 'center', marginBottom: 10 },
+  sticker: { maxWidth: '100%', alignSelf: 'flex-start' }
+});
+
 export function createTopicShareSheetStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const reading = createReaderTypography(settings);
   const ui = createUiTypography(settings);
@@ -43,16 +65,44 @@ export function createTopicShareSheetStyles(theme: ReaderTheme, settings: Reader
     heading: ui.weightedText('600', theme.ink, 17),
     subtitle: ui.text(theme.muted, 12),
     headerSpacer: { width: 48 },
-    preview: { flex: 1, backgroundColor: theme.background, paddingVertical: 16 },
-    paper: { flex: 1, alignSelf: 'center', borderRadius: readerRadii.surface, backgroundColor: '#ffffff' },
-    card: { padding: 24, backgroundColor: '#ffffff' },
-    brandRow: row(12, 'space-between'),
-    brand: { ...reading.weightedText('700', '#65717b', 12), letterSpacing: 2 },
-    source: reading.text('#52606c', 13, 20),
-    title: { ...reading.weightedText('700', '#20252b', 22, 31), marginTop: 16, marginBottom: 10 },
-    date: { ...reading.text('#65717b', 12, 19), marginBottom: 24 },
-    footer: { marginTop: 20, borderTopWidth: 1, borderTopColor: '#e3e7eb', paddingTop: 16, gap: 6 },
-    link: reading.text('#285f86', 12, 18),
+    preview: { flex: 1, backgroundColor: theme.surface2, justifyContent: 'center', paddingVertical: 16 },
+    paper: { flexGrow: 0, alignSelf: 'center', borderRadius: readerRadii.surface, backgroundColor: sharePaper.surface },
+    canvas: { backgroundColor: sharePaper.surface },
+    frame: { padding: frameInset, backgroundColor: alphaColor(sharePaper.primary, 0.095) },
+    card: {
+      paddingHorizontal: postInset,
+      paddingTop: 20,
+      paddingBottom: 16,
+      borderRadius: readerRadii.sheet,
+      backgroundColor: sharePaper.surface
+    },
+    header: { gap: 17, marginBottom: 10 },
+    byline: row(11),
+    identity: bodyColumn(1),
+    origin: { ...wrappedRow(9), rowGap: 2 },
+    compactSource: reading.weightedText('700', sharePaper.ink, 12, 18),
+    avatar: {
+      ...centered,
+      ...avatarFrame(42),
+      overflow: 'hidden',
+      backgroundColor: sharePaper.primarySoft
+    },
+    photo: { width: '100%', height: '100%' },
+    initial: reading.weightedText('700', sharePaper.accent, 17, 24),
+    author: reading.weightedText('700', sharePaper.ink, 16, 22),
+    hash: reading.weightedText('600', sharePaper.accent, 13, 18),
+    category: reading.text(sharePaper.muted, 12, 18),
+    source: { ...reading.weightedText('800', sharePaper.ink, 17, 23), letterSpacing: -0.5, maxWidth: '42%' },
+    title: reading.weightedText('700', sharePaper.ink, 21, 30),
+    meta: { ...wrappedRow(16), rowGap: 6, marginTop: 6 },
+    stat: row(5),
+    count: reading.numericText(sharePaper.muted, 12, 18, '500'),
+    date: { ...reading.numericText(sharePaper.muted, 12, 18), marginLeft: 'auto' },
+    footer: { ...row(12), paddingHorizontal: 10, paddingTop: 15, paddingBottom: 3 },
+    credit: bodyColumn(3),
+    brand: row(5),
+    wordmark: { ...reading.weightedText('700', sharePaper.ink, 14, 20), letterSpacing: 0.5 },
+    link: reading.text(sharePaper.muted, 11, 16),
     actions: {
       paddingHorizontal: 16,
       paddingVertical: 12,

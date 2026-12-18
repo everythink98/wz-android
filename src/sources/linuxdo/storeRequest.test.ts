@@ -97,10 +97,14 @@ describe('商城请求', () => {
     [401, { success: false, error: { code: 'AUTH_REQUIRED' } }, false],
     [401, {}, true],
     [400, { success: false, error: {} }, true],
+    [408, { success: false, error: { code: 'ORDER_PRICE_CHANGED' } }, true],
     [503, { success: false, error: { code: 'OTHER' } }, true],
     [409, { success: false, error: { code: 'ORDER_PRICE_CHANGED' } }, false]
-  ] as const)('区分拒绝和未知回执 %s', async (status, body, mayHaveSent) => {
-    const { request, onExpired } = setup(async () => Response.json(body, { status }));
+  ] as const)('区分拒绝和未知回执 %s %j', async (status, body, mayHaveSent) => {
+    const { request, onExpired } = setup(async (_, init) => {
+      prepareRequestToSend(init);
+      return Response.json(body, { status });
+    });
     await expect(request('/orders', { method: 'POST' })).rejects.toMatchObject({ status, mayHaveSent });
     expect(onExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
   });

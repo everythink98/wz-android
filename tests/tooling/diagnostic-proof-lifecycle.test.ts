@@ -42,7 +42,8 @@ async function fixture(
     now += failures.incompleteSnapshotReads ? 100 : 60_000;
   });
   let report: { restorePassed: boolean } | undefined;
-  const exec = vi.fn((command: string, args: readonly string[], options: { maxBuffer?: number } = {}) => {
+  type ExecOptions = { maxBuffer?: number; env?: NodeJS.ProcessEnv };
+  const exec = vi.fn((command: string, args: readonly string[], options: ExecOptions = {}) => {
     if (command === 'git') return 'fixture-revision';
     if (args.join(' ') === 'devices') return 'emulator-7777 device\n';
     if (command.endsWith('aapt2') || command.endsWith('aapt2.exe'))
@@ -100,7 +101,7 @@ async function fixture(
     }
     throw new Error('Unexpected synthetic command: ' + command + ' ' + args.join(' '));
   });
-  const spawn = vi.fn((command: string, args: readonly string[]) => {
+  const spawn = vi.fn((command: string, args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (command.includes('gradlew') && args.includes('-I')) proofBuilt = true;
     if (command.includes('npm') && failures.composer) return { error: failures.composer.error, status: 1 };
     if (command.includes('gradlew') && args.includes('-I') && failures.proofBuild)
@@ -163,6 +164,42 @@ async function fixture(
   }
   return { outcome, exec, spawn, installs, remove, temporary, report, outputLines, launchStates, snapshotReads, delay };
 }
+
+it('keeps signing inputs out of diagnostic proof commands including aapt2, adb and git (RELEASE-01)', async () => {
+  vi.stubEnv('WZ_ANDROID_KEY_PASSWORD', 'fixture');
+  vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
+  vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+  vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+  const { exec } = await fixture();
+  expect(exec.mock.calls.map(([command]) => command)).toEqual(
+    expect.arrayContaining(['adb', 'git', expect.stringMatching(/aapt2(?:\.exe)?$/)])
+  );
+  for (const [, , options] of exec.mock.calls) {
+    const env = options?.env ?? process.env;
+    expect(env.WZ_ANDROID_KEY_PASSWORD).toBeUndefined();
+    expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
+    expect(env.JAVA_TOOL_OPTIONS).toBeUndefined();
+    expect(env.JAVA_OPTS).toBe('-Xmx1g');
+  }
+});
+
+it('restores the ordinary Android entry with a clean environment after a failed diagnostic build (RELEASE-01)', async () => {
+  vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
+  vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
+  vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
+  vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+  const { spawn } = await fixture({ proofBuild: { error: new Error('failed build') } });
+  const builds = spawn.mock.calls.filter(([cmd]) => cmd.includes('gradlew'));
+  expect(builds).toHaveLength(2);
+  expect(builds.at(-1)?.[1]).toContain(':app:assembleRelease');
+  for (const [, , { env }] of spawn.mock.calls) {
+    expect(env?.NODE_ENV).toBe('production');
+    expect(env?.EXPO_OVERRIDE_METRO_CONFIG).toBeUndefined();
+    expect(env?.ENTRY_FILE).toBeUndefined();
+    expect(env?.ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH).toBeUndefined();
+    expect(env?.JAVA_TOOL_OPTIONS).toBeUndefined();
+  }
+});
 
 it.each(['prepare', 'proofBuild'] as const)(
   'handles a %s failure before installation without acquiring device cleanup authority',

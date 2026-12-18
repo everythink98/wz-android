@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -18,16 +18,18 @@ const plugin = require('../../plugins/withDiagnosticJournal');
 const fixtures: string[] = [];
 afterEach(() => fixtures.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
-function archivedFixture() {
+function archivedFixture(isolated = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'wz-diagnostic-symbols-'));
   fixtures.push(root);
   const androidDir = path.join(root, 'android');
-  const sourceMapDirectory = path.join(androidDir, 'app/build/generated/sourcemaps/react/release');
-  const mappingDirectory = path.join(androidDir, 'app/build/outputs/mapping/release');
+  mkdirSync(androidDir, { recursive: true });
+  const appBuildDir = isolated ? path.join(root, 'isolated') : path.join(androidDir, 'app/build');
+  const sourceMapDirectory = path.join(appBuildDir, 'generated/sourcemaps/react/release');
+  const mappingDirectory = path.join(appBuildDir, 'outputs/mapping/release');
   mkdirSync(sourceMapDirectory, { recursive: true });
   mkdirSync(mappingDirectory, { recursive: true });
   const buildId = 'a'.repeat(32);
-  writeFileSync(path.join(androidDir, 'diagnostic-build.json'), JSON.stringify({ buildId }));
+  writeFileSync(path.join(androidDir, 'diagnostic-build.json'), JSON.stringify({ buildId: 'b'.repeat(32) }));
   const map = new SourceMapGenerator({ file: 'index.android.bundle' });
   map.addMapping({
     generated: { line: 1, column: 91826 },
@@ -57,7 +59,8 @@ function archivedFixture() {
   writeFileSync(apk, 'apk');
   const { directory } = archiveDiagnosticSymbols({
     rootDir: root,
-    androidDir,
+    appBuildDir,
+    buildId,
     apkPaths: [apk],
     gitSha: 'b'.repeat(40)
   });
@@ -65,6 +68,51 @@ function archivedFixture() {
 }
 
 describe('diagnostic build evidence', () => {
+  it('keeps inherited signing options out of both proof APK inspection and R8 Retrace (RELEASE-01)', async () => {
+    const { directory, buildId } = archivedFixture();
+    const received: [string | undefined, string | undefined][] = [];
+    const recordChild = (env = process.env) => received.push([env.JAVA_OPTS, env._JAVA_OPTIONS]);
+    vi.stubEnv('_JAVA_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+    vi.stubEnv('JAVA_OPTS', '-Xmx1g');
+    vi.resetModules();
+    vi.doMock('node:child_process', () => ({
+      execFileSync: (_command: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+        recordChild(options.env);
+        return `Signer #1 certificate SHA-256 digest: ${'a'.repeat(64)}`;
+      },
+      spawnSync: (_command: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+        recordChild(options.env);
+        return { status: 0, stdout: 'fixture result' };
+      }
+    }));
+    try {
+      const { deviceApkSignerSha256 } = await import('../../scripts/device-apk-signer.mjs');
+      const { retraceNativeDiagnosticEvent } = await import('../../scripts/diagnostic-symbols.mjs');
+      expect(deviceApkSignerSha256('fixture.jar', 'fixture.apk')).toBe('a'.repeat(64));
+      expect(
+        retraceNativeDiagnosticEvent({ buildId, stack: 'fixture' }, directory, {
+          retraceJar: path.join(directory, 'mapping.txt')
+        })
+      ).toBe('fixture result');
+      expect(received).toEqual([
+        ['-Xmx1g', undefined],
+        ['-Xmx1g', undefined]
+      ]);
+    } finally {
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('archives both maps from the same private application build as the release APK (RELEASE-01)', () => {
+    const { directory, buildId } = archivedFixture(true);
+    const manifest = JSON.parse(readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
+    expect(manifest.buildId).toBe(buildId);
+    expect(manifest.mappingSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.sourceMapSha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
   it('publishes a single consistent artifact set when conflicting archives race for a new build ID', async () => {
     const first = archivedFixture();
     const second = archivedFixture();
@@ -103,7 +151,8 @@ describe('diagnostic build evidence', () => {
             manifest: path.join(rootDir, 'diagnostic-symbols', first.buildId, 'manifest.json'),
             options: {
               rootDir,
-              androidDir: path.join(source, 'android'),
+              appBuildDir: path.join(source, 'android/app/build'),
+              buildId: first.buildId,
               apkPaths: [path.join(source, 'test.apk')],
               gitSha: 'b'.repeat(40)
             }
@@ -148,7 +197,8 @@ describe('diagnostic build evidence', () => {
     expect(
       archiveDiagnosticSymbols({
         rootDir: root,
-        androidDir: path.join(root, 'android'),
+        appBuildDir: path.join(root, 'android/app/build'),
+        buildId,
         apkPaths: [path.join(root, 'test.apk')],
         gitSha: 'b'.repeat(40)
       }).directory

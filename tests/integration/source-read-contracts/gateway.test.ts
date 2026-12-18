@@ -273,23 +273,15 @@ describe('Android local sources', () => {
     }
   );
 
-  it('uses rendered NodeSeek guest controls for account probes', async () => {
-    const normalFetcher = vi.fn(async () => html(nodeSeekListHtml(743010, 'Public topic')));
-    const webViewFetcher = htmlFetcher(
+  it.each([
+    [
+      'guest controls',
       '<header><a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a></header>'
-    );
-    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
-
-    await expect(getNodeSeekCurrentUserIdentity({ fetcher })).rejects.toMatchObject({
-      loginRequired: true,
-      reason: 'expired'
-    });
-    expectCalledOnce({ normalFetcher, webViewFetcher });
-  });
-
-  it('accepts only the bridged explicit-null NodeSeek account state as anonymous', async () => {
+    ],
+    ['explicit-null account bridge', '<meta name="nodeseekAccountState" content="anonymous">']
+  ])('recognizes a NodeSeek guest from rendered %s', async (_source, content) => {
     const normalFetcher = vi.fn(async () => html(nodeSeekListHtml(743010, 'Public topic')));
-    const webViewFetcher = htmlFetcher('<meta name="nodeseekAccountState" content="anonymous">');
+    const webViewFetcher = htmlFetcher(content);
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     await expect(getNodeSeekCurrentUserIdentity({ fetcher })).rejects.toMatchObject({
@@ -895,8 +887,7 @@ describe('Android local sources', () => {
     }
   );
 
-  it('keeps the NodeSeek threshold count after a failed recovery', async () => {
-    const recoverReadChannel = failingRecoverySpy();
+  function recoveryGateway(recoverReadChannel: () => Promise<unknown>) {
     const fetcher = nodeSeekFallback(
       failedDirectFetcher(),
       vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
@@ -905,7 +896,12 @@ describe('Android local sources', () => {
         recoverReadChannel
       }
     );
-    const gateway = readGateway(fetcher);
+    return readGateway(fetcher);
+  }
+
+  it('keeps the NodeSeek threshold count after a failed recovery', async () => {
+    const recoverReadChannel = failingRecoverySpy();
+    const gateway = recoveryGateway(recoverReadChannel);
 
     await gateway.getFeed({ source: 'nodeseek' });
     expect(recoverReadChannel).not.toHaveBeenCalled();
@@ -926,15 +922,7 @@ describe('Android local sources', () => {
       .mockImplementationOnce(() => olderRecovery.promise)
       .mockImplementationOnce(() => newerRecovery.promise)
       .mockResolvedValue({ ok: true, generation: 2 });
-    const fetcher = nodeSeekFallback(
-      failedDirectFetcher(),
-      vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
-      {
-        recoveryThreshold: 2,
-        recoverReadChannel
-      }
-    );
-    const gateway = readGateway(fetcher);
+    const gateway = recoveryGateway(recoverReadChannel);
 
     await gateway.getFeed({ source: 'nodeseek' });
     const olderRead = gateway.getFeed({ source: 'nodeseek' });

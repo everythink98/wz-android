@@ -390,31 +390,35 @@ export function useDiscoursePostActions({
             ...(intent.kind === 'create-boost' ? { contentLength: intent.content.length } : {})
           });
           const delivery: TopicWriteDelivery = { dispatchState };
+          const reaction = request.type === 'set-like' || request.type === 'toggle-reaction' ? request : undefined;
+          let reactionPatch: DiscourseInteractionPatch | undefined;
           try {
             const result = await runLinuxDoRequest(request, trace, ticket, {
               beforeSend: currentWriteTarget,
               dispatchState,
-              ...(request.type === 'set-like' ? { replyDelivery: delivery } : {})
+              interactionReceipt: reaction && {
+                delivery,
+                accepts(body, status) {
+                  if (reaction.type === 'set-like') {
+                    reactionPatch = discourseLikeReceipt(body, postId, reaction.active, status);
+                    return Boolean(reactionPatch);
+                  }
+                  const fields = discoursePostFields(body);
+                  if (!fields || fields.commentId !== postId || !('currentUserReaction' in fields)) return false;
+                  reactionPatch = {
+                    currentUserReaction: fields.currentUserReaction,
+                    reactionSummary: fields.reactionSummary || [],
+                    likeCount: fields.likeCount,
+                    liked: fields.liked,
+                    canLike: fields.canLike
+                  };
+                  return true;
+                }
+              }
             });
-            if (request.type === 'set-like') {
-              const receipt = discourseLikeReceipt(result, postId, request.active, delivery.status);
-              if (!receipt) throw new Error('点赞返回内容不完整');
-              resultPatch = receipt;
-            } else if (intent.kind === 'reaction') {
-              const fields = discoursePostFields(result);
-              if (
-                !fields ||
-                fields.commentId !== postId ||
-                (request.type === 'toggle-reaction' && !('currentUserReaction' in fields))
-              )
-                throw new Error('表情反应返回内容不完整');
-              resultPatch = {
-                currentUserReaction: fields.currentUserReaction,
-                reactionSummary: fields.reactionSummary || [],
-                likeCount: fields.likeCount,
-                liked: fields.liked,
-                canLike: fields.canLike
-              };
+            if (intent.kind === 'reaction') {
+              if (!reactionPatch) throw new Error('表情反应返回内容不完整');
+              resultPatch = reactionPatch;
             } else if (intent.kind === 'create-boost') {
               const created = linuxDoBoostFromData(result);
               if (!created) throw new Error('加电返回内容不完整');

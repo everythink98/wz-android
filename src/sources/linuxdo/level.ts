@@ -26,7 +26,7 @@ import {
   type RequestOptions
 } from '@/platform/network/request';
 import { ConnectLevelError, LINUXDO_CONNECT_HOME, parseLinuxDoConnectProgress } from './connectLevel';
-import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL } from './protocol';
+import { assertLinuxDoCurrentSession, linuxDoAccountRecheckError, LINUXDO_BASE_URL } from './protocol';
 
 const SNAPSHOT_KEY_PREFIX = 'linuxdo-level-snapshot:';
 const snapshotOperations = createKeyedSerialRunner<string>();
@@ -291,14 +291,7 @@ function usernameValue(value: unknown) {
 
 function assertSameAccount(...evidence: unknown[]) {
   const usernames = new Set(evidence.map((value) => usernameValue(value).toLowerCase()).filter(Boolean));
-  if (usernames.size > 1) {
-    throw Object.assign(new Error('需要重新核对当前 L 站账号'), {
-      source: 'linuxdo',
-      kind: 'login-required',
-      reason: 'account-recheck-required',
-      loginRequired: true
-    });
-  }
+  if (usernames.size > 1) throw linuxDoAccountRecheckError();
 }
 
 function summaryResponseUsername(response: Response) {

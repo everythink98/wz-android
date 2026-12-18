@@ -503,6 +503,27 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.yaohuo-preview {
+  white-space: pre-wrap;
+  a,
+  .yaohuo-audio {
+    color: var(--primary);
+  }
+  hr {
+    margin: 1em 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  pre {
+    white-space: pre;
+    text-align: left;
+  }
+  .yaohuo-markdown {
+    white-space: normal;
+    overflow-x: auto;
+  }
+}
+
 .yaohuo-mention-card {
   display: inline-flex;
   align-items: center;
@@ -603,6 +624,19 @@ select:focus-visible {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.topic-runtime .yaohuo-panel-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 5.4rem), 1fr));
+  .tiptap-button {
+    min-width: 0;
+    min-height: 48px;
+    width: 100%;
+    padding-inline: 4px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .composer-upload-content {

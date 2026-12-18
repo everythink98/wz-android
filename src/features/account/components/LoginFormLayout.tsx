@@ -1,7 +1,7 @@
 import type { CustomLoginNotice } from '@/domain/session/customLoginMachine';
 import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 import type { ComponentProps, ReactNode } from 'react';
-import { Text, TextInput, useWindowDimensions, View, type TextInputProps } from 'react-native';
+import { Keyboard, Text, TextInput, useWindowDimensions, View, type TextInputProps } from 'react-native';
 import { ArrowLeft, X, type LucideIcon } from 'lucide-react-native';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { PillRail } from '@/ui/controls/SelectionControls';
@@ -9,6 +9,13 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { loginFormInsets, createLoginFormLayoutStyles } from '../loginStyles';
 
 export { loginFormInsets };
+
+export function dismissAnd(action: () => void) {
+  return () => {
+    Keyboard.dismiss();
+    action();
+  };
+}
 
 export function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
   if (notice.tone === 'error') {

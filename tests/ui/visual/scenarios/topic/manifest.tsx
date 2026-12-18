@@ -9,6 +9,7 @@ import type { FlashListRef } from '@shopify/flash-list';
 import type { TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
+import { TopicSharePreview } from '@/features/topic/components/TopicShareSheet';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { createTopicStyles } from '@/features/topic/styles';
@@ -485,6 +486,33 @@ function TopicScenarioScreen({
   );
 }
 
+function TopicShareScenario() {
+  const [visible, setVisible] = useState(true);
+  return visible ? (
+    <TopicSharePreview
+      showQrCode
+      topic={{
+        source: 'v2ex',
+        id: '000000',
+        url: 'https://visual.invalid/t/000000',
+        title: '你桌上用了最久的东西是什么？',
+        category: '分享发现',
+        author: 'mori',
+        createdAt: FIXED_TIME,
+        replyCount: 36,
+        viewCount: 2710,
+        contentHtml:
+          '<p>我的是一盏台灯。大一在校门口花了 45 块钱买的，后来搬了六次家，换了四台电脑，它还在。</p>' +
+          '<p>去年开关坏了，差点扔掉。拆开一看，只是松了一根线。接回去，又亮了。</p>' +
+          '<p>想看看你们桌上的老伙计。</p>',
+        replies: []
+      }}
+      mediaContext={{ contentSource: 'v2ex', sessionIdentity: 'public:visual' }}
+      onClose={() => setVisible(false)}
+    />
+  ) : null;
+}
+
 function TopicMenuOpenScenario() {
   const [visible, setVisible] = useState(true);
   const { styles } = useReaderThemeStyles(createTopicStyles);
@@ -791,6 +819,14 @@ export const topicVisualScenarios: readonly VisualScenarioDefinition[] = [
     tags: ['topic', 'menu', 'overlay', 'open'],
     title: '主题更多操作菜单·展开',
     render: () => <TopicMenuOpenScenario />
+  },
+  {
+    capabilityIds: ['TOPIC-02', 'TOPIC-04'],
+    id: 'topic.share.image',
+    kind: 'rendered',
+    tags: ['topic', 'share', 'typography', 'qr'],
+    title: '正文长图·楼主、互动数据与原帖二维码',
+    render: () => <TopicShareScenario />
   },
   {
     capabilityIds: ['TOPIC-04'],

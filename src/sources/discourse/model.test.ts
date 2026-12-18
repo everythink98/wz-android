@@ -12,7 +12,7 @@ import {
   discourseStreamReplyWindow,
   discourseTopicFields,
   discourseUsersById,
-  discourseVisiblePostIds
+  discourseReplyCoverage
 } from './model';
 
 describe('portable Discourse fields', () => {
@@ -150,25 +150,25 @@ describe('portable Discourse fields', () => {
     };
 
     expect(
-      discourseVisiblePostIds([{ id: 101 }, { id: 103, deleted_at: '2026-08-07T00:00:00.000Z' }], [101, 102, 103])
-    ).toEqual(['101']);
+      discourseReplyCoverage([{ id: 101 }, { id: 103, deleted_at: '2026-08-07T00:00:00.000Z' }], [101, 102, 103])
+    ).toEqual({ visiblePostIds: ['101'], covered: 2 });
     expect(discourseRepliesInStreamOrder([availableReply], [101, 102], 'oldest')).toEqual([availableReply]);
-    expect(() => discourseVisiblePostIds([], [101, 102])).toThrow('回复窗口不完整');
-    expect(() => discourseVisiblePostIds([{ id: 999 }], [101, 102])).toThrow('回复窗口不完整');
-    expect(() => discourseVisiblePostIds([{ id: 101 }, { id: 101 }], [101, 102])).toThrow('回复窗口不完整');
-    expect(() => discourseVisiblePostIds([{ id: 101 }], [101, 101])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([], [101, 102])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([{ id: 999 }], [101, 102])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([{ id: 101 }, { id: 101 }], [101, 102])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([{ id: 101 }], [101, 101])).toThrow('回复窗口不完整');
   });
 
   it('keeps author-deleted placeholder candidates for source normalization', () => {
     expect(
-      discourseVisiblePostIds(
+      discourseReplyCoverage(
         [
           { id: 101, user_deleted: true, deleted_at: null },
           { id: 102, deleted_at: '2026-08-31T00:00:00.000Z' }
         ],
         [101, 102]
       )
-    ).toEqual(['101']);
+    ).toEqual({ visiblePostIds: ['101'], covered: 2 });
   });
 
   it('keeps an identified Discourse reply when presentation fields are empty', () => {
@@ -198,7 +198,10 @@ describe('portable Discourse fields', () => {
       floor: 2
     });
 
-    expect(discourseVisiblePostIds([{ id: 101 }, {}, { id: 103 }], [101, 102, 103])).toEqual(['101', '103']);
+    expect(discourseReplyCoverage([{ id: 101 }, {}, { id: 103 }], [101, 102, 103])).toEqual({
+      visiblePostIds: ['101', '103'],
+      covered: 2
+    });
     expect(discourseRepliesInStreamOrder([reply(101, 'first'), reply(103, 'last')], [101, 102, 103], 'oldest')).toEqual(
       [reply(101, 'first'), reply(103, 'last')]
     );
@@ -207,7 +210,7 @@ describe('portable Discourse fields', () => {
   it('orders an empty normalized display subset without weakening raw-window validation', () => {
     expect(discourseRepliesInStreamOrder([], [101, 102], 'oldest')).toEqual([]);
     expect(discourseRepliesInStreamOrder([], [101, 102], 'newest')).toEqual([]);
-    expect(() => discourseVisiblePostIds([], [101, 102])).toThrow('回复窗口不完整');
+    expect(() => discourseReplyCoverage([], [101, 102])).toThrow('回复窗口不完整');
   });
 
   it('rejects an oldest cursor whose page disagrees with its stream offset', () => {
@@ -236,8 +239,17 @@ describe('portable Discourse fields', () => {
     ).toThrow('锚点回复流已变化');
   });
 
-  it('locates unordered replies at their first stream positions without reading the rest of the topic', () => {
+  it('refuses an anchor range with repeated stream identities and unordered posts (TOPIC-03)', () => {
     const stream = [1000, 1002, 1003, 1002, 1004, 1005, 1006];
+    const posts = [
+      { id: 1005, post_number: 6 },
+      { id: 1002, post_number: 2 }
+    ];
+    expect(() => discourseReplyWindow({ post_stream: { stream, posts } }, 2)).toThrow('回复列表不完整');
+  });
+
+  it('locates a contiguous anchored interval without reading the rest of the topic', () => {
+    const stream = [1000, 1001, 1002, 1003, 1004, 1005, 1006];
     const readAfterWindow = vi.fn(() => 1006);
     Object.defineProperty(stream, 6, { get: readAfterWindow });
     const window = discourseReplyWindow(
@@ -245,16 +257,16 @@ describe('portable Discourse fields', () => {
         post_stream: {
           stream,
           posts: [
-            { id: 1005, post_number: 6 },
-            { id: 1002, post_number: 2 }
+            { id: 1004, post_number: 5 },
+            { id: 1005, post_number: 6 }
           ]
         }
       },
       2
     );
 
-    expect(window.posts.map((post) => (post as { id: number }).id)).toEqual([1005, 1002]);
-    expect(window).toMatchObject({ currentOffset: 0, hasMore: true, nextOffset: 5, nextPage: 3, totalCount: 6 });
+    expect(window.posts.map((post) => (post as { id: number }).id)).toEqual([1004, 1005]);
+    expect(window).toMatchObject({ currentOffset: 3, hasMore: true, nextOffset: 5, nextPage: 3, totalCount: 6 });
     expect(readAfterWindow).not.toHaveBeenCalled();
   });
 

@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { QueryClientProvider } from '@tanstack/react-query';
-import type { ReactElement } from 'react';
+import { useState, type ReactElement } from 'react';
 import { Dimensions, FlatList } from 'react-native';
 import type { StoreProduct } from '@/domain/store/catalog';
 import { StoreError } from '@/domain/store/store';
-import { CatalogScreen } from '@/features/store/CatalogScreen';
+import { CatalogScreen as Catalog } from '@/features/store/CatalogScreen';
 import { MerchantScreen } from '@/features/store/MerchantScreen';
 import { appQueryClient } from '@/platform/query/serverState';
 import type { StoreGateway } from '@/sources/storeGateway';
@@ -57,6 +57,11 @@ afterEach(() => {
 
 function provider(screen: ReactElement) {
   return <QueryClientProvider client={appQueryClient}>{screen}</QueryClientProvider>;
+}
+
+function CatalogScreen({ query, categoryName }: { query?: string; categoryName?: string }) {
+  const [search, setSearch] = useState(query ?? null);
+  return <Catalog categoryName={categoryName} search={search} onSearchChange={setSearch} />;
 }
 
 describe('store catalog', () => {

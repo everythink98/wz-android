@@ -50,6 +50,7 @@ import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.ByteString.Companion.decodeHex
 import okio.BufferedSink
 import okio.ForwardingSink
 import okio.ForwardingSource
@@ -1235,6 +1236,83 @@ class NetworkProxyRuntimeTest {
   }
 
   @Test
+  fun mediaReferrerFollowsTheActualImageRedirectsAndVideoSegmentOrigin() {
+    val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    val origin = "http://same.test:${server.localPort}"
+    val external = "http://external.test:${server.localPort}"
+    val document = "$origin/t/42?sort=new"
+    val marker = "X-WZ-Forum-Media-Referrer-Policy"
+    val requests = mutableListOf<Map<String, String>>()
+    val served = CountDownLatch(1)
+    val executor = server.serveMediaRequests(8, served) { socket, _ ->
+      val reader = socket.getInputStream().bufferedReader()
+      val path = reader.readLine().split(" ")[1]
+      requests.add(readMediaHeaders(reader))
+      val next = when (path) {
+        "/start" -> "$external/away"
+        "/away" -> "$origin/final"
+        else -> null
+      }
+      val status = if (next != null) "302 Found\r\nLocation: $next" else "200 OK"
+      socket.getOutputStream().apply {
+        write("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+        flush()
+      }
+    }
+    val base = OkHttpClient.Builder().dns(loopbackDns()).proxy(Proxy.NO_PROXY).build()
+    val runtime = ReadNetworkRuntimeGeneration(78041L, base, base.cookieJar, base.proxySelector)
+    fun request(client: OkHttpClient, url: String, policy: String? = null) {
+      val request = Request.Builder().url(url)
+        .header("User-Agent", "test-agent")
+        .header(FORUM_MEDIA_SOURCE_HEADER, "anonymous")
+        .header("Referer", document)
+        .header("Cookie", "fixture=must-not-leave")
+        .apply {
+          if (policy != null) header(marker, policy)
+          if (client === runtime.mediaClient) header(FORUM_MEDIA_KIND_HEADER, "video")
+        }.build()
+      client.newCall(request).execute().use { assertEquals(200, it.code) }
+    }
+    try {
+      request(runtime.imageClient, "$origin/start")
+      request(runtime.imageClient, "$origin/start", "same-origin")
+      // HLS reuses the manifest's request headers even for a segment hosted elsewhere.
+      request(runtime.mediaClient, "$external/segment.ts")
+      request(runtime.mediaClient, "$external/segment.ts", "same-origin")
+      assertTrue(served.await(5, TimeUnit.SECONDS))
+      assertEquals(listOf(document, "$origin/", "$origin/", document, null, null, "$origin/", null),
+        requests.map { it["referer"] })
+      assertTrue(requests.all { "cookie" !in it && it.keys.none { name -> name.startsWith("x-wz-") } })
+    } finally {
+      server.close()
+      executor.shutdownNow()
+      runtime.finishRetirement()
+    }
+  }
+
+  @Test
+  fun mediaReferrerHonorsDowngradesPortChangesAndExplicitDisclosureLimits() {
+    val origin = "https://same.test/"
+    val topic = origin + "topic/42?example=yes"
+    val same = (origin + "media").toHttpUrl()
+    val anotherPort = "https://same.test:8443/media".toHttpUrl()
+    val insecure = "http://cdn.test/segment".toHttpUrl()
+    val returning = ForumMediaReferrer(topic, null)
+    assertEquals(topic, returning.forTarget(same))
+    assertEquals(origin, returning.forTarget(anotherPort))
+    assertNull(returning.forTarget(insecure))
+    assertNull(returning.forTarget(same))
+    assertNull(ForumMediaReferrer(topic, "same-origin").forTarget(anotherPort))
+    assertNull(ForumMediaReferrer(topic, "no-referrer").forTarget(same))
+    assertNull(ForumMediaReferrer(topic, "strict-origin").forTarget(insecure))
+    assertNull(ForumMediaReferrer(topic, "no-referrer-when-downgrade").forTarget(insecure))
+    assertEquals(origin, ForumMediaReferrer(topic, "origin").forTarget(same))
+    assertEquals(origin, ForumMediaReferrer(topic, "origin-when-cross-origin").forTarget(insecure))
+    assertEquals(topic, ForumMediaReferrer(topic, "unsafe-url").forTarget(insecure))
+    assertNull(ForumMediaReferrer("invalid", "unsafe-url").forTarget(same))
+  }
+
+  @Test
   fun regTopic029MediaCookiesAreMonotonicallyDowngradedAcrossAnActualRedirectChain() {
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests = mutableListOf<Triple<String, String?, String?>>()
@@ -1920,6 +1998,100 @@ class NetworkProxyRuntimeTest {
       client.newCall(request.newBuilder().header("X-WZ-Diagnostic-Request", "private-token").build())
         .execute().use { assertNull(it.request.tag(RequestDiagnosticTag::class.java)) }
       assertFalse(received.any { it.contains("private-token") || it.contains("X-WZ-Diagnostic", ignoreCase = true) })
+    }
+  }
+
+  @Test
+  fun imageHeadersSurviveFragmentationAndApplyJpegOrientation() {
+    val cases = mapOf(
+      "47494638396120001000" to (32 to 16), // GIF89a
+      "89504e470d0a1a0a0000000d4948445200000a2a00000116" to (2602 to 278),
+      "524946462000000057454250565038580a000000000000001f00000f0000" to (32 to 16),
+      "ffd8ffe000044142ffc000110801900258" to (600 to 400),
+      // EXIF orientation 6, followed by a progressive SOF.
+      "ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffc200110801900258" to
+        (400 to 600)
+    )
+    for ((hex, expected) in cases) {
+      val bounds = mutableListOf<Pair<Int, Int>>()
+      val probe = ImageHeaderProbe { w, h -> bounds += w to h }
+      val sink = Buffer().writeUtf8("previous chunk")
+      val bytes = hex.decodeHex()
+      for (i in 0 until bytes.size) {
+        assertTrue(bounds.isEmpty())
+        probe.onRead(sink.writeByte(bytes[i].toInt()), 1)
+      }
+      assertEquals(hex, listOf(expected), bounds)
+      probe.onRead(sink.write(bytes), bytes.size.toLong())
+      assertEquals(1, bounds.size)
+      assertEquals("previous chunk", sink.readUtf8(14))
+      assertEquals(bytes, sink.readByteString(bytes.size.toLong()))
+    }
+  }
+
+  @Test
+  fun invalidOrDistantDimensionsDoNotCreateAFrameOrConsumeTheDecoderInput() {
+    val tooFar = Buffer().writeShort(0xffd8)
+    repeat(2) { tooFar.writeShort(0xffe2).writeShort(65535).write(ByteArray(65533)) }
+    tooFar.write("ffc000110801900258".decodeHex())
+    for (data in listOf(
+      tooFar,
+      Buffer().write("ffd8ffe10000ffc000110801900258".decodeHex()),
+      Buffer().write("47494638396100000000".decodeHex()),
+      Buffer().writeUtf8("<html>sign-in required</html>")
+    )) {
+      val probe = ImageHeaderProbe { _, _ -> throw AssertionError("invalid image dimensions") }
+      val input = data.snapshot()
+      probe.onRead(data, data.size)
+      assertEquals(input, data.readByteString())
+    }
+  }
+
+  @Test
+  fun bothImageLoadersReportBoundsBeforeTheServerSendsTheRestOfTheImage() {
+    val header = Buffer()
+      .writeInt(0x89504e47.toInt()).writeInt(0x0d0a1a0a).writeInt(13).writeUtf8("IHDR")
+      .writeInt(32).writeInt(16).readByteArray()
+    val tail = ByteArray(3000) { it.toByte() }
+    for (factory in listOf(NetworkProxyRuntime.imageCallFactory, NetworkProxyRuntime.frescoCallFactory)) {
+      val sent = CountDownLatch(1)
+      val events = mutableListOf<String>()
+      val previous = NetworkProxyRuntime.imageDimensionListener.getAndSet { session, trace, width, height ->
+        events.add("$session/$trace/$width/$height")
+        sent.countDown()
+      }
+      try {
+        openLoopbackServer().use { server ->
+          val worker = Executors.newSingleThreadExecutor()
+          val done = worker.submit {
+            server.accept().use { socket ->
+              socket.readHttpRequestHeaders(timeoutMs = 3000)
+              val out = socket.getOutputStream()
+              out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + (header.size + tail.size) +
+                "\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n").toByteArray())
+              out.write(header)
+              out.flush()
+              if (sent.await(3, TimeUnit.SECONDS)) out.write(tail)
+            }
+          }
+          try {
+            val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/photo")
+              .header("X-WZ-Image-Trace", "trace-834").header("X-WZ-Image-Session", "session-test-834").build()
+            factory.newCall(request).execute().use { response ->
+              val source = response.body!!.source()
+              assertArrayEquals(header, source.readByteArray(header.size.toLong()))
+              assertEquals(listOf("session-test-834/trace-834/32/16"), events)
+              assertArrayEquals(tail, source.readByteArray())
+              assertEquals(1, events.size)
+            }
+            done.get(5, TimeUnit.SECONDS)
+          } finally {
+            worker.shutdownNow()
+          }
+        }
+      } finally {
+        NetworkProxyRuntime.imageDimensionListener.set(previous)
+      }
     }
   }
 

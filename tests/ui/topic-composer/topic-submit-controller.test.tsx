@@ -987,6 +987,74 @@ describe('创建主题发布控制器', () => {
     }
   );
 
+  it('retains the draft and blocks duplicate publishing after losing a Yaohuo response (WRITE-07)', async () => {
+    const test = await setupReady('yaohuo');
+    const draft = test.current.draft;
+    test.response(async () => {
+      throw new Error('response lost');
+    });
+    await test.submit();
+    expect((await test.readAttempt())?.status).toBe('unknown');
+    expect((await test.loadDraft())?.body).toBe(draft?.body);
+    await test.submit();
+    expect(test.posts()).toHaveLength(1);
+    expect(test.onPosted).not.toHaveBeenCalled();
+  });
+
+  it('sends the selected tea house normal form once and keeps the original draft for an unclear site notice', async () => {
+    const test = await setupReady('yaohuo');
+    const title = '茶馆的普通主题';
+    const body = '第一段有特殊符号 & +\n[b]这行需要加粗[/b]';
+    await test.patch({ categoryId: '177', title, body });
+    const notice = '请核实内容后再操作';
+    test.response(
+      async () =>
+        new Response(`<div class="upload-container"><div class="tip"><b>${notice}</b></div>
+      <div class="content"><form method="post" action="/bbs/book_view_add.aspx"><input type="hidden" name="classid" value="177">
+      <input name="book_title"><textarea name="book_content"></textarea></form></div></div>`)
+    );
+    await test.submit();
+    expect(test.posts()).toHaveLength(1);
+    const [url, init] = test.posts()[0]!;
+    expect(url).toBe('https://www.yaohuo.me/bbs/book_view_add.aspx');
+    expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
+      __CSRFToken: 'synthetic-only',
+      siteid: '1000',
+      action: 'gomod',
+      classid: '177',
+      book_title: title,
+      book_content: body.replace('\n', '\r\n'),
+      sendmoney: ''
+    });
+    expect(test.current.error).toContain(notice);
+    expect(test.current.attempt?.status).toBe('unknown');
+    expect(test.current.draft).toMatchObject({ title, body, categoryId: '177' });
+    await test.submit();
+    expect(test.posts()).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'settles a manually verified Yaohuo post locally without re-sending or losing later edits (changed=%s)',
+    async (changed) => {
+      const test = await setupReady('yaohuo');
+      test.response(async () => new Response('<title>未识别的发布结果</title>'));
+      await test.submit();
+      expect(test.current.attempt?.status).toBe('unknown');
+      if (changed) await test.patch({ body: '这是发布之后新写的正文，不能清除' });
+      mockAlertPress('确认已发布');
+      await actAndWait(() => test.current.acknowledgeUnknown('posted'));
+      expect(test.posts()).toHaveLength(1);
+      expect((await test.readAttempt())?.status).toBe('posted');
+      if (changed) {
+        expect((await test.loadDraft())?.body).toBe('这是发布之后新写的正文，不能清除');
+        expect(test.current.draft?.body).toBe('这是发布之后新写的正文，不能清除');
+      } else {
+        expect(await test.loadDraft()).toBeNull();
+        expect(test.current.draft?.body).toBe('');
+      }
+    }
+  );
+
   it.each([
     { html: '<title>访问验证</title>', status: 403, unknown: true },
     { html: '<title>维护</title>', status: 200, unknown: true },

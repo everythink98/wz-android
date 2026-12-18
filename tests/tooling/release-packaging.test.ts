@@ -352,7 +352,10 @@ describe('Android release packaging guards', () => {
         expect(section, name).toEqual(
           expect.objectContaining({
             include: expect.arrayContaining(includes),
-            exclude: [{ domain: 'sharedpref', path: 'SecureStore' }]
+            exclude: [
+              { domain: 'sharedpref', path: 'SecureStore' },
+              { domain: 'sharedpref', path: 'SecureStore.xml.bak' }
+            ]
           })
         );
         expect(section.include, name).toHaveLength(includes.length);

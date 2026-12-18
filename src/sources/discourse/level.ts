@@ -1,4 +1,8 @@
-import type { DiscourseLevelProfile, DiscourseLevelRequirement } from '@/domain/forum/discourseLevel';
+import {
+  formatDiscourseLevelValue,
+  type DiscourseLevelProfile,
+  type DiscourseLevelRequirement
+} from '@/domain/forum/discourseLevel';
 import { isRecord } from '@/domain/forum/html';
 
 export type DiscourseSummaryInput = Record<string, unknown>;
@@ -45,27 +49,14 @@ export function trustLevelFromRecord(value: Record<string, unknown>) {
   return level;
 }
 
-function displayNumber(value: number, unit?: DiscourseLevelRequirement['unit']) {
-  if (unit === 'seconds') {
-    const minutes = Math.floor(value / 60);
-    if (minutes >= 60) {
-      const hours = Math.floor(minutes / 60);
-      const rest = minutes % 60;
-      return rest ? `${hours}小时${rest}分` : `${hours}小时`;
-    }
-    return `${minutes}分`;
-  }
-  return String(value);
-}
-
 export function displayDiscourseLevelChange(value: number, unit?: DiscourseLevelRequirement['unit']) {
   if (!value) {
     return '';
   }
-  return `较上次 ${value > 0 ? '+' : '-'}${displayNumber(Math.abs(value), unit)}`;
+  return `较上次 ${value > 0 ? '+' : '-'}${formatDiscourseLevelValue(Math.abs(value), unit)}`;
 }
 
-function activityFromSummary(summary: DiscourseSummaryInput) {
+export function activityFromSummary(summary: DiscourseSummaryInput) {
   return {
     daysVisited: discourseAccountCount(summary.days_visited),
     topicsEntered: discourseAccountCount(summary.topics_entered),
@@ -126,8 +117,8 @@ export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSum
       met,
       direction: 'minimum' as const,
       ratio: current === undefined ? 0 : Math.min(current / config.required, 1),
-      displayCurrent: current === undefined ? '—' : displayNumber(current, config.unit),
-      displayRequired: displayNumber(config.required, config.unit),
+      displayCurrent: formatDiscourseLevelValue(current, config.unit),
+      displayRequired: formatDiscourseLevelValue(config.required, config.unit),
       ...(config.unit ? { unit: config.unit } : {})
     };
   });

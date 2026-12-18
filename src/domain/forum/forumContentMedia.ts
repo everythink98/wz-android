@@ -1,5 +1,6 @@
 import { decodeHTMLAttribute } from 'entities';
 import {
+  createForumElementReplacements,
   escapeHtmlFully,
   escapeQuotedHtmlTagDelimiters,
   FORUM_AUDIO_TAG,
@@ -31,8 +32,11 @@ export { FORUM_INLINE_MEDIA_LINE_TAG, FORUM_STICKER_ROW_TAG, FORUM_STICKER_TAG }
 export const INLINE_FORUM_IMAGE_TAG = FORUM_INLINE_IMAGE_TAG;
 const DISPLAY_CANDIDATE_KIND_ATTR = 'data-forum-display-candidate-kind';
 export const ORIGINAL_IMAGE_SOURCE_ATTR = 'data-forum-original-src';
+// Site parsers mark recognized expression images after sanitization strips any supplied marker.
 export const FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE = 'data-forum-bounded-inline-image';
 export const FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE = 'data-forum-flow-image-context';
+export const FORUM_FLOW_BEFORE = 'data-forum-flow-before';
+export const FORUM_FLOW_AFTER = 'data-forum-flow-after';
 export const INLINE_EMOJI_MAX_SIZE = 24;
 export const FORUM_CONTENT_BLOCK_TAGS = new Set([
   'address',
@@ -189,7 +193,7 @@ function createForumImageNodeAttributeResolver(): ForumImageNodeAttributeResolve
 type IndexedForumImage = {
   readonly node: ParsedForumImageNode;
   readonly attributes: Record<string, string | undefined>;
-  readonly kind: 'body' | 'inline' | 'sticker';
+  readonly kind: 'body' | 'inline' | 'emoji' | 'sticker';
   readonly lightboxHref: string;
 };
 
@@ -199,7 +203,6 @@ function collectForumContentMediaIndex(
   resolveNodeAttributes: ForumImageNodeAttributeResolver
 ) {
   const index = {
-    breakParents: new Set<HTMLElement>(),
     divsByAside: new Map<ParsedForumImageNode, ParsedForumImageNode[]>(),
     explicitImages: new Set<ParsedForumImageNode>(),
     flowImagesByContainer: new Map<ParsedForumImageNode, Set<ParsedForumImageNode>>(),
@@ -224,9 +227,6 @@ function collectForumContentMediaIndex(
     if (!node || typeof node !== 'object') continue;
     const element = node as ParsedForumImageNode;
     const tagName = nodeTagName(element);
-    if (tagName === 'br' && element !== root && element.parentNode instanceof HTMLElement) {
-      index.breakParents.add(element.parentNode);
-    }
     if (tagName === 'aside') index.quoteAsides.push(element);
     if (tagName === 'div' && context.aside) {
       const entries = index.divsByAside.get(context.aside);
@@ -244,6 +244,15 @@ function collectForumContentMediaIndex(
         delete attributes[FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE];
       }
       const kind = forumImageKind(attributes, resolveImageUrl);
+      // Both the rendered label and the selection tape read this normalized node.
+      if (
+        (kind === 'emoji' || kind === 'sticker') &&
+        !forumImageAttributeValue(attributes, 'alt') &&
+        !forumImageAttributeValue(attributes, 'title')
+      ) {
+        attributes.alt = DEFAULT_FORUM_EXPRESSION_LABEL;
+        setHtmlElementAttribute(element, 'alt', attributes.alt);
+      }
       index.images.push({ node: element, attributes, kind, lightboxHref: context.lightboxHref });
       if (context.explicit) index.explicitImages.add(element);
       else if (kind === 'body') {
@@ -342,49 +351,73 @@ function markStandaloneForumFlowImages(
   breakLine();
 }
 
-function isImageLayoutWhitespace(node: Node) {
-  return node instanceof TextNode && /^[\t\n\f\r ]*$/.test(node.rawText);
-}
-
-function isStackedForumImage(node: Node) {
-  if (!(node instanceof HTMLElement)) return false;
-  if (node.tagName === 'DIV' && node.classList.contains('lightbox-wrapper')) return node.querySelector('img') !== null;
-  let image = node;
-  if (node.tagName === 'A') {
-    const children = node.childNodes.filter((child) => !isImageLayoutWhitespace(child));
-    const [linkedImage] = children;
-    if (children.length !== 1 || !(linkedImage instanceof HTMLElement)) return false;
-    image = linkedImage;
-  }
-  return image.tagName === 'IMG' && image.getAttribute(FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE) === 'standalone';
-}
-
-function removeRedundantBlockImageBreaks(root: ForumContentMediaRoot, parents: ReadonlySet<HTMLElement | null>) {
-  const redundant: HTMLElement[] = [];
-  for (const parent of parents) {
-    if (!parent) continue;
-    const siblings = parent.childNodes.filter((node) => !isImageLayoutWhitespace(node));
-    for (let index = 1; index < siblings.length - 1; index++) {
-      const node = siblings[index]!;
-      if (
-        node instanceof HTMLElement &&
-        node.tagName === 'BR' &&
-        !node.rawAttrs.trim() &&
-        isStackedForumImage(siblings[index - 1]!) &&
-        isStackedForumImage(siblings[index + 1]!)
-      ) {
-        redundant.push(node);
+function normalizeBlockImageFlow(root: ForumContentMediaRoot) {
+  const changes = createForumElementReplacements();
+  const breaks: HTMLElement[] = [];
+  type FlowPosition = 'block' | 'text' | 'paragraph' | HTMLElement;
+  let previous: FlowPosition = 'block';
+  const advance = (next: FlowPosition, openingParagraph?: HTMLElement) => {
+    const afterImage = previous instanceof HTMLElement ? previous : undefined;
+    const beforeImage = next instanceof HTMLElement;
+    // Record neighbours while the source is intact. A list row can end between any two images.
+    if (afterImage && beforeImage) setHtmlElementAttribute(afterImage, FORUM_FLOW_AFTER, 'image');
+    if (afterImage && openingParagraph) setHtmlElementAttribute(afterImage, FORUM_FLOW_AFTER, 'p');
+    if (previous === 'paragraph' && beforeImage) setHtmlElementAttribute(next, FORUM_FLOW_BEFORE, 'p');
+    if (previous === 'text' && openingParagraph) setHtmlElementAttribute(openingParagraph, FORUM_FLOW_BEFORE, 'text');
+    if ((afterImage && breaks.length) || (previous !== 'text' && beforeImage && breaks.length > 1)) {
+      // A block image already ends its line. At the start of a paragraph all breaks are intentional.
+      if (afterImage) changes.replace(breaks[0], []);
+      // RenderHTML suppresses runs of breaks with no text. Give each blank line its inherited height.
+      for (let i = afterImage ? 1 : 0; i < breaks.length; i++) {
+        const line = new HTMLElement(FORUM_INLINE_MEDIA_LINE_TAG, {});
+        line.set_content(new HTMLElement('br', {}));
+        changes.replace(breaks[i], [line]);
       }
     }
+    breaks.length = 0;
+    previous = next;
+  };
+  // Inline formatting is transparent. Each block closes the inner run before the next sibling.
+  const pending: (Node | 'block' | 'paragraph')[] = [root];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!(node instanceof HTMLElement)) {
+      if (typeof node === 'string') advance(node);
+      else if (node instanceof TextNode && /[^\t\n\f\r ]/.test(node.rawText)) advance('text');
+      continue;
+    }
+    const tag = nodeTagName(node);
+    if (tag === 'br' && !node.rawAttrs.trim() && !node.childNodes.length) {
+      breaks.push(node);
+      continue;
+    }
+    const image =
+      tag === 'img' ? node : /(^|\s)lightbox(?:-wrapper)?(\s|$)/i.test(node.classNames) && node.querySelector('img');
+    if (image) {
+      advance(image);
+      continue;
+    }
+    if (tag === 'p' && !node.childNodes.length) continue;
+    if (tag === 'pre' || tag === 'code' || tag.startsWith('forum-') || !node.childNodes.length) {
+      advance('text');
+      continue;
+    }
+    if (FORUM_CONTENT_BLOCK_TAGS.has(tag) || tag === 'td' || tag === 'th') {
+      advance('block', tag === 'p' ? node : undefined);
+      pending.push(tag === 'p' ? 'paragraph' : 'block');
+    }
+    for (let i = node.childNodes.length - 1; i >= 0; i--) pending.push(node.childNodes[i]);
   }
-  // An isolated break would draw another line between images that already occupy separate blocks.
-  if (redundant.length) transformForumElements(root, redundant, () => []);
+  advance('block');
+  changes.applyAll();
 }
 
-export function normalizeForumContentMediaNodes(root: ForumContentMediaRoot) {
-  const resolveImageUrl = createForumImageUrlResolver();
+export function normalizeForumContentMediaNodes(
+  root: ForumContentMediaRoot,
+  resolveImageUrl = createForumImageUrlResolver()
+) {
   const resolveNodeAttributes = createForumImageNodeAttributeResolver();
-  const { images, breakParents, divsByAside, explicitImages, flowImagesByContainer, quoteAsides, stickerParagraphs } =
+  const { images, divsByAside, explicitImages, flowImagesByContainer, quoteAsides, stickerParagraphs } =
     collectForumContentMediaIndex(root as ParsedForumImageNode, resolveImageUrl, resolveNodeAttributes);
   for (const [container, candidates] of flowImagesByContainer) {
     markStandaloneForumFlowImages(container, candidates, resolveNodeAttributes);
@@ -398,19 +431,13 @@ export function normalizeForumContentMediaNodes(root: ForumContentMediaRoot) {
     if (image.kind === 'sticker') stickers.push(image);
     else flowForumImageNode(image.node, image.attributes);
   }
-  const replacedParagraphs = upgradeForumStickerParagraphs(
+  upgradeForumStickerParagraphs(
     root,
     [...stickerParagraphs].filter((node) => node instanceof HTMLElement),
     (image) => flowForumImageNode(image, resolveNodeAttributes(image))
   );
   for (const sticker of stickers) flowForumImageNode(sticker.node, sticker.attributes);
-  if (images.length > 1) {
-    // Replaced paragraphs can contain newly parsed breaks with different parents.
-    const parents = replacedParagraphs
-      ? new Set(root.querySelectorAll('br').map((node) => node.parentNode))
-      : breakParents;
-    removeRedundantBlockImageBreaks(root, parents);
-  }
+  if (images.length) normalizeBlockImageFlow(root);
   return { previewImages };
 }
 
@@ -428,6 +455,12 @@ export function normalizeForumStickerMediaHtml(html: string) {
 export function forumImageAttributeValue(attributes: Record<string, string | undefined>, name: string) {
   const value = attributes[name] || attributes[name.toLowerCase()];
   return value ? String(value).trim() : '';
+}
+
+const DEFAULT_FORUM_EXPRESSION_LABEL = '表情';
+
+export function forumExpressionLabel(alt?: string, title?: string) {
+  return alt?.trim() || title?.trim() || DEFAULT_FORUM_EXPRESSION_LABEL;
 }
 
 export function parseForumImageDimension(value: string) {
@@ -502,7 +535,7 @@ function forumImageKind(
     /(^|\s)(emoji|emoticon|smiley|twemoji)(\s|$)/i.test(className) ||
     isBoundedInlineForumImage(attributes)
   ) {
-    return 'inline';
+    return 'emoji';
   }
 
   const width = parseForumImageDimension(forumImageAttributeValue(attributes, 'width'));
@@ -523,7 +556,7 @@ function forumImageKind(
       isForumEmojiLabel(forumImageAttributeValue(attributes, 'title')) ||
       isForumEmojiLabel(forumImageAttributeValue(attributes, 'alt')))
   )
-    return 'inline';
+    return 'emoji';
   return 'body';
 }
 
@@ -788,10 +821,10 @@ function upgradeForumStickerParagraphs(
   transformForumElements(root, paragraphs, (paragraph) => {
     const html = paragraph.innerHTML || '';
     if (!/<img\b/i.test(html) && !FORUM_STICKER_MEDIA_PATTERN.test(html)) return;
-    const replacementHtml = stickerRowHtmlFromParagraph(paragraph);
-    if (replacementHtml) {
+    const replacement = stickerRowHtmlFromParagraph(paragraph);
+    if (replacement) {
       changed = true;
-      const replacements = forumElementReplacementNodes(paragraph, replacementHtml);
+      const replacements = forumElementReplacementNodes(paragraph, replacement.html);
       if (flowRemainingSticker) {
         for (const replacement of replacements) {
           if (!(replacement instanceof HTMLElement)) continue;
@@ -799,6 +832,11 @@ function upgradeForumStickerParagraphs(
             if (isForumStickerImage(htmlElementAttributes(image))) flowRemainingSticker(image);
           }
         }
+      }
+      // A mixed sticker line is a layout aid inside the author's paragraph, just like a text line.
+      if (replacement.keepParagraph) {
+        paragraph.set_content(replacements);
+        return;
       }
       return replacements;
     }
@@ -819,32 +857,48 @@ const blockMediaTags = new Set([
 
 function stickerRowHtmlFromParagraph(paragraph: HTMLElement) {
   const output: string[] = [];
+  const lines: string[] = [];
+  let keepParagraph = true;
+  let previousText = false;
   let line: Node[] = [];
   let changed = false;
   const flush = () => {
     const nodes = line;
     line = [];
     const piece = escapeQuotedHtmlTagDelimiters(nodes.map((node) => node.toString()).join('')).trim();
-    if (!piece) return;
+    if (!piece) {
+      lines.push(`<${FORUM_INLINE_MEDIA_LINE_TAG}><br></${FORUM_INLINE_MEDIA_LINE_TAG}>`);
+      previousText = false;
+      return;
+    }
     if (isStickerMediaOnlyHtml(piece)) {
+      keepParagraph = false;
       output.push(`<${FORUM_STICKER_ROW_TAG}>${stickerRowMediaHtml(piece)}</${FORUM_STICKER_ROW_TAG}>`);
       changed = true;
       return;
     }
-    const formatted = splitLargeStickerMediaFromTextHtml(nodes) || inlineStickerMediaLineHtml(piece);
+    const large = splitLargeStickerMediaFromTextHtml(nodes);
+    if (large) keepParagraph = false;
+    const formatted = large || inlineStickerMediaLineHtml(piece);
     const inlineHtml = formatted ? piece : inlineMixedStickerMediaHtml(piece);
     if (formatted || inlineHtml !== piece) changed = true;
     output.push(formatted || `<p>${inlineHtml}</p>`);
+    if (!formatted && previousText) lines.push('<br>');
+    lines.push(formatted || inlineHtml);
+    previousText = !formatted;
   };
   for (const child of paragraph.childNodes) {
     const tag = nodeTagName(child);
     if (tag === 'br' || blockMediaTags.has(tag)) {
       flush();
-      if (tag !== 'br') output.push(child.toString());
+      if (tag !== 'br') {
+        keepParagraph = false;
+        output.push(child.toString());
+      }
     } else line.push(child);
   }
   flush();
-  return changed ? output.join('') : '';
+  return changed ? { html: (keepParagraph ? lines : output).join(''), keepParagraph } : undefined;
 }
 
 function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
@@ -992,7 +1046,7 @@ function stickerRowMediaHtml(html: string) {
 }
 
 function stickerImageHtml(attributesText: string, attributes: Record<string, string | undefined>) {
-  const label = escapedMediaLabel(attributes, forumImageAttributeValue(attributes, 'src') || 'sticker');
+  const label = escapedMediaLabel(attributes, DEFAULT_FORUM_EXPRESSION_LABEL);
   return `<${FORUM_STICKER_TAG}${attributesText ? ` ${attributesText}` : ''}>${label}</${FORUM_STICKER_TAG}>`;
 }
 
@@ -1001,7 +1055,7 @@ function inlineMixedStickerMediaHtml(html: string) {
     const attributes = forumImageAttributesFromText(attributesText);
     const fallbackSrc = forumImageAttributeValue(attributes, 'data-fallback-src');
     if (!fallbackSrc) return match;
-    const label = escapedMediaLabel(attributes, fallbackSrc);
+    const label = escapedMediaLabel(attributes, DEFAULT_FORUM_EXPRESSION_LABEL);
     return `<${FORUM_STICKER_TAG} ${stickerFallbackAttributesText(attributes, fallbackSrc)}>${label}</${FORUM_STICKER_TAG}>`;
   });
 }

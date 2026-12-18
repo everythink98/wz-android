@@ -293,6 +293,15 @@ function DisclosureHeader({
   });
   const visualPart = row.hasBody && disclosure.expanded ? row.part : 'only';
   const { panel } = frameLayouts[visualPart];
+  const contentWidth = useForumContentWidth();
+  const source = useMemo(() => row.titleHtml && { html: row.titleHtml }, [row.titleHtml]);
+  const title = source ? (
+    <RenderHTMLSource contentWidth={contentWidth} source={source} />
+  ) : (
+    <Text selectable={selectable} style={styles.detailsPanelSummaryText}>
+      {row.titleLabel}
+    </Text>
+  );
   if (row.calloutType) {
     return (
       <ForumCallout
@@ -304,11 +313,7 @@ function DisclosureHeader({
         foldable={row.hasBody}
         onExpandedChange={disclosure.toggle}
         theme={theme}
-        title={
-          <Text selectable={selectable} style={styles.detailsPanelSummaryText}>
-            {row.titleLabel}
-          </Text>
-        }
+        title={title}
         titleLabel={row.titleLabel}
         type={row.calloutType}
       />
@@ -317,6 +322,7 @@ function DisclosureHeader({
   return (
     <View style={[styles.detailsPanel, panel]}>
       <Pressable
+        accessibilityLabel={row.titleLabel}
         accessibilityRole="button"
         accessibilityState={{ expanded: disclosure.expanded }}
         style={styles.detailsPanelHeader}
@@ -325,11 +331,7 @@ function DisclosureHeader({
         <View style={styles.detailsPanelIcon}>
           <DisclosureChevron expanded={disclosure.expanded} color={theme.muted} />
         </View>
-        <View style={styles.detailsPanelSummary}>
-          <Text selectable={selectable} style={styles.detailsPanelSummaryText}>
-            {row.titleLabel}
-          </Text>
-        </View>
+        <View style={styles.detailsPanelSummary}>{title}</View>
       </Pressable>
     </View>
   );
@@ -488,7 +490,11 @@ function ContentLeaf({
   if (row.type === 'terminalReportHeader') return <TerminalReportHeader row={row} />;
 
   const rendered = (
-    <TopicContentPresentationProvider continuation={row.part} trimTrailing={trimTrailingBlockSpacing}>
+    <TopicContentPresentationProvider
+      continuation={row.type === 'richText' && row.prosePart ? row.prosePart : 'only'}
+      previousSiblingTag={row.type === 'richText' ? row.previousSiblingTag : undefined}
+      trimTrailing={trimTrailingBlockSpacing}
+    >
       <RenderHTMLSource contentWidth={contentWidth} source={source} />
     </TopicContentPresentationProvider>
   );

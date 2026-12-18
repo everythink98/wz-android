@@ -23,10 +23,11 @@ type Subscription = {
   cursor?: number;
   pending: Candidates;
   // A challenge belongs to this list. Only the attempt to resolve it belongs to a visit.
-  block?: { phase: 'subscription'; update: number; renew?: RenewSubscription } | TopicVerification;
+  poll: { phase: 'listening' } | { phase: 'blocked'; renew?: RenewSubscription } | TopicVerification;
 };
 type Inbox = Subscription & {
   entry?: FeedEntry;
+  refreshing?: Pick<Subscription, 'pending' | 'poll'>;
   batch?:
     | { phase: 'checking' | 'requested' | 'failed'; ids: string[] }
     | TopicVerification
@@ -76,12 +77,22 @@ function consume(pending: Candidates, ids: Iterable<string>) {
   return remaining;
 }
 
-function bannerRetry({ batch, block }: Inbox): { label: string; request: NonNullable<Inbox['batch']> } | undefined {
+function bannerRetry({ batch, poll }: Inbox): { label: string; request: NonNullable<Inbox['batch']> } | undefined {
   if (batch?.phase === 'failed')
     return { label: '新帖检查失败，点击重试', request: { phase: 'requested', ids: batch.ids } };
-  if (batch || !block) return;
-  if (block.phase === 'verifying') return { label: '验证后查看新帖', request: block };
-  if (block.renew) return { label: '验证后接收新帖', request: { phase: 'renewing', renew: block.renew } };
+  if (batch || poll.phase === 'listening') return;
+  if (poll.phase === 'verifying') return { label: '验证后查看新帖', request: poll };
+  if (poll.renew) return { label: '验证后接收新帖', request: { phase: 'renewing', renew: poll.renew } };
+}
+
+function startSubscription(): Subscription {
+  return { pending: new Map(), poll: { phase: 'listening' } };
+}
+
+// A blocked watcher has returned. Even if React batches the block and resume,
+// the next listener must have a new identity. Keep a live watcher across ordinary refreshes.
+function resumePoll(poll: Subscription['poll']): Subscription['poll'] {
+  return poll.phase === 'listening' ? poll : { phase: 'listening' };
 }
 
 function insertBatch(data: FeedData, topics: Topic[]) {
@@ -141,8 +152,8 @@ export function useLinuxDoNewTopics({
   // change) also drops the subscription. Clicks and highlights belong to one visit.
   const entry = currentScope ? getQueryEntry<FeedData>(queryClient, queryKey) : undefined;
   const [subscriptions] = useState(() => new WeakMap<FeedEntry, Subscription>());
-  const [inbox, setInbox] = useState<Inbox>(() => ({ entry, pending: new Map() }));
-  const { batch, highlighted, block } = inbox;
+  const [inbox, setInbox] = useState<Inbox>(() => ({ entry, ...startSubscription() }));
+  const { batch, highlighted, poll } = inbox;
   const report = useLatestCallback(notify);
   const verify = useLatestCallback(showVerification);
   const parentCategory = useLatestCallback(
@@ -152,14 +163,12 @@ export function useLinuxDoNewTopics({
   const retry = visible.length ? undefined : bannerRetry(inbox);
   if (inbox.entry !== entry) {
     const saved = entry && subscriptions.get(entry);
-    setInbox({ entry, ...(saved ?? { pending: new Map() }) });
-  } else if (block?.phase === 'subscription' && block.update !== entry?.state.dataUpdateCount) {
-    setInbox({ ...inbox, block: undefined });
+    setInbox({ entry, ...(saved ?? startSubscription()) });
   } else if (batch && (!visit.scope || busy || (paused && batch.phase === 'checking'))) {
     setInbox({ ...inbox, batch: undefined });
   } else if (
     !batch &&
-    !block &&
+    poll.phase === 'listening' &&
     visit.scope &&
     !busy &&
     !paused &&
@@ -171,11 +180,10 @@ export function useLinuxDoNewTopics({
   }
 
   useLayoutEffect(() => {
-    const { entry, pending, cursor, block } = inbox;
-    if (entry) subscriptions.set(entry, { pending, cursor, block });
+    const { entry, pending, cursor, poll } = inbox;
+    if (entry) subscriptions.set(entry, { pending, cursor, poll });
   }, [inbox, subscriptions]);
 
-  const canPoll = !paused && !block;
   // The account document belongs to the active feed, even while another
   // category's first page is loading. Each /new cursor still belongs to its list.
   const sessionScope = active && !paused && plan?.lane === 'authenticated' ? plan.cacheScope : null;
@@ -191,30 +199,32 @@ export function useLinuxDoNewTopics({
   }, [sessionScope, watchLinuxDoNewTopics]);
 
   useLayoutEffect(() => {
-    if (!canPoll || !active || !plan || !entry || !watchLinuxDoNewTopics) return;
-    return followNewTopicFocus((poll) => {
+    if (poll.phase !== 'listening' || paused || !active || !plan || !entry || !watchLinuxDoNewTopics) return;
+    return followNewTopicFocus((watch) => {
       watchLinuxDoNewTopics(
         {
           category,
           parentCategory,
-          ...poll,
+          ...watch,
           sessionSignal: sessionSignal.current,
           cursor: subscriptions.get(entry)?.cursor,
           since: replaySince(entry, category),
           onBlocked(renew) {
-            if (poll.signal.aborted) return;
-            const update = entry.state.dataUpdateCount;
+            if (watch.signal.aborted) return;
+            // Only a successful first-page refresh or explicit renewal can resume this poll.
             setInbox((state) =>
-              state.entry === entry ? { ...state, block: { phase: 'subscription', update, renew } } : state
+              state.entry === entry && state.poll === poll
+                ? { ...state, batch: undefined, poll: { phase: 'blocked', renew } }
+                : state
             );
           },
           onTopics(topics, next) {
-            if (poll.signal.aborted || Date.now() >= (poll.backgroundUntil() ?? Infinity)) return;
+            if (watch.signal.aborted || Date.now() >= (watch.backgroundUntil() ?? Infinity)) return;
             const feed = queryClient.getQueryData<FeedData>(queryKey);
             if (!feed) return;
             const since = replaySince(entry, category);
             setInbox((current) => {
-              if (current.entry !== entry) return current;
+              if (current.entry !== entry || current.poll !== poll) return current;
               const pending = new Map(current.pending);
               for (const topic of topics) {
                 if (pending.has(topic.id)) continue;
@@ -232,7 +242,8 @@ export function useLinuxDoNewTopics({
     });
   }, [
     active,
-    canPoll,
+    paused,
+    poll,
     category,
     entry,
     parentCategory,
@@ -243,22 +254,44 @@ export function useLinuxDoNewTopics({
     watchLinuxDoNewTopics
   ]);
 
-  const beginRefresh = useLatestCallback(() => {
+  useLayoutEffect(() => {
     if (!entry) return;
-    const snapshot = inbox.pending;
-    return () => {
+    // Manual refresh and refetch after invalidation commit through the same query. Neither
+    // pagination nor a local banner insertion proves that the first page was readable.
+    // Capture in the same update queue as onBlocked and onTopics, even if React
+    // has not committed their updates when the query starts.
+    const begin = () =>
+      setInbox((state) =>
+        state.entry === entry ? { ...state, refreshing: { pending: state.pending, poll: state.poll } } : state
+      );
+    if (entry.state.fetchStatus !== 'idle' && !entry.state.fetchMeta?.fetchMore) begin();
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.query !== entry) return;
+      if (event.action.type === 'error' || (event.action.type === 'setState' && entry.state.fetchStatus === 'idle')) {
+        setInbox((state) => (state.entry === entry && state.refreshing ? { ...state, refreshing: undefined } : state));
+        return;
+      }
+      if (entry.state.fetchMeta?.fetchMore) return;
+      if (event.action.type === 'fetch') return begin();
+      if (event.action.type !== 'success' || event.action.manual) return;
       const since = replaySince(entry, category);
       const refreshed = entry.state.data;
       setInbox((state) => {
-        if (state.entry !== entry) return state;
-        const pending = consume(state.pending, snapshot.keys());
+        if (state.entry !== entry || !state.refreshing) return state;
+        const pending = consume(state.pending, state.refreshing.pending.keys());
         removeOlderBacklog(pending, since);
         if (refreshed) removeListed(pending, refreshed);
         // Invalidate the saved resume point, without interrupting a live long poll.
-        return { ...state, pending, cursor: undefined, block: undefined };
+        return {
+          ...state,
+          pending,
+          refreshing: undefined,
+          cursor: undefined,
+          poll: state.poll === state.refreshing.poll ? resumePoll(state.poll) : state.poll
+        };
       });
-    };
-  });
+    });
+  }, [category, entry, queryClient]);
 
   useLayoutEffect(() => {
     if (!data || !entry) return;
@@ -291,9 +324,7 @@ export function useLinuxDoNewTopics({
         state.entry === entry ? { ...state, pending: consume(state.pending, addedIds), highlighted: addedIds } : state
       );
     } else if (retry) {
-      setInbox((state) =>
-        state.batch === batch && state.block === block ? { ...state, batch: retry.request } : state
-      );
+      setInbox((state) => (state.batch === batch && state.poll === poll ? { ...state, batch: retry.request } : state));
     }
   });
   useLayoutEffect(() => {
@@ -324,7 +355,9 @@ export function useLinuxDoNewTopics({
       if (batch.phase === 'renewing') {
         await batch.renew(signal);
         if (!current()) return false;
-        setInbox((state) => (state.batch === batch ? { ...state, batch: undefined, block: undefined } : state));
+        setInbox((state) =>
+          state.batch === batch ? { ...state, batch: undefined, poll: resumePoll(state.poll) } : state
+        );
         return true;
       }
       const received = new Map<string, Topic>();
@@ -363,7 +396,7 @@ export function useLinuxDoNewTopics({
           ...state,
           pending,
           batch: undefined,
-          block: undefined,
+          poll: resumePoll(state.poll),
           highlighted: inserted?.addedIds ?? state.highlighted
         };
       });
@@ -413,7 +446,7 @@ export function useLinuxDoNewTopics({
         const verification: TopicVerification = { phase: 'verifying', ids: batch.ids, message: cause.message };
         setInbox((state) =>
           state.batch === batch
-            ? { ...state, block: verification, batch: batch.phase === 'requested' ? verification : undefined }
+            ? { ...state, poll: verification, batch: batch.phase === 'requested' ? verification : undefined }
             : state
         );
       }
@@ -442,5 +475,5 @@ export function useLinuxDoNewTopics({
           highlighted
         }
       : undefined;
-  return { newTopics, beginRefresh };
+  return newTopics;
 }

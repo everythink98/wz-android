@@ -21,15 +21,9 @@ export function normalizeLinuxDoTemplates(value: unknown): LinuxDoTemplate[] {
   });
 }
 
-export async function fetchLinuxDoTemplates({
-  fetcher,
-  signal,
-  userAgent
-}: {
-  fetcher: Fetcher;
-  signal?: AbortSignal;
-  userAgent: string;
-}) {
+type TemplateAccess = { fetcher: Fetcher; signal?: AbortSignal; userAgent: string };
+
+export async function fetchLinuxDoTemplates({ fetcher, signal, userAgent }: TemplateAccess) {
   return normalizeLinuxDoTemplates(
     await runLinuxDoAction({
       fetcher,
@@ -40,17 +34,7 @@ export async function fetchLinuxDoTemplates({
   );
 }
 
-export async function recordLinuxDoTemplateUse({
-  fetcher,
-  id,
-  signal,
-  userAgent
-}: {
-  fetcher: Fetcher;
-  id: string;
-  signal?: AbortSignal;
-  userAgent: string;
-}) {
+export async function recordLinuxDoTemplateUse({ fetcher, id, signal, userAgent }: TemplateAccess & { id: string }) {
   const cleanId = id.trim();
   if (!/^\d+$/.test(cleanId)) throw new Error('模板 id 不正确');
   await runLinuxDoAction({

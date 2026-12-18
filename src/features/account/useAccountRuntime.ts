@@ -2066,6 +2066,7 @@ export function useAccountRuntime({
     finishAuthSurfaceTicket: finishLoginSurfaceTicket,
     getWebViewPreparation,
     handoffLinuxDoCookies,
+    isNativeFillPending: credentials.isNativeFillPending,
     loginNavigation,
     nativeFillPendingSite: credentials.nativeFillPendingSite,
     notify,

@@ -56,7 +56,7 @@ export interface NotificationAdapter {
     item: ForumNotification,
     detail: NotificationDetail,
     options: NotificationAdapterAccess,
-    privateTopicTimings?: PrivateTopicTimings
+    privateTopicTimings?: PrivateTopicTimings & { reconcileProgress?(floor: number): number }
   ): Promise<NotificationMarkResult>;
   markAllRead?(options: NotificationAdapterAccess): Promise<NotificationMarkResult>;
 }

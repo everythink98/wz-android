@@ -9,6 +9,7 @@ import { notificationSources, sourceCatalog, type NotificationSource } from '@/d
 import { saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { readerSchema } from '@/platform/storage/readerDatabase';
 import {
+  advanceNotificationDelivery,
   defaultNotificationState,
   loadNotificationState,
   NOTIFICATION_STORAGE_KEY,
@@ -111,13 +112,11 @@ async function seed(enabled: boolean) {
       currentUser: { source, id, username: id, url: sourceCatalog[source].baseUrl }
     });
     state.sources[source] = {
+      ...advanceNotificationDelivery(undefined, `${source}:${id}`, [messageId(source, 10)]).state,
       intentEnabled: true,
-      identityKey: `${source}:${id}`,
-      baselineReady: true,
       ...(source === 'linuxdo'
         ? { chat: { version: 4, window: { kind: 'complete' }, channels: {}, threads: {}, pending: [] } }
         : {}),
-      deliveredIds: [messageId(source, 10)],
       lastSuccessAt: '2026-08-03T00:00:00.000Z'
     };
   }

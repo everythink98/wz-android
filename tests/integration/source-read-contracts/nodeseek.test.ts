@@ -1866,22 +1866,14 @@ describe('Android local sources', () => {
     expect(result).toMatchObject({ completeness: 'partial' });
   });
 
-  it('rejects an empty oldest NodeSeek start window with a continuation', async () => {
+  it.each([
+    ['with a continuation', '<div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>'],
+    ['without an authoritative zero count', '']
+  ])('rejects an empty first NodeSeek window %s', async (_case, pager) => {
     const payload = encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments: [] });
-
-    await expect(
-      readNodeSeekPage('852808', {
-        fetcher: vi.fn(async () =>
-          htmlAt(
-            `<script>${payload}</script>
-             <a class="post-title" href="/post-852808-1">NodeSeek topic</a>
-             <div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>`,
-            'https://www.nodeseek.com/post-852808-1'
-          )
-        ),
-        order: 'oldest'
-      })
-    ).rejects.toThrow('回复窗口为空');
+    const html = `<script>${payload}</script><a class="post-title" href="/post-852808-1">NodeSeek topic</a>${pager}`;
+    const fetcher = vi.fn(async () => htmlAt(html, 'https://www.nodeseek.com/post-852808-1'));
+    await expect(readNodeSeekPage('852808', { fetcher, order: 'oldest' })).rejects.toThrow('回复窗口为空');
   });
 
   it('rejects an empty oldest NodeSeek page before filling from its continuation', async () => {
@@ -1908,21 +1900,6 @@ describe('Android local sources', () => {
         order: 'oldest',
         limit: 20,
         fillPages: true
-      })
-    ).rejects.toThrow('回复窗口为空');
-  });
-
-  it('rejects an empty first NodeSeek reply window without an authoritative zero count', async () => {
-    const payload = encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments: [] });
-    await expect(
-      readNodeSeekPage('852808', {
-        fetcher: vi.fn(async () =>
-          htmlAt(
-            `<script>${payload}</script><a class="post-title" href="/post-852808-1">NodeSeek topic</a>`,
-            'https://www.nodeseek.com/post-852808-1'
-          )
-        ),
-        order: 'oldest'
       })
     ).rejects.toThrow('回复窗口为空');
   });
@@ -3654,57 +3631,34 @@ describe('Android local sources', () => {
     expect(topic.accessRequirement).toMatchObject({ type, label });
   });
 
-  it('does not parse non-topic NodeSeek shell pages as restricted topics', async () => {
-    const fetcher = htmlFetcher(
-      htmlShell(
-        '<div id="nsk-body"><div id="nsk-body-left"><p>页面暂时无法显示，请稍后重试。</p></div></div>',
-        '<title>NodeSeek maintenance</title>'
-      )
-    );
-
-    await expect(getTopic({ source: 'nodeseek', id: '743016', fetcher })).rejects.toThrow('NodeSeek 主题解析失败');
+  it.each([
+    [
+      '743016',
+      'maintenance',
+      '<div id="nsk-body"><div id="nsk-body-left"><p>页面暂时无法显示，请稍后重试。</p></div></div>'
+    ],
+    ['743017', 'error', '<div class="content">临时错误页，不是主题正文。</div>']
+  ])('rejects NodeSeek shell %s (%s) instead of returning a topic', async (id, title, body) => {
+    const fetcher = htmlFetcher(htmlShell(body, `<title>NodeSeek ${title}</title>`));
+    await expect(getTopic({ source: 'nodeseek', id, fetcher })).rejects.toThrow('NodeSeek 主题解析失败');
   });
 
-  it('does not parse generic NodeSeek content containers as topic body', async () => {
-    const fetcher = htmlFetcher(
-      htmlShell('<div class="content">临时错误页，不是主题正文。</div>', '<title>NodeSeek error</title>')
-    );
-
-    await expect(getTopic({ source: 'nodeseek', id: '743017', fetcher })).rejects.toThrow('NodeSeek 主题解析失败');
-  });
-
-  it('does not mark normal NodeSeek body text as access restricted', async () => {
-    const fetcher = htmlFetcher(`
-      <main>
-        <article class="post-detail">
-          <h1 class="post-title">NodeSeek normal permission discussion</h1>
-          <div class="post-content"><p>这里讨论等级查看和登录提示文案，但帖子本身可以正常阅读。</p></div>
-        </article>
-      </main>
-    `);
-
-    const topic = await getTopic({ source: 'nodeseek', id: '743014', fetcher });
-
-    expect(topic.title).toBe('NodeSeek normal permission discussion');
-    expect(topic.contentHtml).toContain('帖子本身可以正常阅读');
-    expect(topic.accessRequirement).toBeUndefined();
-  });
-
-  it('does not mark normal NodeSeek topics as restricted because of page notices', async () => {
-    const fetcher = htmlFetcher(`
-      <main>
-        <div class="notice">请登录后回复该主题。</div>
-        <article class="post-detail">
-          <h1 class="post-title">NodeSeek topic with login notice</h1>
-          <div class="post-content"><p>正文可以正常阅读。</p></div>
-        </article>
-      </main>
-    `);
-
-    const topic = await getTopic({ source: 'nodeseek', id: '743015', fetcher });
-
-    expect(topic.title).toBe('NodeSeek topic with login notice');
-    expect(topic.contentHtml).toContain('正文可以正常阅读');
+  it.each([
+    ['743014', 'NodeSeek normal permission discussion', '', '这里讨论等级查看和登录提示文案，但帖子本身可以正常阅读。'],
+    [
+      '743015',
+      'NodeSeek topic with login notice',
+      '<div class="notice">请登录后回复该主题。</div>',
+      '正文可以正常阅读。'
+    ]
+  ])('keeps ordinary NodeSeek topics readable (%s, %s)', async (id, title, notice, body) => {
+    const fetcher = htmlFetcher(`<main>${notice}<article class="post-detail">
+      <h1 class="post-title">${title}</h1>
+      <div class="post-content"><p>${body}</p></div>
+    </article></main>`);
+    const topic = await getTopic({ source: 'nodeseek', id, fetcher });
+    expect(topic.title).toBe(title);
+    expect(topic.contentHtml).toContain(body);
     expect(topic.accessRequirement).toBeUndefined();
   });
 

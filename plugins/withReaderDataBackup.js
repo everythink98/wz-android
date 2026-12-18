@@ -5,6 +5,7 @@ const { withAndroidManifest, withDangerousMod } = require('@expo/config-plugins'
 // Expo SQLite stores this database in files/SQLite, not Android's databases/.
 const readerRules = `    <include domain="sharedpref" path="." />
     <exclude domain="sharedpref" path="SecureStore" />
+    <exclude domain="sharedpref" path="SecureStore.xml.bak" />
     <include domain="file" path="SQLite/reader-data.db" />
     <include domain="file" path="SQLite/reader-data.db-wal" />
     <include domain="file" path="SQLite/reader-data.db-shm" />`;

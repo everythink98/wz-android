@@ -55,6 +55,7 @@ export function imageLoadDiagnosticAttempt(
       }
     : source;
   return {
+    nativeRequest: sourceWithTrace === source ? undefined : { sessionId: trace.appSessionId, traceId: trace.traceId },
     source: sourceWithTrace,
     start: () => markDiagnosticStage(trace, 'intent', fields),
     loaded: (cacheType?: string) =>
@@ -72,6 +73,7 @@ export function imageLoadDiagnosticAttempt(
 
 const ignoreImageEvent = () => undefined;
 const inactiveImageEvents = {
+  nativeRequest: undefined,
   canceled: ignoreImageEvent,
   displayed: ignoreImageEvent,
   failed: ignoreImageEvent,

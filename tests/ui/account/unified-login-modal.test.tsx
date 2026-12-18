@@ -26,7 +26,7 @@ import {
   readManagedCookieHeader,
   setLinuxDoCookieResponseBarrier
 } from '@/platform/network/managedCookies';
-import type { Fetcher } from '@/platform/network/request';
+import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
 import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
 import * as accountSessionStore from '@/platform/storage/accountSessionStore';
@@ -40,6 +40,8 @@ import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
 import { createLoginWebViewFixture } from './loginWebViewFixture';
 import { layoutEvent, webViewMessage } from '../../helpers/nativeEvents';
+import { htmlResponse, withResponseUrl } from '../../helpers/jsonResponse';
+import { yaohuoLoginWithTurnstile } from '../../helpers/yaohuoLogin';
 import { expectCalledOnce, expectExcludes, expectIncludes, expectNoCalls } from '../checks';
 
 const {
@@ -776,11 +778,117 @@ describe('Android login keyboard and autofill', () => {
 });
 
 describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & Aliyun V3 contract', () => {
+  it.each(ALL_LOGIN_SITES)(
+    'discards the account center fill after editing the %s account (LIVE-ACCOUNT-02)',
+    async (site) => {
+      const credential = { site, account: 'saved-user', password: 'saved-secret', updatedAt: 1 };
+      const vault = Promise.withResolvers<typeof credential>();
+      const read = trackSpy(jest.spyOn(credentialVault, 'readForFill')).mockReturnValueOnce(vault.promise);
+      const { view, runtime } = await renderUnifiedRuntime(site, unusedFetcher);
+      await sendCenterCommand(runtime, { type: 'open-login-with-fill', site });
+      const account = await view.findByTestId('custom-login-account-input');
+      expect(read).toHaveBeenCalledWith(site);
+      await fireEvent.changeText(account, 'edited-user');
+      expect(runtime().center.credentials.pendingCredentialFillSite).toBeNull();
+      await act(async () => vault.resolve(credential));
+      expect(account.props.value).toBe('edited-user');
+      expect(view.getByTestId('custom-login-secret-input').props.value).toBe('');
+      expect(mockStage2MountCount).toBe(0);
+    }
+  );
+
+  it.each(['account', 'secret', 'both'] as const)(
+    'keeps the displayed pair when editing %s after a fill resolves before the form updates (LIVE-ACCOUNT-02)',
+    async (field) => {
+      const { readForFill, credential } = spySavedNodeSeekCredential('saved-secret');
+      const vault = Promise.withResolvers<typeof credential>();
+      readForFill.mockReturnValueOnce(vault.promise);
+      const { view, runtime, notify } = await renderUnifiedRuntime('nodeseek', unusedFetcher);
+      await openFixtureLogin(runtime, 'nodeseek');
+      await view.findByTestId('inline-turnstile-webview');
+      await enterCredentials(view, 'manual-user', 'manual-secret');
+      await sendCaptchaToken('nodeseek', extractStage1Nonce('inline-turnstile-webview'), 'turnstile-tok-123');
+      const account = () => view.getByTestId('custom-login-account-input');
+      const secret = () => view.getByTestId('custom-login-secret-input');
+      const submit = () => view.getByTestId('custom-login-submit-button');
+      await fireEvent.press(view.getByTestId('fill-saved-credential-button'));
+      expect(readForFill).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        vault.resolve(credential);
+        await vault.promise;
+        expect(account().props.value).toBe('manual-user');
+        expect(secret().props.value).toBe('manual-secret');
+        expect(submit()).toBeDisabled();
+        if (field !== 'secret') await fireEvent.changeText(account(), 'edited-user');
+        if (field !== 'account') await fireEvent.changeText(secret(), 'edited-secret');
+      });
+      expect(mockStage2MountCount).toBe(0);
+      await fireEvent.press(submit());
+      await waitForCleanSubmit(view);
+      await sendSubmitReady('nodeseek', extractStage2AttemptId());
+      expect(mockStage2InjectedScripts).toHaveLength(1);
+      const script = mockStage2InjectedScripts[0]!;
+      expect(script.includes(field === 'secret' ? 'manual-user' : 'edited-user')).toBe(true);
+      expect(script.includes(field === 'account' ? 'manual-secret' : 'edited-secret')).toBe(true);
+      expectExcludes(script, 'ns_alice', 'saved-secret');
+      expect(notify).not.toHaveBeenCalledWith(expect.stringContaining('已填入保存的登录信息'));
+    }
+  );
+
+  it.each(['finish', 'edit', 'switch'] as const)(
+    'keeps credentials paired when a saved fill is pending and the user chooses to %s (LIVE-ACCOUNT-02)',
+    async (action) => {
+      const { readForFill, credential } = spySavedNodeSeekCredential('saved-secret');
+      const vault = Promise.withResolvers<typeof credential>();
+      readForFill.mockReturnValueOnce(vault.promise);
+      const { view, runtime } = await renderUnifiedRuntime('nodeseek', unusedFetcher);
+      await openFixtureLogin(runtime, 'nodeseek');
+      await view.findByTestId('inline-turnstile-webview');
+      await enterCredentials(view, 'manual-user', 'manual-secret');
+      await sendCaptchaToken('nodeseek', extractStage1Nonce('inline-turnstile-webview'), 'turnstile-tok-123');
+      const submit = () => view.getByTestId('custom-login-submit-button');
+      await fireEvent.press(view.getByTestId('fill-saved-credential-button'));
+      expect(readForFill).toHaveBeenCalledTimes(1);
+      await fireEvent.press(submit());
+      expect(mockStage2MountCount).toBe(0);
+      expect(submit()).toBeDisabled();
+
+      if (action === 'edit') {
+        await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'edited-secret');
+        await fireEvent.press(submit());
+        await waitForCleanSubmit(view);
+      } else if (action === 'switch') {
+        await fireEvent.press(view.getByTestId('login-method-legacy-webview'));
+        await view.findByTestId('login-webview');
+      }
+      await act(async () => vault.resolve(credential));
+      if (action === 'switch') {
+        await fireEvent.press(view.getByTestId('unified-login-back'));
+        expect(view.getByTestId('custom-login-account-input').props.value).toBe('manual-user');
+        expect(view.getByTestId('custom-login-secret-input').props.value).toBe('manual-secret');
+        return;
+      }
+      if (action === 'finish') {
+        expect(mockStage2MountCount).toBe(0);
+        await fireEvent.press(submit());
+        await waitForCleanSubmit(view);
+      }
+      await sendSubmitReady('nodeseek', extractStage2AttemptId());
+      expect(mockStage2InjectedScripts).toHaveLength(1);
+      const script = mockStage2InjectedScripts[0]!;
+      const saved = action === 'finish';
+      expect(script.includes('ns_alice')).toBe(saved);
+      expect(script.includes('saved-secret')).toBe(saved);
+      expect(script.includes('manual-user')).toBe(!saved);
+      expect(script.includes('edited-secret')).toBe(!saved);
+    }
+  );
+
   it('fills native NodeSeek credentials without submitting and emits 0 login POSTs when inline Turnstile completes (LIVE-ACCOUNT-02)', async () => {
     const { readForFill } = spySavedNodeSeekCredential('top-secret-fixture');
     const fetcher = jest.fn<Fetcher>(async () => new Response(`<html>${nodeSeekAccountHtml('42', 'ns_alice')}</html>`));
 
-    const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
+    const { view, runtime, notify } = await renderUnifiedRuntime('nodeseek', fetcher);
     await waitFor(() => expect(runtime().center.credentials.credentialSummaries.nodeseek.hasCredential).toBe(true));
     const entry = createSiteAccountViews(
       runtime().read.accountSessionViewModels,
@@ -800,6 +908,7 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
       expect(view.getByTestId('custom-login-secret-input').props.value).toBe('top-secret-fixture');
     });
     expect(readForFill).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('已填入保存的登录信息'));
 
     // Stage 1 inline Turnstile never receives credentials.
     const stage1Html = getWebViewHtml('inline-turnstile-webview');
@@ -1254,6 +1363,81 @@ describe('Account confirmation requests', () => {
       } finally {
         pending.resolve('Current browser');
       }
+    }
+  );
+
+  it.each([
+    [200, false],
+    [401, false],
+    [403, false],
+    [401, true]
+  ] as const)('preserves the Yaohuo account on a challenge page (HTTP %i, header %s)', async (status, header) => {
+    trackSpy(jest.spyOn(webViewAgent, 'getDefaultAndroidWebViewUserAgent')).mockResolvedValue('Current browser');
+    await seedSiteAccount('yaohuo');
+    const fetcher = jest.fn<Fetcher>(
+      async () =>
+        new Response('<title>Just a moment...</title><form id="challenge-form" action="/cdn-cgi/challenge"></form>', {
+          status,
+          headers: { 'content-type': 'text/html', ...(header ? { 'cf-mitigated': 'challenge' } : {}) }
+        })
+    );
+    const { runtime } = await renderUnifiedRuntime('yaohuo', fetcher);
+    expect(runtime().read.accountSessionViewModels.yaohuo.canWrite).toBe(true);
+    await act(async () => {
+      await expect(runtime().read.readGateway.getFeed({ source: 'yaohuo', limit: 1 })).rejects.toMatchObject({
+        kind: 'verification-required',
+        reason: 'cloudflare'
+      });
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(runtime().read.accountSessionViewModels.yaohuo.status).toBe('logged-in');
+    expect((await loadSnapshot('yaohuo'))?.identityTrust).toBe('confirmed');
+  });
+
+  it.each([
+    [200, 'login', '?siteid=1000'],
+    [200, 'login', ''],
+    [401, 'login', '?siteid=1000'],
+    [401, 'login', ''],
+    [401, 'challenge', '?siteid=1000'],
+    [401, 'challenge', ''],
+    [401, 'header', '?siteid=1000'],
+    [401, 'header', ''],
+    [401, 'untrusted', '?siteid=42'],
+    [401, 'untrusted', '?siteid=1000&SiteID=1000'],
+    [401, 'untrusted', '?back=%2Fbbs%2F']
+  ] as const)(
+    'classifies a Yaohuo login form with embedded Turnstile (HTTP %i, %s, waplogin.aspx%s)',
+    async (status, page, query) => {
+      trackSpy(jest.spyOn(webViewAgent, 'getDefaultAndroidWebViewUserAgent')).mockResolvedValue('Current browser');
+      await seedSiteAccount('yaohuo');
+      const fetcher = jest.fn<Fetcher>(async () =>
+        withResponseUrl(
+          htmlResponse(
+            yaohuoLoginWithTurnstile +
+              (page === 'challenge' ? '<form id="challenge-form" action="/cdn-cgi/challenge"></form>' : ''),
+            {
+              status,
+              headers: page === 'header' ? { 'cf-mitigated': 'challenge' } : {}
+            }
+          ),
+          'https://www.yaohuo.me/waplogin.aspx' + query
+        )
+      );
+      const { runtime } = await renderUnifiedRuntime('yaohuo', fetcher);
+      expect(runtime().read.accountSessionViewModels.yaohuo.canWrite).toBe(true);
+      await act(async () => {
+        const feed = runtime().read.readGateway.getFeed({ source: 'yaohuo', limit: 1 });
+        if (page === 'login' && status === 200)
+          await expect(feed).rejects.toMatchObject({ kind: 'login-expired', reason: 'expired' });
+        // A plain 401 retires the identity and cancels the read bound to its former session.
+        else if (page === 'login') await expect(feed).rejects.toThrow(REQUEST_CANCELED_MESSAGE);
+        else await expect(feed).rejects.toMatchObject({ kind: 'verification-required', reason: 'cloudflare' });
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const expiresSession = page === 'login' && status === 401;
+      expect(runtime().read.accountSessionViewModels.yaohuo.status).toBe(expiresSession ? 'expired' : 'logged-in');
+      expect((await loadSnapshot('yaohuo'))?.identityTrust).toBe(expiresSession ? 'none' : 'confirmed');
     }
   );
 
@@ -2272,6 +2456,106 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
 });
 
 describe('UnifiedLoginModal Section 8.2 #6: slow-start OTP preparation gate, coexistence fallback & independent revoke', () => {
+  it.each([
+    ['reopen', 'claim-first'],
+    ['reopen', 'cancel-first'],
+    ['cancel', 'claim-first'],
+    ['close', 'claim-first'],
+    ['switch', 'claim-first'],
+    ['cancel', 'during-reopen'],
+    ['switch', 'during-reopen']
+  ] as const)(
+    'retires a claimed browser callback before asynchronous key cleanup on %s (%s, LIVE-ACCOUNT-01)',
+    async (action, order) => {
+      const claimed = Promise.withResolvers<void>();
+      const canceled = Promise.withResolvers<void>();
+      mockDeleteKeyAlias.mockReturnValueOnce(claimed.promise).mockReturnValueOnce(canceled.promise);
+      const openBrowserUrl = jest.fn(async (_url: string) => ({ type: 'opened' }));
+      const fetcher = jest.fn<Fetcher>(emptyJsonFetcher);
+      const { view, runtime, rerender } = await renderUnifiedRuntime('linuxdo', fetcher, { openBrowserUrl });
+      const deliverCallback = async (id: number) => {
+        const nonce = new URL(openBrowserUrl.mock.calls[id - 1]![0]).searchParams.get('nonce');
+        mockDecryptCallback.mockResolvedValueOnce({
+          payloadJson: JSON.stringify({ key: 'test-key', nonce }),
+          otp: VALID_HEX_OTP
+        });
+        await rerender({ discourseAuthRedirect: { ...COLD_OTP_REDIRECT, origin: 'warm', id } });
+      };
+      try {
+        await openFixtureLogin(runtime, 'linuxdo');
+        await fireEvent.press(await view.findByTestId('login-method-browser-otp'));
+        await view.findByTestId('browser-otp-wait-view');
+        await deliverCallback(1);
+        await waitFor(() => expect(mockDeleteKeyAlias).toHaveBeenCalledTimes(1));
+        if (order === 'during-reopen') {
+          await fireEvent.press(view.getByTestId('browser-otp-reopen'));
+          await waitFor(() => expect(mockDeleteKeyAlias).toHaveBeenCalledTimes(2));
+          expect(view.getByTestId('browser-otp-reopen')).toBeDisabled();
+        }
+        const target =
+          action === 'close'
+            ? 'unified-login-close'
+            : action === 'switch'
+              ? 'browser-otp-switch-github'
+              : 'browser-otp-' + action;
+        await fireEvent.press(view.getByTestId(target));
+        await waitFor(() => expect(mockDeleteKeyAlias).toHaveBeenCalledTimes(2));
+        if (order === 'cancel-first') {
+          await act(async () => canceled.resolve());
+          expect(openBrowserUrl).toHaveBeenCalledTimes(2);
+        }
+        await act(async () => claimed.resolve());
+        if (order !== 'cancel-first') await act(async () => canceled.resolve());
+        if (mockMountedWebViews.has('stage2-clean-submit-webview')) {
+          await sendSubmitReady('linuxdo', extractStage2AttemptId());
+        }
+        expect(mockStage2InjectedScripts.length).toBe(0);
+        expect(mockStage2MountCount).toBe(0);
+        expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/user-api-key/revoke'))).toHaveLength(1);
+        expect(openBrowserUrl).toHaveBeenCalledTimes(action === 'reopen' ? 2 : 1);
+        if (action === 'reopen') {
+          expect(view.getByTestId('browser-otp-wait-view')).toBeTruthy();
+          await deliverCallback(2);
+          await waitForCleanSubmit(view);
+          await sendSubmitReady('linuxdo', extractStage2AttemptId());
+          expect(mockStage2InjectedScripts).toHaveLength(1);
+        } else if (action === 'cancel') expect(view.getByTestId('custom-login-form-view')).toBeTruthy();
+        else if (action === 'switch') expect(view.getByTestId('unified-login-github-oauth')).toBeTruthy();
+        else expect(view.queryByTestId('unified-login-header')).toBeNull();
+      } finally {
+        claimed.resolve();
+        canceled.resolve();
+      }
+    }
+  );
+
+  it('warns when neither authorization record nor key could be deleted and refuses the late browser callback', async () => {
+    const openBrowserUrl = jest.fn(async (_url: string) => ({ type: 'opened' }));
+    const { view, runtime, notify, rerender } = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, {
+      openBrowserUrl
+    });
+    await openFixtureLogin(runtime, 'linuxdo');
+    await fireEvent.press(await view.findByTestId('login-method-browser-otp'));
+    await view.findByTestId('browser-otp-wait-view');
+    const nonce = new URL(openBrowserUrl.mock.calls[0]![0]).searchParams.get('nonce');
+    mockDecryptCallback.mockResolvedValue({
+      payloadJson: JSON.stringify({ key: 'test-key', nonce }),
+      otp: VALID_HEX_OTP
+    });
+    trackSpy(jest.spyOn(AsyncStorage, 'removeItem')).mockRejectedValueOnce(new Error('storage unavailable'));
+    mockDeleteKeyAlias.mockRejectedValueOnce(new Error('key store unavailable'));
+    await fireEvent.press(view.getByTestId('browser-otp-cancel'));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining('浏览器授权记录和密钥均未能清除')));
+    await fireEvent.press(view.getByTestId('unified-login-close'));
+    const readPending = trackSpy(jest.spyOn(accountSessionStore, 'loadPendingLinuxDoOtpAuth'));
+    await rerender({ discourseAuthRedirect: { ...COLD_OTP_REDIRECT, origin: 'warm' } });
+    await waitFor(() => expect(readPending).toHaveBeenCalledTimes(1));
+    await expect(readPending.mock.results[0]!.value).resolves.toBeNull();
+    expect(mockDecryptCallback).not.toHaveBeenCalled();
+    expect(mockStage2MountCount).toBe(0);
+    expect(view.queryByTestId('unified-login-header')).toBeNull();
+  });
+
   it('opens one browser when the user taps authorization twice during key generation', async () => {
     const keyReady = Promise.withResolvers<string>();
     mockGenerateKeyPair.mockImplementation(() => keyReady.promise);

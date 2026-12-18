@@ -28,7 +28,16 @@ const browserFetchOwnerByReadOperation: Record<ForumReadOperation, BrowserFetchI
 
 type ReadAttemptRequests = 'none' | 'foreground-read' | 'unsafe-only' | 'mixed';
 
-export type ReadAttempt = { requests: ReadAttemptRequests; interruptedRequests: Set<unknown> };
+export type TopicRecovery = {
+  retainResponse: () => boolean;
+  canRetryInterruption: (error: unknown) => boolean;
+};
+
+export type ReadAttempt = {
+  requests: ReadAttemptRequests;
+  interruptedRequests: Set<unknown>;
+  retryOwner: 'gateway' | 'source';
+};
 
 function observeReadRequest(requests: ReadAttemptRequests, request: 'foreground-read' | 'unsafe'): ReadAttemptRequests {
   if (request === 'foreground-read')

@@ -63,6 +63,26 @@ export function discourseUserOptions(
   });
 }
 
+// Anchors and indexed pages use the same chronological interval [start, end).
+// The display order changes which boundary leads to the next page.
+function replyWindowBounds(totalCount: number, pageSize: number, start: number, end: number, order: ReplyOrder) {
+  const older = start > 0 ? Math.max(0, start - pageSize) : null;
+  const newer = end < totalCount ? end : null;
+  const previousOffset = order === 'oldest' ? older : newer;
+  const nextOffset = order === 'oldest' ? newer : older;
+  const pageAt = (offset: number) => Math.floor(offset / pageSize) + 1;
+  return {
+    totalCount,
+    currentOffset: start,
+    currentPage: pageAt(start),
+    previousOffset,
+    previousPage: previousOffset === null ? null : pageAt(previousOffset),
+    nextOffset,
+    nextPage: nextOffset === null ? null : pageAt(nextOffset),
+    hasMore: nextOffset !== null
+  };
+}
+
 export function discourseStreamReplyWindow(
   stream: unknown[],
   {
@@ -77,56 +97,33 @@ export function discourseStreamReplyWindow(
 ): Omit<RepliesResponse, 'items'> & { postIds: unknown[] } {
   const pageSize = Math.max(1, Math.floor(limit));
   const totalCount = Math.max(0, stream.length - 1);
-  if (totalCount === 0) {
-    return {
-      postIds: [],
-      completeness: 'complete',
-      currentPage: 1,
-      currentOffset: 0,
-      previousPage: null,
-      previousOffset: null,
-      hasMore: false,
-      nextPage: null,
-      nextOffset: null,
-      totalCount
-    };
-  }
-  const currentOffsetValue =
+  if (!totalCount) return { postIds: [], completeness: 'complete', ...replyWindowBounds(0, pageSize, 0, 0, order) };
+  const currentOffset =
     position.kind === 'cursor'
       ? position.offset
       : order === 'newest'
         ? Math.floor((totalCount - 1) / pageSize) * pageSize
         : 0;
   if (
-    typeof currentOffsetValue !== 'number' ||
-    !Number.isSafeInteger(currentOffsetValue) ||
-    currentOffsetValue < 0 ||
-    currentOffsetValue >= totalCount
+    currentOffset === null ||
+    !Number.isSafeInteger(currentOffset) ||
+    currentOffset < 0 ||
+    currentOffset >= totalCount
   ) {
     throw new Error('Discourse 回复游标已失效');
   }
-  const currentOffset = currentOffsetValue;
-  const resolvedPage = Math.floor(currentOffset / pageSize) + 1;
-  if (position.kind === 'cursor' && position.page !== resolvedPage) {
+  if (position.kind === 'cursor' && position.page !== Math.floor(currentOffset / pageSize) + 1) {
     throw new Error('Discourse 回复游标与页码不一致');
   }
-  const currentPage = resolvedPage;
-  const endOffset = Math.min(totalCount, currentOffset + pageSize);
-  const olderOffset = currentOffset > 0 ? Math.max(0, currentOffset - pageSize) : null;
-  const newerOffset = endOffset < totalCount ? endOffset : null;
-  const olderPage = olderOffset === null ? null : Math.max(1, currentPage - 1);
-  const newerPage = newerOffset === null ? null : currentPage + 1;
+  const boundary = position.kind === 'cursor' ? position.endOffset : undefined;
+  if (boundary !== undefined && (!Number.isSafeInteger(boundary) || boundary <= currentOffset))
+    throw new Error('Discourse 回复游标已失效');
+  const endOffset = Math.min(totalCount, currentOffset + pageSize, boundary ?? totalCount);
   return {
     postIds: stream.slice(1 + currentOffset, 1 + endOffset),
     completeness: 'complete',
-    currentPage,
-    currentOffset,
-    previousPage: order === 'oldest' ? olderPage : newerPage,
-    previousOffset: order === 'oldest' ? olderOffset : newerOffset,
-    hasMore: order === 'oldest' ? newerOffset !== null : olderOffset !== null,
-    nextPage: order === 'oldest' ? newerPage : olderPage,
-    nextOffset: order === 'oldest' ? newerOffset : olderOffset,
-    totalCount
+    streamEndOffset: endOffset,
+    ...replyWindowBounds(totalCount, pageSize, currentOffset, endOffset, order)
   };
 }
 
@@ -151,12 +148,12 @@ export function discourseRepliesInStreamOrder(items: Reply[], postIds: unknown[]
   return order === 'newest' ? ordered.reverse() : ordered;
 }
 
-export function discourseVisiblePostIds(posts: unknown[], postIds: unknown[]) {
+export function discourseReplyCoverage(posts: unknown[], postIds: unknown[]) {
   const ordered = discourseWindowDisplaySubset(posts, postIds, (post) => (isRecord(post) ? post.id : null));
   if (postIds.length && !ordered.length) throw new Error('Discourse 回复窗口不完整');
-  const visible: string[] = [];
-  for (const post of ordered) if (isRecord(post) && !post.deleted_at) visible.push(String(post.id));
-  return visible;
+  const visiblePostIds: string[] = [];
+  for (const post of ordered) if (isRecord(post) && !post.deleted_at) visiblePostIds.push(String(post.id));
+  return { visiblePostIds, covered: ordered.length };
 }
 
 export function assertDiscourseTopicIdentity(data: unknown, id: string) {
@@ -165,37 +162,148 @@ export function assertDiscourseTopicIdentity(data: unknown, id: string) {
   }
 }
 
-export function discourseReplyWindow(data: unknown, limit: number) {
+export function belongsToDiscourseTopic(post: Record<string, unknown>, topicId?: string) {
+  return topicId === undefined || post.topic_id === undefined || String(post.topic_id) === topicId;
+}
+
+export function discoursePostStream(data: unknown): { stream: unknown[]; embeddedPosts: unknown[] } {
   const postStream = isRecord(data) && isRecord(data.post_stream) ? data.post_stream : {};
   const stream = Array.isArray(postStream.stream) ? postStream.stream : [];
-  const posts = (Array.isArray(postStream.posts) ? postStream.posts : []).filter(
-    (post): post is Record<string, unknown> => isRecord(post) && (positiveInteger(post.post_number) || 0) > 1
-  );
-  const remainingIds = new Set(posts.map((post) => String(post.id)));
-  let firstIndex: number | undefined;
-  let nextOffset = 0;
-  for (let index = 1; index < stream.length && remainingIds.size > 0; index++) {
-    if (index in stream && remainingIds.delete(String(stream[index]))) {
-      firstIndex ??= index;
-      nextOffset = index;
-    }
+  const embeddedPosts = Array.isArray(postStream.posts) ? postStream.posts : [];
+  return { stream, embeddedPosts };
+}
+
+export function discoursePostId(value: unknown) {
+  if (typeof value === 'number') return value > 0 && Number.isSafeInteger(value) ? value : undefined;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return undefined;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
+}
+
+export function discourseCreatedOpeningPost(data: Record<string, unknown>) {
+  const post = data.post ?? data;
+  if (!isRecord(post) || post.post_number !== 1 || !discoursePostId(post.id)) return;
+  const topicId = discoursePostId(post.topic_id);
+  if (topicId) return { post, topicId };
+}
+
+// posts_count covers the whole topic. Only a complete, ordered set of
+// embedded identities can substitute for a missing pagination index.
+function completeEmbeddedStream(data: unknown, posts: unknown[]) {
+  if (!isRecord(data) || discoursePostId(data.posts_count) !== posts.length) return;
+  const ids = new Set<number>();
+  let lastFloor = 0;
+  for (const post of posts) {
+    if (!isRecord(post) || post.deleted_at) return;
+    const id = discoursePostId(post.id);
+    const floor = discoursePostId(post.post_number);
+    if (!id || ids.has(id) || !floor || floor <= lastFloor || (!lastFloor && floor !== 1)) return;
+    if (post.topic_id !== undefined && String(post.topic_id) !== String(data.id)) return;
+    ids.add(id);
+    lastFloor = floor;
   }
-  if (remainingIds.size) throw new Error('Discourse 锚点回复流已变化');
-  const pageSize = Math.max(1, limit);
-  const currentOffset = (firstIndex ?? 1) - 1;
-  const previousOffset = currentOffset > 0 ? Math.max(0, currentOffset - pageSize) : null;
-  const hasMore = stream.length - 1 > nextOffset;
+  return [...ids];
+}
+
+// A filtered stream can contain fewer posts than posts_count. Membership
+// protects the displayed subset; only a contiguous interval advances a cursor.
+function indexEmbeddedReplies(stream: unknown[], embeddedPosts: unknown[], topicId?: string) {
+  const opening = discoursePostId(stream[0]);
+  if (!opening) return;
+  const ids = new Set<number>();
+  const candidates: { id?: number; post?: Record<string, unknown> }[] = [];
+  let complete = true;
+  let lastFloor = 1;
+  for (const post of embeddedPosts) {
+    if (!isRecord(post)) {
+      complete = false;
+      continue;
+    }
+    const id = discoursePostId(post.id);
+    // A mismatched body cannot satisfy a slot. Its stream ID can still locate
+    // the gap for a read scoped to the requested topic.
+    if (!belongsToDiscourseTopic(post, topicId)) {
+      complete = false;
+      if (id && id !== opening && !ids.has(id)) {
+        ids.add(id);
+        candidates.push({ id });
+      }
+      continue;
+    }
+    if (post.deleted_at && (!id || id === opening)) continue;
+    const floor = discoursePostId(post.post_number);
+    if (floor === 1) {
+      if (id !== undefined && id !== opening) return;
+      continue;
+    }
+    if (!floor && id === opening) {
+      complete = false;
+      continue;
+    }
+    if (!id) {
+      complete = false;
+      candidates.push({ post });
+      continue;
+    }
+    if (ids.has(id)) {
+      complete = false;
+      continue;
+    }
+    ids.add(id);
+    if (!post.deleted_at) {
+      if (!floor || floor <= lastFloor) complete = false;
+      if (floor) lastFloor = floor;
+    }
+    // A missing floor prevents consuming the slot, not displaying its text.
+    candidates.push({ id, post });
+  }
+  const found = new Map<number, number>();
+  let firstIndex = 1;
+  for (let index = 1; index < stream.length && found.size < ids.size; index++) {
+    const id = discoursePostId(stream[index]);
+    if (id === undefined || !ids.has(id)) continue;
+    if (found.has(id)) return;
+    if (!found.size) firstIndex = index;
+    found.set(id, index);
+  }
+  // A deleted post covers a slot only if its ID is still in the stream.
+  // Filtered streams can omit it entirely without invalidating visible neighbours.
+  const slots: (Record<string, unknown> | undefined)[] = [];
+  let consumed = 0;
+  for (const { id, post } of candidates) {
+    if ((!post || post.deleted_at) && (!id || !found.has(id))) continue;
+    if (id && !found.has(id)) return;
+    if (
+      slots.length === consumed &&
+      post &&
+      id &&
+      found.get(id) === firstIndex + consumed &&
+      (post.deleted_at || discoursePostId(post.post_number))
+    )
+      consumed++;
+    slots.push(post);
+  }
+  return { slots, positions: found, firstIndex, consumed, complete: complete && consumed === slots.length };
+}
+
+export function discourseReplyStream(data: unknown, topicId?: string) {
+  const { stream: supplied, embeddedPosts } = discoursePostStream(data);
+  const stream = supplied.length ? supplied : (completeEmbeddedStream(data, embeddedPosts) ?? []);
+  return { stream, embeddedPosts, index: indexEmbeddedReplies(stream, embeddedPosts, topicId) };
+}
+
+export function discourseReplyWindow(data: unknown, limit: number, topicId?: string) {
+  const { stream, index } = discourseReplyStream(data, topicId);
+  if (!index) throw new Error('Discourse 锚点回复流已变化，回复列表不完整，请刷新后重试');
+  const { slots, firstIndex, consumed, complete } = index;
+  const currentOffset = firstIndex - 1;
+  const streamEndOffset = currentOffset + consumed;
   return {
-    posts,
-    completeness: 'complete' as const,
-    currentPage: Math.floor(currentOffset / pageSize) + 1,
-    currentOffset,
-    previousPage: previousOffset === null ? null : Math.floor(previousOffset / pageSize) + 1,
-    previousOffset,
-    hasMore,
-    nextPage: hasMore ? Math.floor(nextOffset / pageSize) + 1 : null,
-    nextOffset: hasMore ? nextOffset : null,
-    totalCount: Math.max(0, stream.length - 1)
+    posts: slots.filter((post): post is Record<string, unknown> => Boolean(post && !post.deleted_at)),
+    positions: index.positions,
+    completeness: complete ? ('complete' as const) : ('partial' as const),
+    streamEndOffset,
+    ...replyWindowBounds(stream.length - 1, Math.max(1, limit), currentOffset, streamEndOffset, 'oldest')
   };
 }
 

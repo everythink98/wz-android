@@ -22,6 +22,7 @@ interface NotificationSourceState {
   baselineReady: boolean;
   chat?: ChatDeliveryState;
   deliveredIds: string[];
+  nodeSeekDeliveryVersion?: 2;
   lastSuccessAt?: string;
   unreadCount?: number;
   notificationIdentifier?: string;
@@ -99,6 +100,7 @@ function normalizeSourceState(source: NotificationSource, value: unknown): Notif
     baselineReady,
     ...(chat?.success ? { chat: chat.data } : {}),
     deliveredIds: normalizeDeliveredIds(data.deliveredIds),
+    ...(source === 'nodeseek' && data.nodeSeekDeliveryVersion === 2 ? { nodeSeekDeliveryVersion: 2 as const } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(Number.isInteger(unreadCount) && unreadCount >= 0 ? { unreadCount } : {}),
     ...(notificationIdentifier ? { notificationIdentifier } : {})
@@ -274,10 +276,21 @@ export function advanceNotificationDelivery(
 ) {
   const identityChanged = previous?.identityKey !== identityKey;
   // Older NodeSeek clients persisted timestamp fallbacks before recognizing the site's max_id.
-  const legacyNodeSeekMessages =
-    identityKey.startsWith('nodeseek:') && previous?.deliveredIds.some((id) => id.startsWith('message:fallback:'));
+  const nodeSeek = identityKey.startsWith('nodeseek:');
+  const legacyNodeSeekMessages = nodeSeek && previous?.deliveredIds.some((id) => id.startsWith('message:fallback:'));
   const baselineReady = previous?.baselineReady === true && !identityChanged && !legacyNodeSeekMessages;
   const known = new Set(baselineReady ? previous?.deliveredIds : undefined);
+  if (nodeSeek && baselineReady && !previous?.nodeSeekDeliveryVersion) {
+    // An old numeric ID could denote a comment or a server row. Prefer exact
+    // matches throughout the scan, then replace each remaining old key at most once.
+    const scanned = new Set(scannedIds);
+    for (const id of scanned) {
+      const [group, kind, row] = id.split(':', 3);
+      if ((group !== 'at-me' && group !== 'reply-to-me') || kind !== 'row' || !row) continue;
+      const legacy = group + ':' + row;
+      if (!scanned.has(legacy) && known.delete(legacy)) known.add(id);
+    }
+  }
   const delivered = new Set<string>();
   const newIds: string[] = [];
   for (const id of scannedIds) {
@@ -305,6 +318,7 @@ export function advanceNotificationDelivery(
       identityKey,
       baselineReady: true,
       chat: chatDelivery?.state ?? existingChat,
+      ...(nodeSeek ? { nodeSeekDeliveryVersion: 2 as const } : {}),
       deliveredIds: [...delivered].slice(0, MAX_DELIVERED_IDS)
     }
   };
@@ -364,7 +378,7 @@ type DeliveryRecording =
   | {
       phase: 'committed';
       newIds: string[];
-      previous: Pick<NotificationSourceState, 'baselineReady' | 'deliveredIds' | 'chat'>;
+      previous: Pick<NotificationSourceState, 'baselineReady' | 'deliveredIds' | 'chat' | 'nodeSeekDeliveryVersion'>;
     };
 
 export function recordNotificationDelivery(
@@ -390,6 +404,7 @@ export function recordNotificationDelivery(
       previous: {
         baselineReady: sourceState.baselineReady,
         chat: sourceState.chat,
+        nodeSeekDeliveryVersion: sourceState.nodeSeekDeliveryVersion,
         deliveredIds: sourceState.deliveredIds
       }
     };

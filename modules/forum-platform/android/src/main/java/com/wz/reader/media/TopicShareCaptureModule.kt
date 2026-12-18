@@ -1,11 +1,11 @@
 package com.wz.reader
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import android.view.View
 import android.widget.ScrollView
+import expo.modules.image.records.SourceMap
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -147,24 +147,28 @@ internal suspend fun captureTopicShareContent(
   val height = ceil(sourceSize[1] * scale).toInt()
   val pixels = IntArray(width * PIXEL_BATCH_ROWS)
   val bitmap = createBitmap(width, min(height, TOPIC_SHARE_STRIP_HEIGHT))
+  val canvas = ShareStripCanvas(bitmap)
   try {
     val file = writeTopicShareCapture(directory, width, height, checkActive, openOutput) { writer ->
       var top = 0
       while (top < height) {
         checkActive()
         val rows = min(bitmap.height, height - top)
-        withContext(Dispatchers.Main) {
-          checkActive()
-          check(scrollView.isAttachedToWindow && content.isAttachedToWindow && scrollView.getChildAt(0) === content &&
-            content.width == sourceSize[0] && content.height == sourceSize[1] &&
-            scrollView.width == sourceSize[2] && scrollView.height == sourceSize[3]) {
-            "分享图片正文已变化，请重试。"
+        canvas.render(checkActive) {
+          withContext(Dispatchers.Main) {
+            checkActive()
+            check(scrollView.isAttachedToWindow && content.isAttachedToWindow && scrollView.getChildAt(0) === content &&
+              content.width == sourceSize[0] && content.height == sourceSize[1] &&
+              scrollView.width == sourceSize[2] && scrollView.height == sourceSize[3]) {
+              "分享图片正文已变化，请重试。"
+            }
+            bitmap.eraseColor(Color.WHITE)
+            val checkpoint = canvas.save()
+            canvas.translate(0f, -top.toFloat())
+            canvas.scale(scale.toFloat(), scale.toFloat())
+            content.draw(canvas)
+            canvas.restoreToCount(checkpoint)
           }
-          bitmap.eraseColor(Color.WHITE)
-          val canvas = Canvas(bitmap)
-          canvas.translate(0f, -top.toFloat())
-          canvas.scale(scale.toFloat(), scale.toFloat())
-          content.draw(canvas)
         }
         for (y in 0 until rows step PIXEL_BATCH_ROWS) {
           checkActive()
@@ -180,19 +184,31 @@ internal suspend fun captureTopicShareContent(
     }
     return TopicShareCaptureResult(file, width, height)
   } finally {
+    canvas.close()
     bitmap.recycle()
   }
 }
 
 class TopicShareCaptureModule : Module() {
   private val captures = TemporaryImageOperationRegistry("分享图片生成已结束。")
+  private val imageLoads = ShareImageLoads()
 
   override fun definition() = ModuleDefinition {
     Name("TopicShareCapture")
+    Function("createImageLoad") { imageLoads.create() }
+    Function("cancelImageLoad") { id: String -> imageLoads.cancel(id) }
+    AsyncFunction("loadImage") Coroutine { id: String, source: SourceMap, maxWidth: Int, maxHeight: Int, packOriginal: Boolean ->
+      imageLoads.load(id) {
+        loadShareImage(requireNotNull(appContext.reactContext), source, maxWidth, maxHeight, packOriginal)
+      }
+    }
     Function("createCapture") { captures.create() }
     Function("cancelCapture") { id: String -> captures.cancel(id) }
     Function("releaseCapture") { id: String -> captures.release(id) }
-    OnDestroy { captures.releaseAll() }
+    OnDestroy {
+      imageLoads.close()
+      captures.releaseAll()
+    }
     AsyncFunction("capture") Coroutine { id: String, tag: Int ->
       val state = captures.require(id)
       state.start()

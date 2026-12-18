@@ -44,26 +44,19 @@ export const EditorInput = React.forwardRef<HTMLInputElement, React.InputHTMLAtt
 );
 EditorInput.displayName = 'EditorInput';
 
-export const EditorCard = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className = '', ...props }, ref) => (
-    <div {...props} ref={ref} className={`tiptap-card${className ? ` ${className}` : ''}`} />
-  )
-);
-EditorCard.displayName = 'EditorCard';
+function createEditorCardPart(name: string, baseClass: string) {
+  const Part = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
+    ({ className = '', ...props }, ref) => (
+      <div {...props} ref={ref} className={className ? baseClass + ' ' + className : baseClass} />
+    )
+  );
+  Part.displayName = name;
+  return Part;
+}
 
-export const EditorCardHeader = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className = '', ...props }, ref) => (
-    <div {...props} ref={ref} className={`tiptap-card-header${className ? ` ${className}` : ''}`} />
-  )
-);
-EditorCardHeader.displayName = 'EditorCardHeader';
-
-export const EditorCardBody = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className = '', ...props }, ref) => (
-    <div {...props} ref={ref} className={`tiptap-card-body${className ? ` ${className}` : ''}`} />
-  )
-);
-EditorCardBody.displayName = 'EditorCardBody';
+export const EditorCard = createEditorCardPart('EditorCard', 'tiptap-card');
+export const EditorCardHeader = createEditorCardPart('EditorCardHeader', 'tiptap-card-header');
+export const EditorCardBody = createEditorCardPart('EditorCardBody', 'tiptap-card-body');
 
 export function EditorSeparator() {
   return <div className="tiptap-separator" role="none" />;

@@ -475,9 +475,16 @@ internal class CookieResponseContextInterceptor(private val store: ManagedCookie
 }
 
 internal class CookieResponseInterceptor(private val store: ManagedCookieResponses) : Interceptor {
+  private val yaohuo = YaohuoVerificationCookies()
   override fun intercept(chain: Interceptor.Chain): Response {
     store.sending(chain.request(), chain.call())
     val response = chain.proceed(chain.request())
+    try {
+      yaohuo.receive(response)
+    } catch (failure: Exception) {
+      response.close()
+      throw IOException("Could not apply the verification session", failure)
+    }
     store.receive(response, chain.call())
     return response
   }

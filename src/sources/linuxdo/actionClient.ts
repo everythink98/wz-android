@@ -1,6 +1,7 @@
 import {
   fetchWithTimeout,
   isDefinitiveHttpRejection,
+  unauthorizedResponse,
   withUploadTransport,
   type Fetcher,
   type RequestOptions,
@@ -9,7 +10,13 @@ import {
 import { isRecord } from '@/domain/forum/html';
 import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
 import { withBrowserFetchIntent, type BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { discourseActionResponseMessage, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
+import {
+  discourseActionResponseMessage,
+  discourseCreatedReplyId,
+  discourseWriteEvidence,
+  type DiscourseActionRequest
+} from '@/sources/discourse/actionRequest';
+import { discourseCreatedOpeningPost } from '@/sources/discourse/model';
 import {
   isCloudflareChallengeResponse,
   LinuxDoCloudflareError,
@@ -35,41 +42,79 @@ const LINUXDO_ACTION_HEADERS = {
   'X-Requested-With': 'XMLHttpRequest'
 };
 
-function linuxDoLoginRequiredError() {
+function linuxDoLoginRequiredError(serverRejected: boolean) {
   const error = new Error('linux.do 登录已失效，请重新登录');
   Object.assign(error, {
     source: 'linuxdo',
     status: 401,
-    serverRejected: true,
+    serverRejected,
     loginRequired: true
   });
   return error;
 }
 
-function linuxDoActionError(data: Record<string, unknown> | unknown[], response: Response, openingPostEdit = false) {
+export function isLinuxDoActionRejection(error: unknown) {
+  return (
+    isRecord(error) &&
+    (typeof error.serverRejected === 'boolean' ? error.serverRejected : isDefinitiveHttpRejection(error.status))
+  );
+}
+
+type LinuxDoReceiptChecks = {
+  openingPostEdit?: {
+    checksOriginal: boolean;
+    evidence: (data: unknown) => ReturnType<typeof discourseWriteEvidence>;
+  };
+  interactionAccepted?: (body: unknown, status?: number) => boolean;
+};
+
+function assessLinuxDoRejection(
+  data: Record<string, unknown> | unknown[],
+  status: number,
+  request?: DiscourseActionRequest,
+  { openingPostEdit, interactionAccepted }: LinuxDoReceiptChecks = {}
+) {
   const payload = Array.isArray(data) ? { errors: data.filter((value) => typeof value === 'string') } : data;
-  const { status } = response;
-  const message = discourseActionResponseMessage(payload, `linux.do 请求失败：HTTP ${status}`);
-  if (status === 401) {
-    return linuxDoLoginRequiredError();
-  }
-  const error = linuxDoRequestError(message, status, payload);
-  const explicitlyRejected = [408, 409].includes(status) && 'success' in payload && payload.success === false;
+  const created = request?.replyTopicId
+    ? discourseCreatedReplyId(payload, request.replyTopicId)
+    : request?.method === 'POST' && request.path === '/posts' && discourseCreatedOpeningPost(payload);
+  const evidence =
+    openingPostEdit?.evidence(payload) ??
+    discourseWriteEvidence(payload, created || interactionAccepted?.(data, status) ? 'applied' : undefined);
+  const contradictory = evidence === 'success' || evidence === 'unknown';
   const editConflict =
+    !contradictory &&
     status === 409 &&
     ((typeof payload.error_type === 'string' && /^(?:post_)?edit(?:ing)?_conflict$/.test(payload.error_type)) ||
       // PostsController#update and TopicsController#update return one localized conflict message in errors.
-      (openingPostEdit &&
+      (openingPostEdit?.checksOriginal === true &&
         isRecord(data) &&
         Object.keys(data).length === 1 &&
         Array.isArray(data.errors) &&
         data.errors.length === 1 &&
         typeof data.errors[0] === 'string' &&
         Boolean(data.errors[0].trim())));
-  Object.assign(error, {
-    serverRejected: isDefinitiveHttpRejection(status) || explicitlyRejected || editConflict,
-    ...(editConflict ? { editConflict: true } : {})
-  });
+  return {
+    payload,
+    editConflict,
+    serverRejected:
+      !contradictory &&
+      (isDefinitiveHttpRejection(status) || (status >= 400 && status < 500 && evidence === 'rejected') || editConflict)
+  };
+}
+
+function linuxDoActionError(
+  data: Record<string, unknown> | unknown[],
+  response: Response,
+  request?: DiscourseActionRequest,
+  checks?: LinuxDoReceiptChecks
+) {
+  const { status } = response;
+  const { payload, serverRejected, editConflict } = assessLinuxDoRejection(data, status, request, checks);
+  if (status === 401) return linuxDoLoginRequiredError(serverRejected);
+  const message = discourseActionResponseMessage(payload, `linux.do 请求失败：HTTP ${status}`);
+  const error = linuxDoRequestError(message, status, payload);
+  Object.assign(error, { serverRejected, ...(editConflict ? { editConflict: true } : {}) });
   if (status === 429) {
     Object.assign(error, { safeToRetry: true, retryAfterMs: responseRetryAfterMs(response.headers) ?? 0 });
   }
@@ -199,17 +244,19 @@ export async function runLinuxDoAction({
   csrfToken: suppliedCsrf,
   readingDiagnostics,
   onUploadProgress,
-  openingPostEdit = false,
+  openingPostEdit,
+  interactionAccepted,
   browserFetchIntent = { owner: 'write', priority: 'write' }
-}: RequestOptions & {
-  request: DiscourseActionRequest;
-  userAgent?: string;
-  csrfToken?: string;
-  readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
-  onUploadProgress?: (event: UploadProgressEvent) => void;
-  openingPostEdit?: boolean;
-  browserFetchIntent?: BrowserFetchIntent;
-}) {
+}: RequestOptions &
+  LinuxDoReceiptChecks & {
+    request: DiscourseActionRequest;
+    userAgent?: string;
+    csrfToken?: string;
+    readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
+    onUploadProgress?: (event: UploadProgressEvent) => void;
+    browserFetchIntent?: BrowserFetchIntent;
+  }) {
+  const checks = { openingPostEdit, interactionAccepted };
   const upload = request.method === 'POST' && request.path === '/uploads.json';
   if (upload) onUploadProgress?.({ phase: 'preparing', indeterminate: true });
   const csrfToken =
@@ -268,7 +315,15 @@ export async function runLinuxDoAction({
     `${LINUXDO_BASE_URL}${request.path}`,
     upload ? withUploadTransport(init, { onProgress: onUploadProgress }) : init,
     { fetcher: requestFetcher, signal, timeoutMs }
-  );
+  ).catch(async (error: unknown) => {
+    // Keep the account-expiry error for its owner, but check the same body as
+    // a direct response before deciding whether a second write is safe.
+    const unauthorized = unauthorizedResponse(error);
+    if (!unauthorized || !(error instanceof Error)) throw error;
+    const data = await readJsonResponse(unauthorized).catch(() => undefined);
+    const serverRejected = !!data && assessLinuxDoRejection(data, unauthorized.status, request, checks).serverRejected;
+    throw Object.assign(error, { serverRejected });
+  });
   if (upload) assertUploadResponseOrigin(response, LINUXDO_BASE_URL);
   const data = await readJsonResponse(
     response,
@@ -277,13 +332,7 @@ export async function runLinuxDoAction({
     request.method === 'DELETE' && /^\/posts\/\d+\.json$/.test(request.path)
   );
   if (!response.ok) {
-    const error = linuxDoActionError(
-      data,
-      response,
-      openingPostEdit &&
-        request.method === 'PUT' &&
-        (/^\/posts\/\d+\.json$/.test(request.path) || /^\/t\/-\/\d+\.json$/.test(request.path))
-    );
+    const error = linuxDoActionError(data, response, request, checks);
     // UploadsController returns 422 with validation errors for a file it could not create.
     if (
       upload &&

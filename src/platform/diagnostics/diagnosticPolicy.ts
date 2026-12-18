@@ -218,7 +218,9 @@ const operationValues = closedValues(
   'getFeed',
   'getLevelProfile',
   'getTopicCreationContext',
+  'createTopic',
   'getTopicEditContext',
+  'getYaohuoTopicManagement',
   'getReplies',
   'getReply',
   'getTopic',
@@ -708,6 +710,8 @@ const categoricalFieldValues = {
     'explicit-clear'
   ),
   parserVariant: parserVariantValues,
+  receiptStatus: closedValues('posted', 'enqueued', 'rejected', 'unknown'),
+  replyCode: closedValues('OK', 'CSRFERR', 'NEED_LOGIN', 'other'),
   transport: closedValues('direct', 'managed', 'native', 'webview'),
   accountCheckTrigger: closedValues('read-failure', 'surface-close', 'explicit-refresh'),
   accountEvidence: closedValues(

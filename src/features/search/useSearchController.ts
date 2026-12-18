@@ -1,22 +1,25 @@
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createSearchRecoveryOwner } from './searchRecoveryOwner';
-import {
-  hashKey,
-  replaceEqualDeep,
-  useQueries,
-  useQuery,
-  useQueryClient,
-  type InfiniteData,
-  type UseQueryResult
-} from '@tanstack/react-query';
+import { hashKey, useQueries, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
   isDiscourseSource,
   isSessionSource,
   type DiscourseSource,
   type SessionSource
 } from '@/domain/forum/sourceCatalog';
-import { mergeTopics, createTopicPageProjection, type SearchSort } from '@/domain/forum/feed';
+import { createTopicPageProjection, type SearchSort } from '@/domain/forum/feed';
+import {
+  type SearchPage,
+  type SearchPageParam,
+  type SearchPages,
+  searchPageNumber,
+  nextSearchPageParam,
+  searchPageGroup,
+  shareSearchPages,
+  mergeSearchPages,
+  retainedSearchPage
+} from './searchPages';
 import {
   buildDiscourseSearchQuery,
   DEFAULT_SEARCH_FILTERS,
@@ -38,7 +41,7 @@ import {
 } from '@/sources/sourceErrors';
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import type { Category, FeedSource, LinuxDoSearchContinuation, Source, SourceErrorInfo } from '@/domain/forum/models';
+import type { Category, FeedSource, Source, SourceErrorInfo } from '@/domain/forum/models';
 import { nextSearchPage, searchGroupRetryPage, type RemoteSearchSourceResult, type SearchGroup } from './listItems';
 import { linuxDoAiFailureState, mergeLinuxDoAiTopics, type LinuxDoAiSearchState } from './aiSearch';
 import { remoteSearchSort, snapshotSearchFilters, type SearchRunOptions } from './searchRun';
@@ -65,7 +68,7 @@ type LinuxDoAiRun = {
   choice: 'default' | 'on' | 'off';
 };
 type AggregateSearchQueryProjection = Pick<
-  UseQueryResult<RemoteSearchSourceResult>,
+  UseQueryResult<SearchPage>,
   'data' | 'dataUpdatedAt' | 'error' | 'errorUpdatedAt' | 'isFetching' | 'isPending' | 'refetch'
 >;
 
@@ -110,50 +113,6 @@ async function runSearchOptions<Item>(
     });
     throw error;
   }
-}
-
-type SearchPageParam = number | { page: number; continuation?: LinuxDoSearchContinuation; cursor?: string };
-type SearchPages = InfiniteData<RemoteSearchSourceResult, SearchPageParam>;
-
-function searchPageNumber(param: SearchPageParam) {
-  return typeof param === 'number' ? param : param.page;
-}
-
-function nextSearchPageParam(group: SearchGroup, previous: SearchPageParam): SearchPageParam | undefined {
-  if (group.timedOut) return previous;
-  const page = nextSearchPage(group, searchPageNumber(previous));
-  return page !== undefined && (group.continuation || group.nextCursor)
-    ? { page, continuation: group.continuation, cursor: group.nextCursor ?? undefined }
-    : page;
-}
-
-function sameSearchPage(left: SearchPageParam, right: SearchPageParam) {
-  if (left === right) return true;
-  // Unrelated cursors can carry an entire buffered page. Compare their numbers before hashing.
-  if (left != null && right != null && searchPageNumber(left) !== searchPageNumber(right)) return false;
-  return hashKey([left]) === hashKey([right]);
-}
-
-export function retainedSearchPage(data: SearchPages | undefined, param: SearchPageParam) {
-  const index = data?.pageParams.findLastIndex((previous) => sameSearchPage(previous, param)) ?? -1;
-  return data?.pages[index]?.group;
-}
-
-function shareSearchPages(previous: unknown, next: unknown) {
-  const data = next as SearchPages;
-  const last = data.pages.length - 1;
-  if (
-    last > 0 &&
-    data.pages[last - 1]?.group.timedOut &&
-    sameSearchPage(data.pageParams[last - 1], data.pageParams[last])
-  ) {
-    // The response already contains the retained matches. Replace the partial page before observers see it.
-    return replaceEqualDeep(previous, {
-      pages: [...data.pages.slice(0, last - 1), data.pages[last]],
-      pageParams: data.pageParams.slice(0, last)
-    });
-  }
-  return replaceEqualDeep(previous, data);
 }
 
 function searchCacheKey(
@@ -223,17 +182,6 @@ function searchGroupForError(source: Source, error: unknown): SearchGroup {
   };
 }
 
-function mergeSearchPages(
-  pages: RemoteSearchSourceResult[],
-  project: ReturnType<typeof createTopicPageProjection>
-): SearchGroup | null {
-  const items = project(pages.map(({ group }) => group.items));
-  if (!pages.length) return null;
-  let authNotice: SearchGroup['authNotice'];
-  for (const { group } of pages) authNotice = group.authNotice || authNotice;
-  return { ...pages.at(-1)!.group, items, authNotice };
-}
-
 function externalSearchUrlForPlan(plan: ForumReadPlan, query: string) {
   return query.trim() && searchPlanUsesExternalBrowser(plan)
     ? buildExternalForumSearchUrl(plan.source, query)
@@ -294,11 +242,9 @@ export function useSearchController({
   const submittedSearchSourceIncluded =
     !submittedSearch || submittedSearch.source === 'all' || enabledSearchSources.includes(submittedSearch.source);
   useLayoutEffect(() => {
-    if (searchSourceIncluded && submittedSearchSourceIncluded) return;
     if (!searchSourceIncluded) setSearchSourceState('all');
-    if (!submittedSearchSourceIncluded) {
-      setSubmittedSearch((current) => (current && current.source !== 'all' ? { ...current, source: 'all' } : current));
-    }
+    // Keep the draft, but a single-site submission never authorizes sending it elsewhere.
+    if (!submittedSearchSourceIncluded) setSubmittedSearch(null);
   }, [searchSourceIncluded, submittedSearchSourceIncluded]);
   const runRemoteSearchSource = useCallback(
     async (
@@ -466,20 +412,22 @@ export function useSearchController({
   const readSearchPage = useCallback(
     async (
       plan: ForumReadPlan,
-      query: string,
+      key: ReturnType<typeof searchCacheKey>,
       param: SearchPageParam,
-      signal: AbortSignal,
-      sort: SearchSort,
-      filter?: SourceSearchFilter,
-      retained?: SearchGroup
+      signal: AbortSignal
     ) => {
-      const result = await runRemoteSearchSource(plan, query, param, signal, sort, filter);
+      const { lane, query, sort, filter } = key[3];
+      const retained =
+        lane === 'preview'
+          ? searchPageGroup(queryClient.getQueryData<SearchPage>(key))
+          : retainedSearchPage(queryClient.getQueryData<SearchPages>(key), param);
+      const result = await runRemoteSearchSource(plan, query, param, signal, sort, filter ?? undefined);
       if (result.kind !== 'success') throw new SearchPageError(param, result);
-      if (retained?.timedOut)
-        return { ...result, group: { ...result.group, items: mergeTopics(retained.items, result.group.items) } };
+      if (retained?.timedOut && retained.items.length)
+        return { ...result, earlierHits: { items: retained.items, sort } };
       return result;
     },
-    [runRemoteSearchSource]
+    [queryClient, runRemoteSearchSource]
   );
   const submittedFilter = submittedSearch?.source === 'all' ? undefined : submittedSearch?.filters[submittedSource];
   const submittedSort = submittedSearch
@@ -517,49 +465,29 @@ export function useSearchController({
       : [];
   const aggregateExternalSearchKey = aggregateExternalSearchUrls.join('\u0000');
   const aggregateSorts = aggregateQuerySources.map((source) => remoteSearchSort(source, DEFAULT_SEARCH_FILTERS));
-  const aggregateKeys = aggregateQuerySources.map((source, index) => {
-    const plan = aggregatePlans[index];
-    return searchCacheKey(
-      plan,
-      'preview',
+  const aggregateKey = (source: Source, index: number, mode: 'preview' | 'pages') =>
+    searchCacheKey(
+      aggregatePlans[index],
+      mode,
       submittedSearch?.query || '',
       aggregateSorts[index],
       DEFAULT_SEARCH_FILTERS[source],
       sessionEpochs
     );
-  });
-  const aggregatePageKeys = overviewSources.map((source, index) => {
-    const plan = aggregatePlans[index];
-    return searchCacheKey(
-      plan,
-      'pages',
-      submittedSearch?.query || '',
-      aggregateSorts[index],
-      DEFAULT_SEARCH_FILTERS[source],
-      sessionEpochs
-    );
-  });
+  const aggregateKeys = aggregateQuerySources.map((source, index) => aggregateKey(source, index, 'preview'));
+  const aggregatePageKeys = overviewSources.map((source, index) => aggregateKey(source, index, 'pages'));
   const searchReadScope = hashKey(submittedSearch?.source === 'all' ? aggregateKeys : singleSearchKey);
   const { isCurrent: searchReadIsCurrent } = useScopedVisit(searchActive ? searchReadScope : null);
   const aggregateQueries = useQueries({
-    queries: aggregateQuerySources.map((source, index) => ({
-      queryKey: aggregateKeys[index],
+    queries: aggregateKeys.map((key, index) => ({
+      queryKey: key,
       enabled: Boolean(
         searchActive &&
         submittedSearch?.query &&
         submittedSearch.source === 'all' &&
         !aggregateExternalSearchUrls[index]
       ),
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        readSearchPage(
-          aggregatePlans[index],
-          submittedSearch?.query || '',
-          1,
-          signal,
-          aggregateSorts[index],
-          DEFAULT_SEARCH_FILTERS[source],
-          queryClient.getQueryData<RemoteSearchSourceResult>(aggregateKeys[index])?.group
-        )
+      queryFn: ({ signal }: { signal: AbortSignal }) => readSearchPage(aggregatePlans[index], key, 1, signal)
     })),
     // Keep in-flight previews warm when opening one source. Only publish them to the overview.
     combine: submittedSearch?.source === 'all' ? combineAggregateSearchQueries : selectHiddenAggregateSearch
@@ -613,7 +541,7 @@ export function useSearchController({
     ]
   );
 
-  const singleSearchOptions: FirstPageInfiniteQueryOptions<RemoteSearchSourceResult, SearchPageParam> = {
+  const singleSearchOptions: FirstPageInfiniteQueryOptions<SearchPage, SearchPageParam> = {
     queryKey: singleSearchKey,
     structuralSharing: shareSearchPages,
     enabled: Boolean(
@@ -624,18 +552,7 @@ export function useSearchController({
       !singleExternalSearchUrl
     ),
     initialPageParam: 1,
-    queryFn: ({ pageParam, signal }) => {
-      const cached = queryClient.getQueryData<SearchPages>(singleSearchKey);
-      return readSearchPage(
-        singleSearchPlan,
-        submittedSearch?.query || '',
-        pageParam,
-        signal,
-        submittedSort,
-        submittedFilter,
-        retainedSearchPage(cached, pageParam)
-      );
-    },
+    queryFn: ({ pageParam, signal }) => readSearchPage(singleSearchPlan, singleSearchKey, pageParam, signal),
     getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
   };
   const [singleSearchQuery, refreshSearchFirstPage] = useFirstPageInfiniteQuery(singleSearchOptions);
@@ -646,11 +563,12 @@ export function useSearchController({
         const externalSearchUrl = aggregateExternalSearchUrls[index];
         if (externalSearchUrl) return externalSearchGroup(source, externalSearchUrl);
         const query = aggregateQueries[index];
+        const group = searchPageGroup(query.data);
         if (query.error) {
           const failed = searchGroupForError(source, query.error);
-          if (query.data) {
+          if (group) {
             return {
-              ...query.data.group,
+              ...group,
               authNotice: failed.authNotice,
               error: failed.error,
               errorKind: failed.errorKind,
@@ -660,8 +578,8 @@ export function useSearchController({
           }
           return { ...failed, loading: query.isFetching };
         }
-        if (query.data) {
-          return { ...query.data.group, loading: query.isFetching };
+        if (group) {
+          return { ...group, loading: query.isFetching };
         }
         return {
           source,
@@ -1077,14 +995,15 @@ export function useSearchController({
               ? queryClient.fetchQuery({
                   queryKey: key,
                   staleTime: 0,
-                  queryFn: ({ signal }) => readSearchPage(plan, query, 1, signal, sort, filter)
+                  queryFn: ({ signal }) => readSearchPage(plan, key, 1, signal)
                 })
               : queryClient.fetchInfiniteQuery({
                   queryKey: key,
+                  structuralSharing: shareSearchPages,
                   staleTime: 0,
                   initialPageParam: 1 as SearchPageParam,
                   pages: 1,
-                  queryFn: ({ pageParam, signal }) => readSearchPage(plan, query, pageParam, signal, sort, filter),
+                  queryFn: ({ pageParam, signal }) => readSearchPage(plan, key, pageParam, signal),
                   getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
                 });
           void reload.catch(() => undefined);

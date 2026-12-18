@@ -1,9 +1,150 @@
 import { describe, expect, it } from 'vitest';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
-import { editYaohuoTopic, loadYaohuoTopicEditContext } from './topicEditing';
+import { parseHtml } from '@/domain/forum/html';
+import {
+  parseYaohuoManagementAction,
+  parseYaohuoTopicPage,
+  yaohuoTopicPageUrl
+} from '@/domain/forum/yaohuoTopicManagement';
+import { parseYaohuoTopicDocument } from './topicParser';
+import { editYaohuoTopic, loadYaohuoTopicEditContext, loadYaohuoTopicManagement } from './topicEditing';
+import {
+  managementHtml,
+  managementPage,
+  managementUrl,
+  topicActions
+} from '../../../tests/helpers/yaohuoTopicManagement';
+
+describe('Yaohuo topic management', () => {
+  async function load(html: string) {
+    const requests: [string, string][] = [];
+    const fetcher = async (url: string, init?: RequestInit) => {
+      requests.push([url, init?.method ?? 'GET']);
+      return new Response(html);
+    };
+    const operations = await loadYaohuoTopicManagement(managementPage, '42', { fetcher, userAgent: 'test' });
+    expect(requests).toEqual([[managementUrl, 'GET']]);
+    return operations;
+  }
+
+  it('reads only the admin page and presents the operations actually offered for this topic', async () => {
+    expect(await load(managementHtml())).toEqual(
+      topicActions.slice(4).map(([label, kind, query]) => ({
+        label,
+        kind,
+        url: 'https://www.yaohuo.me/bbs/book_view_' + kind + '.aspx?' + query
+      }))
+    );
+    expect((await load(managementHtml([topicActions[5]]))).map((op) => op.kind)).toEqual(['del']);
+  });
+
+  it.each([
+    ['different topic', 'id=123', 'id=321'],
+    ['different board', 'classid=177', 'classid=213'],
+    ['duplicate topic', 'id=123', 'id=123&amp;ID=321'],
+    ['replayed password', 'lpage=1', 'lpage=1&amp;pwdStatus=success'],
+    ['wrong action', 'action=go', 'action=godel'],
+    ['different operation', 'book_view_del', 'book_view_end'],
+    ['foreign origin', '/bbs/book_view_del', 'https://example.org/bbs/book_view_del'],
+    ['ambiguous label', '删除帖子', '删除其他帖子']
+  ])('does not expose an operation with %s', async (_reason, before, after) => {
+    const html = managementHtml([topicActions[5]]);
+    const start = html.indexOf('/bbs/book_view_del');
+    expect(await load(html.slice(0, start) + html.slice(start).replace(before, after))).toEqual([]);
+  });
+  it('checks the owner and excludes controls from user content', async () => {
+    expect(await load(managementHtml().replace('touserid=42', 'touserid=999'))).toEqual([]);
+    expect(await load(managementHtml().replace('class="subtitle"', 'class="post-content"'))).toEqual([]);
+    expect(await load(managementHtml([topicActions[4], topicActions[4]]))).toEqual([]);
+  });
+});
 
 describe('Yaohuo own opening edits', () => {
+  it('rejects changed ending parameters, unrelated controls and password redirects', () => {
+    const url = yaohuoTopicPageUrl(managementPage);
+    expect(parseYaohuoTopicPage(url, 'manage', '123')).toEqual(managementPage);
+    const end = '/bbs/book_view_end.aspx?' + topicActions[4][2];
+    for (const target of [end.replace('tops=2', 'tops=1'), end.replace('tops=2&', ''), end + '&pwdStatus=success']) {
+      expect(parseYaohuoManagementAction(target, '结束帖子', managementPage)).toBeUndefined();
+    }
+    expect(
+      parseYaohuoTopicPage(
+        yaohuoTopicPageUrl({ ...managementPage, mode: 'edit' }) + '&pwdStatus=success',
+        'edit',
+        '123'
+      )
+    ).toBeUndefined();
+  });
+  const admin = '/bbs/Book_View_admin.aspx?siteid=1000&classid=177&id=123&lpage=1';
+  const opening =
+    '<div class="subtitle"><a href="/bbs/userinfo.aspx?touserid=42">作者</a></div><div class="subtitle2"><a href="' +
+    admin +
+    '">管理</a></div>';
+  it.each(['123', '456'])(
+    'handles the standalone edit success page for topic %s and sends the empty reward field',
+    async (id) => {
+      const transport = createTopicEditTransport('yaohuo');
+      const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+      const draft = draftFromTopicEdit(await loadYaohuoTopicEditContext(options));
+      const requests: string[] = [];
+      const fetcher: typeof transport.fetcher = async (url, init) => {
+        requests.push(init?.method ?? 'GET');
+        if (init?.method !== 'POST') return transport.fetcher(url, init);
+        const fields = new URLSearchParams(String(init.body));
+        expect(fields.get('additionalReward')).toBe('');
+        expect(fields.get('book_title')).toBe(draft.title);
+        return new Response(
+          '<title>修改帖子内容</title><div class="upload-container"><div>修改帖子成功！</div> 正在返回帖子... <a href="/bbs-' +
+            id +
+            '.html">返回主题</a><a href="/bbs/book_view_admin.aspx?id=' +
+            id +
+            '">返回管理</a></div>'
+        );
+      };
+      const result = await editYaohuoTopic({ ...options, fetcher, draft: { ...draft, body: draft.body + '。' } });
+      expect(result.status).toBe(id === '123' ? 'saved' : 'unknown');
+      expect(requests.filter((m) => m === 'POST')).toHaveLength(1);
+      if (id === '123') expect(requests).toEqual(['GET', 'GET', 'POST']);
+    }
+  );
+  it('recognizes the management page only for the current post and outside user content', () => {
+    function read(html: string) {
+      return parseYaohuoTopicDocument(parseHtml(html), html, { id: '123', url: 'https://www.yaohuo.me/bbs-123.html' });
+    }
+    expect(read(opening)).toMatchObject({
+      canEdit: true,
+      yaohuoManagement: { mode: 'manage', topicId: '123', categoryId: '177', page: '1' }
+    });
+    for (const other of [
+      admin.replace('id=123', 'id=321'),
+      admin + '&id=321',
+      'https://example.org' + admin,
+      admin + '&action=delete',
+      admin.replace('admin', 'del')
+    ]) {
+      expect(read(opening.replace(admin, other)).yaohuoManagement).toBeUndefined();
+    }
+    expect(read('<div class="bbscontent">' + opening + '</div>').yaohuoManagement).toBeUndefined();
+  });
+
+  it('recognizes the original password prompt for the owned edit before reading any editable fields', async () => {
+    const visits: string[] = [];
+    const fetcher = async (url: string, init?: RequestInit) => {
+      visits.push(init?.method ?? 'GET');
+      if (url.endsWith('/bbs-123.html')) return new Response(opening);
+      return new Response(
+        '<title>请输入密码</title><form method="post" action="/bbs/book_view_mod.aspx?action=go&id=123&siteid=1000&classid=177&lpage=1">此操作需验证密码<input type="password" name="needpassword"><button type="submit">确认</button></form>'
+      );
+    };
+    await expect(
+      loadYaohuoTopicEditContext({ fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' })
+    ).rejects.toMatchObject({
+      page: { mode: 'edit', topicId: '123', categoryId: '177', page: '1' }
+    });
+    expect(visits).toEqual(['GET', 'GET']);
+  });
+
   it('selects the target post editor when another form comes first', async () => {
     const transport = createTopicEditTransport('yaohuo');
     const fetcher: typeof transport.fetcher = async (url, init) => {

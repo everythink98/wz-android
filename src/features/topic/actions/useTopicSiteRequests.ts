@@ -26,15 +26,19 @@ import {
   runDiscourseTopicAction,
   type YaohuoTopicAction
 } from '@/sources/topicActionGateway';
-import { discourseActionResponseMessage, isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
+import {
+  discourseActionResponseMessage,
+  discourseWriteEvidence,
+  isConfirmedNodeSeekAction
+} from '@/sources/topicInteractions';
 import { useCallback } from 'react';
 import type { ReplyEditTarget } from '../model/types';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import {
   assertReplyChangeReceipt,
   canceledRequest,
   HandledMutationError,
   isLoginRequiredError,
-  isRawUnauthorized,
   observeWriteDelivery,
   type TopicWriteDelivery,
   siteActionFailure,
@@ -56,7 +60,10 @@ type NodeSeekRequestOptions = {
 };
 
 type LinuxDoRequestOptions = {
-  interactionReceipt?: { key: string; accepts: (body: unknown, status?: number) => boolean };
+  // Route actions keep a receipt key. In-post interactions track uncertainty on the post itself.
+  interactionReceipt?: ({ key: string } | { delivery: TopicWriteDelivery }) & {
+    accepts: (body: unknown, status?: number) => boolean;
+  };
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   replyDelivery?: TopicWriteDelivery;
@@ -213,13 +220,7 @@ export function useTopicSiteRequests(
               assertBeforeSend,
               delivery?.dispatchState
             )(input, init);
-          },
-          deleteReplyCommitFetcher: (input, init) =>
-            withRequestBeforeSend(
-              observeWriteDelivery(actionFetcher, replyDelivery, init?.method === 'POST' ? 'POST' : 'GET'),
-              assertBeforeSend,
-              replyDelivery?.dispatchState
-            )(input, init)
+          }
         });
         if (result.status === 'unknown') {
           assertWritableTicket(ticket);
@@ -260,8 +261,18 @@ export function useTopicSiteRequests(
       assertWritableTicket(ticket);
       beforeSend?.();
       const delivery: TopicWriteDelivery | undefined =
-        replyDelivery ?? (interactionReceipt ? { dispatchState: { mayHaveSent: false } } : undefined);
-      let missingReceipt = false;
+        replyDelivery ??
+        (interactionReceipt &&
+          ('delivery' in interactionReceipt ? interactionReceipt.delivery : { dispatchState: { mayHaveSent: false } }));
+      const markUnconfirmed = (key: string) => {
+        assertWritableTicket(ticket);
+        setUnknownAction(key, true);
+      };
+      const pendingVerification = () => {
+        const message = '操作结果待核对。再次点击可读取原站状态。';
+        notify(message);
+        return new HandledMutationError(message, 'failure', 'unconfirmed');
+      };
       try {
         assertWritableTicket(ticket);
         const assertBeforeSend = () => {
@@ -300,6 +311,7 @@ export function useTopicSiteRequests(
           assertBeforeSend();
         }
         const result = await runDiscourseTopicAction(action, {
+          interactionAccepted: interactionReceipt?.accepts,
           fetcher: (input, init) =>
             withRequestBeforeSend(
               observeWriteDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), delivery),
@@ -310,19 +322,19 @@ export function useTopicSiteRequests(
           onUploadProgress,
           userAgent: linuxDoUserAgent()
         });
-        if (
-          ['set-like', 'set-bookmark', 'vote'].includes(action.type) &&
-          isRecord(result) &&
-          (result.success === false || result.failed === true || (Array.isArray(result.errors) && result.errors.length))
-        ) {
+        const accepted = interactionReceipt?.accepts(result, delivery?.status);
+        const evidence = discourseWriteEvidence(result, accepted ? 'applied' : undefined);
+        if (interactionReceipt && isRecord(result) && evidence === 'rejected') {
           assertWritableTicket(ticket);
           const message = discourseActionResponseMessage(result, '原站拒绝了这次操作');
-          if (interactionReceipt) notify(message);
+          notify(message);
           throw new HandledMutationError(message, 'failure', 'site_notice', false, true);
         }
-        if (interactionReceipt && !interactionReceipt.accepts(result, delivery?.status)) {
-          missingReceipt = true;
-          throw new Error('原站未确认这次操作');
+        if (interactionReceipt && (!accepted || evidence !== 'success')) {
+          if ('delivery' in interactionReceipt)
+            throw new HandledMutationError('原站未确认这次操作', 'failure', 'invalid_response', false, false);
+          markUnconfirmed(interactionReceipt.key);
+          throw pendingVerification();
         }
         const receipt = action.type === 'reply' ? discourseReplyReceipt(result, String(action.topicId)) : undefined;
         if (replyChangeTopicId && (action.type === 'edit-post' || action.type === 'delete-post')) {
@@ -348,28 +360,20 @@ export function useTopicSiteRequests(
       } catch (error) {
         if (signal?.aborted || canceledRequest(error)) throw new RequestCanceledError();
         if (error instanceof HandledMutationError || isConfirmedUploadRejection(error)) throw error;
-        if (
-          interactionReceipt &&
-          delivery &&
-          !(isRecord(error) && error.serverRejected === true) &&
-          (missingReceipt || writeDeliveryOutcome(delivery, error) === 'uncertain')
-        ) {
-          assertWritableTicket(ticket);
-          setUnknownAction(interactionReceipt.key, true);
-          if (isLinuxDoCloudflareError(error)) throw error;
-          const message = '操作结果待核对。再次点击可读取原站状态。';
-          notify(message);
-          throw new HandledMutationError(message, 'failure', 'unconfirmed');
-        }
+        const uncertain = delivery && writeDeliveryOutcome(delivery, error) === 'uncertain';
+        const keyedInteraction = uncertain && interactionReceipt && 'key' in interactionReceipt;
+        if (keyedInteraction) markUnconfirmed(interactionReceipt.key);
+        // An expired account and an unconfirmed write are independent observations.
         if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error))
           throw error;
+        if (keyedInteraction) throw pendingVerification();
         const failure = siteActionFailure(error);
         if (isLoginRequiredError(error)) {
           const message = failure.message;
           openLogin('linuxdo', message);
           throw new HandledMutationError(message, 'blocked', 'login_required');
         }
-        if (!replyDelivery) notify(failure.message);
+        if (!replyDelivery && !uncertain) notify(failure.message);
         throw failure;
       }
     },

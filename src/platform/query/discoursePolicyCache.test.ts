@@ -9,6 +9,7 @@ import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
   recordDiscoursePolicyReceipt,
+  submitDiscoursePolicy,
   syncDiscoursePolicyCaches
 } from './discoursePolicyCache';
 
@@ -40,6 +41,29 @@ const account = { identityKey: 'linuxdo:123', sessionEpoch: 7 };
 const key = forumQueryKeys.topic({ source: 'linuxdo', topicId: topic.id, scope, readPlanScope: 'authenticated:7' });
 
 describe('authoritative Discourse policy cache projection', () => {
+  it('reserves a post across entry points and rejects stale settlement after account cleanup', async () => {
+    const client = new QueryClient();
+    const response = Promise.withResolvers<{ confirmed: boolean }>();
+    const pending = submitDiscoursePolicy(client, account, policy, true, async (guard, dispatch) => {
+      guard();
+      dispatch.mayHaveSent = true;
+      return response.promise;
+    });
+    captureDiscoursePolicyRead(client, account, topic.id)({ policy: accepted });
+    await expect(
+      submitDiscoursePolicy(client, account, policy, true, async () => ({ confirmed: true }))
+    ).rejects.toThrow('公告状态已变化');
+    expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeDefined();
+    expect(readDiscoursePolicyWriteBlock(client, { ...account, identityKey: 'linuxdo:456' }, policy)).toBeUndefined();
+    client.clear();
+    await submitDiscoursePolicy(client, account, policy, true, async () => ({ confirmed: false }));
+    response.resolve({ confirmed: true });
+    await pending;
+    captureDiscoursePolicyRead(client, account, topic.id)({ policy });
+    expect(readDiscoursePolicyWriteBlock(client, account, policy)).toBeUndefined();
+    client.clear();
+  });
+
   it('updates existing topic, individual reply and paginated reply policies without changing page metadata', () => {
     const client = new QueryClient();
     const replyKey = forumQueryKeys.reply({

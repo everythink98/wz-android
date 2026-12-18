@@ -2,6 +2,7 @@ import React from 'react';
 import * as Clipboard from 'expo-clipboard';
 
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
+jest.mock('@/features/topic/shareTopicImageFile', () => ({ shareTopicImageFile: jest.fn() }));
 
 jest.mock('react-native', () => {
   const actual = jest.requireActual<typeof import('react-native')>('react-native');
@@ -52,6 +53,12 @@ function renderScenario(id: string) {
 }
 
 describe('topic visual scenarios', () => {
+  it('shows the share preview with an offline example link and its QR code', async () => {
+    const preview = await renderScenario('topic.share.image');
+    expect(preview.getByText('https://visual.invalid/t/000000')).toBeTruthy();
+    expect(preview.getByRole('image', { name: '原帖二维码' })).toBeTruthy();
+  });
+
   it('keeps every required four-site state addressable', () => {
     expect(topicVisualScenarios.filter(({ tags }) => tags.includes('main-post-actions')).map(({ id }) => id)).toEqual([
       'topic.actions.nodeseek.default',

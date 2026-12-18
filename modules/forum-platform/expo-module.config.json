@@ -7,6 +7,7 @@
       "com.wz.reader.ForumTerminalTextModule",
       "com.wz.reader.ImageDownloadModule",
       "com.wz.reader.ReaderFontsModule",
+      "com.wz.reader.StoreOrderJournalModule",
       "com.wz.reader.TopicShareCaptureModule",
       "com.wz.reader.UserApiKeyCryptoModule"
     ]

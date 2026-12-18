@@ -5,6 +5,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { DatabaseSync } from 'node:sqlite';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
+import { YaohuoEditPasswordRequired } from '@/domain/forum/yaohuoTopicManagement';
 import { createTopicProofTransport } from '../../helpers/topicCreationTransport';
 import {
   draftFromTopicEdit,
@@ -157,6 +158,7 @@ function ComposerTestHost({
         onOpenAccount={runtime.openAccount}
         onCheckAccount={runtime.checkAccount}
         onOpenOriginal={jest.fn()}
+        onOpenMyTopics={jest.fn()}
         onManageSources={onManageSources}
       />
     </SafeAreaProvider>
@@ -638,6 +640,78 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     expect(page.controller.draft?.body).toBe(transport.state.body);
     expect(write).not.toHaveBeenCalled();
     expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+  });
+
+  it('keeps a modified Yaohuo draft while requesting a fresh native password check (WRITE-07)', async () => {
+    const { runtime, transport, identity } = createEditSession('yaohuo');
+    const { draft } = await seedEditedLocalDraft('yaohuo', transport, identity, { body: '在手机上保留这个修改' });
+    const read = runtime.getTopicEditContext;
+    runtime.getTopicEditContext = jest
+      .fn<typeof read>()
+      .mockRejectedValueOnce(
+        new YaohuoEditPasswordRequired({ mode: 'edit', categoryId: '213', topicId: '123', page: '1' })
+      )
+      .mockImplementation(read);
+    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    await waitFor(() => expect(page.controller.editPasswordPage?.topicId).toBe('123'));
+    expect(page.controller.draft?.body).toBe(draft.body);
+    await act(() => page.controller.dismissEditPassword?.());
+    expect(page.controller.editPasswordPage).toBeUndefined();
+    expect(page.controller.draft?.body).toBe(draft.body);
+    await act(() => page.controller.reloadContext());
+    await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+    expect(page.controller.draft?.body).toBe(draft.body);
+    expect(transport.writes()).toHaveLength(0);
+  });
+
+  it('checks an uncertain Yaohuo edit inside the current editor without another save (WRITE-07)', async () => {
+    const { runtime, transport, identity } = createEditSession('yaohuo');
+    const { draft } = await seedEditedLocalDraft('yaohuo', transport, identity, { body: '保留我的编辑内容' });
+    writeAttemptRow({ ...unknownEditAttempt('yh-unknown-edit', identity, draft.id), source: 'yaohuo' });
+    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+    await page.attachBridge();
+    expect(page.view.queryByRole('button', { name: '到原站核对' })).toBeNull();
+    const read = jest.spyOn(runtime, 'getTopicEditContext');
+    await fireEvent.press(page.view.getByRole('button', { name: '核对最新内容' }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    expect(page.controller.draft?.body).toBe(draft.body);
+    expect(transport.writes()).toHaveLength(0);
+  });
+
+  it('returns to the native Yaohuo editor using the verified form without another access request (WRITE-07)', async () => {
+    const accountId = nextAccountId(60000);
+    const transport = createTopicEditTransport('yaohuo', accountId);
+    const fetcher = jest.fn<Fetcher>(async (url, init) => {
+      if (url.endsWith('/bbs-123.html'))
+        return new Response(`<div class="subtitle"><a href="/bbs/userinfo.aspx?touserid=${accountId}">本人</a></div>
+          <a href="/bbs/Book_View_admin.aspx?siteid=1000&classid=213&id=123&lpage=1">管理</a>`);
+      if (url.includes('/bbs/book_view_mod.aspx'))
+        return new Response(
+          '<title>请输入密码</title><form method="post" action="/bbs/book_view_mod.aspx?action=go&id=123&siteid=1000&classid=213&lpage=1"><input name="needpassword" type="password"><button type="submit">确认</button></form>'
+        );
+      return transport.fetcher(url, init);
+    });
+    const runtime = createComposerRuntime({ accountId, fetcher });
+    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    await waitFor(() =>
+      expect(page.controller.editPasswordPage).toMatchObject({ mode: 'edit', topicId: '123', categoryId: '213' })
+    );
+    expect(page.controller.draft).toBeNull();
+    const verified = await loadTopicEditContextForSource({
+      source: 'yaohuo',
+      identityKey: 'yaohuo:' + accountId,
+      topicId: '123',
+      fetcher: transport.fetcher,
+      userAgent: 'test'
+    });
+    const requests = fetcher.mock.calls.length;
+    await act(async () => page.controller.resumeEditRead(verified));
+    await waitFor(() => expect(page.controller.editContext?.source).toBe('yaohuo'));
+    expect(page.controller.editPasswordPage).toBeUndefined();
+    expect(page.controller.draft?.body).toBe(transport.state.body);
+    expect(fetcher.mock.calls.length).toBe(requests);
+    expect(fetcher.mock.calls.every(([, init]) => (init?.method || 'GET') === 'GET')).toBe(true);
   });
 
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
@@ -1408,6 +1482,180 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     });
     expect(transport.writes()).toHaveLength(0);
   });
+
+  it.each([
+    { status: 200, receipt: { error: 'upstream timeout' } },
+    { status: 200, receipt: { errors: ['upstream timeout'] } },
+    { status: 499, receipt: { error: 'upstream timeout' } },
+    { status: 401, receipt: { errors: ['写入失败'] }, echo: true },
+    { status: 422, receipt: { errors: ['写入失败'] }, echo: true },
+    { status: 200, receipt: { errors: ['写入失败'] }, echo: true },
+    { status: 200, receipt: { success: true, failed: true }, echo: true },
+    { status: 422, receipt: { errors: ['正文未通过校验'] }, rejected: true }
+  ])(
+    'retains the linux.do edit and checks resubmission for %j (WRITE-07)',
+    async ({ status, receipt, echo, rejected }) => {
+      const { transport, identity, runtime } = createEditSession('linuxdo');
+      const onEdited = jest.fn();
+      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
+      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+      const bridge = await page.attachBridge();
+      const body = '待核对保存结果的完整新正文';
+      await bridge.emitUserEdit(body);
+      const draftId = page.controller.draft!.id;
+      transport.respond(() =>
+        Response.json(
+          { ...receipt, ...(echo && { post: { id: 789, topic_id: 123, post_number: 1, raw: body } }) },
+          { status }
+        )
+      );
+      await actAndWait(() => page.controller.submit());
+      const attempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
+      if (status === 401) expect(runtime.onSessionExpired).toHaveBeenCalledWith('linuxdo', 0);
+      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
+        id: draftId,
+        body,
+        edit: { original: { body: transport.state.body } }
+      });
+      await actAndWait(() => page.controller.submit());
+      expect(onEdited).not.toHaveBeenCalled();
+      expect({ status: attempt?.status, writes: transport.writes().map(({ path }) => path) }).toEqual({
+        status: rejected ? 'rejected' : 'unknown',
+        writes: rejected ? ['/posts/789.json', '/posts/789.json'] : ['/posts/789.json']
+      });
+    }
+  );
+
+  it.each([4, 5])(
+    'holds an HTTP 422 edit with the new title and returned category %i in SQLite (WRITE-07)',
+    async (category) => {
+      const { transport, identity, runtime } = createEditSession('linuxdo');
+      const onEdited = jest.fn();
+      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
+      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+      await page.attachBridge();
+      const title = '需要核对的新版标题';
+      await fireEvent.changeText(page.view.getByLabelText('帖子标题'), title);
+      await actAndWait(() => page.controller.changeCategory('5'));
+      transport.respond(() =>
+        Response.json({ basic_topic: { id: 123, title, category_id: category }, errors: ['保存失败'] }, { status: 422 })
+      );
+      await actAndWait(() => page.controller.submit());
+      const attempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
+      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
+        title,
+        categoryId: '5',
+        edit: { original: { title: transport.state.title, categoryId: '4' } }
+      });
+      await actAndWait(() => page.controller.submit());
+      expect(onEdited).not.toHaveBeenCalled();
+      expect({ status: attempt?.status, writes: transport.writes().map(({ path }) => path) }).toEqual({
+        status: 'unknown',
+        writes: ['/t/-/123.json']
+      });
+    }
+  );
+
+  it.each(['title', 'body', 'both', 'body-after-title'] as const)(
+    'retains a linux.do edit in SQLite when the site echoes the previous %s (WRITE-07)',
+    async (field) => {
+      const { transport, identity, runtime } = createEditSession('linuxdo');
+      const onEdited = jest.fn();
+      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
+      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+      const bridge = await page.attachBridge();
+      const original = { title: transport.state.title, body: transport.state.body };
+      const title = field === 'body' ? original.title : '待核对的新标题';
+      const body = field === 'title' ? original.body : '应完整保留到本机数据库的新正文';
+      if (title !== original.title) await fireEvent.changeText(page.view.getByLabelText('帖子标题'), title);
+      if (body !== original.body) await bridge.emitUserEdit(body);
+      const draftId = page.controller.draft!.id;
+      transport.respond((path) => {
+        if (path === '/t/-/123.json')
+          return field === 'body-after-title'
+            ? undefined
+            : Response.json({ basic_topic: { id: 123, title: original.title } });
+        return Response.json({ post: { id: 789, topic_id: 123, post_number: 1, raw: original.body } });
+      });
+      await actAndWait(() => page.controller.submit());
+      expect(await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123')).toMatchObject({
+        draftId,
+        status: 'unknown'
+      });
+      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
+        id: draftId,
+        title,
+        body,
+        edit: { original: { ...original, ...(field === 'body-after-title' && { title }) } }
+      });
+      expect(onEdited).not.toHaveBeenCalled();
+      expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
+      await actAndWait(() => page.controller.submit());
+      expect(transport.writes().map(({ path }) => path)).toEqual([
+        ...(field === 'body' ? [] : ['/t/-/123.json']),
+        ...(field === 'body' || field === 'body-after-title' ? ['/posts/789.json'] : [])
+      ]);
+    }
+  );
+
+  it('retains a linux.do category move when the topic still belongs to the previous category (WRITE-07)', async () => {
+    const { transport, identity, runtime } = createEditSession('linuxdo');
+    const onEdited = jest.fn();
+    const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
+    await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+    await page.attachBridge();
+    await actAndWait(() => page.controller.changeCategory('5'));
+    transport.respond(() => Response.json({ basic_topic: { id: 123, title: transport.state.title } }));
+    await actAndWait(() => page.controller.submit());
+    expect(await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123')).toMatchObject({ status: 'unknown' });
+    expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
+      categoryId: '5',
+      edit: { original: { categoryId: '4' } }
+    });
+    expect(onEdited).not.toHaveBeenCalled();
+    expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    await actAndWait(() => page.controller.submit());
+    expect(transport.writes().map(({ path }) => path)).toEqual(['/t/-/123.json']);
+  });
+
+  it.each([
+    { status: 200, receipt: { error: 'upstream timeout' } },
+    { status: 200, receipt: { errors: ['upstream timeout'] } },
+    { status: 499, receipt: { error: 'upstream timeout' } },
+    { status: 499, receipt: { success: true, errors: ['upstream timeout'] } }
+  ])(
+    'holds a linux.do create draft for reconciliation after HTTP $status with $receipt (WRITE-07)',
+    async ({ status, receipt }) => {
+      const accountId = nextAccountId();
+      const transport = createTopicProofTransport('success', false, accountId);
+      let posts = 0;
+      const fetcher: Fetcher = async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/posts')) {
+          prepareRequestToSend(init);
+          posts++;
+          return Response.json(receipt, { status });
+        }
+        return transport.fetcher(url, init);
+      };
+      const page = await mountPage(
+        { kind: 'create', initialSource: 'linuxdo' },
+        createComposerRuntime({ accountId, fetcher })
+      );
+      await waitFor(() => expect(page.controller.context?.source).toBe('linuxdo'));
+      const bridge = await page.attachBridge();
+      const title = '发帖超时后仍需核对';
+      const body = '确认提交后的正文仍然完整保留在本机，直到读者核对结果。';
+      await actAndWait(() => page.controller.changeCategory('4'));
+      await fireEvent.changeText(page.view.getByLabelText('帖子标题'), title);
+      await bridge.emitUserEdit(body);
+      await actAndWait(() => page.controller.submit());
+      const identity = `linuxdo:${accountId}`;
+      expect(await readTopicSubmissionAttempt('linuxdo', identity)).toMatchObject({ status: 'unknown' });
+      expect(await loadTopicDraft('linuxdo', identity)).toMatchObject({ title, body });
+      await actAndWait(() => page.controller.submit());
+      expect(posts).toBe(1);
+    }
+  );
 
   it.each(['saved', 'rejected', 'conflict', 'partial'] as const)(
     'settles a terminal %s receipt for THIS draft on page refocus via existing settlement without resending',

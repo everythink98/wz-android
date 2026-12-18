@@ -20,7 +20,7 @@ import {
 } from 'react';
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview';
 import { ChevronDown, CodeXml, Maximize2, Minimize2, Redo2, TextCursorInput, Undo2, X } from 'lucide-react-native';
-import { composerMarkdownIsEmpty, isTopicReplyIntent, sameDraftItems } from '@/domain/forum/structuredComposer';
+import { composerMarkdownIsEmpty, isTopicReplyIntent } from '@/domain/forum/structuredComposer';
 import type {
   ComposerIntent,
   ComposerMode,
@@ -99,6 +99,7 @@ export const StructuredReplyComposer = forwardRef<
     onPickAttachment?: () => void;
     initialMode?: ComposerMode;
     readOnly?: boolean;
+    preview?: boolean;
     intent: ComposerIntent;
     nodeSeekMemberId?: string;
     yaohuoFace?: string;
@@ -147,6 +148,7 @@ export const StructuredReplyComposer = forwardRef<
       onPickAttachment,
       initialMode,
       readOnly = false,
+      preview = false,
       intent,
       nodeSeekMemberId,
       yaohuoFace,
@@ -189,7 +191,6 @@ export const StructuredReplyComposer = forwardRef<
     const uploadAvailable = useCommittedRef(visible && !readOnly && !actionBusy);
     const attachmentUploadBusy = attachmentUploadActivity?.busy === true;
     const isAttachmentUploadInProgress = attachmentUploadActivity?.isInProgress;
-    const currentReadOnly = useCommittedRef(readOnly);
     const mounted = useRef(true);
     useEffect(() => {
       mounted.current = true;
@@ -262,6 +263,7 @@ export const StructuredReplyComposer = forwardRef<
         pendingNodeSeekPolls,
         mode: initialMode ?? mode,
         readOnly,
+        ...(preview && readOnly ? { preview: true as const } : {}),
         ...(memberId ? { nodeSeekMemberId: memberId } : {}),
         ...(intent.site === 'yaohuo' && yaohuoFace !== undefined ? { yaohuoFace } : {}),
         discourseEmoji,
@@ -277,6 +279,7 @@ export const StructuredReplyComposer = forwardRef<
         mode,
         memberId,
         pendingNodeSeekPolls,
+        preview,
         readOnly,
         yaohuoFace
       ]
@@ -610,6 +613,8 @@ export const StructuredReplyComposer = forwardRef<
 
     useEffect(() => {
       if (!modeLoaded || rendererGone) return;
+      // The portal can render once with the sent draft before its owner clears it.
+      if (documentView.phase === 'submitted' && documentLifecycle.belongsTo(intentKey) && content) return;
       if (ready) {
         if (
           !documentLifecycle.belongsTo(intentKey) ||
@@ -621,7 +626,9 @@ export const StructuredReplyComposer = forwardRef<
         else if (documentLifecycle.waitingForReady && !initializationTraceRef.current) watchInitialization();
       }
     }, [
+      content,
       documentLifecycle,
+      documentView.phase,
       modeLoaded,
       ready,
       rendererGone,
@@ -645,11 +652,14 @@ export const StructuredReplyComposer = forwardRef<
 
     useEffect(() => {
       if (ready && (!replacementDocument || documentLifecycle.hasReplacement(replacementDocument)))
-        send({ type: 'SET_READ_ONLY', payload: { readOnly } });
-    }, [documentLifecycle, readOnly, ready, replacementDocument, send]);
+        send({ type: 'SET_READ_ONLY', payload: { readOnly, ...(preview && readOnly ? { preview: true } : {}) } });
+    }, [documentLifecycle, preview, readOnly, ready, replacementDocument, send]);
 
     const requestSnapshot = useCallback(
-      (purpose?: { submission: { documentEpoch: number } } | { closeDocumentEpoch: number }, signal?: AbortSignal) => {
+      (
+        purpose?: { requestId: string; submission: { documentEpoch: number } } | { closeDocumentEpoch: number },
+        signal?: AbortSignal
+      ) => {
         const trace = beginDiagnosticTrace('webview', 'composer-snapshot', {
           site: intent.site,
           isReady: ready,
@@ -663,7 +673,7 @@ export const StructuredReplyComposer = forwardRef<
           finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
           return Promise.reject(new ComposerNotReadyError());
         }
-        const id = nextComposerRequestId('native');
+        const id = purpose && 'requestId' in purpose ? purpose.requestId : nextComposerRequestId('native');
         let cancel: (() => void) | undefined;
         const snapshot = new Promise<ComposerSnapshot>((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -692,7 +702,7 @@ export const StructuredReplyComposer = forwardRef<
           }
           send({
             type: 'REQUEST_SNAPSHOT',
-            payload: { requestId: id, ...purpose, ...(base && { markdownFrom: base.id }) }
+            payload: { ...purpose, requestId: id, ...(base && { markdownFrom: base.id }) }
           });
         });
         if (!signal) return snapshot;
@@ -1360,65 +1370,47 @@ export const StructuredReplyComposer = forwardRef<
       }
     };
 
-    const submit = useCallback(() => {
+    const submit = useCallback(async () => {
       if (writes.submitting || handoffs.image || handoffs.panel || submission.current.actionBusy) return;
       const documentEpoch = documentLifecycle.epoch;
       if (!ownsDocument(documentEpoch) || !submission.current.available) return;
       const request = writes.claimSubmission(documentEpoch);
       if (!request) return;
+      const requestId = nextComposerRequestId('native');
       const ownsSubmission = () => writes.ownsSubmission(request) && ownsDocument(documentEpoch);
       setLocalError('');
-      void requestSnapshot()
-        .then((snapshot) => {
-          if (
-            !ownsSubmission() ||
-            !submission.current.available ||
-            submission.current.actionBusy ||
-            handoffs.image ||
-            handoffs.panel
-          )
-            return;
-          if (snapshot.validationIssues.length) {
-            setLocalError(snapshot.validationIssues[0]!.message);
-            return;
-          }
-          if (snapshot.isEmpty) {
-            setLocalError('请输入回复内容');
-            return;
-          }
-          const settleSubmission: ComposerSubmissionSettlement = async (complete) => {
-            if (!ownsSubmission()) return false;
-            let completed = false;
-            try {
-              // The runtime locks this document while capturing it. Editor transactions can
-              // advance the revision without changing the Markdown or any pending poll.
-              const current = await requestSnapshot({ submission: { documentEpoch } });
-              if (
-                ownsSubmission() &&
-                current.markdown === snapshot.markdown &&
-                current.validationIssues.length === 0 &&
-                sameDraftItems(current.pendingNodeSeekPolls, snapshot.pendingNodeSeekPolls)
-              )
-                completed = complete();
-              return completed;
-            } catch {
-              return false;
-            } finally {
-              // A successful React settlement keeps the old document locked until its replacement INIT.
-              if (!completed && writes.ownsSubmission(request) && documentLifecycle.epoch === documentEpoch)
-                send({ type: 'SET_READ_ONLY', payload: { readOnly: Boolean(currentReadOnly.current) } });
-            }
-          };
-          return submission.current.onSubmit?.(snapshot, settleSubmission);
-        })
-        .catch((snapshotError) => {
-          if (ownsSubmission())
-            setLocalError(snapshotError instanceof Error ? snapshotError.message : '无法取得最新正文');
-        })
-        .finally(() => {
-          writes.releaseSubmission(request);
+      try {
+        const snapshot = await requestSnapshot({ requestId, submission: { documentEpoch } });
+        if (
+          !ownsSubmission() ||
+          !submission.current.available ||
+          submission.current.actionBusy ||
+          handoffs.image ||
+          handoffs.panel
+        )
+          return;
+        if (snapshot.validationIssues.length) {
+          setLocalError(snapshot.validationIssues[0]!.message);
+          return;
+        }
+        if (snapshot.isEmpty) {
+          setLocalError('请输入回复内容');
+          return;
+        }
+        await submission.current.onSubmit?.(snapshot, async (complete) => {
+          if (!ownsSubmission() || !complete()) return false;
+          transitionDocument('submitted');
+          return true;
         });
-    }, [currentReadOnly, documentLifecycle, handoffs, ownsDocument, requestSnapshot, send, submission, writes]);
+      } catch (error) {
+        if (ownsSubmission()) setLocalError(error instanceof Error ? error.message : '无法取得最新正文');
+      } finally {
+        // Success replaces the locked document. Every other exit returns it to the editor.
+        if (writes.ownsSubmission(request) && documentLifecycle.epoch === documentEpoch)
+          send({ type: 'RELEASE_SUBMISSION', payload: { requestId, documentEpoch } });
+        writes.releaseSubmission(request);
+      }
+    }, [documentLifecycle, handoffs, ownsDocument, requestSnapshot, send, submission, transitionDocument, writes]);
 
     const submissionState = { submitting, isSubmitting: () => writes.submitting };
     const replyOptions = headerAccessory?.(submissionState);
@@ -1439,8 +1431,8 @@ export const StructuredReplyComposer = forwardRef<
               key={value}
               accessibilityRole="tab"
               accessibilityLabel={label}
-              accessibilityState={{ selected: active, disabled: readOnly }}
-              disabled={readOnly}
+              accessibilityState={{ selected: active, disabled: readOnly || submitting }}
+              disabled={readOnly || submitting}
               style={[styles.modeButton, active && styles.modeButtonActive]}
               onPress={() => changeMode(value)}
             >
@@ -1458,7 +1450,7 @@ export const StructuredReplyComposer = forwardRef<
           icon={Undo2}
           iconSize={19}
           label="撤销"
-          disabled={readOnly || !ready || !editorState.canUndo}
+          disabled={readOnly || submitting || !ready || !editorState.canUndo}
           onPress={() => send({ type: 'COMMAND', payload: { name: 'undo' } })}
         />
         <IconButton
@@ -1467,7 +1459,7 @@ export const StructuredReplyComposer = forwardRef<
           icon={Redo2}
           iconSize={19}
           label="重做"
-          disabled={readOnly || !ready || !editorState.canRedo}
+          disabled={readOnly || submitting || !ready || !editorState.canRedo}
           onPress={() => send({ type: 'COMMAND', payload: { name: 'redo' } })}
         />
       </>
@@ -1599,7 +1591,7 @@ export const StructuredReplyComposer = forwardRef<
         {onCloseWithConfirmedDraft && (
           <AppButton compact label="按上次草稿收起，最新输入可能丢失" onPress={onCloseWithConfirmedDraft} />
         )}
-        {(!embedded || readOnly) && compactPanel ? (
+        {(!embedded || (readOnly && footerActions)) && compactPanel ? (
           <View testID="structured-composer-footer" style={styles.footer}>
             {embedded ? (
               footerActions
@@ -1622,7 +1614,7 @@ export const StructuredReplyComposer = forwardRef<
                   disabled={
                     controlsDisabled || editorState.isEmpty || Boolean(disabledReason) || yaohuoToolOpen || rendererGone
                   }
-                  onPress={submit}
+                  onPress={() => void submit()}
                 />
               </>
             )}

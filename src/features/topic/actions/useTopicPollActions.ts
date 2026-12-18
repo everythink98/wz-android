@@ -27,7 +27,8 @@ import {
 import { canVotePollOnTopic, topicPollVoteActionKey } from './actionHelpers';
 import { confirmTopicAction } from './topicActionConfirmation';
 import { topicActionDecisionMessage } from './topicActionDecision';
-import { HandledMutationError, isRawUnauthorized, writeDeliveryOutcome } from './topicActionDelivery';
+import { isRawUnauthorized } from '@/platform/network/writeOutcome';
+import { HandledMutationError, writeDeliveryOutcome } from './topicActionDelivery';
 import { updateReplyCache } from './topicReplyWriteCache';
 
 type PollResultApplication = {
@@ -128,7 +129,7 @@ export function useTopicPollActions({
           confirmedWrite = isConfirmedNodeSeekAction(result);
         } catch (error) {
           const outcome = writeDeliveryOutcome({ dispatchState }, error);
-          if (outcome === 'confirmed') {
+          if (outcome === 'confirmed' || (outcome === 'uncertain' && isRawUnauthorized(error))) {
             awaitRead();
             throw error;
           }

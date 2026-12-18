@@ -66,7 +66,8 @@ internal class ForumMediaCloudflareFallbackInterceptor(
     val startedAt = SystemClock.elapsedRealtime()
     val transportGeneration = NetworkProxyRuntime.currentMediaTransportGeneration(generation)
     val source = chain.request().tag(ForumMediaRequestTag::class.java)?.source ?: "anonymous"
-    val recovered = recoverCloudflareMediaChallenge(chain.request(), original, chain.call()) { request, call ->
+    // Reuse the actual wire request after the per-hop referrer and credential policies.
+    val recovered = recoverCloudflareMediaChallenge(original.request, original, chain.call()) { request, call ->
       call?.let { recover(request, it) }
     }
     val outcome = if (recovered === original) "kept-original" else "recovered"
@@ -81,6 +82,7 @@ internal class ForumMediaCloudflareFallbackInterceptor(
 
 internal class ReleasingResponseBody(
   private val delegate: ResponseBody,
+  private val observeBytes: ((Buffer, Long) -> Unit)? = null,
   private val release: () -> Unit
 ) : ResponseBody() {
   private enum class ReleaseClaim { AVAILABLE, CONSUMED }
@@ -91,7 +93,10 @@ internal class ReleasingResponseBody(
 
   private val trackedSource = object : ForwardingSource(delegate.source()) {
     override fun read(sink: Buffer, byteCount: Long): Long = try {
-      super.read(sink, byteCount).also { read -> if (read == -1L) releaseOnce() }
+      super.read(sink, byteCount).also { read ->
+        if (read == -1L) releaseOnce()
+        else if (read > 0) observeBytes?.invoke(sink, read)
+      }
     } catch (error: Throwable) {
       releaseOnce()
       throw error

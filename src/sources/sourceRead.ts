@@ -35,6 +35,7 @@ import { type RequestOptions } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { lazyModule, unsupportedSourceRead } from './readAggregation';
+import type { TopicRecovery } from './readAttempt';
 
 type ReadOptions = RequestOptions & {
   source: Source;
@@ -53,6 +54,7 @@ type TopicReadOptions = SiteReadOptions & {
 
 export function getTopic(
   input: TopicReadOptions & {
+    topicRecovery?: TopicRecovery;
     topic?: Topic;
     diagnosticTrace?: DiagnosticTrace;
     deferTopicExtras?: boolean;
@@ -90,7 +92,7 @@ export function getTopic(
     signal,
     timeoutMs
   };
-  if (source === 'v2ex') return getV2exTopic(id, options);
+  if (source === 'v2ex') return getV2exTopic(id, { ...options, topicRecovery: input.topicRecovery });
   if (source === 'nodeseek')
     return getNodeSeekTopic(
       id,

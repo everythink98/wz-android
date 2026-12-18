@@ -197,7 +197,12 @@ describe('image library saving', () => {
       position: 0,
       length: svgSource.length
     });
-    expect(renderSvgPoster).toHaveBeenCalledWith(svgSource.toString('base64'), null, expect.any(Number));
+    expect(renderSvgPoster).toHaveBeenCalledWith(
+      svgSource.toString('base64'),
+      null,
+      expect.any(Number),
+      expect.any(AbortSignal)
+    );
     const output = vi.mocked(MediaLibrary.Asset.create).mock.calls[0]![0];
     expect(FileSystem.writeAsStringAsync).toHaveBeenCalledWith(output, png, { encoding: 'base64' });
     expect(native.validateInlineImage).toHaveBeenCalledWith(output, 'png');
@@ -248,6 +253,7 @@ describe('image library saving', () => {
     try {
       await vi.waitFor(() => expect(renderSvgPoster).toHaveBeenCalled(), { timeout: 300 });
       controller.abort();
+      expect(vi.mocked(renderSvgPoster).mock.calls[0][3].aborted).toBe(true);
       await expect(saving).rejects.toThrow('取消');
       expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
     } finally {

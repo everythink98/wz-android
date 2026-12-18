@@ -80,15 +80,7 @@ describe('app deep-link navigation', () => {
     const recordedEvents = captureDiagnosticEvents();
     mockGetInitialURL.mockRejectedValue(new Error('https://secret.invalid/private'));
     mockAddEventListener.mockReturnValue({ remove: jest.fn() });
-    const hook = await renderHook(() =>
-      useAppDeepLinkNavigation(
-        { addEventListener: mockAddEventListener, getInitialURL: mockGetInitialURL } as unknown as Pick<
-          typeof Linking,
-          'addEventListener' | 'getInitialURL'
-        >,
-        mockPushTopicRoute
-      )
-    );
+    const hook = await renderMockNavigation();
     await waitFor(() =>
       expect(recordedEvents).toContainEqual(
         expect.objectContaining({ operation: 'deep-link', outcome: 'failure', phase: 'finish' })
@@ -212,87 +204,69 @@ describe('app deep-link navigation', () => {
     }
   });
 
-  it.each(destinationCases)(
-    'sends the complete %s destination to the Topic route',
-    async (_, url, topic, targetReply) => {
-      mockGetInitialURL.mockResolvedValue(null);
-      const events = captureUrlEvents();
-      mockPushTopicRoute.mockReturnValue(true);
+  const appLinks = destinationCases.map(([label, url, topic, target]) => ({
+    label: label + ' app link',
+    url: internalTopicLink(url),
+    topic,
+    target
+  }));
+  const tabLinks = destinationCases.slice(0, 2).map(([label, url, topic, target]) => ({
+    label: label + ' Custom Tab',
+    url,
+    topic,
+    target
+  }));
 
-      const hook = await renderMockNavigation();
-      await waitFor(() => expect(events.onUrl).toBeDefined());
-
-      await act(async () => events.onUrl?.({ url: internalTopicLink(url) }));
-
-      expect(mockPushTopicRoute).toHaveBeenCalledWith(
-        expect.objectContaining({
-          topic: expect.objectContaining(topic),
-          location: { kind: 'reply', target: targetReply }
-        })
-      );
-      await act(async () => hook.unmount());
-    }
-  );
-
-  it.each(destinationCases.slice(0, 2))(
-    'opens the current %s Custom Tab topic URL directly',
-    async (_, url, topic, targetReply) => {
-      mockGetInitialURL.mockResolvedValue(null);
-      const events = captureUrlEvents();
-      mockPushTopicRoute.mockReturnValue(true);
-
-      const hook = await renderMockNavigation();
-      await waitFor(() => expect(events.onUrl).toBeDefined());
-
-      await act(async () => events.onUrl?.({ url }));
-
-      expect(mockPushTopicRoute).toHaveBeenCalledWith(
-        expect.objectContaining({
-          topic: expect.objectContaining(topic),
-          location: { kind: 'reply', target: targetReply }
-        })
-      );
-      await act(async () => hook.unmount());
-    }
-  );
-
-  it('replays a cold-start Custom Tab topic after navigation becomes ready', async () => {
-    const remove = jest.fn();
-    const [, url, topic, targetReply] = destinationCases[1];
-    mockGetInitialURL.mockResolvedValue(url);
-    mockAddEventListener.mockReturnValue({ remove });
-    mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
+  it.each([...appLinks, ...tabLinks])('opens the complete $label destination', async ({ url, topic, target }) => {
+    mockGetInitialURL.mockResolvedValue(null);
+    const events = captureUrlEvents();
+    mockPushTopicRoute.mockReturnValue(true);
 
     const hook = await renderMockNavigation();
-    await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(events.onUrl).toBeDefined());
+    await act(async () => events.onUrl?.({ url }));
 
-    await act(async () => hook.result.current());
-    expect(mockPushTopicRoute).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({
-        topic: expect.objectContaining(topic),
-        location: { kind: 'reply', target: targetReply }
-      })
+    expect(mockPushTopicRoute).toHaveBeenCalledWith(
+      expect.objectContaining({ topic: expect.objectContaining(topic), location: { kind: 'reply', target } })
     );
     await act(async () => hook.unmount());
-    expect(remove).toHaveBeenCalledTimes(1);
   });
+
+  it.each([appLinks[0], tabLinks[1]])(
+    'replays the cold-start $label after navigation becomes ready',
+    async ({ url, topic, target }) => {
+      const remove = jest.fn();
+      mockGetInitialURL.mockResolvedValue(url);
+      mockAddEventListener.mockReturnValue({ remove });
+      mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
+
+      const hook = await renderMockNavigation();
+      await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
+
+      await act(async () => hook.result.current());
+      const destination = expect.objectContaining({
+        topic: expect.objectContaining(topic),
+        location: { kind: 'reply', target }
+      });
+      expect(mockPushTopicRoute).toHaveBeenCalledTimes(2);
+      expect(mockPushTopicRoute).toHaveBeenNthCalledWith(1, destination);
+      expect(mockPushTopicRoute).toHaveBeenNthCalledWith(2, destination);
+      await act(async () => hook.unmount());
+      expect(remove).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it.each([false, true])(
     'keeps a newer warm destination when the initial URL resolves late (ready=%s)',
     async (ready) => {
-      let resolveInitial!: (url: string | null) => void;
-      mockGetInitialURL.mockReturnValue(
-        new Promise((resolve) => {
-          resolveInitial = resolve;
-        })
-      );
+      const initial = Promise.withResolvers<string | null>();
+      mockGetInitialURL.mockReturnValue(initial.promise);
       const events = captureUrlEvents();
       mockPushTopicRoute.mockReturnValue(ready);
       const hook = await renderMockNavigation();
       try {
         await act(async () => events.onUrl?.({ url: 'https://linux.do/t/new/222/9' }));
-        await act(async () => resolveInitial('https://linux.do/t/old/111/3'));
+        await act(async () => initial.resolve('https://linux.do/t/old/111/3'));
         mockPushTopicRoute.mockReturnValue(true);
         await act(async () => hook.result.current());
         expect(mockPushTopicRoute).toHaveBeenLastCalledWith(
@@ -306,7 +280,7 @@ describe('app deep-link navigation', () => {
         );
       } finally {
         await act(async () => {
-          resolveInitial(null);
+          initial.resolve(null);
           await hook.unmount();
         });
       }
@@ -363,36 +337,5 @@ describe('app deep-link navigation', () => {
     await act(async () => events.onUrl?.({ url }));
     expect(mockPushTopicRoute).not.toHaveBeenCalled();
     await act(async () => hook.unmount());
-  });
-
-  it('replays the complete cold-start destination after navigation becomes ready', async () => {
-    const remove = jest.fn();
-    const [, url, topic, targetReply] = destinationCases[0];
-    mockGetInitialURL.mockResolvedValue(internalTopicLink(url));
-    mockAddEventListener.mockReturnValue({ remove });
-    mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
-
-    const hook = await renderMockNavigation();
-    await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
-
-    await act(async () => hook.result.current());
-    expect(mockPushTopicRoute).toHaveBeenCalledTimes(2);
-    expect(mockPushTopicRoute).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        topic: expect.objectContaining(topic),
-        location: { kind: 'reply', target: targetReply }
-      })
-    );
-    expect(mockPushTopicRoute).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({
-        topic: expect.objectContaining(topic),
-        location: { kind: 'reply', target: targetReply }
-      })
-    );
-
-    await act(async () => hook.unmount());
-    expect(remove).toHaveBeenCalledTimes(1);
   });
 });

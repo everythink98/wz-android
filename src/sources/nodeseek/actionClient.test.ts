@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fetchNodeSeekVoteInfo, nodeSeekCreatedPollId, runNodeSeekAction } from './actionClient';
+import {
+  fetchNodeSeekVoteInfo,
+  isConfirmedNodeSeekAction,
+  nodeSeekCreatedPollId,
+  runNodeSeekAction
+} from './actionClient';
 import {
   buildNodeSeekAttendanceRequest,
   buildNodeSeekReplyRequest,
@@ -334,6 +339,26 @@ describe('runNodeSeekAction', () => {
         fetcher: messageFetcher
       })
     ).rejects.toThrow('high risk action');
+  });
+
+  it.each([
+    [200, { success: true, errors: ['operation failed'] }],
+    [200, { success: true, error: 'upstream timeout' }],
+    [200, { error: 'upstream timeout' }],
+    [408, { errors: ['operation failed'] }],
+    [409, { error: 'upstream timeout' }],
+    [499, { error: 'upstream timeout' }],
+    [503, { error: 'upstream timeout' }]
+  ] as const)('keeps a contradictory or transport error unconfirmed (HTTP %i, %j)', async (status, body) => {
+    const payment = buildNodeSeekStardustSendRequest({
+      receive: { receiverMemberId: '42', amount: 2, refId: 100, description: 'Pay', oneTime: true }
+    });
+    for (const request of [payment, buildNodeSeekAttendanceRequest({ random: false })]) {
+      await expect(
+        runNodeSeekAction({ request, fetcher: async () => jsonResponse(body, status) })
+      ).rejects.toMatchObject({ status, serverRejected: false });
+    }
+    expect(isConfirmedNodeSeekAction(body)).toBe(false);
   });
 
   it('only marks confirmed client or application rejections as retry-safe', async () => {

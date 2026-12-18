@@ -29,9 +29,13 @@ import { safeCssColor, stripCssImportant } from './safeCssColor';
 import { isNodeSeekHost } from './sourceCatalog';
 import { bilibiliEmbedUrlFromUrl, nsEmbedFromUrl } from './videoEmbeds';
 import { normalizeMediaReferrerPolicy } from './mediaReferrer';
+import { HLS_PLAYLIST_TYPES } from './mediaTypes';
 import {
   FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE,
   FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE,
+  FORUM_FLOW_AFTER,
+  FORUM_FLOW_BEFORE,
+  forumExpressionLabel,
   parseSrcsetCandidates
 } from './forumContentMedia';
 
@@ -422,16 +426,19 @@ function nodeSeekStickerVideo(node: HTMLElement, baseUrl: string) {
   if (!source) return;
   const width = safeStickerDimension(htmlElementAttribute(node, 'width'));
   const height = safeStickerDimension(htmlElementAttribute(node, 'height'));
-  const alt = htmlElementAttribute(node, 'alt') || htmlElementAttribute(node, 'title') || 'sticker';
+  const alt = forumExpressionLabel(htmlElementAttribute(node, 'alt'), htmlElementAttribute(node, 'title'));
   return replacementNodes(
-    `<${FORUM_VIDEO_STICKER_TAG} class="sticker" src="${escapeHtmlAttribute(source.src)}" data-fallback-src="${escapeHtmlAttribute(source.fallback)}" alt="${escapeHtmlAttribute(alt)}" width="${width}" height="${height}"${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_STICKER_TAG}>`
+    `<${FORUM_VIDEO_STICKER_TAG} class="sticker" src="${escapeHtmlAttribute(source.src)}" data-fallback-src="${escapeHtmlAttribute(source.fallback)}" alt="${escapeHtmlAttribute(alt)}" width="${width}" height="${height}"${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}>${escapeHtmlText(alt)}</${FORUM_VIDEO_STICKER_TAG}>`
   );
 }
 
 function mediaSource(node: HTMLElement, baseUrl: string, sources?: readonly HTMLElement[]) {
   function read(candidate: HTMLElement) {
     const src = sanitizedHttpMediaUrl(htmlElementAttribute(candidate, 'src'), baseUrl);
-    if (src) return { src, type: htmlElementAttribute(candidate, 'type') };
+    if (!src) return;
+    const mediaType = (htmlElementAttribute(candidate, 'type') || '').split(';', 1)[0].trim();
+    const hls = HLS_PLAYLIST_TYPES.includes(mediaType.toLowerCase());
+    return { src, attributes: `src="${escapeHtmlAttribute(src)}"${hls ? ' data-stream-type="hls"' : ''}` };
   }
   const direct = read(node);
   if (direct) return direct;
@@ -444,15 +451,15 @@ function mediaSource(node: HTMLElement, baseUrl: string, sources?: readonly HTML
 function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, root.querySelectorAll('audio'), (node) => {
     const sources = node.querySelectorAll('source');
-    const src = mediaSource(node, baseUrl, sources)?.src;
+    const source = mediaSource(node, baseUrl, sources);
     transformForumElements(node, sources, () => []);
     const fallbackHtml = node.innerHTML.trim();
-    if (!src) {
+    if (!source) {
       return fallbackHtml ? replacementNodes(fallbackHtml) : [];
     }
-    const fallback = fallbackHtml || `<a href="${escapeHtmlAttribute(src)}">打开音频</a>`;
+    const fallback = fallbackHtml || `<a href="${escapeHtmlAttribute(source.src)}">打开音频</a>`;
     return replacementNodes(
-      `<${FORUM_AUDIO_TAG} src="${escapeHtmlAttribute(src)}"${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}>${fallback}</${FORUM_AUDIO_TAG}>`
+      `<${FORUM_AUDIO_TAG} ${source.attributes}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}>${fallback}</${FORUM_AUDIO_TAG}>`
     );
   });
 }
@@ -467,11 +474,9 @@ function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
     if (!source) {
       return [];
     }
-    const mediaType = (source.type || '').split(';', 1)[0].trim();
-    const hls = /^application\/(?:vnd\.apple\.mpegurl|x-mpegurl)$/i.test(mediaType);
     const poster = sanitizedUrlAttribute('src', htmlElementAttribute(node, 'poster') || '', baseUrl) || '';
     return replacementNodes(
-      `<${FORUM_VIDEO_TAG} src="${escapeHtmlAttribute(source.src)}"${hls ? ' data-stream-type="hls"' : ''}${poster ? ` poster="${escapeHtmlAttribute(poster)}"` : ''}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_TAG}>`
+      `<${FORUM_VIDEO_TAG} ${source.attributes}${poster ? ` poster="${escapeHtmlAttribute(poster)}"` : ''}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_TAG}>`
     );
   });
 }
@@ -853,6 +858,8 @@ function sanitizeElementAttributes(
       lower.startsWith('on') ||
       lower === FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE ||
       lower === FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE ||
+      lower === FORUM_FLOW_AFTER ||
+      lower === FORUM_FLOW_BEFORE ||
       lower === 'data-forum-inline-sized'
     ) {
       node.removeAttribute(name);

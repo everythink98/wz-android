@@ -15,6 +15,7 @@ import {
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { TopicRoute } from '@/features/topic/TopicRoute';
+import { QueryTestWrapper } from '../QueryTestWrapper';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
 import { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
@@ -451,7 +452,7 @@ describe('disabled content source route gates', () => {
     );
 
     mockTopicScreen.mockClear();
-    const view = await render(tree('loading'));
+    const view = await render(tree('loading'), { wrapper: QueryTestWrapper });
     const loadingIdentity = (mockTopicScreen.mock.calls.at(-1)?.[0] as { html: { mediaSessionIdentity: string } }).html
       .mediaSessionIdentity;
     await view.rerender(tree('applied'));

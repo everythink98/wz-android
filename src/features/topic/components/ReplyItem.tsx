@@ -273,7 +273,7 @@ function renderReplyContent(props: ReplyItemProps, content: ReplyRenderableConte
       query={part === 'signature' && content.type !== 'codeBlock' ? undefined : query}
       row={content}
       selectable={false}
-      trimTrailingBlockSpacing={row.type === 'reply'}
+      trimTrailingBlockSpacing={row.type === 'reply' || ('last' in row && row.last)}
     />
   );
   return (

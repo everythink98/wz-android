@@ -703,7 +703,7 @@ index 252681d..92bb5d5 100644
  
      controller = builder.build()
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
-index cca66c7..011bcfd 100644
+index cca66c7..c47fa59 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
 @@ -10,6 +10,8 @@ package com.facebook.react.views.scroll
@@ -777,11 +777,15 @@ index cca66c7..011bcfd 100644
              UIManagerType.FABRIC,
          ),
      )
-@@ -75,10 +104,12 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -72,13 +101,16 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+   fun start() {
++    // Fabric can set the prop before attachment. The attach callback must still arm pre-draw.
++    checkNextLayout(reattached = !isListening && flashListAnchor != null)
+     if (isListening) {
+       return
      }
      isListening = true
      uIManager.addUIManagerEventListener(this)
-+    checkNextLayout(reattached = flashListAnchor != null)
    }
  
    /** Stop listening to view hierarchy updates. Should be called before this is destroyed. */
@@ -790,7 +794,7 @@ index cca66c7..011bcfd 100644
      if (!isListening) {
        return
      }
-@@ -86,12 +117,91 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -86,12 +118,92 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
      uIManager.removeUIManagerEventListener(this)
    }
  
@@ -825,7 +829,8 @@ index cca66c7..011bcfd 100644
 +    val requestId = view.requestId()
 +    val binding = flashListAnchor
 +    if (binding == null && requestId == null) return AnchorUpdate.Legacy
-+    if (!scrollView.isAttachedToWindow || !scrollView.isLaidOut ||
++    // Attachment clears isLaidOut even when Fabric has already sized the whole subtree.
++    if (!scrollView.isAttachedToWindow ||
 +        scrollView.width <= 0 || scrollView.height <= 0 || content == null ||
 +        (requestId != null && (content.width <= 0 || content.height <= 0))
 +    ) return AnchorUpdate.WaitingForLayout
@@ -884,7 +889,7 @@ index cca66c7..011bcfd 100644
  
      val newFrame = Rect()
      firstVisibleView.getHitRect(newFrame)
-@@ -100,7 +210,9 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -100,7 +212,9 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
        val deltaX = newFrame.left - prevFirstVisibleFrame.left
        if (deltaX != 0) {
          val scrollX = scrollView.scrollX
@@ -895,7 +900,7 @@ index cca66c7..011bcfd 100644
          this.prevFirstVisibleFrame = newFrame
          if (config.autoScrollToTopThreshold != null && scrollX <= config.autoScrollToTopThreshold) {
            scrollView.reactSmoothScrollTo(0, scrollView.scrollY)
-@@ -110,7 +222,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -110,7 +224,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
        val deltaY = newFrame.top - prevFirstVisibleFrame.top
        if (deltaY != 0) {
          val scrollY = scrollView.scrollY
@@ -905,7 +910,7 @@ index cca66c7..011bcfd 100644
          this.prevFirstVisibleFrame = newFrame
          if (config.autoScrollToTopThreshold != null && scrollY <= config.autoScrollToTopThreshold) {
            scrollView.reactSmoothScrollTo(scrollView.scrollX, 0)
-@@ -121,8 +234,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -121,8 +236,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
  
    private fun computeTargetView() {
      val config = config ?: return
@@ -915,7 +920,7 @@ index cca66c7..011bcfd 100644
  
      val currentScroll = if (horizontal) scrollView.scrollX else scrollView.scrollY
      for (i in config.minIndexForVisible until contentView.childCount) {
-@@ -152,7 +265,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -152,7 +267,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
    }
  
    override fun didMountItems(uiManager: UIManager) {
@@ -928,7 +933,7 @@ index cca66c7..011bcfd 100644
    }
  
    override fun didDispatchMountItems(uiManager: UIManager) {
-@@ -162,4 +279,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+@@ -162,4 +281,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
    override fun didScheduleMountItems(uiManager: UIManager) {
      // noop
    }
@@ -1864,10 +1869,10 @@ index 0000000..3010ba7
 +}
 diff --git a/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt
 new file mode 100644
-index 0000000..c080337
+index 0000000..c333403
 --- /dev/null
 +++ b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,489 @@
 +/*
 + * Copyright (c) Meta Platforms, Inc. and affiliates.
 + *
@@ -2020,6 +2025,43 @@ index 0000000..c080337
 +    checkClamping(ReactScrollView(context), false)
 +    checkClamping(ReactHorizontalScrollView(context), true)
 +    checkClamping(ReactNestedScrollView(context), false)
++  }
++
++  @Test
++  fun contentLaidOutBeforeAttachmentKeepsTheSameFloorWhenAPrecedingPhotoShrinks() {
++    val (scrollView, anchor) = scrollView()
++    val activity = Robolectric.buildActivity(Activity::class.java).setup()
++    val uiManager = mock<UIManager>()
++    Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
++      managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
++          .thenReturn(uiManager)
++      val container = FrameLayout(activity.get())
++      activity.get().setContentView(container)
++      val helper = MaintainVisibleScrollPositionHelper(scrollView, false)
++      try {
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:0")
++        helper.config = MaintainVisibleScrollPositionHelper.Config(0, null)
++        helper.start()
++        helper.didMountItems(uiManager)
++        assertTrue(events.isEmpty())
++        container.addView(scrollView)
++        helper.start()
++        assertTrue(scrollView.isAttachedToWindow)
++        assertFalse(scrollView.isLaidOut)
++        scrollView.viewTreeObserver.dispatchOnPreDraw()
++        assertEquals(1, events.size)
++        scrollView.scrollTo(0, 900)
++        anchor.offsetTopAndBottom(-300)
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:1")
++        helper.didMountItems(uiManager)
++        helper.didMountItems(uiManager)
++        assertEquals(600, scrollView.scrollY)
++        assertEquals(1.0, events.last().internal_getEventData()!!.getDouble("scrollCorrectionRequestId"), 0.0)
++      } finally {
++        helper.stop()
++        activity.pause().stop().destroy()
++      }
++    }
 +  }
 +
 +  @Test
