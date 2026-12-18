@@ -44,6 +44,7 @@ import {
 export interface DirectRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  noStore?: boolean;
 }
 
 type YaohuoReadOptions = Pick<DirectRequestOptions, 'signal' | 'timeoutMs'> & { yaohuoFetcher?: Fetcher };
@@ -58,13 +59,13 @@ function yaohuoUrl(path: string, params: Record<string, string | number>) {
   return `${YAOHUO_BASE_URL}${path}?${query.toString()}`;
 }
 
-function yaohuoRequestInit(userAgent: string): RequestInit {
+function yaohuoRequestInit(userAgent: string, noStore = false): RequestInit {
   return {
     redirect: 'follow',
     headers: {
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      'Cache-Control': 'no-cache',
+      'Cache-Control': noStore ? 'no-cache, no-store' : 'no-cache',
       Pragma: 'no-cache',
       Referer: YAOHUO_BBS_REFERER,
       'Sec-Fetch-Dest': 'document',
@@ -80,7 +81,7 @@ async function requestYaohuoHtml(url: string, fetcher: Fetcher | undefined, opti
   const safeUrl = requireYaohuoRequestUrl(url);
   const response = await fetchWithTimeout(
     safeUrl,
-    yaohuoRequestInit(await resolveWebViewUserAgent(undefined, options.signal)),
+    yaohuoRequestInit(await resolveWebViewUserAgent(undefined, options.signal), options.noStore),
     { fetcher, ...options }
   );
   const html = await response.text();

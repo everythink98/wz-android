@@ -194,8 +194,10 @@ function quickReplyResult(
   const target = data?.displayMode === 'reply' ? quickReplyTarget(data.reply) : undefined;
   const pending = data?.displayMode === 'moderating';
   const legacy = !isJson ? actionMessage(text, 'reply') : undefined;
+  const httpOk = status >= 200 && status < 300;
   const confirmed =
-    legacy?.status === 'confirmed' || (ok === true && code === 'OK' && (data?.displayMode === 'reply' || pending));
+    httpOk &&
+    (legacy?.status === 'confirmed' || (ok === true && code === 'OK' && (data?.displayMode === 'reply' || pending)));
   const rejected = ok === false && !!code && code !== 'OK';
   if (trace)
     markDiagnosticStage(trace, 'parse', {
@@ -206,6 +208,10 @@ function quickReplyResult(
       hasReplyFloor: !!target,
       receiptStatus: confirmed ? (pending ? 'enqueued' : 'posted') : rejected ? 'rejected' : 'unknown'
     });
+  if (!httpOk && !rejected) {
+    // A conflicting success receipt must still require reconciliation before resending.
+    throw Object.assign(new Error(`妖火请求失败：HTTP ${status}`), { serverRejected: ok !== true && code !== 'OK' });
+  }
   if (legacy) return legacy;
   if (!confirmed && !rejected) return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   if (code === 'NEED_LOGIN') throw actionLoginError('expired');
@@ -377,15 +383,21 @@ async function fetchYaohuoActionHtml({
     return { html: '', responseUrl, contentType, status: response.status };
   }
   // The JSON reply includes user-authored HTML. Only the envelope can signal NEED_LOGIN.
+  const isQuickReply = request.method === 'POST' && YAOHUO_REPLY_PATH_PATTERN.test(new URL(url).pathname);
   const isReplyJson =
-    request.method === 'POST' &&
-    (request.path === YAOHUO_REPLY_DELETE_PATH || YAOHUO_REPLY_PATH_PATTERN.test(new URL(url).pathname)) &&
+    (isQuickReply || (request.method === 'POST' && request.path === YAOHUO_REPLY_DELETE_PATH)) &&
     html.trimStart().startsWith('{');
   const loginReason = isReplyJson ? undefined : yaohuoLoginRequirementReason(html, responseUrl);
   if (loginReason) {
     throw actionLoginError(loginReason);
   }
-  if (!response.ok) {
+  // QuickReplyAjax.js reads the site's JSON rejection even when the POST returns 403.
+  const forbiddenReply =
+    isQuickReply &&
+    response.status === 403 &&
+    (!responseUrl || responseUrl === url) &&
+    contentType.split(';')[0]?.trim().toLowerCase() === 'application/json';
+  if (!response.ok && !forbiddenReply) {
     throw new Error(`妖火请求失败：HTTP ${response.status}`);
   }
   return { html, responseUrl, contentType, status: response.status };
@@ -437,7 +449,11 @@ export async function runYaohuoAction({
       request: {
         path,
         method: 'GET',
-        headers: { 'cache-control': 'no-cache', 'user-agent': new Headers(request.headers).get('user-agent') || '' }
+        // The native cookie handler pairs the uncached topic form with its new session before POST.
+        headers: {
+          'cache-control': 'no-cache, no-store',
+          'user-agent': new Headers(request.headers).get('user-agent') || ''
+        }
       }
     });
   if (requestUrl.pathname.toLowerCase() === YAOHUO_FILE_REPLY_PATH || request.replyFiles) {

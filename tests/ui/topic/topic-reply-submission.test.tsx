@@ -26,7 +26,7 @@ import {
   expectLikeVerification,
   setupTopicActions
 } from './topicActionsFixture';
-import { jsonTextResponse } from '../../helpers/jsonResponse';
+import { jsonTextResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
@@ -144,6 +144,36 @@ describe('topic reply submission', () => {
     if (scenario === 'server rejection') expect(notify).toHaveBeenCalledWith('回复失败');
     if (scenario === 'expired reply token') expect(notify).toHaveBeenCalledWith('页面已过期，请刷新后重试');
     expect(notify).not.toHaveBeenCalledWith('回复已提交');
+  });
+
+  it.each([
+    { ok: false, status: 'CSRFERR', message: '页面已更新，请再次提交', retryable: true, csrfToken: 'test-replacement' },
+    { ok: true, status: 'OK', displayMode: 'reply' }
+  ])('keeps the Yaohuo draft on a 403 JSON reply with status $status (WRITE-01)', async (receipt) => {
+    mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+    const topic = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const fetcher = preparedFetcher((url, init) =>
+      init?.method === 'GET'
+        ? new Response(yaohuoReplyFormHtml(topic.id))
+        : withResponseUrl(Response.json(receipt, { status: 403 }), String(url))
+    );
+    const notify = jest.fn();
+    const refreshTopicReplies = jest.fn(async () => 'completed');
+    const { hook } = await seedAndRender({ topicDetail: topic, fetcher, notify, refreshTopicReplies });
+    await changeReplyDraft(hook, '吃');
+    await submitReplyDraft(hook);
+    expect(hook.result.current.topicSession.state.replyContent).toBe('吃');
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('new');
+    expect(refreshTopicReplies).not.toHaveBeenCalled();
+    if (receipt.ok) {
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('草稿已保留'));
+      const alert = mockAlertCancel();
+      await submitReplyDraft(hook);
+      expect(alert.mock.calls[0]?.[0]).toBe('上次回复可能已发送');
+    } else {
+      expect(notify).toHaveBeenCalledWith(receipt.message);
+    }
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
   });
 
   it.each([

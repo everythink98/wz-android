@@ -532,7 +532,7 @@ describe('runYaohuoAction', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('posts the original quick reply form as AJAX through the native read-only cookie jar', async () => {
+  it('gets an uncached topic form and posts the original quick reply through the native cookie jar', async () => {
     const liveForm = `<form name="f" class="custom-form" action="/bbs/book_re.aspx?siteid=1000&amp;classid=177&amp;id=123" method="POST">
       <input type="hidden" name="__CSRFToken" value="fresh-form-value">
       <textarea name="content"></textarea>
@@ -584,6 +584,14 @@ describe('runYaohuoAction', () => {
     });
 
     expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      'https://www.yaohuo.me/bbs-123.html',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ 'cache-control': 'no-cache, no-store', 'sec-fetch-dest': 'document' })
+      })
+    );
     expect(Object.fromEntries(new URLSearchParams(String(fetcher.mock.calls[1]?.[1]?.body)))).toEqual({
       __CSRFToken: 'fresh-form-value',
       action: 'add',
@@ -690,6 +698,69 @@ describe('runYaohuoAction', () => {
     ).rejects.toMatchObject({ loginRequired: true, reason: 'expired' });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+
+  it('reads a directed reply rejection from the 403 JSON envelope without retrying or logging its contents', async () => {
+    const events = captureDiagnosticEvents();
+    const trace = beginDiagnosticTrace('reply', 'submit');
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST')
+        return withResponseUrl(
+          Response.json(
+            { ok: false, status: 'CSRFERR', retryable: true, csrfToken: 'new-secret' },
+            { status: 403, headers: { 'content-type': 'application/json; charset=utf-8' } }
+          ),
+          url
+        );
+      if (url.endsWith('/bbs-123.html')) return htmlResponse(replyForm(), 200, url);
+      if (new URL(url).searchParams.has('tofloor'))
+        return htmlResponse(
+          '<a class="replyicon" href="/bbs/book_re.aspx?id=123&classid=177&reply=11&touserid=22">回复</a>',
+          200,
+          url
+        );
+      return htmlResponse(replyForm('directed-secret', { floor: 11, userId: 22 }), 200, url);
+    });
+    const request = buildYaohuoReplyRequest({ topicId: 123, replyFloor: 11, toUserId: 22, content: '保留回复草稿' });
+    await expect(runYaohuoAction({ request, fetcher, trace })).rejects.toMatchObject({
+      serverRejected: true,
+      message: '页面已过期，请刷新后重试'
+    });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET', 'GET', 'POST']);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        phase: 'parse',
+        status: 403,
+        isJson: true,
+        replyCode: 'CSRFERR',
+        receiptStatus: 'rejected'
+      })
+    );
+    expect(JSON.stringify(events)).not.toMatch(/保留回复草稿|directed-secret|new-secret/);
+  });
+
+  it.each(['different topic', 'foreign site', 'HTML', 'challenge'] as const)(
+    'does not trust a 403 quick reply envelope from %s',
+    async (scenario) => {
+      const request = buildYaohuoReplyRequest({ topicId: 123, content: '吃' });
+      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === 'GET') return htmlResponse(replyForm(), 200, url);
+        const target = new URL(url);
+        if (scenario === 'different topic') target.searchParams.set('id', '456');
+        if (scenario === 'foreign site') target.hostname = 'example.org';
+        const headers = new Headers();
+        if (scenario === 'HTML') headers.set('content-type', 'text/html');
+        if (scenario === 'challenge') headers.set('cf-mitigated', 'challenge');
+        return withResponseUrl(
+          Response.json({ ok: false, status: 'NEED_LOGIN' }, { status: 403, headers }),
+          target.href
+        );
+      });
+      await expect(runYaohuoAction({ request, fetcher })).rejects.toMatchObject(
+        scenario === 'challenge' ? { reason: 'cloudflare' } : { message: '妖火请求失败：HTTP 403' }
+      );
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it('runs the live favorite action once and accepts its favorites-page redirect', async () => {
     const fetcher = favoriteFetcher(() =>

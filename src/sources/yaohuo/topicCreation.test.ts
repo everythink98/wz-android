@@ -69,6 +69,7 @@ describe('Yaohuo topic creation', () => {
       expect(result.status).toBe('unknown');
       expect(result.message.includes('登录')).toBe(login);
       expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
+      expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('cache-control')).toBe('no-cache, no-store');
     }
   });
   it('discovers posting categories from the quick-post directory before opening a category form', async () => {

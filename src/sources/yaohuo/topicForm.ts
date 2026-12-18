@@ -48,7 +48,7 @@ export async function readTopicFormPage(
     ...YAOHUO_ACTION_HEADERS,
     'user-agent': await resolveWebViewUserAgent(userAgent, signal),
     // React Native adds a timestamp to GET URLs when RequestInit.cache is set.
-    'cache-control': operation === 'manage' ? 'no-cache, no-store' : 'no-cache'
+    'cache-control': 'no-cache, no-store'
   };
   const response = await fetchWithTimeout(
     url,

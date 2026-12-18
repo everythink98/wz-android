@@ -475,7 +475,11 @@ internal class CookieResponseContextInterceptor(private val store: ManagedCookie
 }
 
 internal class CookieResponseInterceptor(private val store: ManagedCookieResponses) : Interceptor {
-  private val yaohuo = YaohuoVerificationCookies()
+  private companion object {
+    // React Native builds clients per request. Serialize verification writes to the shared WebView store.
+    val yaohuo = YaohuoVerificationCookies()
+  }
+
   override fun intercept(chain: Interceptor.Chain): Response {
     store.sending(chain.request(), chain.call())
     val response = chain.proceed(chain.request())

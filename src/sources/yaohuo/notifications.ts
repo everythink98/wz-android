@@ -685,7 +685,11 @@ export const yaohuoNotificationAdapter = {
       throw new Error('妖火私信会话标识不正确');
     }
     const read = (url: string) =>
-      fetchYaohuoDocument(url, options.fetcher, { signal: options.signal, timeoutMs: options.timeoutMs });
+      fetchYaohuoDocument(url, options.fetcher, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        noStore: true
+      });
     const { root, page } = await read(item.target.url);
     if (messageId(page.url) !== item.target.messageId) throw new Error('妖火私信会话标识不正确');
     const window = root.querySelector('.msgview-page');

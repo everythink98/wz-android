@@ -786,6 +786,9 @@ describe('Yaohuo notifications', () => {
     ).resolves.toMatchObject({ confirmed: true });
     expect(fetcher.mock.calls).toHaveLength(3);
     expect(new URL(fetcher.mock.calls[1]![0]).searchParams.get('touserid')).toBe('9');
+    for (const [, init] of fetcher.mock.calls.slice(0, 2)) {
+      expect(new Headers(init?.headers).get('cache-control')).toBe('no-cache, no-store');
+    }
   });
 
   it('fails when the clicked message block is absent instead of showing another message', async () => {
@@ -1156,6 +1159,7 @@ describe('Yaohuo unread snapshot scan', () => {
       )
     ).resolves.toEqual({ confirmed: true, message: '发送信息成功！' });
     const postCall = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('cache-control')).toBe('no-cache, no-store');
     const params = new URLSearchParams(String(postCall[1]?.body));
     expect(params.get('toid')).toBe('14030449');
     expect(params.get('touseridlist')).toBe('33126');
@@ -1165,6 +1169,7 @@ describe('Yaohuo unread snapshot scan', () => {
     expect(new Headers(postCall[1]?.headers).get('referer')).toBe(item.target.url);
 
     const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+    expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('cache-control')).toBe('no-cache');
     expect(detail.messages?.[0]?.contentHtml).toContain('https://img.meituan.net/sample.jpg');
     expect(detail.messages?.[0]?.contentHtml).toContain('referrerpolicy="no-referrer"');
     expect(detail.messages?.[0]?.contentHtml).toContain('data-forum-bounded-inline-image="true"');
