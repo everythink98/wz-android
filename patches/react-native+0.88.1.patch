@@ -108,19 +108,129 @@ index 0000000..c1e7c95
 +# Hermes defines _WINDOWS before project() loads the Android toolchain on Windows hosts.
 +remove_definitions(-D_WINDOWS)
 diff --git a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
-index 0a1ea2a..f0b0488 100644
+index 0a1ea2a..4d30bfc 100644
 --- a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
 +++ b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
-@@ -103,7 +103,7 @@ val downloadHermes by
-     tasks.registering(Download::class) {
-       src(
-           providers.provider {
+@@ -6,13 +6,22 @@
+  */
+ 
+ import com.facebook.react.tasks.internal.*
+-import de.undercouch.gradle.tasks.download.Download
++import java.io.IOException
++import java.io.OutputStream
++import java.net.HttpURLConnection
++import java.net.URI
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption.ATOMIC_MOVE
++import java.nio.file.StandardCopyOption.REPLACE_EXISTING
++import java.security.DigestInputStream
++import java.security.MessageDigest
++import java.util.HexFormat
++import java.util.zip.GZIPInputStream
+ import org.apache.tools.ant.taskdefs.condition.Os
+ 
+ plugins {
+   id("signing")
+   alias(libs.plugins.android.library)
+-  alias(libs.plugins.download)
+ }
+ 
+ group = "com.facebook.react"
+@@ -98,30 +107,88 @@ val prefabHeadersDir = File("$buildDir/prefab-headers")
+ // We inject the JSI directory used inside the Hermes build with the -DJSI_DIR config.
+ val jsiDir = File(reactNativeRootDir, "ReactCommon/jsi")
+ 
+-val downloadHermesDest = File(downloadsDir, "hermes.tar.gz")
+-val downloadHermes by
+-    tasks.registering(Download::class) {
+-      src(
+-          providers.provider {
 -            "https://github.com/facebook/hermes/tarball/${hermesVersionProvider.get()}"
-+            "https://github.com/meta/hermes/tarball/${hermesVersionProvider.get()}"
-           },
-       )
-       onlyIfModified(true)
-@@ -119,9 +119,8 @@ val unzipHermes by
+-          },
+-      )
+-      onlyIfModified(true)
+-      overwrite(true)
+-      quiet(true)
+-      useETag("all")
+-      retries(5)
+-      dest(downloadHermesDest)
++abstract class DownloadHermesArchive : DefaultTask() {
++  @get:Input abstract val sources: ListProperty<String>
++  @get:Input abstract val tarSha256: Property<String>
++  @get:OutputFile abstract val archive: RegularFileProperty
++  private val offline = project.gradle.startParameter.isOffline
++
++  // GitHub may recompress an archive. Pin the tar contents, independent of gzip settings.
++  private fun verified(file: File): Boolean {
++    if (!file.isFile) return false
++    val digest = MessageDigest.getInstance("SHA-256")
++    try {
++      file.inputStream().buffered().use { input ->
++        DigestInputStream(GZIPInputStream(input), digest).use {
++          it.transferTo(OutputStream.nullOutputStream())
++        }
++      }
++    } catch (_: IOException) {
++      return false
++    }
++    return HexFormat.of().formatHex(digest.digest()) == tarSha256.get()
++  }
++
++  private fun fetch(source: String, target: File) {
++    val request = URI.create(source).toURL().openConnection() as HttpURLConnection
++    try {
++      request.connectTimeout = 15_000
++      request.readTimeout = 60_000
++      val status = request.responseCode
++      if (status != HttpURLConnection.HTTP_OK) throw IOException("HTTP $status from ${request.url.host}")
++      request.inputStream.use { Files.copy(it, target.toPath(), REPLACE_EXISTING) }
++      if (!verified(target)) throw IOException("Hermes tar SHA-256 mismatch")
++    } finally {
++      request.disconnect()
++    }
++  }
++
++  @TaskAction
++  fun download() {
++    val dest = archive.get().asFile
++    if (verified(dest)) return
++    if (offline) throw GradleException("No verified Hermes archive at $dest in offline mode")
++
++    val urls = sources.get()
++    require(urls.isNotEmpty()) { "No Hermes download source configured" }
++    val temp = File.createTempFile("hermes-", ".part", dest.parentFile)
++    try {
++      for ((index, url) in urls.withIndex()) {
++        try {
++          fetch(url, temp)
++        } catch (e: IOException) {
++          if (index == urls.lastIndex) throw GradleException("Hermes download failed at $url", e)
++          logger.warn("Hermes download failed at $url (${e.message}). Retrying...")
++          Thread.sleep(1000L shl index)
++          continue
++        }
++        Files.move(temp.toPath(), dest.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
++        return
++      }
++    } finally {
++      temp.delete()
+     }
++  }
++}
++
++val downloadHermesDest = File(downloadsDir, "hermes.tar.gz")
++val downloadHermes by tasks.registering(DownloadHermesArchive::class) {
++  val tag = hermesVersionProvider.get().trim()
++  check(tag == "hermes-v260318099.0.5") { "Update the Hermes commit and tar SHA-256 for $tag" }
++  val commit = "9a115f15785851f4ff2747ebb090ddd066fc8ad2"
++  val pinned = "https://codeload.github.com/meta/hermes/legacy.tar.gz/$commit"
++  sources.set(listOf(pinned, "https://github.com/meta/hermes/tarball/$tag", pinned))
++  tarSha256.set("7e871a7bc8820c4e5e2d001b59c91867ab297445c2da791df6be9f172358c54e")
++  archive.set(downloadHermesDest)
++}
+ 
+ val unzipHermes by
+     tasks.registering(Copy::class) {
        dependsOn(downloadHermes)
        from(tarTree(downloadHermesDest)) {
          eachFile {
@@ -132,7 +242,7 @@ index 0a1ea2a..f0b0488 100644
              this.path = this.path.substringAfter("/")
            }
          }
-@@ -158,7 +157,7 @@ fun configureBuildForHermesCommandLineArgs(
+@@ -158,7 +225,7 @@ fun configureBuildForHermesCommandLineArgs(
        ".",
        "-B",
        hermesBuildDir.toString(),
@@ -141,7 +251,7 @@ index 0a1ea2a..f0b0488 100644
        "-DCMAKE_BUILD_TYPE=Release",
    )
    if (enableDebugger) {
-@@ -337,11 +336,12 @@ android {
+@@ -337,11 +404,12 @@ android {
              "--log-level=ERROR",
              "-Wno-dev",
              "-DHERMES_IS_ANDROID=True",
@@ -155,7 +265,7 @@ index 0a1ea2a..f0b0488 100644
              "-DHERMES_BUILD_SHARED_JSI=True",
              "-DHERMES_RELEASE_VERSION=for RN ${version}",
              "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=True",
-@@ -437,6 +437,14 @@ android {
+@@ -437,6 +505,14 @@ android {
    prefab { create("hermesvm") { headers = prefabHeadersDir.absolutePath } }
  }
  

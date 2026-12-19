@@ -1,0 +1,67 @@
+// Run alone from android/: ./gradlew -I ../tests/tooling/hermes-download.gradle :react-native:packages:react-native:ReactAndroid:hermes-engine:checkHermesDownload
+import com.sun.net.httpserver.HttpServer
+import java.security.MessageDigest
+import java.util.zip.GZIPOutputStream
+
+gradle.afterProject { p ->
+    if (p.path != ':packages:react-native:ReactAndroid:hermes-engine') return
+    def download = p.tasks.named('downloadHermes')
+    p.tasks.register('checkHermesDownload') { check ->
+        doLast {
+            def task = download.get()
+            assert !p.gradle.taskGraph.hasTask(task)
+            def gzip = { byte[] bytes ->
+                def out = new ByteArrayOutputStream()
+                new GZIPOutputStream(out).withCloseable { it.write(bytes) }
+                out.toByteArray()
+            }
+            def content = 'locked Hermes source'.bytes
+            def valid = gzip(content)
+            def stale = gzip('another version'.bytes)
+            def cache = new File(check.temporaryDir, 'hermes.tar.gz')
+            task.archive.set(cache)
+            task.tarSha256.set(MessageDigest.getInstance('SHA-256').digest(content).encodeHex().toString())
+
+            def requests = Collections.synchronizedList([])
+            def server = HttpServer.create(new InetSocketAddress('127.0.0.1', 0), 0)
+            def base = "http://127.0.0.1:${server.address.port}"
+            server.createContext('/') { exchange ->
+                def path = exchange.requestURI.path
+                requests.add(path)
+                def status = ['/400': 400, '/404': 404].get(path, 200)
+                def body = path == '/good' ? valid : stale
+                exchange.sendResponseHeaders(status, body.length)
+                exchange.responseBody.withCloseable { it.write(body) }
+            }
+            server.start()
+            try {
+                cache.bytes = valid
+                task.sources.set([base + '/404'])
+                task.download()
+                assert requests.empty
+
+                cache.bytes = stale
+                task.sources.set([base + '/404', base + '/400', base + '/good'])
+                task.download()
+                assert requests == ['/404', '/400', '/good']
+                assert cache.bytes == valid
+
+                requests.clear()
+                cache.bytes = [1, 2, 3] as byte[]
+                task.sources.set([base + '/wrong'])
+                try {
+                    task.download()
+                    assert false : 'A different Hermes archive was accepted'
+                } catch (GradleException expected) {
+                    assert expected.cause instanceof IOException
+                }
+                assert requests == ['/wrong']
+                assert cache.bytes == ([1, 2, 3] as byte[])
+                assert !check.temporaryDir.list().any { it.endsWith('.part') }
+            } finally {
+                server.stop(0)
+                cache.delete()
+            }
+        }
+    }
+}

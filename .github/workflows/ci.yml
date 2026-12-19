@@ -40,7 +40,9 @@ jobs:
         env:
           NATIVE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           NODE_ENV: production
-      - run: ./gradlew :app:compileReleaseKotlin --no-daemon --console=plain
+      - run: |
+          ./gradlew -I ../tests/tooling/hermes-download.gradle :react-native:packages:react-native:ReactAndroid:hermes-engine:checkHermesDownload --no-daemon --console=plain
+          ./gradlew :app:compileReleaseKotlin --no-daemon --console=plain
         working-directory: android
         env:
           NODE_ENV: production
