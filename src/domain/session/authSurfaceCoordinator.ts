@@ -1,4 +1,6 @@
+import { createAuthSurfacePreparation, type AuthSurfacePreparation } from './authSurfacePreparation';
 import type { SessionSite } from './siteSessionState';
+import { isSameSessionScope, type SessionRuntimeSnapshot } from './writableSessionGate';
 
 export type AuthSurface =
   | 'site-verification'
@@ -9,6 +11,23 @@ export type AuthSurface =
   | 'nodeimage-auth'
   | 'nodeseek-login'
   | 'yaohuo-login';
+
+export type AccountSurface = Exclude<AuthSurface, 'site-verification'>;
+
+// The packet document belongs to its topic. Account navigation cannot dismiss it.
+const accountSurfaces = {
+  'linuxdo-login': { source: 'linuxdo', owner: 'account' },
+  'linuxdo-credit': { source: 'linuxdo', owner: 'account' },
+  'linuxdo-packet': { source: 'linuxdo', owner: 'topic' },
+  'linuxdo-store': { source: 'linuxdo', owner: 'account' },
+  'nodeimage-auth': { source: 'nodeseek', owner: 'account' },
+  'nodeseek-login': { source: 'nodeseek', owner: 'account' },
+  'yaohuo-login': { source: 'yaohuo', owner: 'account' }
+} as const satisfies Record<AccountSurface, { source: SessionSite; owner: 'account' | 'topic' }>;
+
+export function accountSurfaceSource(surface: AccountSurface): SessionSite {
+  return accountSurfaces[surface].source;
+}
 
 export type AuthSurfaceCloseReason =
   | 'authoritative-recovery'
@@ -39,9 +58,16 @@ type ClosedAuthSurfaceTicket = AuthSurfaceTicket & {
   shouldReconcile: boolean;
 };
 
+export type AccountSurfacePreparation = AuthSurfacePreparation & {
+  ticket: AuthSurfaceTicket;
+  preserveOnCancel: boolean;
+};
+
 type AuthSurfaceRegistry = {
   generation: number;
   active: Partial<Record<AuthSurface, AuthSurfaceLifecycle>>;
+  // Remains owned after closing until the authoritative account result has been saved.
+  preparations: Partial<Record<SessionSite, AccountSurfacePreparation>>;
   reconciliations: Map<Promise<unknown>, SessionSite>;
   visible: AuthSurface | null;
   nextVisibleInstance: number;
@@ -49,19 +75,21 @@ type AuthSurfaceRegistry = {
   pendingVisibleInstance?: number;
 };
 
-const linuxDoCompanions = ['linuxdo-credit', 'linuxdo-packet', 'linuxdo-store'] as const;
-
-const AUTH_SURFACES: readonly AuthSurface[] = [
-  'site-verification',
-  'linuxdo-login',
-  ...linuxDoCompanions,
-  'nodeimage-auth',
-  'nodeseek-login',
-  'yaohuo-login'
-];
+const accountSurfaceNames = Object.keys(accountSurfaces) as AccountSurface[];
+const linuxDoCompanions = accountSurfaceNames.filter(
+  (surface) => accountSurfaceSource(surface) === 'linuxdo' && surface !== 'linuxdo-login'
+);
+const AUTH_SURFACES: readonly AuthSurface[] = ['site-verification', ...accountSurfaceNames];
 
 export function createAuthSurfaceRegistry(): AuthSurfaceRegistry {
-  return { generation: 0, active: {}, reconciliations: new Map(), visible: null, nextVisibleInstance: 0 };
+  return {
+    generation: 0,
+    active: {},
+    preparations: {},
+    reconciliations: new Map(),
+    visible: null,
+    nextVisibleInstance: 0
+  };
 }
 
 // Failed reconciliations keep their ticket for a later check. Only unfinished work
@@ -124,9 +152,25 @@ export function showAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurf
   registry.visible = surface;
 }
 
+type CloseAuthSurface = (surface: AuthSurface, reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => void;
+
+export function closeDisabledSourceSurfaces(source: SessionSite, close: CloseAuthSurface) {
+  // The read-only verification page owns cancellation when its read plan becomes stale.
+  for (const surface of accountSurfaceNames) {
+    if (accountSurfaceSource(surface) === source) close(surface, 'source-disabled');
+  }
+}
+
+export function closeAccountNavigationSurfaces(close: CloseAuthSurface) {
+  close('site-verification', 'navigation-away');
+  for (const surface of accountSurfaceNames) {
+    if (accountSurfaces[surface].owner === 'account') close(surface, 'navigation-away');
+  }
+}
+
 export function closeOtherAuthSurfaces(
   openingSurface: AuthSurface,
-  close: (surface: AuthSurface, reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => void,
+  close: CloseAuthSurface,
   handoff?: AuthSurfaceHandoff
 ) {
   for (const surface of AUTH_SURFACES) {
@@ -159,6 +203,47 @@ export function isAuthSurfaceVisible(registry: AuthSurfaceRegistry, surface: Aut
   return registry.visible === surface;
 }
 
+export function isAuthTicketOpen(registry: AuthSurfaceRegistry, ticket: AuthSurfaceTicket) {
+  const active = registry.active[ticket.surface];
+  return active?.phase === 'open' && active.generation === ticket.generation;
+}
+
+export function openSurfacePreparation(registry: AuthSurfaceRegistry, source: SessionSite) {
+  const preparation = registry.preparations[source];
+  return preparation && isAuthTicketOpen(registry, preparation.ticket) ? preparation : undefined;
+}
+
+export function beginAccountSurface(
+  registry: AuthSurfaceRegistry,
+  surface: AccountSurface,
+  visible: boolean,
+  readSession: (source: SessionSite) => SessionRuntimeSnapshot,
+  prepare: (account: SessionRuntimeSnapshot, ticket: AuthSurfaceTicket, newlyOpened: boolean) => Promise<void>
+) {
+  const source = accountSurfaceSource(surface);
+  const previous = registry.visible === surface ? openSurfacePreparation(registry, source) : undefined;
+  const existing = previous?.ticket.surface === surface ? previous : undefined;
+  if (existing?.reusable && !existing.error) {
+    // Even a replacement that never mounts inherits the first document's possible cookie changes.
+    existing.preserveOnCancel = false;
+    return { ticket: existing.ticket, preparation: undefined };
+  }
+  const account = readSession(source);
+  const { identityKey, sessionEpoch } = account;
+  const newlyOpened = registry.active[surface]?.phase !== 'open';
+  const ticket = beginAuthSurface(registry, { surface, source, identityKey, sessionEpoch }, visible);
+  const marker = prepare(account, ticket, newlyOpened);
+  const preparation = Object.assign(createAuthSurfacePreparation(!!existing?.reusable && existing.ready, marker), {
+    ticket,
+    preserveOnCancel:
+      (surface === source + '-login' || surface === 'linuxdo-store') &&
+      !account.sessionTransitionPending &&
+      account.identityTrust !== 'unknown'
+  });
+  registry.preparations[source] = preparation;
+  return { ticket, preparation };
+}
+
 export function beginAuthSurface(
   registry: AuthSurfaceRegistry,
   input: Omit<AuthSurfaceTicket, 'generation'>,
@@ -184,7 +269,6 @@ export function finishAuthSurface(
   registry: AuthSurfaceRegistry,
   surface: AuthSurface,
   closeReason: AuthSurfaceCloseReason,
-  retainWhileReconciling = false,
   handoff?: AuthSurfaceHandoff
 ): ClosedAuthSurfaceTicket | null {
   if (registry.visible === surface) {
@@ -205,7 +289,7 @@ export function finishAuthSurface(
       (closeReason !== 'initialization-incomplete' || surface === 'linuxdo-packet')
   };
   // Disabling a source does not confirm any session changes made by its open page.
-  if (retainWhileReconciling && closeReason !== 'authoritative-recovery') {
+  if (closeReason !== 'authoritative-recovery') {
     registry.active[surface] = {
       ...lifecycle,
       phase: closed.shouldReconcile ? 'reconciling' : 'awaiting-retry',
@@ -247,13 +331,20 @@ export function hasOpenAuthDocument(registry: AuthSurfaceRegistry, source: Sessi
 export function claimAuthSurfaceReconciliation(
   registry: AuthSurfaceRegistry,
   source: SessionSite,
-  options: { onlyTickets?: readonly AuthSurfaceTicket[]; open?: { surface?: AuthSurface; generation?: number } }
+  options: {
+    onlyTickets?: readonly AuthSurfaceTicket[];
+    open?: { surface?: AuthSurface; generation?: number };
+    untouchedLogin?: boolean;
+  }
 ) {
   const contains = (tickets: readonly AuthSurfaceTicket[], ticket: AuthSurfaceTicket) =>
     tickets.some((candidate) => candidate.surface === ticket.surface && candidate.generation === ticket.generation);
   const reconciling = () =>
-    Object.values(registry.active).filter((ticket) => ticket?.source === source && ticket.phase !== 'open');
+    Object.values(registry.active).filter(
+      (ticket): ticket is AuthSurfaceLifecycle => ticket?.source === source && ticket.phase !== 'open'
+    );
   const { onlyTickets, open } = options;
+  const preparation = registry.preparations[source];
   const tickets = onlyTickets ? reconciling().filter((ticket) => contains(onlyTickets, ticket)) : reconciling();
   const openHandoff =
     open &&
@@ -264,19 +355,56 @@ export function claimAuthSurfaceReconciliation(
         (!open.surface || ticket.surface === open.surface) &&
         (open.generation === undefined || ticket.generation === open.generation)
     );
+  const isCurrent = () =>
+    registry.preparations[source] === preparation &&
+    (!openHandoff || registry.active[openHandoff.surface] === openHandoff) &&
+    tickets.every((ticket) => {
+      const current = registry.active[ticket.surface];
+      return !current || current.generation === ticket.generation;
+    });
   return {
     tickets,
     openHandoff,
-    isCurrent: () =>
-      (!openHandoff || registry.active[openHandoff.surface] === openHandoff) &&
-      tickets.every((ticket) => {
-        const current = registry.active[ticket.surface];
-        return !current || current.generation === ticket.generation;
-      }),
+    preparation,
+    untouchedTicket:
+      options.untouchedLogin &&
+      preparation?.preserveOnCancel &&
+      tickets.length === 1 &&
+      contains(tickets, preparation.ticket)
+        ? preparation.ticket
+        : undefined,
+    needsLinuxDoHandoff: source === 'linuxdo' && (tickets.length > 0 || Boolean(openHandoff)),
+    unmountLogin:
+      source !== 'linuxdo' && tickets.some((ticket) => ticket.surface === source + '-login') ? source : undefined,
+    isCurrent,
+    ownsDocuments: () => isCurrent() && !hasOpenAuthDocument(registry, source, openHandoff),
     canComplete: () =>
+      isCurrent() &&
       !hasOpenAuthSurfaceTicket(registry, source, openHandoff) &&
       reconciling().every((ticket) => contains(tickets, ticket))
   };
+}
+
+/** Only a continuing foreground read can use these exceptions. Writes and background reads keep the barrier. */
+export function allowsForegroundReadDuringHandoff(
+  registry: AuthSurfaceRegistry,
+  snapshot: SessionRuntimeSnapshot,
+  appActive: boolean,
+  recovery: (Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'> & { surfaceGeneration: number }) | undefined
+) {
+  if (!snapshot.sessionTransitionPending || snapshot.identityTrust !== 'confirmed') return false;
+  if (snapshot.source === 'yaohuo') {
+    const ticket = registry.active['site-verification'];
+    return ticket?.source === 'yaohuo' && isSameSessionScope(ticket, snapshot);
+  }
+  if (snapshot.source !== 'nodeseek' || !snapshot.sourceEnabled || !appActive || !recovery) return false;
+  const surface = registry.active['nodeseek-login'];
+  return (
+    isSameSessionScope(recovery, snapshot) &&
+    surface?.phase === 'open' &&
+    surface.generation === recovery.surfaceGeneration &&
+    isAuthSurfaceVisible(registry, 'nodeseek-login')
+  );
 }
 
 export function hasAuthSurfaceBarrierForSource(registry: AuthSurfaceRegistry, source: SessionSite) {

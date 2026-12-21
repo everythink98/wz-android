@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef } from 'react';
+export { useOwnerSignal as useDialogSignal } from '@/ui/hooks/useScopedVisit';
 
 export type DialogButton = {
   text: string;
@@ -25,21 +25,6 @@ type DialogHost = { render: (dialog: DialogRequest | null) => void };
 
 const hosts = new Set<DialogHost>();
 let active: { host: DialogHost; dialog: DialogRequest } | null = null;
-
-// For dialogs owned by a particular opening or visit, without their own request controller.
-export function useDialogSignal(owner: object | null) {
-  const current = useRef<{ owner: object; signal: AbortSignal } | null>(null);
-  useLayoutEffect(() => {
-    if (!owner) return;
-    const controller = new AbortController();
-    current.current = { owner, signal: controller.signal };
-    return () => {
-      current.current = null;
-      controller.abort();
-    };
-  }, [owner]);
-  return useCallback(() => (current.current?.owner === owner ? current.current.signal : null), [owner]);
-}
 
 export function attachDialogHost(render: DialogHost['render']) {
   const host = { render };

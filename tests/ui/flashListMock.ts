@@ -41,6 +41,12 @@ function renderOptional(ReactModule: typeof React, value: unknown): React.ReactN
     : (value as React.ReactNode);
 }
 
+// For fixtures reporting a settled viewport. Use the real manager when callback timing matters.
+export function reportSettledViewability(props: AnyProps, event: unknown) {
+  for (const pair of props.viewabilityConfigCallbackPairs ?? []) pair.onViewableItemsChanged?.(event);
+  props.onViewableItemsChanged?.(event);
+}
+
 export function createFlashListMock(options: FlashListMockOptions = {}) {
   const ReactModule = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');

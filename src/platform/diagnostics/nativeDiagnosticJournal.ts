@@ -62,22 +62,38 @@ export type DiagnosticJournalSnapshot = {
   health: Record<string, number | boolean>;
 };
 
-export async function readDiagnosticJournal(deadline = Date.now() + 5_000): Promise<DiagnosticJournalSnapshot> {
+export const DIAGNOSTIC_READ_TIMEOUT_MS = 5_000;
+
+export class DiagnosticDeadlineError extends Error {
+  constructor() {
+    super('diagnostic preparation timeout');
+  }
+}
+
+export async function beforeDiagnosticDeadline<T>(read: () => Promise<T>, deadline: number): Promise<T> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new DiagnosticDeadlineError();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new DiagnosticDeadlineError()), remaining);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function readDiagnosticJournal(
+  deadline = Date.now() + DIAGNOSTIC_READ_TIMEOUT_MS
+): Promise<DiagnosticJournalSnapshot> {
   const empty = { jsLines: '', nativeLines: '', crashLines: '', health: {} };
   const module = nativeDiagnosticJournal();
   if (!module?.snapshot) return { ...empty, status: 'unavailable' };
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) return { ...empty, status: 'timeout' };
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const outcome = await Promise.race([
-      module.snapshot().then((value) => ({ kind: 'snapshot', value }) as const),
-      new Promise<{ kind: 'timeout' }>((resolve) => {
-        timer = setTimeout(() => resolve({ kind: 'timeout' }), remaining);
-      })
-    ]);
-    if (outcome.kind === 'timeout') return { ...empty, status: 'timeout' };
-    const result = outcome.value;
+    const result = await beforeDiagnosticDeadline(() => module.snapshot!(), deadline);
     if (!result || typeof result !== 'object') return { ...empty, status: 'failed' };
     const raw = result as Record<string, unknown>;
     const health: Record<string, number | boolean> = {};
@@ -110,9 +126,7 @@ export async function readDiagnosticJournal(deadline = Date.now() + 5_000): Prom
       crashLines: typeof raw.crashLines === 'string' ? raw.crashLines : '',
       health
     };
-  } catch {
-    return { ...empty, status: 'failed' };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
+  } catch (error) {
+    return { ...empty, status: error instanceof DiagnosticDeadlineError ? 'timeout' : 'failed' };
   }
 }

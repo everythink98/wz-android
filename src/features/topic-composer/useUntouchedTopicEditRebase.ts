@@ -13,7 +13,7 @@ import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { readTopicDraftAndAttempt } from '@/platform/persistence/topicDrafts';
 import { RequestCanceledError } from '@/platform/network/request';
-import { isUnresolvedSubmission, restoredSubmission } from './topicDraftState';
+import { isUnresolvedSubmission, restoredSubmission } from '@/domain/forum/topicDraftState';
 import { TopicDraftConflictError } from './useTopicDraftPersistence';
 
 type RemoteEditReplacement = {

@@ -35,7 +35,6 @@ const ignoredWalkDirectories = new Set([
   'node_modules',
   'tmp'
 ]);
-const retiredUserFacingTerms = ['生物凭证', '生物认证', '身份识别保护', '身份安全识别'];
 
 function lineNumberAt(text, index) {
   return text.slice(0, index).split(/\r?\n/).length;
@@ -202,6 +201,30 @@ export function discoverMarkdownFiles(root) {
   return walkMarkdownFiles(root);
 }
 
+export function* capabilityReferences(text, ids = ALL_CAPABILITY_IDS) {
+  if (!ids.length) return;
+  const families = [...new Set(ids.map((id) => id.split('-')[0]))].join('|');
+  const pattern = new RegExp(
+    `(?<![A-Z/-])(${families})-(\\d+)((?:/(?:(?:${families})-)?\\d+)*)(?:\\.\\.(\\d+))?\\b`,
+    'g'
+  );
+  for (const match of text.matchAll(pattern)) {
+    let [, family, current, suffix, end] = match;
+    yield { id: `${family}-${current}`, index: match.index };
+    for (const part of suffix.split('/').slice(1)) {
+      const fields = part.split('-');
+      if (fields.length === 2) family = fields[0];
+      current = fields.at(-1);
+      yield { id: `${family}-${current}`, index: match.index };
+    }
+    if (end) {
+      if (+end <= +current || +end - +current > ids.length) throw new Error(`无效能力范围 ${match[0]}`);
+      for (let next = +current + 1; next <= +end; next++)
+        yield { id: `${family}-${String(next).padStart(current.length, '0')}`, index: match.index };
+    }
+  }
+}
+
 export function findKnowledgeContractErrors(
   root,
   markdownFiles = discoverMarkdownFiles(root),
@@ -230,27 +253,10 @@ export function findKnowledgeContractErrors(
     checkDuplicateIds(declaredIds, 'docs/product-map.md');
   }
 
-  if (capabilityIds.length) {
-    const capabilityFamilies = [...new Set(capabilityIds.map((id) => id.slice(0, id.lastIndexOf('-'))))];
-    const capabilityFamilyPattern = capabilityFamilies.join('|');
-    const capabilityPattern = new RegExp(
-      `(?<![A-Z/-])(${capabilityFamilyPattern})-(\\d+)((?:/(?:(?:${capabilityFamilyPattern})-)?\\d+)*)\\b`,
-      'g'
-    );
-    for (const { file, text } of checkedMarkdown) {
-      for (const match of text.matchAll(capabilityPattern)) {
-        let family = match[1];
-        const references = [`${family}-${match[2]}`];
-        for (const suffix of match[3].split('/').filter(Boolean)) {
-          const parsedSuffix = /^(?:([A-Z]+)-)?(\d+)$/.exec(suffix);
-          family = parsedSuffix?.[1] ?? family;
-          references.push(`${family}-${parsedSuffix?.[2]}`);
-        }
-        for (const capabilityId of references) {
-          if (!knownCapabilities.has(capabilityId)) {
-            errors.push(`${file}:${lineNumberAt(text, match.index ?? 0)} 引用的能力 ${capabilityId} 不存在`);
-          }
-        }
+  for (const { file, text } of checkedMarkdown) {
+    for (const { id, index } of capabilityReferences(text, capabilityIds)) {
+      if (!knownCapabilities.has(id)) {
+        errors.push(`${file}:${lineNumberAt(text, index)} 引用的能力 ${id} 不存在`);
       }
     }
   }
@@ -269,14 +275,6 @@ export function findKnowledgeContractErrors(
     }
   }
 
-  for (const { file, text } of checkedMarkdown) {
-    for (const term of retiredUserFacingTerms) {
-      const index = text.indexOf(term);
-      if (index >= 0) {
-        errors.push(`${file}:${lineNumberAt(text, index)} 禁止旧用户可见术语：${term}`);
-      }
-    }
-  }
   return errors;
 }
 

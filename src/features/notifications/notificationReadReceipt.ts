@@ -1,4 +1,3 @@
-import type { QueryClient } from '@tanstack/react-query';
 import type {
   ForumNotification,
   NotificationDetail,
@@ -6,7 +5,7 @@ import type {
   PrivateTopicTimings
 } from '@/domain/notifications/models';
 import type { RequestDispatchState } from '@/platform/network/request';
-import type { forumWriteReceiptKeys } from '@/platform/query/serverState';
+import type { ForumWrites, NotificationReadState, SettledMark } from '@/platform/query/forumWrites';
 
 type Attempt = {
   token: symbol;
@@ -17,13 +16,6 @@ type Attempt = {
 };
 type ViewportReading = { topicTime: number; timings: Record<number, number> };
 const privateReadDwellMs = 1000;
-type SettledMark = {
-  phase: 'idle' | 'confirmed' | 'retryable';
-  messages: ReadonlyMap<string, 'attempted' | 'confirmed'>;
-  confirmedPrivateFloor: number;
-  unconfirmedPrivateFloor?: number;
-};
-export type NotificationReadState = SettledMark | { phase: 'pending'; previous: SettledMark; token: symbol };
 const idle: SettledMark = { phase: 'idle', messages: new Map(), confirmedPrivateFloor: 0 };
 
 // Discourse confirms a private topic through a floor. A later read can settle an earlier lost receipt.
@@ -53,30 +45,40 @@ export function notificationReadTarget({ source, target, id, remoteReadId }: For
   return JSON.stringify(['item', id]);
 }
 
-export function notificationReadMessageIds(item: ForumNotification, detail: NotificationDetail) {
-  if (item.source === 'nodeseek' && item.target.type === 'private-conversation') return detail.unreadMessageIds ?? [];
+export function notificationReadTargets(item: ForumNotification, detail: NotificationDetail) {
+  if (item.source === 'nodeseek' && item.target.type === 'private-conversation') {
+    const unread = detail.unreadMessageIds ?? [];
+    const unknown = detail.unknownReadMessageIds;
+    // Only explicit unread IDs can be sent. An unresolved incoming message still needs a read.
+    return { unread, unknown, pending: unknown ? [...unread, ...unknown] : unread };
+  }
   if (item.target.type === 'chat-channel' && !item.remoteReadId) {
     const latest = detail.messages?.at(-1);
-    return latest ? [latest.id] : [];
+    const unread = latest ? [latest.id] : [];
+    return { unread, pending: unread };
   }
 }
 
-type ReadKey = ReturnType<typeof forumWriteReceiptKeys.notificationRead>;
+function publishMark(session: ForumWrites, target: string, state: NotificationReadState) {
+  if (!session.active) return;
+  session.marks.set(target, state);
+  session.notify();
+}
 
-export function observePrivateProgress(client: QueryClient, key: ReadKey, lastRead: number | undefined) {
-  if (lastRead === undefined) return;
-  const state = client.getQueryData<NotificationReadState>(key) ?? idle;
+export function observePrivateProgress(session: ForumWrites, target: string, lastRead: number | undefined) {
+  if (!session.active || lastRead === undefined) return;
+  const state = session.marks.get(target) ?? idle;
   const previous = state.phase === 'pending' ? state.previous : state;
   if (lastRead <= previous.confirmedPrivateFloor) return;
   const progress = privateReadProgress(previous, lastRead);
   const next: NotificationReadState = state.phase === 'pending' ? { ...state, previous: progress } : progress;
-  client.setQueryData<NotificationReadState>(key, next);
+  publishMark(session, target, next);
 }
 
-export function createNotificationReadReceipt(client: QueryClient, key: ReadKey) {
-  // The session owns receipts. Only the initiating view owns the request and its reading time.
-  const read = () => client.getQueryData<NotificationReadState>(key) ?? idle;
-  const publish = (state: NotificationReadState) => client.setQueryData<NotificationReadState>(key, state);
+export function createNotificationReadReceipt(session: ForumWrites, target: string) {
+  // Only the initiating view owns the request and its reading time.
+  const read = () => session.marks.get(target) ?? idle;
+  const publish = (state: NotificationReadState) => publishMark(session, target, state);
   const confirmedFloor = () => {
     const state = read();
     return (state.phase === 'pending' ? state.previous : state).confirmedPrivateFloor;
@@ -160,7 +162,7 @@ export function createNotificationReadReceipt(client: QueryClient, key: ReadKey)
   const recheckPrivateRead = () => {
     cancelPrivateWake();
     const state = read();
-    if (!viewport?.floors.length || !privateObservation || state.phase === 'pending') return;
+    if (!session.active || !viewport?.floors.length || !privateObservation || state.phase === 'pending') return;
     const { lastRead, onReady } = privateObservation;
     const readThrough = Math.max(lastRead ?? 0, state.confirmedPrivateFloor, state.unconfirmedPrivateFloor ?? 0);
     advanceViewport(performance.now());
@@ -176,17 +178,19 @@ export function createNotificationReadReceipt(client: QueryClient, key: ReadKey)
     if (Number.isFinite(delay)) privateWake = setTimeout(recheckPrivateRead, delay);
   };
   return {
+    subscribe: session.subscribe,
+    snapshot: read,
     owns: (attempt: Attempt) => Boolean(owned(attempt)),
     stopPrivateReading,
     schedulePrivateRead(lastRead: number | undefined, onReady: (reading: PrivateTopicTimings) => void) {
-      observePrivateProgress(client, key, lastRead);
+      observePrivateProgress(session, target, lastRead);
       privateObservation = { lastRead, onReady };
       recheckPrivateRead();
     },
     privateTopicTimings,
     preparePrivateRead(attempt: Attempt, reading: PrivateTopicTimings, lastRead: number | undefined) {
       if (!owned(attempt)) return;
-      observePrivateProgress(client, key, lastRead);
+      observePrivateProgress(session, target, lastRead);
       const through = confirmedFloor();
       const entries = Object.entries(reading.timings).filter(([floor]) => Number(floor) > through);
       if (!entries.length) return;
@@ -196,7 +200,7 @@ export function createNotificationReadReceipt(client: QueryClient, key: ReadKey)
         // The preflight is authoritative even if the subsequent POST or readback fails.
         reconcileProgress(floor: number) {
           if (!owned(attempt)) return floor;
-          observePrivateProgress(client, key, floor);
+          observePrivateProgress(session, target, floor);
           return confirmedFloor();
         }
       };
@@ -210,6 +214,7 @@ export function createNotificationReadReceipt(client: QueryClient, key: ReadKey)
       if (!floors.length) cancelPrivateWake();
     },
     canMarkAutomatically(ids?: readonly string[]) {
+      if (!session.active) return false;
       const state = read();
       return (
         state.phase === 'idle' || (state.phase !== 'pending' && Boolean(ids?.some((id) => !state.messages.has(id))))
@@ -217,7 +222,7 @@ export function createNotificationReadReceipt(client: QueryClient, key: ReadKey)
     },
     begin(privateTimings?: PrivateTopicTimings) {
       const state = read();
-      if (state.phase === 'pending') return null;
+      if (!session.active || state.phase === 'pending') return null;
       cancelPrivateWake();
       const privateReading = privateTimings && {
         through: Math.max(...Object.keys(privateTimings.timings).map(Number)),

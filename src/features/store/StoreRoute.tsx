@@ -36,7 +36,7 @@ import {
   type StoreStackParams
 } from './StoreContext';
 import { StoreMessagesScreen } from './StoreMessagesScreen';
-import { storeAccountActionLabel, useStoreRouteRuntime } from './StoreRouteRuntime';
+import { useStoreRouteRuntime } from './StoreRouteRuntime';
 import { useStoreConnection } from './useStoreConnection';
 
 const Stack = createNativeStackNavigator<StoreStackParams>();
@@ -57,13 +57,13 @@ const titles: Record<StoreDestination['kind'], string> = {
 function useStoreGate(target: StoreDestination, page: string) {
   const { user, status } = useStore();
   const { error, reload, phase, confirmed, checkAccount } = useStoreOwner();
-  const { session: forum } = useStoreRouteRuntime();
+  const { session: forum, accountAction } = useStoreRouteRuntime();
   if (user && !confirmed) {
     if (forum.loggingOut || forum.isVerifying) return <LoadingState text={forum.summaryLabel} />;
     return (
       <RecoverableEmptyState
         message="继续使用士多前，需要先确认当前 L 站账号。"
-        actionLabel={storeAccountActionLabel(forum)}
+        actionLabel={accountAction.label}
         onAction={() => checkAccount(page)}
       />
     );
@@ -146,11 +146,7 @@ function StorePage({ navigation, route }: StorePageProps) {
   const value = useStorePage(navigation);
   const {
     catalogs: { change },
-    phase,
-    confirmed,
-    skip,
-    checkAccount,
-    confirm
+    phase
   } = useStoreOwner();
   const { target } = route.params;
   // The entry page exists before the nested navigator persists its first
@@ -167,9 +163,7 @@ function StorePage({ navigation, route }: StorePageProps) {
   return (
     <StorePageProvider value={value}>
       <Content target={target} page={page} />
-      {value.active && phase === 'prompt' ? (
-        <ConnectSheet confirmed={confirmed} skip={skip} confirm={confirmed ? confirm : () => checkAccount(page)} />
-      ) : null}
+      {value.active && phase === 'prompt' ? <ConnectSheet page={page} /> : null}
     </StorePageProvider>
   );
 }

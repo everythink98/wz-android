@@ -15,14 +15,14 @@ export async function setLinuxDoPolicyAcceptance({
 }: RequestOptions & {
   policy: DiscoursePostPolicy;
   accepted: boolean;
-  assertCurrent?: () => void;
-  dispatchState?: RequestDispatchState;
+  assertCurrent: () => void;
+  dispatchState: RequestDispatchState;
   userAgent?: string;
 }): Promise<{ confirmed: boolean; message?: string }> {
   if (!/^[1-9]\d*$/.test(policy.postId)) throw new Error('公告帖子信息不完整');
   if (!(accepted ? policy.canAccept : policy.canRevoke)) throw new Error('原站未允许此公告操作，请刷新后重试');
-  const read = assertCurrent ? withRequestBeforeSend(fetcher, assertCurrent) : fetcher;
-  const write = dispatchState ? withRequestBeforeSend(fetcher, () => assertCurrent?.(), dispatchState) : read;
+  const read = withRequestBeforeSend(fetcher, assertCurrent);
+  const write = withRequestBeforeSend(fetcher, assertCurrent, dispatchState);
   const result = await runLinuxDoAction({
     fetcher: (input, init) => (init?.method === 'PUT' ? write : read)(input, init),
     signal,

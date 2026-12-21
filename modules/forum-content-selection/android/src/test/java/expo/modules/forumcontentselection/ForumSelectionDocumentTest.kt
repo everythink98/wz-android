@@ -40,6 +40,29 @@ class ForumSelectionDocumentTest {
   }
 
   @Test
+  fun `reversed endpoints exclude boundary media from both highlights and copied text`() {
+    val document = ForumSelectionDocument()
+    val rows = listOf(
+      row("first", "a", "A", tape = """[{"at":1,"text":"[tail]"}]"""),
+      row("middle", "b", "M", tape = """[{"at":0,"text":"[middle]"}]"""),
+      row("last", "c", "C", tape = """[{"at":0,"text":"[start]"}]""")
+    )
+    assertEquals(ForumSelectionUpdate.Applied, document.replace("r1", rows))
+    val first = ForumSelectionAnchor("reply:42", "r1", "first", 0, 1, ForumSelectionAffinity.Downstream)
+    val last = ForumSelectionAnchor("reply:42", "r1", "last", 0, 0, ForumSelectionAffinity.Upstream)
+    for ((start, end) in listOf(first to last, last to first)) {
+      assertTrue(document.select(start, end))
+      assertNull(document.selectedSlice("reply:42", "first", 0))
+      assertNull(document.selectedSlice("reply:42", "last", 0))
+      assertEquals(
+        ForumOwnerSelectionSlice(0, ForumSelectionAffinity.Upstream, 1, ForumSelectionAffinity.Downstream),
+        document.selectedSlice("reply:42", "middle", 0)
+      )
+      assertEquals("\n[middle]M\n", document.copySelection())
+    }
+  }
+
+  @Test
   fun `injects media copy tape at UTF-16 offsets in stable array order`() {
     val document = ForumSelectionDocument()
     val emoji = "A\uD83D\uDE00B"

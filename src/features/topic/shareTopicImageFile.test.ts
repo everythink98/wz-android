@@ -59,6 +59,16 @@ const image = () => {
   return pathToFileURL(path).href;
 };
 
+function seedShareCache(freeBytes: number) {
+  const folder = join(boundary.directory, 'topic-share');
+  mkdirSync(folder);
+  const retainedName = `topic-${now}-${'f'.repeat(32)}.png`;
+  const retainedPath = join(folder, retainedName);
+  writeFileSync(retainedPath, imageBytes);
+  truncateSync(retainedPath, 128 * 1024 * 1024 - freeBytes);
+  return { folder, retainedName, retainedPath };
+}
+
 beforeEach(() => {
   boundary.directory = mkdtempSync(join(tmpdir(), 'wz-topic-share-'));
   boundary.failCopy = false;
@@ -157,12 +167,7 @@ describe('topic image sharing', () => {
   });
 
   it('reports a full 128 MiB cache without deleting an unexpired image or copying a new one', async () => {
-    const folder = join(boundary.directory, 'topic-share');
-    mkdirSync(folder);
-    const retainedName = `topic-${now}-${'f'.repeat(32)}.png`;
-    const retainedPath = join(folder, retainedName);
-    writeFileSync(retainedPath, imageBytes);
-    truncateSync(retainedPath, 128 * 1024 * 1024);
+    const { folder, retainedName, retainedPath } = seedShareCache(0);
     const original = image();
 
     await expect(shareTopicImageFile(original, '正文图片')).rejects.toThrow('分享图片缓存已满，请稍后重试或分享链接。');
@@ -176,11 +181,7 @@ describe('topic image sharing', () => {
   it.each([-1, 0])(
     'counts a copy created at %i against the limit through its last retained millisecond',
     async (createdAt) => {
-      const folder = join(boundary.directory, 'topic-share');
-      mkdirSync(folder);
-      const other = join(folder, `topic-${now}-${'f'.repeat(32)}.png`);
-      writeFileSync(other, '');
-      truncateSync(other, 128 * 1024 * 1024 - imageBytes.length);
+      seedShareCache(imageBytes.length);
       const original = image();
       vi.mocked(Date.now).mockReturnValue(createdAt);
       await shareTopicImageFile(original, 'first');
@@ -198,11 +199,7 @@ describe('topic image sharing', () => {
   );
 
   it('reserves capacity while the native copy is waiting to create its destination', async () => {
-    const folder = join(boundary.directory, 'topic-share');
-    mkdirSync(folder);
-    const retained = join(folder, `topic-${now}-${'f'.repeat(32)}.png`);
-    writeFileSync(retained, '');
-    truncateSync(retained, 128 * 1024 * 1024 - imageBytes.length);
+    seedShareCache(imageBytes.length);
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     boundary.beforeCopy.mockImplementationOnce(() => {
@@ -265,37 +262,22 @@ describe('topic image sharing', () => {
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
   });
 
-  it('does not copy or open sharing when its preview has already closed', async () => {
-    await shareTopicImageFile(image(), '正文图片', () => false);
-
-    expect(boundary.share).not.toHaveBeenCalled();
-    expect(readdirSync(boundary.directory)).toEqual(['view-shot.png']);
-  });
-
-  it('ignores a late availability result after its preview closes', async () => {
-    let current = true;
-    boundary.available = false;
-    boundary.onAvailable = () => {
-      current = false;
-    };
-
-    await expect(shareTopicImageFile(image(), '正文图片', () => current)).resolves.toBeUndefined();
-
-    expect(boundary.share).not.toHaveBeenCalled();
-    expect(readdirSync(boundary.directory)).toEqual(['view-shot.png']);
-  });
-
-  it('discards the unshared copy when its preview closes during the file copy', async () => {
-    let current = true;
-    boundary.onCopied = () => {
-      current = false;
-    };
-
+  it.each([
+    ['does not copy or open sharing when its preview has already closed', 'before'],
+    ['ignores a late availability result after its preview closes', 'onAvailable'],
+    ['discards the unshared copy when its preview closes during the file copy', 'onCopied']
+  ] as const)('%s', async (_, stage) => {
+    let current = stage !== 'before';
+    if (stage === 'onAvailable') boundary.available = false;
+    if (stage !== 'before')
+      boundary[stage] = () => {
+        current = false;
+      };
     const original = image();
-    await shareTopicImageFile(original, '正文图片', () => current);
-
+    await expect(shareTopicImageFile(original, '正文图片', () => current)).resolves.toBeUndefined();
     expect(boundary.share).not.toHaveBeenCalled();
-    expect(readdirSync(join(boundary.directory, 'topic-share'))).toEqual([]);
+    if (stage === 'onCopied') expect(readdirSync(join(boundary.directory, 'topic-share'))).toEqual([]);
+    else expect(readdirSync(boundary.directory)).toEqual(['view-shot.png']);
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
   });
 });

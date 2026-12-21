@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { NotificationDetail } from '@/domain/notifications/models';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 
 type Layout = { y: number; height: number };
 
@@ -10,6 +10,7 @@ export function usePrivateMessageViewport(
   visible: boolean,
   sessionEpoch: number | undefined
 ) {
+  const session = useScopedVisit(String(sessionEpoch));
   const [layouts] = useState(() => new Map<string, Layout>());
   const measured = useRef<{
     messages: typeof messages;
@@ -19,7 +20,7 @@ export function usePrivateMessageViewport(
   const viewport = useRef<Layout>({ y: 0, height: 0 });
   const layoutFrame = useRef<number | null>(null);
   const active = Boolean(onVisible && visible);
-  const measure = useLatestCallback(() => {
+  const measure = useVisitCallback(session, () => {
     if (!active || !onVisible) return;
     const { y, height } = viewport.current;
     const floors: number[] = [];
@@ -60,13 +61,18 @@ export function usePrivateMessageViewport(
     }
     onVisible(floors);
   });
-  const layoutChanged = useLatestCallback(() => {
+  const layoutChanged = useVisitCallback(session, () => {
     if (!active || layoutFrame.current !== null) return;
     layoutFrame.current = requestAnimationFrame(() => {
       layoutFrame.current = null;
       measure();
     });
   });
+  // The native scroll view survives an account refresh. Each new session must report its own rows.
+  useLayoutEffect(() => {
+    layouts.clear();
+    measured.current = null;
+  }, [layouts, session]);
   useLayoutEffect(() => {
     if (!active) return;
     layoutChanged();
@@ -85,17 +91,17 @@ export function usePrivateMessageViewport(
       for (const key of layouts.keys()) if (!present.has(key)) layouts.delete(key);
     }
     layoutChanged();
-  }, [layoutChanged, layouts, messages, onVisible, sessionEpoch]);
-  const messageLayout = useLatestCallback((id: string, layout: Layout) => {
+  }, [layoutChanged, layouts, messages, onVisible]);
+  const messageLayout = useVisitCallback(session, (id: string, layout: Layout) => {
     measured.current = null;
     layouts.set(id, layout);
     layoutChanged();
   });
-  const viewportHeight = useLatestCallback((height: number) => {
+  const viewportHeight = useVisitCallback(session, (height: number) => {
     viewport.current.height = height;
     layoutChanged();
   });
-  const scroll = useLatestCallback((y: number, height: number) => {
+  const scroll = useVisitCallback(session, (y: number, height: number) => {
     viewport.current = { y, height };
     measure();
   });

@@ -1,8 +1,8 @@
 import { sameMediaSequence } from './mediaSequence';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PixelRatio } from 'react-native';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
-import { isHttpOrHttpsUrl, normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
+import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
 import {
@@ -34,7 +34,7 @@ export function useImagePreviewController({
   notify,
   scope
 }: {
-  beforeSave?: () => Promise<void>;
+  beforeSave: () => Promise<void>;
   contentSource: Source | null;
   contentWidth: number;
   mediaReferrer?: MediaReferrerContext;
@@ -60,15 +60,18 @@ export function useImagePreviewController({
     [imagePreview?.referrer, previewSessionContext]
   );
   const saveRef = useRef<AbortController | null>(null);
-  const previewMediaContextRef = useCommittedRef(previewMediaContext);
-  useEffect(
-    () => () => {
-      const save = saveRef.current;
-      saveRef.current = null;
-      save?.abort();
-    },
-    [previewMediaContext.sessionIdentity, scope]
-  );
+  const currentPreview = useRef<{ imagePreview: ImagePreviewList; sessionIdentity: string } | null>(null);
+  useLayoutEffect(() => {
+    currentPreview.current = imagePreview && { imagePreview, sessionIdentity: previewMediaContext.sessionIdentity };
+  }, [imagePreview, previewMediaContext.sessionIdentity]);
+  const endPreview = useCallback(() => {
+    // Reject a queued save even before React commits the new selection.
+    currentPreview.current = null;
+    const save = saveRef.current;
+    saveRef.current = null;
+    save?.abort();
+  }, [currentPreview]);
+  useLayoutEffect(() => endPreview, [endPreview, previewMediaContext.sessionIdentity, scope]);
   const catalogRegistrationRef = useRef<{
     catalog: ImagePreviewCatalog;
     descriptors: readonly ForumImagePreviewDescriptor[];
@@ -110,7 +113,7 @@ export function useImagePreviewController({
   );
 
   const openImagePreview = useCallback<OpenImagePreview>(
-    (url, displaySize, renderedPosterUri, referrerPolicy, originalUri) => {
+    (...tap) => {
       const owner = currentScope.current;
       if (!owner) return;
       const context = catalogMediaContextRef.current;
@@ -123,30 +126,18 @@ export function useImagePreviewController({
               indexForUrl: () => undefined,
               referrer: context.referrer
             };
-      const nextPreview = imagePreviewListFromCatalog(
-        catalog,
-        url,
-        context.contentSource,
-        displaySize,
-        referrerPolicy,
-        originalUri
-      );
-      const posterUri = normalizeImagePreviewUrl(renderedPosterUri || '');
-      const selectedItem = imagePreviewItemAt(nextPreview, nextPreview.index);
-      if (posterUri.startsWith('file://') && selectedItem) {
-        nextPreview.itemOverride = {
-          ...selectedItem,
-          displayUri: posterUri
-        };
-        nextPreview.itemOverrideIndex = nextPreview.index;
-      }
+      const nextPreview = imagePreviewListFromCatalog(catalog, context.contentSource, ...tap);
       if (nextPreview.items.length > 0) {
+        endPreview();
         setSelection({ scope: owner, gallery: nextPreview });
       }
     },
-    [catalogMediaContextRef, currentScope]
+    [catalogMediaContextRef, currentScope, endPreview]
   );
-  const closeImagePreview = useCallback(() => setSelection(null), []);
+  const closeImagePreview = useCallback(() => {
+    endPreview();
+    setSelection(null);
+  }, [endPreview]);
   const selectPreviewImage = useCallback((index: number) => {
     setSelection((current) =>
       current
@@ -162,7 +153,12 @@ export function useImagePreviewController({
       const trace = beginDiagnosticTrace('media', 'save-preview', {
         itemCount: imagePreview?.items.length || 0
       });
-      if (!imagePreview?.items.length || currentScope.current !== scope) {
+      if (
+        !imagePreview?.items.length ||
+        currentPreview.current?.imagePreview !== imagePreview ||
+        currentPreview.current?.sessionIdentity !== previewMediaContext.sessionIdentity ||
+        currentScope.current !== scope
+      ) {
         markDiagnosticStage(trace, 'guard', { state: 'empty-preview' });
         finishDiagnosticTrace(trace, 'noop', { reason: 'not_ready' });
         return;
@@ -178,7 +174,7 @@ export function useImagePreviewController({
         if (
           abortController.signal.aborted ||
           currentScope.current !== scope ||
-          previewMediaContextRef.current.sessionIdentity !== previewMediaContext.sessionIdentity
+          currentPreview.current?.sessionIdentity !== previewMediaContext.sessionIdentity
         ) {
           throw new Error('图片保存已取消');
         }
@@ -190,7 +186,7 @@ export function useImagePreviewController({
           if (displayedCover?.cover !== uri) throw new Error('红包封面尚未就绪，请稍后重试。');
           uri = await displayedCover.readPng(abortController.signal);
         } else if (isHttpOrHttpsUrl(uri)) {
-          await beforeSave?.();
+          await beforeSave();
           markDiagnosticStage(trace, 'guard', { state: 'network-ready' });
         }
         assertCurrent();
@@ -217,7 +213,7 @@ export function useImagePreviewController({
         if (saveRef.current === abortController) saveRef.current = null;
       }
     },
-    [beforeSave, currentScope, imagePreview, nodeSeekMediaUserAgent, notify, previewMediaContext, scope]
+    [beforeSave, currentPreview, currentScope, imagePreview, nodeSeekMediaUserAgent, notify, previewMediaContext, scope]
   );
 
   return {

@@ -934,7 +934,7 @@ export async function getV2exFeed(
     category?: string;
     feedFilter?: V2exFeedFilter;
   } = {}
-): Promise<FeedResponse> {
+): Promise<FeedResponse<string>> {
   const page = options.page || 1;
   const limit = options.limit || 30;
   const feedFilter = options.category ? 'all' : options.feedFilter || 'all';

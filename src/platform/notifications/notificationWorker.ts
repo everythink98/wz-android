@@ -26,7 +26,6 @@ import {
 import {
   normalizeDiagnosticReason,
   type DiagnosticFields,
-  type DiagnosticPhase,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -80,7 +79,7 @@ export function buildSourceNotificationDigest<Row extends NotificationDeliveryRo
 type NotificationDigest = ReturnType<typeof buildSourceNotificationDigest>;
 
 interface NotificationWorkerAccess {
-  fetcher?: Fetcher;
+  fetcher: Fetcher;
   identityKey: string;
   userId: string;
   signal?: AbortSignal;
@@ -88,8 +87,9 @@ interface NotificationWorkerAccess {
 
 export interface NotificationWorkerDependencies<Access extends NotificationWorkerAccess = NotificationWorkerAccess> {
   sources: readonly NotificationSource[];
-  sourceAllowed(source: NotificationSource): boolean | Promise<boolean>;
-  privateAccessAllowed?(source: NotificationSource, identityKey: string): boolean | Promise<boolean>;
+  // null suspends the job without authorizing removal of a previously delivered digest.
+  sourceAllowed(source: NotificationSource): boolean | null | Promise<boolean | null>;
+  privateAccessAllowed(source: NotificationSource, identityKey: string): boolean | Promise<boolean>;
   network: {
     restoreProxy(): Promise<void>;
     probeAccess(
@@ -357,7 +357,9 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
     beforeDeadline(Promise.resolve(dependencies.sourceAllowed(source)));
   const assertSourceCurrent = async (source: NotificationSource) => {
     if (deadline.signal.aborted) throw deadlineError;
-    if (!(await sourceAllowed(source))) {
+    const allowed = await sourceAllowed(source);
+    if (allowed === null) throw deliveryStateChanged(source);
+    if (!allowed) {
       throw Object.assign(new Error('内容源已停用'), { reason: 'source-disabled', source });
     }
     if (deadline.signal.aborted) throw deadlineError;
@@ -369,9 +371,9 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
   ) => {
     await assertSourceCurrent(source);
     const latestState = await beforeDeadline(load());
-    const callerAllows = dependencies.privateAccessAllowed
-      ? await beforeDeadline(Promise.resolve(dependencies.privateAccessAllowed(source, scope.identityKey)))
-      : true;
+    const callerAllows = await beforeDeadline(
+      Promise.resolve(dependencies.privateAccessAllowed(source, scope.identityKey))
+    );
     await assertSourceCurrent(source);
     if (!notificationDeliveryAllowed(latestState, source, scope) || !callerAllows) {
       throw Object.assign(new Error('消息私有访问状态已变化'), {
@@ -429,7 +431,11 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
             hintDiagnosticOutcome(roundTrace, outcome, { reason });
             if (dependencies.parentTrace) hintDiagnosticOutcome(dependencies.parentTrace, outcome, { reason });
           };
-          const step = async <T>(phase: DiagnosticPhase, state: DiagnosticFields['state'], run: () => Promise<T>) => {
+          const step = async <T>(
+            phase: Parameters<typeof markDiagnosticStage>[1],
+            state: DiagnosticFields['state'],
+            run: () => Promise<T>
+          ) => {
             markDiagnosticStage(trace, phase, { source, state, isPending: true });
             try {
               const result = await run();
@@ -478,7 +484,7 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
             }
             const diagnosticAccess = {
               ...access,
-              fetcher: withFetchGuard(withDiagnosticFetcher(trace, access.fetcher || fetch), guardRead),
+              fetcher: withFetchGuard(withDiagnosticFetcher(trace, access.fetcher), guardRead),
               signal: deadline.signal
             };
             // Foreground rows and each network page need a fresh check immediately before the read.
@@ -657,7 +663,7 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
                 await step('rollback', 'clear-disabled-source', () =>
                   dependencies.store.clearForContentDisable(source, {
                     ...scope,
-                    sourceStillDisabled: async () => !(await sourceAllowed(source))
+                    sourceStillDisabled: async () => (await sourceAllowed(source)) === false
                   })
                 ).catch(() => undefined);
               }

@@ -33,6 +33,23 @@ const reactClasses = [
 const screensClasses = ['FeedPopAnimationTest', 'RetainedFeedStackTest'].map(
   (name) => `com.swmansion.rnscreens.${name}`
 );
+const dependencySuiteScript = 'tests/androidUnit/dependencies.gradle';
+function dependencyUnitTests(name, classes, related = () => false) {
+  const root = `tests/androidUnit/${name}`;
+  const project = name === 'react-native' ? 'ReactAndroid' : 'android';
+  return {
+    sourceRoots: [root],
+    related: (file) =>
+      file === dependencySuiteScript ||
+      file.startsWith(root + '/') ||
+      file.startsWith(`patches/${name}+`) ||
+      related(file),
+    args: ['-I', '../' + dependencySuiteScript],
+    reports: `node_modules/${name}/${project}/build/test-results/testDebugUnitTest`,
+    classes
+  };
+}
+
 export const nativeTestTasks = {
   ':forum-platform:testDebugUnitTest': {
     sourceRoots: ['modules/forum-platform/android/src/test/java', 'modules/forum-platform/android/src/testShared/java'],
@@ -139,17 +156,14 @@ export const nativeTestTasks = {
     reports: 'android/app/build/test-results/testReleaseUnitTest',
     classes: appClasses
   },
-  ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest': {
-    sourceRoots: ['node_modules/react-native/ReactAndroid/src/test/java'],
-    related: (file) =>
-      file.startsWith('patches/react-native+') ||
+  ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest': dependencyUnitTests(
+    'react-native',
+    reactClasses,
+    (file) =>
       file.startsWith('modules/forum-platform/') ||
       file === 'plugins/withForumPlatform.js' ||
-      file.startsWith('src/platform/network/'),
-    args: reactClasses.flatMap((name) => ['--tests', name]),
-    reports: 'node_modules/react-native/ReactAndroid/build/test-results/testDebugUnitTest',
-    classes: reactClasses
-  },
+      file.startsWith('src/platform/network/')
+  ),
   ':react-native-screens:testDebugUnitTest': {
     sourceRoots: ['tests/native/screens'],
     related: (file) => file.startsWith('patches/react-native-screens+') || file.startsWith('tests/native/screens/'),
@@ -157,32 +171,21 @@ export const nativeTestTasks = {
     reports: 'node_modules/react-native-screens/android/build/test-results/testDebugUnitTest',
     classes: screensClasses
   },
-  ':expo-file-system:testDebugUnitTest': {
-    sourceRoots: ['node_modules/expo-file-system/android/src/test/java'],
-    related: (file) => file.startsWith('patches/expo-file-system+') || file.startsWith('src/platform/update/'),
-    args: ['--tests', 'expo.modules.filesystem.DownloadResponseTest'],
-    reports: 'node_modules/expo-file-system/android/build/test-results/testDebugUnitTest',
-    classes: ['expo.modules.filesystem.DownloadResponseTest']
-  },
-  ':expo-blur:testDebugUnitTest': {
-    sourceRoots: ['node_modules/expo-blur/android/src/test/java'],
-    related: (file) => file.startsWith('patches/expo-blur+'),
-    args: ['--tests', 'expo.modules.blur.ExpoBlurTargetViewTest', '--tests', 'expo.modules.blur.ExpoBlurViewTest'],
-    reports: 'node_modules/expo-blur/android/build/test-results/testDebugUnitTest',
-    classes: ['expo.modules.blur.ExpoBlurTargetViewTest', 'expo.modules.blur.ExpoBlurViewTest']
-  },
-  ':expo-image:testDebugUnitTest': {
-    sourceRoots: ['node_modules/expo-image/android/src/test/java'],
-    related: (file) => file.startsWith('patches/expo-image+'),
-    args: [
-      '--tests',
-      'expo.modules.image.events.GlideRequestListenerTest',
-      '--tests',
-      'expo.modules.image.ExpoImageViewWrapperTest'
-    ],
-    reports: 'node_modules/expo-image/android/build/test-results/testDebugUnitTest',
-    classes: ['expo.modules.image.events.GlideRequestListenerTest', 'expo.modules.image.ExpoImageViewWrapperTest']
-  }
+  ':expo-file-system:testDebugUnitTest': dependencyUnitTests(
+    'expo-file-system',
+    ['expo.modules.filesystem.DownloadResponseTest'],
+    (file) => file.startsWith('src/platform/update/')
+  ),
+  ':expo-blur:testDebugUnitTest': dependencyUnitTests('expo-blur', [
+    'expo.modules.blur.ExpoBlurTargetViewTest',
+    'expo.modules.blur.ExpoBlurViewTest'
+  ]),
+  ':expo-image:testDebugUnitTest': dependencyUnitTests('expo-image', [
+    'expo.modules.image.AnimationProbeTest',
+    'expo.modules.image.ImageDiskCacheTest',
+    'expo.modules.image.events.GlideRequestListenerTest',
+    'expo.modules.image.ExpoImageViewWrapperTest'
+  ])
 };
 
 function configuredSdks(annotations, file) {
@@ -271,6 +274,7 @@ export function relatedNativeTasks(files) {
       '.github/workflows/ci.yml',
       'scripts/native-test-plan.mjs',
       'scripts/run-related-native-tests.mjs',
+      'scripts/related-native-plan.mjs',
       'tests/tooling/native-test-plan.test.ts',
       'tests/tooling/native-unit-cases.test.ts',
       'gradle.properties'
@@ -294,8 +298,6 @@ export function androidInstrumentationCases(sourceRoot) {
   if (!cases.size) throw new Error(`No Android instrumentation cases in ${sourceRoot}`);
   return [...cases];
 }
-
-export { androidInstrumentationCases as forumSelectionInstrumentationCases };
 
 export function selectedAndroidInstrumentationCases(cases, selectors) {
   const selected = new Set();
@@ -382,15 +384,16 @@ export function beginNativeTestReportRun(root) {
   }
 }
 
-export function verifyNativeTestReports(root, run, expectedOwners = [], { exactCases = false } = {}) {
+export function verifyNativeTestReports(root, run, expectedCases) {
+  const expected = new Set(expectedCases);
+  if (!expected.size || expected.size !== expectedCases.length)
+    throw new Error('Native tests require a nonempty plan of unique methods');
   const parser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '',
     isArray: (tag) => tag === 'testcase' || tag === 'testsuite'
   });
-  const executed = new Set();
-  const reported = new Set();
-  let tests = 0;
+  const reported = new Map();
   for (const file of nativeReportFiles(root)) {
     const stat = statSync(file);
     if (stat.mtimeMs < run.startedAt || run.previous.get(file) === reportRevision(stat)) continue;
@@ -423,24 +426,15 @@ export function verifyNativeTestReports(root, run, expectedOwners = [], { exactC
           Object.hasOwn(item, 'error')
         )
           throw new Error(`Failed, duplicate or invalid Native test case: ${id}`);
-        reported.add(id);
-        if (!Object.hasOwn(item, 'skipped')) {
-          tests++;
-          executed.add(item.classname);
-          executed.add(id);
-        }
+        reported.set(id, !Object.hasOwn(item, 'skipped'));
       }
     }
   }
-  for (const name of expectedOwners) {
-    if (!executed.has(name)) throw new Error(`Native test owner has no fresh executed cases: ${name} (${root})`);
+  for (const id of expected) {
+    if (!reported.get(id)) throw new Error(`Native test method has no fresh execution: ${id} (${root})`);
   }
-  if (exactCases) {
-    const expected = new Set(expectedOwners);
-    for (const id of reported) {
-      if (!expected.has(id)) throw new Error(`Unexpected Native test case: ${id} (${root})`);
-    }
+  for (const id of reported.keys()) {
+    if (!expected.has(id)) throw new Error(`Unexpected Native test case: ${id} (${root})`);
   }
-  if (!tests) throw new Error(`Native test task produced no fresh nonempty report: ${root}`);
-  return tests;
+  return expected.size;
 }

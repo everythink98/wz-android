@@ -1,7 +1,9 @@
+import { inactiveReadingDependencies } from '../../../tests/helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { htmlResponse, jsonResponse, linuxDoListResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { UPLOAD_SINGLE_SHOT_HEADER, type Fetcher } from '@/platform/network/request';
-import { readLinuxDoSubscription, watchLinuxDoNewTopics } from './newTopics';
+import { readLinuxDoSubscription, watchLinuxDoNewTopics, type NewTopicListener } from './newTopics';
 import { getLinuxDoNewTopics } from './reader';
 import { createReadGateway } from '@/sources/readGateway';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
@@ -36,6 +38,40 @@ const bootstrap = (base: string, url = 'https://linux.do/latest', key = 'test-on
 const pollResponse = (data: unknown, init?: ResponseInit) =>
   withResponseUrl(jsonResponse(data, init), 'https://ping.ldstatic.com/message-bus/test/poll');
 
+function pollSequence(...pages: unknown[]) {
+  const fetcher = vi.fn<Fetcher>();
+  for (const page of pages) fetcher.mockResolvedValueOnce(pollResponse(page));
+  return fetcher.mockImplementation(() => new Promise(() => {}));
+}
+
+const since = Date.parse('2026-12-16T04:59:00Z');
+
+async function collectTopics(
+  fetcher: Fetcher,
+  durationMs: number,
+  listener: Omit<NewTopicListener, 'signal' | 'onTopics'>,
+  authenticated = false
+) {
+  const controller = new AbortController();
+  const onTopics = vi.fn();
+  const done = watchLinuxDoNewTopics(
+    { ...listener, signal: controller.signal, onTopics },
+    {
+      fetcher,
+      userAgent: 'agent',
+      isCurrent: () => true,
+      loadSubscription: authenticated ? async () => ({ key: 'test-only', muted: new Set<number>() }) : undefined
+    }
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(durationMs);
+  } finally {
+    controller.abort();
+    await done;
+  }
+  return onTopics;
+}
+
 afterEach(() => vi.useRealTimers());
 
 describe('linux.do new topics', () => {
@@ -54,10 +90,7 @@ describe('linux.do new topics', () => {
         JSON.stringify(JSON.stringify({ muted_category_ids: [12], indirectly_muted_category_ids: [13] })) +
         ',"siteSettings"'
     );
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([event(6, 21, 11), event(7, 22, 12), event(8, 23, 13)]))
-      .mockImplementation(() => new Promise(() => {}));
+    const fetcher = pollSequence([event(6, 21, 11), event(7, 22, 12), event(8, 23, 13)]);
     const got = vi.fn();
     const done = watchLinuxDoNewTopics(
       {
@@ -96,8 +129,6 @@ describe('linux.do new topics', () => {
     'recovers new topics between the list and the first cursor (authenticated=%s)',
     async (authenticated) => {
       vi.useFakeTimers();
-      const controller = new AbortController();
-      const onTopics = vi.fn();
       const older = event(48, 8);
       older.data.payload.created_at = '2026-12-16T04:50:00.000Z';
       const delayed = event(52, 12);
@@ -110,18 +141,7 @@ describe('linux.do new topics', () => {
           [older, event(49, 9, 4), event(50, 10), event(51, 11), delayed].filter((e) => e.message_id > cursor)
         );
       });
-      const done = watchLinuxDoNewTopics(
-        { category: '11', signal: controller.signal, onTopics, since: Date.parse('2026-12-16T04:59:00Z') },
-        {
-          fetcher,
-          userAgent: 'agent',
-          isCurrent: () => true,
-          loadSubscription: authenticated ? async () => ({ key: 'test-only', muted: new Set<number>() }) : undefined
-        }
-      );
-      await vi.advanceTimersByTimeAsync(1500);
-      controller.abort();
-      await done;
+      const onTopics = await collectTopics(fetcher, 1500, { category: '11', since }, authenticated);
       expect(onTopics.mock.calls.flatMap(([topics]) => topics)).toEqual([
         { id: '10', createdAt: created, backlog: true },
         { id: '11', createdAt: created },
@@ -135,26 +155,15 @@ describe('linux.do new topics', () => {
     'covers a gap longer than one page before publishing the first cursor (backlog shortened=%s)',
     async (shortened) => {
       vi.useFakeTimers();
-      const controller = new AbortController();
       const arrivals = Array.from({ length: 34 }, (_, index) => event(51 + index, index + 1));
-      const onTopics = vi.fn();
-      const done = watchLinuxDoNewTopics(
-        { signal: controller.signal, onTopics, since: Date.parse('2026-12-16T04:59:00Z') },
-        {
-          userAgent: 'agent',
-          isCurrent: () => true,
-          fetcher: async (_url, init) => {
-            const cursor = Number(new URLSearchParams(String(init?.body)).get('/new'));
-            if (cursor === -1) return pollResponse([{ channel: '/__status', data: { '/new': 84 } }]);
-            if (cursor === 84) return new Promise(() => {});
-            if (cursor === 0 && shortened) return pollResponse(arrivals.slice(0, 4));
-            return pollResponse(arrivals.filter((e) => e.message_id > cursor));
-          }
-        }
-      );
-      await vi.advanceTimersByTimeAsync(2000);
-      controller.abort();
-      await done;
+      const fetcher: Fetcher = async (_url, init) => {
+        const cursor = Number(new URLSearchParams(String(init?.body)).get('/new'));
+        if (cursor === -1) return pollResponse([{ channel: '/__status', data: { '/new': 84 } }]);
+        if (cursor === 84) return new Promise(() => {});
+        if (cursor === 0 && shortened) return pollResponse(arrivals.slice(0, 4));
+        return pollResponse(arrivals.filter((e) => e.message_id > cursor));
+      };
+      const onTopics = await collectTopics(fetcher, 2000, { since });
       expect(onTopics).toHaveBeenCalledTimes(1);
       expect(onTopics).toHaveBeenCalledWith(
         arrivals.map((e) => ({ id: String(e.data.topic_id), createdAt: created, backlog: true })),
@@ -167,25 +176,12 @@ describe('linux.do new topics', () => {
     'checks earlier history once when the first entry in the replay is %s',
     async (gap) => {
       vi.useFakeTimers();
-      const controller = new AbortController();
-      const onTopics = vi.fn();
       const status = { channel: '/__status', data: { '/new': 84 } };
       const earlier = Array.from({ length: 15 }, (_, i) => event(40 + i, 100 + i));
       const recent = gap === 'sparse' ? [event(75, 135)] : Array.from({ length: 29 }, (_, i) => event(56 + i, 116 + i));
       const replay = gap === 'skipped' ? [event(55, 115, 11, 'new_post'), ...recent] : [...recent, status];
-      const fetcher = vi
-        .fn<Fetcher>()
-        .mockResolvedValueOnce(pollResponse([status]))
-        .mockResolvedValueOnce(pollResponse(replay))
-        .mockResolvedValueOnce(pollResponse([...earlier, ...replay]))
-        .mockImplementation(() => new Promise(() => {}));
-      const done = watchLinuxDoNewTopics(
-        { signal: controller.signal, onTopics, since: Date.parse('2026-12-16T04:59:00Z') },
-        { userAgent: 'agent', isCurrent: () => true, fetcher }
-      );
-      await vi.advanceTimersByTimeAsync(1500);
-      controller.abort();
-      await done;
+      const fetcher = pollSequence([status], replay, [...earlier, ...replay]);
+      const onTopics = await collectTopics(fetcher, 1500, { since });
       expect(fetcher.mock.calls.map(([, init]) => new URLSearchParams(String(init?.body)).get('/new'))).toEqual([
         '-1',
         '54',
@@ -214,40 +210,16 @@ describe('linux.do new topics', () => {
     }
   ])('commits the handshake through an incomplete replay ($label)', async ({ replay, position, ids }) => {
     vi.useFakeTimers();
-    const controller = new AbortController();
-    const onTopics = vi.fn();
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([{ channel: '/__status', data: { '/new': 80 } }]))
-      .mockResolvedValueOnce(pollResponse(replay))
-      .mockImplementation(() => new Promise(() => {}));
-    const done = watchLinuxDoNewTopics(
-      { signal: controller.signal, onTopics, since: Date.parse('2026-12-16T04:59:00Z') },
-      { userAgent: 'agent', isCurrent: () => true, fetcher }
-    );
-    await vi.advanceTimersByTimeAsync(1000);
-    controller.abort();
-    await done;
+    const fetcher = pollSequence([{ channel: '/__status', data: { '/new': 80 } }], replay);
+    const onTopics = await collectTopics(fetcher, 1000, { since });
     expect(onTopics.mock.calls).toEqual([[ids.map((id) => ({ id, createdAt: created })), position]]);
     expect(fetcher.mock.calls.at(-1)?.[1]?.body).toBe('%2Fnew=' + position + '&__seq=3');
   });
 
   it('honors a live status reset and accepts the next publication on the reset channel', async () => {
     vi.useFakeTimers();
-    const controller = new AbortController();
-    const onTopics = vi.fn();
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([{ channel: '/__status', data: { '/new': 4 } }]))
-      .mockResolvedValueOnce(pollResponse([event(5, 42)]))
-      .mockImplementation(() => new Promise(() => {}));
-    const done = watchLinuxDoNewTopics(
-      { signal: controller.signal, cursor: 80, onTopics },
-      { userAgent: 'agent', isCurrent: () => true, fetcher }
-    );
-    await vi.advanceTimersByTimeAsync(1000);
-    controller.abort();
-    await done;
+    const fetcher = pollSequence([{ channel: '/__status', data: { '/new': 4 } }], [event(5, 42)]);
+    const onTopics = await collectTopics(fetcher, 1000, { cursor: 80 });
     expect(fetcher.mock.calls[1]?.[1]?.body).toBe('%2Fnew=4&__seq=2');
     expect(onTopics.mock.calls).toEqual([
       [[], 4],
@@ -257,24 +229,17 @@ describe('linux.do new topics', () => {
 
   it('counts topics from the selected category tree only and ignores cyclic parent links', async () => {
     vi.useFakeTimers();
-    const controller = new AbortController();
-    const onTopics = vi.fn();
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([event(81, 1, 11), event(82, 2, 12), event(83, 3, 13), event(84, 4, 14)]))
-      .mockImplementation(() => new Promise(() => {}));
+    const fetcher = pollSequence([event(81, 1, 11), event(82, 2, 12), event(83, 3, 13), event(84, 4, 14)]);
     const parents = new Map([
       ['12', '11'],
       ['13', '12'],
       ['14', '14']
     ]);
-    const done = watchLinuxDoNewTopics(
-      { signal: controller.signal, onTopics, cursor: 80, category: '11', parentCategory: (id) => parents.get(id) },
-      { userAgent: 'agent', isCurrent: () => true, fetcher }
-    );
-    await vi.advanceTimersByTimeAsync(500);
-    controller.abort();
-    await done;
+    const onTopics = await collectTopics(fetcher, 500, {
+      cursor: 80,
+      category: '11',
+      parentCategory: (id) => parents.get(id)
+    });
     expect(onTopics.mock.calls).toEqual([
       [['1', '2', '3'].map((id) => ({ id, createdAt: created, backlog: true })), 84]
     ]);
@@ -288,19 +253,16 @@ describe('linux.do new topics', () => {
       const { signal } = controller;
       const onTopics = vi.fn();
       const session = vi.fn<Fetcher>(async () => bootstrap('https://ping.ldstatic.com/'));
-      const poll = vi
-        .fn<Fetcher>()
-        .mockResolvedValueOnce(pollResponse([{ channel: '/__status', data: { '/new': 50 } }]))
-        .mockResolvedValueOnce(
-          pollResponse([
-            event(50, 10),
-            event(51, 11),
-            event(52, 12, 4),
-            event(53, 13, 11, 'new_post'),
-            { ...event(54, 14), channel: '/latest' }
-          ])
-        )
-        .mockImplementation(() => new Promise(() => {}));
+      const poll = pollSequence(
+        [{ channel: '/__status', data: { '/new': 50 } }],
+        [
+          event(50, 10),
+          event(51, 11),
+          event(52, 12, 4),
+          event(53, 13, 11, 'new_post'),
+          { ...event(54, 14), channel: '/latest' }
+        ]
+      );
       const done = watchLinuxDoNewTopics(
         { category: '11', onTopics, signal },
         {
@@ -360,10 +322,7 @@ describe('linux.do new topics', () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     const onTopics = vi.fn();
-    const poll = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([event(81, 11)]))
-      .mockImplementation(() => new Promise(() => {}));
+    const poll = pollSequence([event(81, 11)]);
     const done = watchLinuxDoNewTopics(
       { signal: controller.signal, cursor: 80, onTopics },
       {
@@ -445,10 +404,7 @@ describe('linux.do new topics', () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     const loadSubscription = vi.fn(async () => ({ key: 'test-only', muted: new Set<number>() }));
-    const fetcher = vi
-      .fn<Fetcher>()
-      .mockResolvedValueOnce(pollResponse([]))
-      .mockImplementation(() => new Promise(() => {}));
+    const fetcher = pollSequence([]);
     const done = watchLinuxDoNewTopics(
       { signal: controller.signal, cursor: 80, onTopics: vi.fn() },
       { userAgent: 'agent', isCurrent: () => true, fetcher, loadSubscription }
@@ -475,12 +431,18 @@ describe('linux.do new topics', () => {
     let account = 'alice';
     const seen: (string | null)[] = [];
     const gateway = createReadGateway({
+      ...inactiveReadingDependencies(),
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
+      pendingLinuxDoReadRecheck: () => undefined,
+      getVisibleContentSources: () => sourceValues,
+      beforeRequest: async () => undefined,
       readSessionRuntimeSnapshot: (source) => ({
         source,
         authenticated: !!account,
         sessionEpoch: epoch,
         identityKey: account,
-        authSurfaceOpen: false,
+        sessionTransitionPending: false,
         identityTrust: account ? 'confirmed' : 'none',
         sourceEnabled: true
       }),

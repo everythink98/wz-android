@@ -7,29 +7,10 @@ import { ComposerToolbar, type ComposerToolbarProps } from '@/ui/composer/Compos
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
-import type { ComposerToolbarState } from '@/ui/composer/structuredComposerBridge';
+import { readyToolbar as ready } from '../../helpers/composerToolbar';
 import { act, fireEvent, render } from '../render';
 import { layoutEvent } from '../../helpers/nativeEvents';
 import { expectNoCalls } from '../checks';
-
-const ready: ComposerToolbarState = {
-  blockquote: false,
-  bold: false,
-  bulletList: false,
-  code: false,
-  codeBlock: false,
-  heading: 0,
-  italic: false,
-  orderedList: false,
-  strike: false,
-  table: false,
-  taskList: false,
-  underline: false,
-  link: false,
-  imageBusy: false,
-  builder: null,
-  mode: 'rich'
-};
 
 function props(overrides: Partial<ComposerToolbarProps> = {}): ComposerToolbarProps {
   return {
@@ -45,7 +26,7 @@ function props(overrides: Partial<ComposerToolbarProps> = {}): ComposerToolbarPr
   };
 }
 
-function menuFixture(overrides: Partial<ComposerToolbarProps> = {}) {
+async function renderMenu(overrides: Partial<ComposerToolbarProps> = {}) {
   const p = props({ hostRef: createRef<ViewInstance>(), viewportRef: createRef<ViewInstance>(), ...overrides });
   const element = (next: Partial<ComposerToolbarProps> = {}) => (
     <View ref={p.hostRef}>
@@ -54,7 +35,7 @@ function menuFixture(overrides: Partial<ComposerToolbarProps> = {}) {
       <PortalHost name={next.menuHostName ?? p.menuHostName} />
     </View>
   );
-  return { p, element };
+  return { p, element, view: await render(element()) };
 }
 
 function mockMeasurements(height = 120) {
@@ -218,8 +199,7 @@ describe('Composer native toolbar', () => {
   it('places a scrollable heading menu above the bar inside the measured editor without moving keyboard focus', async () => {
     const dismiss = jest.spyOn(Keyboard, 'dismiss');
     const measurement = mockMeasurements(120);
-    const { p, element } = menuFixture({ state: { ...ready, heading: 3 } });
-    const view = await render(element());
+    const { p, view } = await renderMenu({ state: { ...ready, heading: 3 } });
     expect(measurement.measure.mock.contexts.filter((context) => context === p.viewportRef.current)).toHaveLength(0);
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(measurement.measure.mock.contexts.filter((context) => context === p.viewportRef.current)).toHaveLength(1);
@@ -242,8 +222,7 @@ describe('Composer native toolbar', () => {
 
   it('caps the heading menu and maps every list choice while preserving selection state', async () => {
     mockMeasurements(500);
-    const { p, element } = menuFixture({ state: { ...ready, orderedList: true } });
-    const view = await render(element());
+    const { p, view } = await renderMenu({ state: { ...ready, orderedList: true } });
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(view.getByTestId('composer-toolbar-menu')).toHaveStyle({ height: 240 });
     await fireEvent.press(view.getByRole('button', { name: '关闭工具栏菜单' }));
@@ -265,8 +244,7 @@ describe('Composer native toolbar', () => {
     mockMeasurements();
     const listener = jest.spyOn(BackHandler, 'addEventListener');
     const dismiss = jest.spyOn(Keyboard, 'dismiss');
-    const { p, element } = menuFixture();
-    const view = await render(element());
+    const { p, view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '列表选项' }));
     const callback = listener.mock.calls.at(-1)?.[1];
     expect(callback).toBeDefined();
@@ -289,8 +267,7 @@ describe('Composer native toolbar', () => {
     measurement.measureLayout.mockImplementation((_host, callback) => {
       finish = callback;
     });
-    const { p, element } = menuFixture();
-    const view = await render(element());
+    const { p, element, view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(finish).toBeDefined();
     await view.rerender(element(change));
@@ -301,8 +278,7 @@ describe('Composer native toolbar', () => {
 
   it('closes an open menu when the host disables it or switches document mode', async () => {
     mockMeasurements();
-    const { element } = menuFixture();
-    const view = await render(element());
+    const { element, view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(view.getByTestId('composer-toolbar-menu')).toBeTruthy();
     await view.rerender(element({ disabled: true }));
@@ -319,8 +295,7 @@ describe('Composer native toolbar', () => {
     measurement.measureLayout.mockImplementationOnce((_host, _callback, onFail) => {
       fail = onFail;
     });
-    const { element } = menuFixture();
-    const view = await render(element());
+    const { view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     await fireEvent.press(view.getByRole('button', { name: '列表选项' }));
     expect(view.getByRole('menuitem', { name: '任务列表' })).toBeTruthy();
@@ -330,8 +305,7 @@ describe('Composer native toolbar', () => {
 
   it('removes the popup when its native anchor moves during keyboard animation', async () => {
     mockMeasurements();
-    const { element } = menuFixture();
-    const view = await render(element());
+    const { view } = await renderMenu();
     expect(view.getByTestId('composer-toolbar').props.onLayout).toBeUndefined();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     await fireEvent(view.getByTestId('composer-toolbar'), 'layout', layoutEvent(320, 58, 176));
@@ -347,8 +321,7 @@ describe('Composer native toolbar', () => {
     measurement.measure.mockImplementation((callback) => {
       finish = callback;
     });
-    const { p, element } = menuFixture();
-    const view = await render(element());
+    const { p, view } = await renderMenu();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
     expect(finish).toBeDefined();
     await view.unmount();

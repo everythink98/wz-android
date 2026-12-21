@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef } from 'react';
 import {
   CancelledError,
   InfiniteQueryObserver,
-  hashKey,
+  replaceEqualDeep,
   isCancelledError,
   useInfiniteQuery,
   useQueryClient,
@@ -23,6 +23,8 @@ export type FirstPageInfiniteQueryOptions<Page, Cursor> = Pick<
   | 'initialPageParam'
   | 'getNextPageParam'
   | 'getPreviousPageParam'
+  | 'gcTime'
+  | 'retry'
   | 'refetchOnMount'
   | 'retryOnMount'
   | 'structuralSharing'
@@ -30,7 +32,7 @@ export type FirstPageInfiniteQueryOptions<Page, Cursor> = Pick<
 
 /** Keep all cached pages visible until an explicit refresh has a new first page. */
 export function useFirstPageInfiniteQuery<Page, Cursor>(options: FirstPageInfiniteQueryOptions<Page, Cursor>) {
-  const query = useInfiniteQuery(options);
+  const query = useInfiniteQuery<Page, Error, InfiniteData<Page, Cursor>, QueryKey, Cursor>(options);
   const client = useQueryClient();
   const current = useRef<typeof options | null>(options);
   useLayoutEffect(() => {
@@ -43,7 +45,7 @@ export function useFirstPageInfiniteQuery<Page, Cursor>(options: FirstPageInfini
     try {
       const owner = current.current;
       if (!owner) throw new CancelledError();
-      const { queryKey, queryFn, initialPageParam, getNextPageParam, structuralSharing } = owner;
+      const { queryKey, queryFn, initialPageParam, getNextPageParam, structuralSharing, retry, gcTime } = owner;
       const entry = getQueryEntry(client, queryKey);
       if (entry && entry.state.fetchStatus !== 'idle' && entry.state.fetchMeta?.fetchMore) {
         await client.cancelQueries({ queryKey, exact: true });
@@ -56,6 +58,8 @@ export function useFirstPageInfiniteQuery<Page, Cursor>(options: FirstPageInfini
         queryFn,
         initialPageParam,
         getNextPageParam,
+        ...(gcTime === undefined ? {} : { gcTime }),
+        ...(retry === undefined ? {} : { retry }),
         ...(structuralSharing === undefined ? {} : { structuralSharing }),
         pages: 1,
         staleTime: 0
@@ -161,6 +165,11 @@ export async function resumeExactQuery<Data>(
   );
 }
 
+// Cache restoration can recreate a structured position without advancing the read.
+export function samePageParam<Param>(left: Param, right: Param) {
+  return replaceEqualDeep(left, right) === left;
+}
+
 type InfiniteQueryResumeTarget<Cursor> =
   { kind: 'first' } | { kind: 'settled' } | { kind: 'next' | 'previous'; pageParam: Cursor };
 type InfiniteQueryResumeState<Page, Cursor> = Pick<
@@ -204,7 +213,7 @@ export async function resumeInfiniteQueryPage<Page, Cursor>(
       previous.pageParams[index]!,
       previous.pageParams
     );
-    if (pageParam == null || hashKey([pageParam]) !== hashKey([resolved.pageParam])) return;
+    if (pageParam == null || !samePageParam(pageParam, resolved.pageParam)) return;
     const observer = new InfiniteQueryObserver(client, { ...exactOptions, enabled: false });
     const fetchOptions = { cancelRefetch: false, throwOnError: true };
     return (previousPage ? observer.fetchPreviousPage(fetchOptions) : observer.fetchNextPage(fetchOptions)).finally(

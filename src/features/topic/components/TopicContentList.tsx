@@ -2,7 +2,7 @@ import { useTopicReplyOrder } from '../useTopicReplyOrder';
 import { useTopicVisibleAuthors, type VisibleTopicRows } from '../useTopicVisibleAuthors';
 import { useTopicQuoteLayout } from '../useTopicQuoteLayout';
 import { useTopicAcceptedAnswer } from '../useTopicAcceptedAnswer';
-import { useTopicLocationCommand, useTopicFloorPositioning } from '../useTopicListPosition';
+import { useTopicViewportPosition } from '../useTopicViewportPosition';
 import { useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
@@ -15,12 +15,10 @@ import {
   type ComponentProps,
   type ComponentRef,
   type ReactNode,
-  type Ref,
   type RefObject,
   useCallback,
   useContext,
   useEffect,
-  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -55,8 +53,8 @@ import {
   topicListReadingNeedsDisplayedMedia,
   topicListReadingRevision
 } from '../model/topicListModel';
-import { findReadingResumeReply } from '@/domain/forum/discourseReading';
 import type {
+  ReadingAnchor,
   Reply,
   ReplyLocationTarget,
   TopicLocationTarget,
@@ -67,7 +65,6 @@ import type {
   UserReference
 } from '@/domain/forum/models';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { HtmlRenderers } from '../rendering/types';
 import type { ReplyFilter } from '../model/types';
 import { formatDateTime, forumAccessRequirementText } from '@/domain/forum/presentation';
@@ -154,15 +151,14 @@ import { stripHtml } from '@/domain/forum/text';
 import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
 import {
   monotonicNowMs,
-  TopicBodyMediaCoordinatorProvider,
   useTopicBodyMediaFirstRowMarker,
-  useTopicBodyMediaScroll,
   TopicBodyMediaRowBoundary,
   TopicViewportOriginalImageBoundary,
   type TopicBodyMediaAggregate
 } from '../media/TopicBodyMediaCoordinator';
 import { ManagedTopicContentVideo } from '../media/ManagedTopicContentVideo';
-import { useTopicBodyMediaViewport } from '../media/useTopicBodyMediaViewport';
+import { TopicListMediaProvider, TopicMediaFlashList } from '../media/TopicMediaFlashList';
+import { useTopicListViewport } from '../useTopicListViewport';
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import {
@@ -204,10 +200,7 @@ const CONTENT_ROW_TRIM_TRAILING: ViewStyle = {
   paddingBottom: 0
 };
 
-type TopicOpeningListItem = Extract<
-  TopicListItem,
-  { type: 'topicContent' | 'topicQuoteContent' | 'topicQuoteSummary' }
->;
+type OpeningBody = Extract<TopicListItem, { type: 'topicContent' | 'topicQuoteContent' | 'topicAcceptedAnswer' }>;
 
 // A new reply page can leave every visible quote or image unchanged. Retain only the last projection.
 function reuseEqualEntries<Args extends unknown[], Entry>(project: (...args: Args) => readonly Entry[]) {
@@ -233,51 +226,6 @@ const NodeSeekStardustRenderer: CustomBlockRenderer = (props) => {
   const receive = nodeSeekStardustReceiveFromAttributes(props.tnode.attributes);
   return actions && receive ? <NodeSeekStardustCard actions={actions} receive={receive} /> : null;
 };
-
-const TopicMediaViewability = createContext<
-  ReturnType<typeof useTopicBodyMediaViewport>['observeViewableItems'] | null
->(null);
-
-function TopicListMediaProvider({
-  items,
-  sessionIdentity,
-  ...props
-}: Omit<ComponentProps<typeof TopicBodyMediaCoordinatorProvider>, 'visibleRowKeys' | 'viewportRowKeys'> &
-  Parameters<typeof useTopicBodyMediaViewport>[0]) {
-  const { observeViewableItems, visibleRowKeys, viewportRowKeys } = useTopicBodyMediaViewport({
-    items,
-    sessionIdentity
-  });
-  return (
-    <TopicMediaViewability.Provider value={observeViewableItems}>
-      <TopicBodyMediaCoordinatorProvider {...props} visibleRowKeys={visibleRowKeys} viewportRowKeys={viewportRowKeys} />
-    </TopicMediaViewability.Provider>
-  );
-}
-
-function TopicMediaFlashList({
-  onScroll,
-  onViewableItemsChanged,
-  ...props
-}: ComponentProps<typeof FlashList<TopicListItem>>) {
-  const observe = useContext(TopicMediaViewability);
-  const observeScroll = useTopicBodyMediaScroll();
-  const handleScroll = useCallback<NonNullable<typeof onScroll>>(
-    (event) => {
-      observeScroll();
-      onScroll?.(event);
-    },
-    [observeScroll, onScroll]
-  );
-  const onViewable = useCallback<NonNullable<typeof onViewableItemsChanged>>(
-    (info) => {
-      observe?.(info);
-      onViewableItemsChanged?.(info);
-    },
-    [observe, onViewableItemsChanged]
-  );
-  return <FlashList {...props} onScroll={handleScroll} onViewableItemsChanged={onViewable} />;
-}
 
 const SELECTABLE_TEXT_PROPS = { selectable: true } as const;
 const NON_SELECTABLE_TEXT_PROPS = { selectable: false } as const;
@@ -434,28 +382,22 @@ function ReplySkeletonRows({ styles }: { styles: TopicStyles }) {
 function TopicListItemFrame({
   children,
   firstRowStartedAt,
-  onLayout,
   selectionRowKey,
   style
 }: {
   children: ReactNode;
   firstRowStartedAt?: number;
-  onLayout?: (event: LayoutChangeEvent) => void;
   selectionRowKey?: string;
   style: ViewStyle;
 }) {
   const markFirstRow = useTopicBodyMediaFirstRowMarker();
   const marker = useTopicSelectionRowRef(selectionRowKey);
   const markedRef = useRef<number | undefined>(undefined);
-  const handleLayout = useCallback(
-    (event: LayoutChangeEvent) => {
-      onLayout?.(event);
-      if (firstRowStartedAt === undefined || markedRef.current === firstRowStartedAt) return;
-      markedRef.current = firstRowStartedAt;
-      markFirstRow(monotonicNowMs() - firstRowStartedAt);
-    },
-    [firstRowStartedAt, markFirstRow, onLayout]
-  );
+  const handleLayout = useCallback(() => {
+    if (firstRowStartedAt === undefined || markedRef.current === firstRowStartedAt) return;
+    markedRef.current = firstRowStartedAt;
+    markFirstRow(monotonicNowMs() - firstRowStartedAt);
+  }, [firstRowStartedAt, markFirstRow]);
   return (
     <TopicSelectionRowProvider active={Boolean(selectionRowKey && marker.active)}>
       {/* Selection changes must keep the quote header and native media mounted. */}
@@ -516,14 +458,11 @@ export type TopicContentProps = {
     yaohuoBookmarked?: boolean;
   };
   bodyMediaPaused?: boolean;
-  currentNodeSeekUser: SiteSessionViewModels['nodeseek']['currentUser'];
   html: ReturnType<typeof useHtmlRenderingController> & { contentWidth: number; mediaSessionIdentity: string };
   nodeSeekUserId: number | null;
   onImagePreviewDescriptors: (descriptors: readonly ForumImagePreviewDescriptor[]) => void;
   read: ReturnType<typeof useTopicController>;
   session: TopicSessionController;
-  location?: TopicLocationTarget;
-  locationRequestId?: number;
   topicScrollRef: RefObject<FlashListRef<TopicListItem> | null>;
 };
 
@@ -535,7 +474,6 @@ export const TopicContentList = memo(function TopicContentList({
   readingPaused: readingPausedByParent = false,
   bottomContentInset = 0,
   commentSearchFocused,
-  currentNodeSeekUser,
   discourseEmojiUrls,
   headerError,
   html,
@@ -547,10 +485,7 @@ export const TopicContentList = memo(function TopicContentList({
   onScrollProgress,
   onViewportFloorChange,
   read,
-  replyLocationRef,
   session,
-  location,
-  locationRequestId,
   topicScrollRef
 }: TopicContentProps & {
   readingPaused?: boolean;
@@ -563,7 +498,6 @@ export const TopicContentList = memo(function TopicContentList({
   onOpenUser: (user: UserReference) => void;
   onScrollProgress?: (event: NativeSyntheticEvent<NativeScrollEvent>, positioning: boolean) => void;
   onViewportFloorChange?: (topicKey: string, floor: TopicViewportFloor) => void;
-  replyLocationRef?: Ref<(target: ReplyLocationTarget) => void>;
 }) {
   const interactionOverlayOpen = useLinuxDoInteractionOverlayOpen();
   const readingPaused = readingPausedByParent || interactionOverlayOpen;
@@ -573,7 +507,7 @@ export const TopicContentList = memo(function TopicContentList({
     decisionFor,
     deleteReply: onDeleteReply,
     editReply: onEditReply,
-    interact: onInteract,
+    interactOnNodeSeek: onInteract,
     bookmarkOnDiscourseSite: onDiscourseBookmark,
     collectOnNodeSeekSite: onNodeSeekCollection,
     favoriteOnYaohuoSite: onYaohuoFavorite,
@@ -607,7 +541,7 @@ export const TopicContentList = memo(function TopicContentList({
     unreadReplyCount,
     loadMoreReplies: onLoadMoreReplies,
     loadPreviousReplies: onLoadPreviousReplies,
-    locateReply: onLocateReply,
+    requestReplyLocation,
     cancelReplyLocation: onCancelReplyLocation,
     toggleReplyQuote: onToggleReplyQuote,
     toggleTopicBodyQuote: onToggleTopicBodyQuote
@@ -652,8 +586,8 @@ export const TopicContentList = memo(function TopicContentList({
     [active, sourceReplies, searchCache, replyHighlightQuery, replyFilter, selectedTopic.source, topic]
   );
   const replies = useMemo(
-    () => markCurrentNodeSeekOwnRepliesUnlikable(filteredReplies, currentNodeSeekUser, nodeSeekUserId),
-    [currentNodeSeekUser, filteredReplies, nodeSeekUserId]
+    () => markCurrentNodeSeekOwnRepliesUnlikable(filteredReplies, nodeSeekUserId),
+    [filteredReplies, nodeSeekUserId]
   );
   const commentSearchRef = useRef<ComponentRef<typeof Searchbar>>(null);
   const commentSearchContainerRef = useRef<ViewInstance>(null);
@@ -753,17 +687,12 @@ export const TopicContentList = memo(function TopicContentList({
     replyOrder,
     replyWindowCursor
   ]);
-  const openingAsReply = useMemo(() => (topic ? topicOpeningPostAsReply(topic) : undefined), [topic]);
   const repliesByFloor = useMemo(() => {
-    const next = new Map<number, Reply>();
-    if (openingAsReply) next.set(1, openingAsReply);
-    sourceReplies.forEach((reply) => {
-      if (typeof reply.floor === 'number') {
-        next.set(reply.floor, reply);
-      }
-    });
-    return next;
-  }, [openingAsReply, sourceReplies]);
+    const byFloor = new Map<number, Reply>();
+    if (topic) byFloor.set(1, topicOpeningPostAsReply(topic));
+    for (const reply of sourceReplies) if (typeof reply.floor === 'number') byFloor.set(reply.floor, reply);
+    return byFloor;
+  }, [topic, sourceReplies]);
   const newReplyFloorStart = read.newReplyFloorStart ?? Number.POSITIVE_INFINITY;
   const pollOwner = JSON.stringify([detailTopicStateKey, mediaSessionIdentity]);
   const [localPolls, setLocalPolls] = useState<{ owner: string; selections: TopicPollSelections }>({
@@ -835,33 +764,37 @@ export const TopicContentList = memo(function TopicContentList({
     [acceptedAnswerFloor, id, itemSource, loadedQuotedReplies, openingReplies, sourceReplies, topicShowsAccessNotice]
   );
   const acceptedReferenceKey = acceptedAnswer?.reply ? quotedPostReferenceKey(acceptedAnswer.reference) : undefined;
-  const loadedQuotedReplyValues = useMemo(
+  const selectReplyImages = useMemo(
     () =>
-      Object.entries(loadedQuotedReplies)
-        .filter(([key]) => key === acceptedReferenceKey || !read.authorOnlyQuotedReferences?.has(key))
-        .map(([, reply]) => reply),
-    [acceptedReferenceKey, loadedQuotedReplies, read.authorOnlyQuotedReferences]
-  );
-  const replyImageSelectors = useMemo(
-    () => ({
-      replies: reuseEqualEntries((replies: readonly Reply[]) =>
+      reuseEqualEntries((replies: readonly Reply[]) =>
         itemSource ? imagePreviewDescriptorsForReplies(replies, itemSource, selectedTopic.id) : []
       ),
-      quotes: reuseEqualEntries((replies: readonly Reply[]) =>
-        itemSource ? imagePreviewDescriptorsForReplies(replies, itemSource) : []
-      )
-    }),
     [itemSource, selectedTopic.id]
   );
-  const replyImages = useMemo(() => replyImageSelectors.replies(sourceReplies), [replyImageSelectors, sourceReplies]);
-  const quotedImages = useMemo(
-    () => replyImageSelectors.quotes(loadedQuotedReplyValues),
-    [loadedQuotedReplyValues, replyImageSelectors]
+  const selectQuoteImages = useMemo(
+    () =>
+      reuseEqualEntries((replies: readonly Reply[]) =>
+        itemSource ? imagePreviewDescriptorsForReplies(replies, itemSource) : []
+      ),
+    [itemSource]
   );
-  const imagePreviewDescriptors = useMemo(() => {
-    if (!replyImages.length && !quotedImages.length) return openingImagePreviewDescriptors;
-    return openingImagePreviewDescriptors.concat(replyImages, quotedImages);
-  }, [openingImagePreviewDescriptors, quotedImages, replyImages]);
+  const replyImages = useMemo(() => selectReplyImages(sourceReplies), [selectReplyImages, sourceReplies]);
+  const quotedImages = useMemo(
+    () =>
+      selectQuoteImages(
+        Object.entries(loadedQuotedReplies)
+          .filter(([key]) => key === acceptedReferenceKey || !read.authorOnlyQuotedReferences?.has(key))
+          .map(([, reply]) => reply)
+      ),
+    [acceptedReferenceKey, loadedQuotedReplies, read.authorOnlyQuotedReferences, selectQuoteImages]
+  );
+  const imagePreviewDescriptors = useMemo(
+    () =>
+      replyImages.length || quotedImages.length
+        ? openingImagePreviewDescriptors.concat(replyImages, quotedImages)
+        : openingImagePreviewDescriptors,
+    [openingImagePreviewDescriptors, quotedImages, replyImages]
+  );
   const catalogReadyElapsedRef = useRef<{ elapsedMs?: number; topicRef: string }>({ topicRef: '' });
   useLayoutEffect(() => {
     onImagePreviewDescriptors(imagePreviewDescriptors);
@@ -1052,7 +985,6 @@ export const TopicContentList = memo(function TopicContentList({
               styles={styles}
               theme={theme}
               disabled={actionBusy || !likeDecision.allowed}
-              onPress={() => onInteract('like', topic.commentId)}
             />
             <LinuxDoBoostButton post={topic} styles={styles} theme={theme} disabled={actionBusy} />
             {renderBookmark()}
@@ -1086,54 +1018,173 @@ export const TopicContentList = memo(function TopicContentList({
       }),
     [canShowReplies, replyHasPrevious, replyItems, topicShowsAccessNotice]
   );
-  const openingRows = useMemo(() => {
-    const quotes: Extract<TopicContentItem, { type: 'quoteSummary' }>[] = [];
-    const rows = topicContentItems.map((content): TopicOpeningListItem => {
-      if (content.type !== 'quoteSummary') return { type: 'topicContent', key: content.key, content };
-      quotes.push(content);
-      return { type: 'topicQuoteSummary', key: content.key, content, previewVisible: Boolean(content.quote.preview) };
-    });
-    const resolveQuotes = reuseEqualEntries(
-      (expanded: Record<string, boolean>, byFloor: Map<number, Reply>, loaded: Record<string, Reply>) =>
-        quotes.map(({ instanceKey, quote }) =>
-          expanded[instanceKey] ? replyForQuotedPost(quote.reference, itemSource, item.id, byFloor, loaded) : undefined
-        )
+  // Track just the expanded references. Appending unrelated replies must not rebuild the opening.
+  const openingQuotes = useMemo(() => {
+    const quotes = topicContentItems.filter((content) => content.type === 'quoteSummary');
+    const positions = new Map(quotes.map((quote, index) => [quote, index]));
+    const resolve = reuseEqualEntries(({ expandedQuotes, repliesByFloor, loadedQuotedReplies }: typeof replyQuotes) =>
+      quotes.map(({ instanceKey, quote }) =>
+        expandedQuotes[instanceKey]
+          ? replyForQuotedPost(quote.reference, itemSource, item.id, repliesByFloor, loadedQuotedReplies)
+          : undefined
+      )
     );
-    return { rows, resolveQuotes };
+    return { positions, resolve };
   }, [item.id, itemSource, topicContentItems]);
-  const openingQuoteReplies = useMemo(
-    () => openingRows.resolveQuotes(expandedQuotes, repliesByFloor, loadedQuotedReplies),
-    [expandedQuotes, loadedQuotedReplies, openingRows, repliesByFloor]
-  );
-  const topicOpeningListItems = useMemo(() => {
-    if (!openingQuoteReplies.some(Boolean)) return openingRows.rows;
-    let quoteIndex = 0;
-    return openingRows.rows.flatMap<TopicOpeningListItem>((row) => {
-      if (row.type !== 'topicQuoteSummary') return row;
-      const reply = openingQuoteReplies[quoteIndex++];
-      if (!reply?.preparedContent) return row;
-      const { content } = row;
-      const { source } = content.quote.reference;
-      return [
-        row.previewVisible ? { ...row, previewVisible: false } : row,
-        ...buildTopicQuotedPostContentItems({ instanceKey: content.instanceKey, reply, source }).map(
-          (quoteContent): TopicOpeningListItem => ({
+  const openingQuoteReplies = useMemo(() => openingQuotes.resolve(replyQuotes), [openingQuotes, replyQuotes]);
+  const topicOpeningListItems = useMemo(
+    () =>
+      topicContentItems.flatMap<TopicListItem>((content) => {
+        const { key } = content;
+        if (content.type !== 'quoteSummary') return { type: 'topicContent', key, content };
+        const reply = openingQuoteReplies[openingQuotes.positions.get(content)!];
+        const summary: TopicListItem = {
+          type: 'topicQuoteSummary',
+          key,
+          content,
+          previewVisible: Boolean(content.quote.preview && !reply?.preparedContent)
+        };
+        if (!reply?.preparedContent) return summary;
+        const {
+          instanceKey,
+          quote: {
+            reference: { source }
+          }
+        } = content;
+        return [
+          summary,
+          ...buildTopicQuotedPostContentItems({ instanceKey, reply, source }).map((row): TopicListItem => ({
             type: 'topicQuoteContent',
-            key: `${content.key}:${quoteContent.key}`,
-            content: quoteContent,
-            instanceKey: content.instanceKey,
+            key: `${key}:${row.key}`,
+            content: row,
+            instanceKey,
             source
-          })
-        )
-      ];
-    });
-  }, [openingQuoteReplies, openingRows]);
+          }))
+        ];
+      }),
+    [topicContentItems, openingQuotes, openingQuoteReplies]
+  );
   const firstOpeningRowKey = topicOpeningListItems[0]?.key;
   const firstArticleBodyKey = useMemo(
     () => topicOpeningListItems.find((row) => row.type === 'topicContent' && row.content.type === 'content')?.key,
     [topicOpeningListItems]
   );
-  const firstOpeningRowStartedAt = topicResponseReadyCandidate;
+  const renderTopicListItemFrame = useCallback(
+    (children: ReactNode, key?: string) => {
+      const frame = (
+        <TopicListItemFrame
+          firstRowStartedAt={key && key === firstOpeningRowKey ? topicResponseReadyCandidate : undefined}
+          selectionRowKey={key}
+          style={styles.topicListItemFrame}
+        >
+          {children}
+        </TopicListItemFrame>
+      );
+      return key ? (
+        <TopicBodyMediaRowBoundary rowKey={key}>
+          <TopicViewportOriginalImageBoundary>{frame}</TopicViewportOriginalImageBoundary>
+        </TopicBodyMediaRowBoundary>
+      ) : (
+        frame
+      );
+    },
+    [firstOpeningRowKey, topicResponseReadyCandidate, styles]
+  );
+  const renderPolls = useCallback(
+    (polls: TopicPoll[], keyPrefix: string, source?: Topic['source'], readOnly = false) => (
+      <TopicPolls
+        actionBusy={actionBusy}
+        decisionFor={readOnly ? undefined : decisionFor}
+        embeddedInArticle
+        keyPrefix={keyPrefix}
+        onLockPoll={onLockPoll}
+        onTogglePollSelection={togglePollSelection}
+        onVotePoll={onVotePoll}
+        pollSelections={pollSelections}
+        polls={polls}
+        source={source}
+        styles={styles}
+        theme={theme}
+      />
+    ),
+    [actionBusy, decisionFor, onLockPoll, onVotePoll, pollSelections, styles, theme, togglePollSelection]
+  );
+  const topicPostlude = useMemo(() => {
+    const policy = topic?.source === 'linuxdo' ? topic.policy : undefined;
+    if (
+      !topic?.editHistory?.length &&
+      !legacyTopicPollsVisible &&
+      !topicPostActions &&
+      !(policy && !topicShowsAccessNotice)
+    )
+      return null;
+    const policySubmission = policy ? policySubmissions[policy.postId] : undefined;
+    return (
+      <>
+        {topic?.editHistory?.length
+          ? renderTopicListItemFrame(
+              <View style={[styles.editHistory, topicColumnStyle]}>
+                <Text accessibilityRole="header" style={styles.pollMetaSummary}>
+                  修改记录
+                </Text>
+                <View style={styles.editHistoryEntries}>
+                  {topic.editHistory.map((entry, index) => (
+                    <Text key={index} style={styles.editHistoryEntry}>
+                      <Text style={styles.editHistoryAuthor}>{entry.author}</Text> · {entry.time}
+                    </Text>
+                  ))}
+                </View>
+              </View>,
+              'topic-edit-history'
+            )
+          : null}
+        {policy
+          ? renderTopicListItemFrame(
+              <View style={[styles.replyListItem, topicColumnStyle]}>
+                <DiscoursePolicyPanel
+                  policy={policy}
+                  busy={actionBusy}
+                  disabled={!decisionFor({ action: 'policy' }).allowed || Boolean(policySubmission)}
+                  status={policySubmission ? '请刷新公告核对阅读状态' : undefined}
+                  onSetAcceptance={(accepted) => void onSetPolicyAcceptance(policy, accepted)}
+                />
+              </View>,
+              'topic-policy'
+            )
+          : null}
+        {legacyTopicPollsVisible
+          ? renderTopicListItemFrame(
+              <View style={[styles.replyListItem, topicColumnStyle]}>
+                <View style={styles.articleBody}>{renderPolls(topicPolls, 'topic', topic?.source)}</View>
+              </View>,
+              'topic-polls'
+            )
+          : null}
+        {topicPostActions
+          ? renderTopicListItemFrame(
+              <View style={[styles.topicPostActionArea, topicColumnStyle]}>{topicPostActions}</View>,
+              'topic-actions'
+            )
+          : null}
+      </>
+    );
+  }, [
+    actionBusy,
+    decisionFor,
+    legacyTopicPollsVisible,
+    onSetPolicyAcceptance,
+    policySubmissions,
+    renderPolls,
+    renderTopicListItemFrame,
+    styles,
+    topic,
+    topicColumnStyle,
+    topicPostActions,
+    topicPolls,
+    topicShowsAccessNotice
+  ]);
+  const topicPostludeVisible = !!topicPostlude;
+  const answerRows = acceptedAnswerFullVisible ? acceptedAnswerContent.fullItems : acceptedAnswerContent.previewItems;
   const prepareTerminalTab = useCallback(
     (scope: string, reportId: string, tabId: string, publish?: (doc: TerminalDocument) => void) => {
       const pending: Promise<void>[] = [];
@@ -1156,86 +1207,55 @@ export const TopicContentList = memo(function TopicContentList({
         if (ready) pending.push(ready);
       };
       if (scope === 'accepted-answer') {
-        const items = acceptedAnswerFullVisible ? acceptedAnswerContent.fullItems : acceptedAnswerContent.previewItems;
-        for (const item of items) if (item.type === 'content') prepare(item.row);
+        for (const item of answerRows) if (item.type === 'content') prepare(item.row);
       } else {
         const items = scope === 'opening' || scope.startsWith('topic-quote:') ? topicOpeningListItems : replyListItems;
         for (const item of items) prepare(topicListCompiledRow(item), item);
       }
       return pending.length ? Promise.all(pending) : undefined;
     },
-    [
-      acceptedAnswerContent,
-      acceptedAnswerFullVisible,
-      replyHighlightQuery,
-      replyListItems,
-      settings.fontScale,
-      theme.primarySoft,
-      topicOpeningListItems
-    ]
+    [answerRows, replyHighlightQuery, replyListItems, settings.fontScale, theme.primarySoft, topicOpeningListItems]
   );
   const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey, prepareTerminalTab);
   const { activeTabByKey, expandedByKey } = disclosureStore;
   const visibility = useMemo(() => ({ activeTabByKey, expandedByKey }), [activeTabByKey, expandedByKey]);
   const acceptedFloor = acceptedAnswer?.floor;
-  const acceptedAnswerListItems = useMemo<TopicListItem[]>(() => {
-    if (acceptedFloor === undefined || topicShowsAccessNotice) return [];
-    const visibleContent = acceptedAnswerExpanded
-      ? acceptedAnswerFullVisible
-        ? acceptedAnswerContent.fullItems
-        : acceptedAnswerContent.previewItems
-      : [];
-    return [
-      {
-        type: 'topicAcceptedAnswer',
-        key: `topic-accepted-answer-${acceptedFloor}`,
-        content: visibleContent.filter(
-          (content) => !('row' in content) || topicSemanticRowVisible(content.row, 'accepted-answer', visibility)
-        ),
-        preview: !acceptedAnswerFullVisible
-      }
-    ];
-  }, [
-    acceptedAnswerContent.fullItems,
-    acceptedAnswerContent.previewItems,
-    acceptedAnswerExpanded,
-    acceptedAnswerFullVisible,
-    acceptedFloor,
-    visibility,
-    topicShowsAccessNotice
-  ]);
-  const topicPostludeVisible = Boolean(
-    topic?.editHistory?.length ||
-    legacyTopicPollsVisible ||
-    topicPostActions ||
-    (!topicShowsAccessNotice && topic?.source === 'linuxdo' && topic.policy)
-  );
-  const {
-    activeLocation,
-    activeTargetReply,
-    commandKey: targetReplyCommandKey,
-    requestReplyLocation
-  } = useTopicLocationCommand({
-    topic,
-    topicKey: detailTopicStateKey,
-    location,
-    locationRequestId,
-    clearFilters: clearReplyFilters,
-    locate: onLocateReply
-  });
-  useImperativeHandle(replyLocationRef, () => requestReplyLocation, [requestReplyLocation]);
-  // A middle window has an unloaded gap before it; the opening is not its preceding content.
-  const showOpening = !replyHasPrevious || activeLocation?.kind === 'opening';
+  const positionCommand = read.readingEntry?.command;
+  // A middle window has an unloaded gap before it.
+  const showOpening = !replyHasPrevious || read.readingEntry?.location?.kind === 'opening';
   const openingProjection = useMemo(() => {
     const items: TopicListItem[] = [];
     if (showOpening) {
       items.push({ type: 'topicHeader', key: 'topic-header' });
       for (const row of topicOpeningListItems) items.push(row);
-      for (const answer of acceptedAnswerListItems) items.push(answer);
+      if (acceptedFloor !== undefined) {
+        items.push({
+          type: 'topicAcceptedAnswer',
+          key: `topic-accepted-answer-${acceptedFloor}`,
+          content: acceptedAnswerExpanded
+            ? answerRows.filter(
+                (content) => !('row' in content) || topicSemanticRowVisible(content.row, 'accepted-answer', visibility)
+              )
+            : [],
+          preview: !acceptedAnswerFullVisible,
+          // A reply flag can identify the card without supplying a reading floor.
+          readingFloor: acceptedAnswerFloor
+        });
+      }
       if (topicPostludeVisible) items.push({ type: 'topicPostlude', key: 'topic-postlude' });
     }
     return projectTopicListItems(items, (row) => topicListItemVisible(row, visibility));
-  }, [acceptedAnswerListItems, visibility, showOpening, topicOpeningListItems, topicPostludeVisible]);
+  }, [
+    acceptedAnswerExpanded,
+    acceptedAnswerFloor,
+    acceptedAnswerFullVisible,
+    acceptedFloor,
+    answerRows,
+    visibility,
+    showOpening,
+    topicOpeningListItems,
+    topicPostludeVisible
+  ]);
   const replyProjection = useMemo(
     () => projectTopicListItems(replyListItems, (row) => topicListItemVisible(row, visibility)),
     [visibility, replyListItems]
@@ -1245,16 +1265,16 @@ export const TopicContentList = memo(function TopicContentList({
       openingProjection.items.length ? openingProjection.items.concat(replyProjection.items) : replyProjection.items,
     [openingProjection, replyProjection]
   );
-  const { selectionItems: topicSelectionItems, selectionRowKeys: topicSelectionRowKeys } = openingProjection;
+  const { selectionItems: topicSelectionItems } = openingProjection;
   const networkMediaCount =
     openingProjection.mediaPlanStats.networkMediaCount + replyProjection.mediaPlanStats.networkMediaCount;
   const plannedRowCount =
     openingProjection.mediaPlanStats.plannedRowCount + replyProjection.mediaPlanStats.plannedRowCount;
   const topicSelectionSessionKey = `${detailTopicStateKey}:${contentWidth}:${systemFontScale}:${settings.fontFamily}:${settings.fontScale}:${settings.lineHeight}`;
-  const windowStartInReplies = replyHasPrevious
-    ? replyProjection.items.findIndex((row) => row.type === 'replyWindowStart')
-    : -1;
-  const replyWindowStartIndex = windowStartInReplies < 0 ? -1 : openingProjection.items.length + windowStartInReplies;
+  const replyWindowStartIndex = useMemo(
+    () => (replyHasPrevious ? topicListItems.findIndex((row) => row.type === 'replyWindowStart') : -1),
+    [replyHasPrevious, topicListItems]
+  );
   const bodyMediaDiagnosticSession = useMemo(
     () => ({
       networkMediaCount,
@@ -1265,30 +1285,20 @@ export const TopicContentList = memo(function TopicContentList({
     }),
     [item.source, detailTopicDiagnosticRef, networkMediaCount, plannedRowCount, topicResponseReadyCandidate]
   );
-  const finishBodyMediaDiagnostic = useCallback((aggregate: TopicBodyMediaAggregate) => {
-    const trace = beginDiagnosticTrace('media', 'topic-body-media', {
-      source: aggregate.source,
-      topicRef: aggregate.topicRef
-    });
-    finishDiagnosticTrace(trace, 'success', {
-      cancelCount: aggregate.cancelCount,
-      displayCount: aggregate.displayCount,
-      errorCount: aggregate.errorCount,
-      ...(catalogReadyElapsedRef.current.topicRef === aggregate.topicRef &&
-      catalogReadyElapsedRef.current.elapsedMs !== undefined
-        ? { catalogReadyElapsedMs: catalogReadyElapsedRef.current.elapsedMs }
-        : {}),
-      ...(aggregate.firstMediaElapsedMs === undefined ? {} : { firstMediaElapsedMs: aggregate.firstMediaElapsedMs }),
-      ...(aggregate.firstRowElapsedMs === undefined ? {} : { firstRowElapsedMs: aggregate.firstRowElapsedMs }),
-      networkMediaCount: aggregate.networkMediaCount,
-      plannedRowCount: aggregate.plannedRowCount,
-      retryCount: aggregate.retryCount,
-      runningHighWater: aggregate.runningHighWater,
-      timeoutCount: aggregate.timeoutCount,
-      timerHighWater: aggregate.timerHighWater,
-      warmHighWater: aggregate.warmHighWater
-    });
-  }, []);
+  const finishBodyMediaDiagnostic = useCallback(
+    ({ operation, source, topicRef, phase: _phase, ...counts }: TopicBodyMediaAggregate) => {
+      const trace = beginDiagnosticTrace('media', operation, { source, topicRef });
+      const catalog = catalogReadyElapsedRef.current;
+      finishDiagnosticTrace(
+        trace,
+        'success',
+        catalog.topicRef === topicRef && catalog.elapsedMs !== undefined
+          ? { ...counts, catalogReadyElapsedMs: catalog.elapsedMs }
+          : counts
+      );
+    },
+    []
+  );
   const [loadedDetailKey, setLoadedDetailKey] = useState('');
   useLayoutEffect(() => {
     if (!topic) setLoadedDetailKey('');
@@ -1299,117 +1309,22 @@ export const TopicContentList = memo(function TopicContentList({
     placement: replyOrderMenuPlacement,
     open: openReplyOrderMenu,
     close: closeReplyOrderMenu,
-    select: selectReplyOrder,
-    cancelPendingScroll: cancelOrderScroll
+    select: selectReplyOrder
   } = useTopicReplyOrder({
     active,
     windowHeight,
     windowWidth,
     trigger: replyOrderMenuTriggerRef,
     order: replyOrder,
-    changeOrder: onReplyOrderChange,
-    listReady: loadedDetailKey === detailTopicStateKey,
-    repliesLoading,
-    repliesError,
-    items: topicListItems,
-    list: topicScrollRef,
-    recordScroll: recordScrollCommand
+    changeOrder: onReplyOrderChange
   });
-  useLayoutEffect(cancelOrderScroll, [
-    active,
-    detailTopicStateKey,
-    mediaSessionIdentity,
-    replyFilter,
-    commentQuery,
-    cancelOrderScroll
-  ]);
-  useLayoutEffect(() => {
-    if (targetReplyCommandKey) cancelOrderScroll();
-  }, [targetReplyCommandKey, cancelOrderScroll]);
   const replyOrderLabel = replyOrder === 'newest' ? '倒序' : '正序';
-  const listExtraData = useMemo(
-    () => ({
-      actionBusy,
-      expandedQuotes,
-      replyEndError,
-      replyOrder,
-      replyOrderMenuOpen,
-      replyStartError,
-      repliesError,
-      repliesLoading
-    }),
-    [
-      actionBusy,
-      expandedQuotes,
-      repliesError,
-      repliesLoading,
-      replyEndError,
-      replyOrder,
-      replyOrderMenuOpen,
-      replyStartError
-    ]
-  );
-  const resolvedTargetReplyKey = useMemo(() => {
-    if (activeTargetReply?.readingResume && read.readingEntry?.windowReady === false) return null;
-    const reply =
-      activeTargetReply &&
-      (findReplyLocation(sourceReplies, activeTargetReply) ||
-        (activeTargetReply.readingResume
-          ? findReadingResumeReply(sourceReplies, activeTargetReply.floor || 1)
-          : undefined));
-    return reply ? getReplyKey(reply) : null;
-  }, [activeTargetReply, read.readingEntry?.windowReady, sourceReplies]);
-  const targetReplyListIndex = useMemo(() => {
-    if (!targetReplyCommandKey || !resolvedTargetReplyKey) return -1;
-    const index = replyProjection.items.findIndex(
-      (row) => (row.type === 'reply' || row.type === 'replyStart') && row.key === resolvedTargetReplyKey
-    );
-    return index < 0 ? -1 : openingProjection.items.length + index;
-  }, [openingProjection.items.length, replyProjection.items, resolvedTargetReplyKey, targetReplyCommandKey]);
-  const targetIsOpeningPost = activeLocation?.kind === 'opening';
-  const savedAnchor = targetIsOpeningPost || activeTargetReply?.readingResume ? read.readingEntry?.anchor : undefined;
-  const savedRowIndex = useMemo(
-    () =>
-      savedAnchor?.rowKey
-        ? topicListItems.findIndex(
-            (row) => row.key === savedAnchor.rowKey && topicListReadingRevision(row) === savedAnchor.revision
-          )
-        : -1,
-    [savedAnchor?.rowKey, savedAnchor?.revision, topicListItems]
-  );
-  const targetIndex =
-    savedRowIndex >= 0 && (targetIsOpeningPost || targetReplyListIndex >= 0) ? savedRowIndex : targetReplyListIndex;
-  const targetOffset = savedRowIndex >= 0 ? savedAnchor?.offset || 0 : 0;
-  const startRowKey = topicListItems[targetIndex]?.key;
-  const canDrawFromCache = Boolean(
-    topic &&
-    read.readingEntry?.ready !== false &&
-    read.readingEntry?.windowReady !== false &&
-    (!activeTargetReply || targetIndex >= 0)
-  );
-  // FlashList can start its first layout at a known row. Later commands belong to the normal scroll controller.
-  const [cachedStart] = useState(() =>
-    active && canDrawFromCache
-      ? {
-          topicKey: detailTopicStateKey,
-          mediaSessionIdentity,
-          commandKey: targetReplyCommandKey,
-          rowKey: startRowKey,
-          index: targetIndex,
-          offset: targetOffset
-        }
-      : null
-  );
-  const directStart =
-    canDrawFromCache &&
-    cachedStart?.topicKey === detailTopicStateKey &&
-    cachedStart.mediaSessionIdentity === mediaSessionIdentity &&
-    cachedStart.commandKey === targetReplyCommandKey &&
-    cachedStart.rowKey === startRowKey &&
-    cachedStart.index === targetIndex
-      ? cachedStart
-      : null;
-  const nativeViewportRef = useRef({ topicKey: detailTopicStateKey, offset: 0, height: 0 });
+  const {
+    viewport: nativeViewportRef,
+    recordLayout,
+    recordPosition,
+    recordScroll
+  } = useTopicListViewport(detailTopicStateKey, item.source, detailTopicDiagnosticRef);
   const revealCommentSearch = useCallback(() => {
     const request = ++commentSearchMeasureRequestRef.current;
     if (!commentSearchScopeRef.current || !Keyboard.isVisible()) return;
@@ -1453,38 +1368,30 @@ export const TopicContentList = memo(function TopicContentList({
     cancel: cancelTargetPosition,
     ownsScroll: targetOwnsScroll,
     endScroll: endTargetScroll,
+    directStart,
     highlightedKey: highlightedTargetKey
-  } = useTopicFloorPositioning({
+  } = useTopicViewportPosition({
     active,
     topicKey: detailTopicStateKey,
     loadedDetailKey,
-    commandKey: targetReplyCommandKey,
-    targetIsOpeningPost,
-    targetInLoadedReplies: resolvedTargetReplyKey !== null,
-    targetReply: activeTargetReply,
+    orderReady: !repliesLoading && !repliesError,
     canShowReplies,
     filtersActive: Boolean(commentQuery || replyFilter !== 'all'),
     clearFilters: clearReplyFilters,
     readingEntry: read.readingEntry,
     items: topicListItems,
-    targetIndex,
-    targetOffset,
+    mediaSessionIdentity: topic ? mediaSessionIdentity : undefined,
     viewport: nativeViewportRef,
     list: topicScrollRef,
     recordScroll: recordScrollCommand
   });
   const onListViewportLayout = useCallback(
     (event: LayoutChangeEvent) => {
-      const previous = nativeViewportRef.current;
-      nativeViewportRef.current = {
-        topicKey: detailTopicStateKey,
-        offset: previous.topicKey === detailTopicStateKey ? previous.offset : 0,
-        height: event.nativeEvent.layout.height
-      };
+      recordLayout(event.nativeEvent.layout.height);
       confirmTargetPosition();
       revealCommentSearch();
     },
-    [confirmTargetPosition, detailTopicStateKey, revealCommentSearch]
+    [confirmTargetPosition, recordLayout, revealCommentSearch]
   );
   const loadedAcceptedReplyTarget = useMemo<ReplyLocationTarget | undefined>(() => {
     if (!acceptedAnswerReply || !acceptedAnswer) return;
@@ -1499,99 +1406,85 @@ export const TopicContentList = memo(function TopicContentList({
   const currentTopicKey = useCommittedRef(detailTopicStateKey);
   const readingDisplayedRows = useRef<ReadonlySet<string> | null>(null);
   const currentRows = useCommittedRef(topicListItems);
-  const rowContentInViewport = useCallback(
-    (item: TopicListItem, index?: number | null, firstItemOffset?: number) => {
-      if (typeof index !== 'number') return true;
-      if (currentRows.current[index]?.key !== item.key) return false;
-      const list = topicScrollRef.current;
-      const viewport = nativeViewportRef.current;
-      const layout = list?.getLayout?.(index);
-      if (!layout?.isHeightMeasured || viewport.height <= 0) return true;
-      const resolvedFirstItemOffset = firstItemOffset ?? (list?.getFirstItemOffset?.() || 0);
-      const top = viewport.offset - resolvedFirstItemOffset;
-      const bottom = layout.y + layout.height - topicSeparatorHeight(item, currentRows.current[index + 1]);
-      const visibleHeight = Math.min(bottom, top + viewport.height) - Math.max(layout.y, top);
-      return PixelRatio.roundToNearestPixel(visibleHeight) > 0;
-    },
-    [currentRows, topicScrollRef]
-  );
-  const reportReadingVisible = useCallback(() => {
-    if (!readingSessionRef.current || readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
-    const firstItemOffset = topicScrollRef.current?.getFirstItemOffset?.() || 0;
+  const canShowTopic = read.readingEntry?.canShowTopic !== false;
+  const listDrawn = Boolean(topic) && loadedDetailKey === detailTopicStateKey;
+  const listVisible = listDrawn && canShowTopic;
+  const showEntryCover = !listVisible && !directStart;
+  const reportedFloor = useRef<{ key: string; floor: TopicViewportFloor } | null>(null);
+  const reportViewport = useCallback(() => {
+    const session = readingSessionRef.current;
+    const reportFloor = active && listVisible && canShowReplies && !topicShowsAccessNotice && onViewportFloorChange;
+    const { topicKey, rows } = readingVisibleRef.current;
+    if ((!session && !reportFloor) || topicKey !== detailTopicStateKey || currentTopicKey.current !== topicKey) return;
+
+    const list = topicScrollRef.current;
+    const viewport = nativeViewportRef.current;
+    const top = viewport.offset - (list?.getFirstItemOffset?.() || 0);
     const floors: number[] = [];
-    let first: VisibleTopicRows['rows'][number] | undefined;
-    for (const row of readingVisibleRef.current.rows) {
-      const { item, index } = row;
-      if (!rowContentInViewport(item, index, firstItemOffset)) continue;
-      if (topicListReadingNeedsDisplayedMedia(item) && !readingDisplayedRows.current?.has(item.key)) continue;
-      const floor = topicListReadingFloor(item, topic?.acceptedAnswerFloor);
-      if (!floor) continue;
-      first ??= row;
+    let anchor: ReadingAnchor | undefined;
+    let bottomFloor: TopicViewportFloor | undefined;
+    // A single sample supplies the first readable anchor and last visible floor.
+    // Without reading receipts only the bottommost visible post is needed.
+    for (let i = 0; i < rows.length; i++) {
+      const { item, index } = rows[session ? i : rows.length - i - 1];
+      const floor = session && topicListReadingFloor(item);
+      const jumpFloor = reportFloor ? topicListViewportFloor(item) : undefined;
+      if (!floor && jumpFloor === undefined) continue;
+      let offset = 0;
+      if (typeof index === 'number') {
+        if (currentRows.current[index]?.key !== item.key) continue;
+        const layout = list?.getLayout?.(index);
+        if (layout?.isHeightMeasured && viewport.height > 0) {
+          const bottom = layout.y + layout.height - topicSeparatorHeight(item, currentRows.current[index + 1]);
+          const visibleHeight = Math.min(bottom, top + viewport.height) - Math.max(layout.y, top);
+          if (PixelRatio.roundToNearestPixel(visibleHeight) <= 0) continue;
+        }
+        if (layout) offset = Math.max(0, top - layout.y);
+      }
+      if (jumpFloor !== undefined) bottomFloor = jumpFloor;
+      if (!session) break;
+      if (!floor || (topicListReadingNeedsDisplayedMedia(item) && !readingDisplayedRows.current?.has(item.key)))
+        continue;
+      anchor ??= { floor, rowKey: item.key, revision: topicListReadingRevision(item), offset };
       floors.push(floor);
     }
-
-    const index = first?.index;
-    const layout = index == null ? undefined : topicScrollRef.current?.getLayout?.(index);
-    readingSessionRef.current?.visible(
-      floors,
-      first
-        ? {
-            floor: floors[0],
-            rowKey: first.item.key,
-            revision: topicListReadingRevision(first.item),
-            offset: layout ? Math.max(0, nativeViewportRef.current.offset - firstItemOffset - layout.y) : 0
-          }
-        : undefined
-    );
-  }, [detailTopicStateKey, rowContentInViewport, topic?.acceptedAnswerFloor, topicScrollRef]);
+    session?.visible(floors, anchor);
+    if (
+      reportFloor &&
+      bottomFloor !== undefined &&
+      (reportedFloor.current?.key !== topicKey || reportedFloor.current.floor !== bottomFloor)
+    ) {
+      reportedFloor.current = { key: topicKey, floor: bottomFloor };
+      reportFloor(topicKey, bottomFloor);
+    }
+  }, [
+    active,
+    canShowReplies,
+    currentRows,
+    currentTopicKey,
+    detailTopicStateKey,
+    listVisible,
+    nativeViewportRef,
+    onViewportFloorChange,
+    topicScrollRef,
+    topicShowsAccessNotice
+  ]);
   const reportDisplayedRows = useCallback(
     (rows: ReadonlySet<string>) => {
       readingDisplayedRows.current = rows;
-      reportReadingVisible();
+      reportViewport();
     },
-    [reportReadingVisible]
+    [reportViewport]
   );
   const readingScope = read.readingRuntime?.scope();
   useLayoutEffect(() => {
     const session = read.readingRuntime?.begin(selectedTopic.id);
     readingSessionRef.current = session || null;
-    reportReadingVisible();
     return () => {
       session?.end();
       readingSessionRef.current = null;
     };
-  }, [read.readingRuntime, readingScope, reportReadingVisible, selectedTopic.id]);
-  const readingPositionReady = read.readingEntry?.ready !== false && read.readingEntry?.positionReady !== false;
-  const listDrawn = Boolean(topic) && loadedDetailKey === detailTopicStateKey;
-  const listVisible = listDrawn && readingPositionReady;
-  const showEntryCover = !listVisible && !directStart;
-  const reportedFloor = useRef<{ key: string; floor: TopicViewportFloor } | null>(null);
-  const reportViewportFloor = useCallback(() => {
-    if (!active || !listVisible || !canShowReplies || topicShowsAccessNotice || !onViewportFloorChange) return;
-    if (readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
-    const firstItemOffset = topicScrollRef.current?.getFirstItemOffset?.() || 0;
-    const visible = readingVisibleRef.current.rows;
-    // Viewability is sorted by list position. The jump button follows the bottom of the viewport.
-    for (let position = visible.length - 1; position >= 0; position -= 1) {
-      const { item, index } = visible[position];
-      const floor = topicListViewportFloor(item);
-      if (floor === undefined || !rowContentInViewport(item, index, firstItemOffset)) continue;
-      if (reportedFloor.current?.key !== detailTopicStateKey || reportedFloor.current.floor !== floor) {
-        reportedFloor.current = { key: detailTopicStateKey, floor };
-        onViewportFloorChange(detailTopicStateKey, floor);
-      }
-      return;
-    }
-  }, [
-    active,
-    canShowReplies,
-    detailTopicStateKey,
-    listVisible,
-    onViewportFloorChange,
-    rowContentInViewport,
-    topicScrollRef,
-    topicShowsAccessNotice
-  ]);
+  }, [read.readingRuntime, readingScope, selectedTopic.id]);
   useLayoutEffect(() => {
     if (!read.readingRuntime && !onViewportFloorChange) return;
     // FlashList reports index changes, so a new item at the same index needs a fresh observation.
@@ -1603,45 +1496,22 @@ export const TopicContentList = memo(function TopicContentList({
         return current?.key === item.key ? [{ item: current, index }] : [];
       })
     };
-    reportReadingVisible();
-    reportViewportFloor();
+    reportViewport();
     topicScrollRef.current?.recomputeViewableItems?.();
   }, [
     detailTopicStateKey,
     onViewportFloorChange,
     read.readingRuntime,
-    reportReadingVisible,
-    reportViewportFloor,
+    readingScope,
+    reportViewport,
     topicListItems,
     topicScrollRef
   ]);
-  const entryLoadingLabel =
-    topic && !readingPositionReady && read.readingEntry?.location ? '正在定位阅读位置' : '正在加载正文';
+  const entryLoadingLabel = topic && !canShowTopic && read.readingEntry?.location ? '正在定位阅读位置' : '正在加载正文';
+  const readingActive = active && listVisible && !topicShowsAccessNotice && !readingPaused && !bodyMediaPaused;
   useEffect(() => {
-    readingSessionRef.current?.active(
-      Boolean(
-        active &&
-        topic &&
-        !topicShowsAccessNotice &&
-        readingPositionReady &&
-        !readingPaused &&
-        !bodyMediaPaused &&
-        loadedDetailKey === detailTopicStateKey
-      )
-    );
-  }, [
-    active,
-    bodyMediaPaused,
-    readingPaused,
-    read.readingRuntime,
-    reportReadingVisible,
-    readingPositionReady,
-    topic,
-    topicShowsAccessNotice,
-    loadedDetailKey,
-    detailTopicStateKey,
-    readingScope
-  ]);
+    readingSessionRef.current?.active(Boolean(readingActive));
+  }, [readingActive, read.readingRuntime, selectedTopic.id, readingScope]);
   const readVisibleAuthors = useTopicVisibleAuthors({
     enabled: active && !topicShowsAccessNotice,
     topic,
@@ -1660,19 +1530,11 @@ export const TopicContentList = memo(function TopicContentList({
         topicKey: detailTopicStateKey,
         rows: viewableItems.filter((item) => item.isViewable !== false).sort((a, b) => (a.index || 0) - (b.index || 0))
       };
-      reportViewportFloor();
+      reportViewport();
       readVisibleAuthors();
-      reportReadingVisible();
       confirmTargetPosition();
     },
-    [
-      currentTopicKey,
-      detailTopicStateKey,
-      confirmTargetPosition,
-      readVisibleAuthors,
-      reportReadingVisible,
-      reportViewportFloor
-    ]
+    [currentTopicKey, detailTopicStateKey, confirmTargetPosition, readVisibleAuthors, reportViewport]
   );
   const {
     stop: stopReplyScroll,
@@ -1692,28 +1554,57 @@ export const TopicContentList = memo(function TopicContentList({
   });
   const beginReplyScroll = useCallback(
     ({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
-      cancelOrderScroll();
       cancelTargetPosition();
       onCancelReplyLocation();
       readingSessionRef.current?.interact();
       beginEdgeScroll(nativeEvent);
     },
-    [beginEdgeScroll, cancelOrderScroll, cancelTargetPosition, onCancelReplyLocation]
+    [beginEdgeScroll, cancelTargetPosition, onCancelReplyLocation]
   );
   const scrollToAcceptedAnswer = useCallback(() => {
     if (!loadedAcceptedReplyTarget) return;
-    cancelOrderScroll();
     stopReplyScroll();
     requestReplyLocation(loadedAcceptedReplyTarget);
-  }, [cancelOrderScroll, loadedAcceptedReplyTarget, requestReplyLocation, stopReplyScroll]);
-  const requestWindowStartLoad = useCallback(() => {
-    stopReplyScroll();
-    void onLoadPreviousReplies();
-  }, [onLoadPreviousReplies, stopReplyScroll]);
-  const requestWindowEndLoad = useCallback(() => {
-    stopReplyScroll();
-    void onLoadMoreReplies();
-  }, [onLoadMoreReplies, stopReplyScroll]);
+  }, [loadedAcceptedReplyTarget, requestReplyLocation, stopReplyScroll]);
+  const renderWindowLoad = useCallback(
+    (edge: 'start' | 'end') => {
+      const start = edge === 'start';
+      const error = start ? replyStartError : replyEndError;
+      const label = start ? (replyOrder === 'newest' ? '加载更新回复' : '加载更早回复') : '加载更多回复';
+      const load = start ? onLoadPreviousReplies : onLoadMoreReplies;
+      return (
+        <View style={[styles.topicFooter, topicColumnStyle]}>
+          {error ? (
+            renderReplyErrorState(error, edge)
+          ) : (
+            <AppButton
+              compact
+              variant="ghost"
+              label={label}
+              loading={start ? loadingPreviousReplies : loadingMoreReplies}
+              onPress={() => {
+                stopReplyScroll();
+                void load();
+              }}
+            />
+          )}
+        </View>
+      );
+    },
+    [
+      loadingMoreReplies,
+      loadingPreviousReplies,
+      onLoadMoreReplies,
+      onLoadPreviousReplies,
+      renderReplyErrorState,
+      replyEndError,
+      replyOrder,
+      replyStartError,
+      stopReplyScroll,
+      styles.topicFooter,
+      topicColumnStyle
+    ]
+  );
   useLayoutEffect(() => {
     stopReplyScroll();
   }, [
@@ -1724,7 +1615,7 @@ export const TopicContentList = memo(function TopicContentList({
     replyOrder,
     commentQuery,
     stopReplyScroll,
-    targetReplyCommandKey
+    positionCommand
   ]);
   const tableStyles = useMemo(() => createTopicTableStyles(theme), [theme]);
   const tableRenderers = useMemo(
@@ -1755,42 +1646,17 @@ export const TopicContentList = memo(function TopicContentList({
       ul: ContentBoundarySpacingRenderer
     };
   }, [htmlRenderers, tableRenderers]);
-  const renderTopicListItemFrame = useCallback(
-    (children: ReactNode, key?: string, onLayout?: (event: LayoutChangeEvent) => void) => {
-      const frame = (
-        <TopicListItemFrame
-          firstRowStartedAt={key && key === firstOpeningRowKey ? firstOpeningRowStartedAt : undefined}
-          selectionRowKey={key && topicSelectionRowKeys.has(key) ? key : undefined}
-          style={styles.topicListItemFrame}
-          onLayout={onLayout}
-        >
-          {children}
-        </TopicListItemFrame>
-      );
-      return key ? (
-        <TopicBodyMediaRowBoundary rowKey={key}>
-          <TopicViewportOriginalImageBoundary>{frame}</TopicViewportOriginalImageBoundary>
-        </TopicBodyMediaRowBoundary>
-      ) : (
-        frame
-      );
-    },
-    [firstOpeningRowKey, firstOpeningRowStartedAt, styles, topicSelectionRowKeys]
-  );
-  const renderTopicContentItem = useCallback(
-    (
-      contentItem: TopicContentItem,
-      options?: {
-        context?: 'accepted' | 'quote' | 'topic';
-        frameKey?: string;
-        quoteBodyFirst?: boolean;
-        quoteBodyLast?: boolean;
-        scopeKey?: string;
-        source?: Topic['source'];
-      }
-    ) => {
-      const context = options?.context || 'topic';
-      const frameKey = options?.frameKey || contentItem.key;
+  const renderOpeningContent = useCallback(
+    (owner: OpeningBody, contentItem: TopicContentItem, index?: number) => {
+      const accepted = owner.type === 'topicAcceptedAnswer';
+      const article = owner.type === 'topicContent';
+      const frameKey = accepted ? `${owner.key}:${contentItem.key}` : owner.key;
+      const sameQuote = (neighbor?: TopicListItem) =>
+        owner.type === 'topicQuoteContent' &&
+        neighbor?.type === 'topicQuoteContent' &&
+        neighbor.instanceKey === owner.instanceKey;
+      const quoteBodyLast =
+        owner.type === 'topicQuoteContent' && index !== undefined ? !sameQuote(topicListItems[index + 1]) : undefined;
       const row = contentItem.type === 'content' ? contentItem.row : undefined;
       const continuationBoundary = row ? contentBoundaryForContinuation(rowPresentationPart(row)) : null;
       const trimLeadingStyle = continuationBoundary?.trimLeading ? CONTENT_ROW_TRIM_LEADING : undefined;
@@ -1802,37 +1668,30 @@ export const TopicContentList = memo(function TopicContentList({
               ...(continuationBoundary.trimTrailing ? { marginBottom: 0 as const } : {})
             }
           : undefined;
-      const baseContentContainerStyle =
-        context === 'accepted'
-          ? undefined
-          : context === 'quote'
-            ? options?.quoteBodyFirst
-              ? [styles.quoteBody, styles.quotePanelBody]
-              : undefined
-            : frameKey === firstArticleBodyKey
-              ? styles.articleBody
-              : undefined;
-      const contentContainerStyle = [baseContentContainerStyle, trimLeadingStyle, trimTrailingStyle];
-      const baseRowStyle =
-        context === 'quote'
-          ? [
-              styles.replyListItem,
-              styles.quoteBox,
-              options?.quoteBodyLast ? styles.quoteRowBottom : styles.quoteRowContinuation,
-              topicColumnStyle
-            ]
-          : [styles.replyListItem, topicColumnStyle];
-      const rowStyle = [baseRowStyle, trimLeadingStyle, trimTrailingStyle];
+      const trim = [trimLeadingStyle, trimTrailingStyle];
+      const bodyStyle =
+        owner.type === 'topicQuoteContent' && index !== undefined && !sameQuote(topicListItems[index - 1])
+          ? [styles.quoteBody, styles.quotePanelBody]
+          : article && frameKey === firstArticleBodyKey
+            ? styles.articleBody
+            : undefined;
+      const contentContainerStyle = [bodyStyle, trim];
+      const rowStyle = [
+        styles.replyListItem,
+        owner.type === 'topicQuoteContent' && [
+          styles.quoteBox,
+          quoteBodyLast ? styles.quoteRowBottom : styles.quoteRowContinuation
+        ],
+        topicColumnStyle,
+        trim
+      ];
       const wrapContent = (children: ReactNode) => {
         const content = (
-          <View
-            key={context === 'topic' && row?.type === 'richText' ? undefined : frameKey}
-            style={contentContainerStyle}
-          >
+          <View key={article && row?.type === 'richText' ? undefined : frameKey} style={contentContainerStyle}>
             {children}
           </View>
         );
-        if (context === 'accepted') return content;
+        if (accepted) return content;
         return renderTopicListItemFrame(<View style={rowStyle}>{content}</View>, frameKey);
       };
       if (contentItem.type === 'accessNotice') {
@@ -1850,180 +1709,72 @@ export const TopicContentList = memo(function TopicContentList({
         );
       }
 
-      if (contentItem.type === 'poll') {
+      if (contentItem.type === 'poll')
         return wrapContent(
-          <TopicPolls
-            actionBusy={actionBusy}
-            decisionFor={context === 'accepted' ? undefined : decisionFor}
-            embeddedInArticle
-            keyPrefix={context === 'topic' ? 'topic' : frameKey}
-            onLockPoll={onLockPoll}
-            onTogglePollSelection={togglePollSelection}
-            onVotePoll={onVotePoll}
-            pollSelections={pollSelections}
-            polls={[contentItem.poll]}
-            source={context === 'accepted' ? undefined : context === 'topic' ? topic?.source : options?.source}
-            styles={styles}
+          renderPolls(
+            [contentItem.poll],
+            article ? 'topic' : frameKey,
+            accepted ? undefined : article ? topic?.source : owner.source,
+            accepted
+          )
+        );
+      if (!row) return null;
+      if (row.type === 'video') {
+        return wrapContent(
+          <ManagedTopicContentVideo
+            key={`${mediaSessionIdentity}:${row.src}`}
+            boundarySpacing={contentBoundarySpacing}
+            mediaContext={mediaContext}
+            nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
+            poster={row.poster}
+            contentType={row.contentType}
+            referrerPolicy={row.referrerPolicy}
+            src={row.src}
             theme={theme}
           />
         );
       }
-
-      if (contentItem.type === 'content') {
-        if (contentItem.row.type === 'video') {
-          return wrapContent(
-            <ManagedTopicContentVideo
-              key={`${mediaSessionIdentity}:${contentItem.row.src}`}
-              boundarySpacing={contentBoundarySpacing}
-              mediaContext={mediaContext}
-              nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
-              poster={contentItem.row.poster}
-              contentType={contentItem.row.contentType}
-              referrerPolicy={contentItem.row.referrerPolicy}
-              src={contentItem.row.src}
-              theme={theme}
-            />
-          );
-        }
-        const block = (
-          <MemoizedTopicContentBlock
-            contentWidth={context === 'topic' ? contentWidth : Math.max(220, contentWidth - 24)}
-            query={context === 'topic' ? '' : replyHighlightQuery}
-            row={contentItem.row}
-            selectable={context === 'accepted' ? false : undefined}
-            trimTrailingBlockSpacing={options?.quoteBodyLast}
-          />
-        );
-        const needsHtmlConfig =
-          context !== 'accepted' &&
-          contentItem.row.type !== 'codeBlock' &&
-          contentItem.row.type !== 'imageGallery' &&
-          contentItem.row.type !== 'terminalReportHeader';
-        return wrapContent(
-          <TopicSplitDisclosureScope scopeKey={options?.scopeKey || 'opening'}>
-            {needsHtmlConfig ? (
-              <TopicSelectionRenderHtmlConfig renderers={genericHtmlRenderers} renderersProps={htmlRenderersProps}>
-                {block}
-              </TopicSelectionRenderHtmlConfig>
-            ) : (
-              block
-            )}
-          </TopicSplitDisclosureScope>
-        );
-      }
-
-      return null;
+      const block = (
+        <MemoizedTopicContentBlock
+          contentWidth={article ? contentWidth : Math.max(220, contentWidth - 24)}
+          query={article ? '' : replyHighlightQuery}
+          row={row}
+          selectable={accepted ? false : undefined}
+          trimTrailingBlockSpacing={quoteBodyLast}
+        />
+      );
+      const needsHtmlConfig =
+        !accepted && row.type !== 'codeBlock' && row.type !== 'imageGallery' && row.type !== 'terminalReportHeader';
+      return wrapContent(
+        <TopicSplitDisclosureScope scopeKey={accepted ? 'accepted-answer' : topicListContentScope(owner)}>
+          {needsHtmlConfig ? (
+            <TopicSelectionRenderHtmlConfig renderers={genericHtmlRenderers} renderersProps={htmlRenderersProps}>
+              {block}
+            </TopicSelectionRenderHtmlConfig>
+          ) : (
+            block
+          )}
+        </TopicSplitDisclosureScope>
+      );
     },
     [
-      actionBusy,
       contentWidth,
-      decisionFor,
       firstArticleBodyKey,
       genericHtmlRenderers,
       htmlRenderersProps,
       mediaContext,
       mediaSessionIdentity,
       nodeSeekMediaUserAgent,
-      onLockPoll,
-      onVotePoll,
-      pollSelections,
+      renderPolls,
       replyHighlightQuery,
       renderTopicListItemFrame,
       styles,
       theme,
-      togglePollSelection,
       topic?.source,
-      topicColumnStyle
+      topicColumnStyle,
+      topicListItems
     ]
   );
-
-  const topicPostlude = useMemo(() => {
-    void detailTopicStateKey;
-    const policy = topic?.source === 'linuxdo' ? topic.policy : undefined;
-    const policySubmission = policy ? policySubmissions[policy.postId] : undefined;
-    return (
-      <>
-        {topic?.editHistory?.length
-          ? renderTopicListItemFrame(
-              <View style={[styles.editHistory, topicColumnStyle]}>
-                <Text accessibilityRole="header" style={styles.pollMetaSummary}>
-                  修改记录
-                </Text>
-                <View style={styles.editHistoryEntries}>
-                  {topic.editHistory.map((entry, index) => (
-                    <Text key={index} style={styles.editHistoryEntry}>
-                      <Text style={styles.editHistoryAuthor}>{entry.author}</Text> · {entry.time}
-                    </Text>
-                  ))}
-                </View>
-              </View>,
-              'topic-edit-history'
-            )
-          : null}
-        {policy
-          ? renderTopicListItemFrame(
-              <View style={[styles.replyListItem, topicColumnStyle]}>
-                <DiscoursePolicyPanel
-                  policy={policy}
-                  busy={actionBusy}
-                  disabled={!decisionFor({ action: 'policy' }).allowed || Boolean(policySubmission)}
-                  status={policySubmission ? '请刷新公告核对阅读状态' : undefined}
-                  onSetAcceptance={(accepted) => void onSetPolicyAcceptance(policy, accepted)}
-                />
-              </View>,
-              'topic-policy'
-            )
-          : null}
-        {legacyTopicPollsVisible
-          ? renderTopicListItemFrame(
-              <View style={[styles.replyListItem, topicColumnStyle]}>
-                <View style={styles.articleBody}>
-                  <TopicPolls
-                    actionBusy={actionBusy}
-                    decisionFor={decisionFor}
-                    embeddedInArticle
-                    keyPrefix="topic"
-                    onLockPoll={onLockPoll}
-                    onTogglePollSelection={togglePollSelection}
-                    onVotePoll={onVotePoll}
-                    pollSelections={pollSelections}
-                    polls={topicPolls}
-                    source={topic?.source}
-                    styles={styles}
-                    theme={theme}
-                  />
-                </View>
-              </View>,
-              'topic-polls'
-            )
-          : null}
-        {topicPostActions
-          ? renderTopicListItemFrame(
-              <View style={[styles.topicPostActionArea, topicColumnStyle]}>{topicPostActions}</View>,
-              'topic-actions'
-            )
-          : null}
-      </>
-    );
-  }, [
-    actionBusy,
-    decisionFor,
-    detailTopicStateKey,
-    legacyTopicPollsVisible,
-    onLockPoll,
-    onVotePoll,
-    onSetPolicyAcceptance,
-    policySubmissions,
-    pollSelections,
-    renderTopicListItemFrame,
-    styles,
-    theme,
-    togglePollSelection,
-    topic,
-    topicColumnStyle,
-    topicPostActions,
-    topicPolls
-  ]);
 
   const { props: titleProps, selection } = useOpeningTitle(
     item.title,
@@ -2170,7 +1921,7 @@ export const TopicContentList = memo(function TopicContentList({
       onDeleteReply,
       onEditReply,
       onInteract,
-      onLocateReply: requestReplyLocation,
+      onLocateReply: (target: ReplyLocationTarget) => void requestReplyLocation(target),
       onLockPoll,
       onOpenTopic,
       onOpenUser,
@@ -2199,12 +1950,11 @@ export const TopicContentList = memo(function TopicContentList({
       onVotePoll
     ]
   );
-  const renderReplyItem = useCallback<ListRenderItem<TopicListItem>>(
+  const renderListItem = useCallback<ListRenderItem<TopicListItem>>(
     ({ index, item: listItem }) => {
       if (listItem.type === 'topicHeader') return listHeader;
-      if (listItem.type === 'topicContent') {
-        return renderTopicContentItem(listItem.content);
-      }
+      if (listItem.type === 'topicContent' || listItem.type === 'topicQuoteContent')
+        return renderOpeningContent(listItem, listItem.content, index);
       if (listItem.type === 'topicQuoteSummary') {
         const { instanceKey, quote } = listItem.content;
         const { reference } = quote;
@@ -2286,19 +2036,6 @@ export const TopicContentList = memo(function TopicContentList({
           listItem.key
         );
       }
-      if (listItem.type === 'topicQuoteContent') {
-        const previousItem = topicListItems[index - 1];
-        const nextItem = topicListItems[index + 1];
-        return renderTopicContentItem(listItem.content, {
-          context: 'quote',
-          frameKey: listItem.key,
-          quoteBodyFirst:
-            previousItem?.type !== 'topicQuoteContent' || previousItem.instanceKey !== listItem.instanceKey,
-          quoteBodyLast: nextItem?.type !== 'topicQuoteContent' || nextItem.instanceKey !== listItem.instanceKey,
-          scopeKey: `topic-quote:${listItem.instanceKey}`,
-          source: listItem.source
-        });
-      }
       if (listItem.type === 'topicAcceptedAnswer') {
         if (!acceptedAnswer || !topic) return null;
         return renderTopicListItemFrame(
@@ -2308,7 +2045,7 @@ export const TopicContentList = memo(function TopicContentList({
               contentSource={topic.source}
               expanded={acceptedAnswerExpanded}
               floor={acceptedAnswer.floor}
-              fullAnswerVisible={acceptedAnswerFullVisible}
+              fullAnswerVisible={!listItem.preview}
               loading={acceptedAnswerLoading}
               quoteAuthorName={(quote) =>
                 referencedPostAuthorName(
@@ -2329,14 +2066,7 @@ export const TopicContentList = memo(function TopicContentList({
                   ownerKey={`${mediaSessionIdentity}:${acceptedAnswerViewKey}`}
                   onCopy={copyAcceptedAnswerToClipboard}
                 >
-                  {listItem.content.map((content) =>
-                    renderTopicContentItem(content, {
-                      context: 'accepted',
-                      frameKey: `${listItem.key}:${content.key}`,
-                      scopeKey: 'accepted-answer',
-                      source: topic.source
-                    })
-                  )}
+                  {listItem.content.map((content) => renderOpeningContent(listItem, content))}
                 </TopicCopySurface>
               ) : null}
             </AcceptedAnswerPreview>
@@ -2473,23 +2203,7 @@ export const TopicContentList = memo(function TopicContentList({
         );
       }
 
-      if (listItem.type === 'replyWindowStart') {
-        return renderTopicListItemFrame(
-          <View style={[styles.topicFooter, topicColumnStyle]}>
-            {replyStartError ? (
-              renderReplyErrorState(replyStartError, 'start')
-            ) : (
-              <AppButton
-                compact
-                variant="ghost"
-                label={replyOrder === 'newest' ? '加载更新回复' : '加载更早回复'}
-                loading={loadingPreviousReplies}
-                onPress={requestWindowStartLoad}
-              />
-            )}
-          </View>
-        );
-      }
+      if (listItem.type === 'replyWindowStart') return renderTopicListItemFrame(renderWindowLoad('start'));
 
       if (listItem.type === 'emptyReplies') {
         return renderTopicListItemFrame(
@@ -2520,7 +2234,7 @@ export const TopicContentList = memo(function TopicContentList({
           style={[
             styles.replyListItem,
             topicColumnStyle,
-            highlightedTargetKey && getReplyKey(listItem.reply) === resolvedTargetReplyKey
+            highlightedTargetKey && getReplyKey(listItem.reply) === highlightedTargetKey
               ? styles.replyLocationHighlight
               : undefined
           ]}
@@ -2542,7 +2256,6 @@ export const TopicContentList = memo(function TopicContentList({
     [
       acceptedAnswer,
       acceptedAnswerExpanded,
-      acceptedAnswerFullVisible,
       acceptedAnswerLoading,
       acceptedAnswerReply,
       acceptedAnswerViewKey,
@@ -2562,7 +2275,6 @@ export const TopicContentList = memo(function TopicContentList({
       item.url,
       loadedQuotedReplies,
       loadedAcceptedReplyTarget,
-      loadingPreviousReplies,
       loadingQuotedFloors,
       loadAcceptedAnswer,
       read.hasNewReplies,
@@ -2576,10 +2288,9 @@ export const TopicContentList = memo(function TopicContentList({
       onReplyFilterChange,
       policySubmissions,
       pollSelections,
-      renderTopicContentItem,
-      topicListItems,
+      renderOpeningContent,
       renderTopicListItemFrame,
-      requestWindowStartLoad,
+      renderWindowLoad,
       requestReplyLocation,
       itemSource,
       replyActions,
@@ -2592,7 +2303,6 @@ export const TopicContentList = memo(function TopicContentList({
       replyOrderMenuPlacement,
       renderReplyErrorState,
       repliesError,
-      replyStartError,
       replyItems.length,
       repliesByFloor,
       replyDisplayCount,
@@ -2609,7 +2319,6 @@ export const TopicContentList = memo(function TopicContentList({
       topicPostlude,
       titleOnlyV2ex,
       topic,
-      resolvedTargetReplyKey,
       unreadReplyCount
     ]
   );
@@ -2645,63 +2354,30 @@ export const TopicContentList = memo(function TopicContentList({
     (sample) => {
       synchronizeReplyScroll(sample);
       reportScrollPositionSync('topic', sample);
-      nativeViewportRef.current = {
-        topicKey: detailTopicStateKey,
-        offset: sample.offset,
-        height: sample.viewportLength
-      };
+      recordPosition(sample.offset, sample.viewportLength);
       confirmTargetPosition();
     },
-    [confirmTargetPosition, detailTopicStateKey, synchronizeReplyScroll]
+    [confirmTargetPosition, recordPosition, synchronizeReplyScroll]
   );
   const handleListScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const positioning = !listVisible || targetOwnsScroll();
-      const previousViewport = nativeViewportRef.current;
-      if (
-        previousViewport.topicKey === detailTopicStateKey &&
-        event.nativeEvent.layoutMeasurement.height > 0 &&
-        previousViewport.offset > event.nativeEvent.layoutMeasurement.height &&
-        event.nativeEvent.contentOffset.y <= 24
-      ) {
-        const nativeEvent: NativeScrollEvent & { contentOffsetCorrection?: { y: number } } = event.nativeEvent;
-        const fields = {
-          source: item.source,
-          topicRef: detailTopicDiagnosticRef,
-          previousOffset: previousViewport.offset,
-          offset: nativeEvent.contentOffset.y,
-          contentHeight: nativeEvent.contentSize.height,
-          viewportHeight: nativeEvent.layoutMeasurement.height,
-          correction: nativeEvent.contentOffsetCorrection?.y || 0,
-          scrollPhase: replyScrollPhase()
-        };
-        const trace = beginDiagnosticTrace('topic', 'scroll-position', fields);
-        finishDiagnosticTrace(trace, 'success', fields);
-      }
-      nativeViewportRef.current = {
-        topicKey: detailTopicStateKey,
-        offset: event.nativeEvent.contentOffset.y,
-        height: event.nativeEvent.layoutMeasurement.height
-      };
+      recordScroll(event.nativeEvent, replyScrollPhase);
       confirmTargetPosition();
       revealCommentSearch();
       onScrollProgress?.(event, positioning);
       readingSessionRef.current?.interact();
-      reportReadingVisible();
-      reportViewportFloor();
+      reportViewport();
       advanceReplyScroll(event.nativeEvent);
     },
     [
       advanceReplyScroll,
       confirmTargetPosition,
-      detailTopicDiagnosticRef,
-      detailTopicStateKey,
-      item.source,
+      recordScroll,
       listVisible,
       onScrollProgress,
       replyScrollPhase,
-      reportReadingVisible,
-      reportViewportFloor,
+      reportViewport,
       revealCommentSearch,
       targetOwnsScroll
     ]
@@ -2714,50 +2390,29 @@ export const TopicContentList = memo(function TopicContentList({
     (event: NativeSyntheticEvent<NativeScrollEvent>) => endEdgeDrag(event.nativeEvent),
     [endEdgeDrag]
   );
-  const listFooter = useMemo(
-    () =>
-      canShowReplies && replyEndError ? (
-        <View style={styles.topicListItemFrame}>
-          <View style={[styles.topicFooter, topicColumnStyle]}>{renderReplyErrorState(replyEndError, 'end')}</View>
-        </View>
-      ) : canShowReplies && replyHasMore ? (
-        <View style={styles.topicListItemFrame}>
-          <View style={[styles.topicFooter, topicColumnStyle]}>
-            <AppButton
-              compact
-              variant="ghost"
-              loading={loadingMoreReplies}
-              label="加载更多回复"
-              onPress={requestWindowEndLoad}
-            />
-          </View>
-        </View>
-      ) : replyBoundaryConfirmed ? (
-        <View style={styles.topicListItemFrame}>
-          <Text
-            accessible
-            accessibilityLabel={replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
-            style={[styles.replyEndMarker, topicColumnStyle]}
-          >
-            {replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
-          </Text>
-        </View>
-      ) : null,
-    [
-      canShowReplies,
-      loadingMoreReplies,
-      renderReplyErrorState,
-      replyBoundaryConfirmed,
-      replyEndError,
-      replyHasMore,
-      replyOrder,
-      requestWindowEndLoad,
-      styles.replyEndMarker,
-      styles.topicFooter,
-      styles.topicListItemFrame,
-      topicColumnStyle
-    ]
-  );
+  const listFooter = useMemo(() => {
+    if (!canShowReplies) return null;
+    if (replyEndError || replyHasMore) return <View style={styles.topicListItemFrame}>{renderWindowLoad('end')}</View>;
+    if (!replyBoundaryConfirmed) return null;
+    const label = replyOrder === 'newest' ? '已到最早回复' : '已到最新回复';
+    return (
+      <View style={styles.topicListItemFrame}>
+        <Text accessible accessibilityLabel={label} style={[styles.replyEndMarker, topicColumnStyle]}>
+          {label}
+        </Text>
+      </View>
+    );
+  }, [
+    canShowReplies,
+    renderWindowLoad,
+    replyBoundaryConfirmed,
+    replyEndError,
+    replyHasMore,
+    replyOrder,
+    styles.replyEndMarker,
+    styles.topicListItemFrame,
+    topicColumnStyle
+  ]);
 
   return (
     <TRenderEngineProvider
@@ -2798,6 +2453,7 @@ export const TopicContentList = memo(function TopicContentList({
               >
                 {topic ? (
                   <TopicMediaFlashList
+                    contentWidth={contentWidth}
                     ref={topicScrollRef}
                     onLoad={onListLoad}
                     initialScrollIndex={directStart && directStart.index >= 0 ? directStart.index : undefined}
@@ -2827,11 +2483,10 @@ export const TopicContentList = memo(function TopicContentList({
                     onScrollEndDrag={handleListScrollEndDrag}
                     onScrollBeginDrag={beginReplyScroll}
                     onViewableItemsChanged={handleViewableItemsChanged}
-                    extraData={listExtraData}
                     {...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS}
                     maintainVisibleContentPosition={TOPIC_VISIBLE_CONTENT_POSITION}
                     ListFooterComponent={listFooter}
-                    renderItem={renderReplyItem}
+                    renderItem={renderListItem}
                   />
                 ) : null}
                 {showEntryCover ? (

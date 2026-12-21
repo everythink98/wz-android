@@ -2,14 +2,13 @@ import { useEffect } from 'react';
 import { useQueryClient, type QueryKey } from '@tanstack/react-query';
 import type { TopicDetail } from '@/domain/forum/models';
 import { isCanceledRequest } from '@/platform/network/errors';
-import { markQueryStale } from '@/platform/query/queryEntry';
-import { forumReplyWindowKeys } from '@/platform/query/serverState';
+import { projectQueryData } from '@/platform/query/queryEntry';
 import type { ReadGateway } from '@/sources/readGateway';
 import { fillNodeSeekOpeningPolls, fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/replyContent';
-import { updateConfirmedReplyCaches } from './actions/actionHelpers';
+import { updateReplyWindows } from './model/topicReplyViews';
 
 export function useTopicExtras(
-  gateway: ReadGateway,
+  gateway: Pick<ReadGateway, 'getReadPlan' | 'getTopicExtras'>,
   key: QueryKey,
   scope: string,
   pending: TopicDetail['pendingOpening']
@@ -45,13 +44,11 @@ export function useTopicExtras(
         const polls = indexNodeSeekPolls(result.polls, pendingOpening.pollIds);
         next = fillNodeSeekOpeningPolls(current, polls);
         // Shared votes can also appear in already mounted oldest/newest reply windows.
-        updateConfirmedReplyCaches(client, forumReplyWindowKeys(client, key, scope), (items) =>
+        updateReplyWindows(client, { detailKey: key, repliesReadPlanScope: scope }, (items) =>
           fillNodeSeekReplyPolls(items, polls)
         );
       }
-      client.setQueryData(key, next, { updatedAt: state.dataUpdatedAt });
-      // A reply page updates the totals and marks the opening stale for the next visit.
-      if (state.isInvalidated) markQueryStale(client, key);
+      projectQueryData<TopicDetail>(client, key, (latest) => (latest === detail ? next : latest));
     };
     void load();
     return () => request.abort();

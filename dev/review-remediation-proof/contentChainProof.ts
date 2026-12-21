@@ -1,5 +1,5 @@
 import { check } from '../proofCheck';
-import { HTMLElement, TextNode } from 'node-html-parser';
+import { HTMLElement, Node, TextNode } from 'node-html-parser';
 import { parseHtml } from '@/domain/forum/html';
 import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { normalizeForumStickerMediaHtml } from '@/domain/forum/forumContentMedia';
@@ -65,7 +65,7 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
     originals.set(proxy, original);
     return proxy;
   };
-  const register = (root: HTMLElement) => {
+  const register = (root: Node) => {
     const previousSetup = setup;
     setup = true;
     try {
@@ -74,7 +74,7 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
         const node = pending.pop();
         if (!node || known.has(node)) continue;
         known.add(node);
-        const children = Object.getOwnPropertyDescriptor(node, 'childNodes')?.value as HTMLElement[] | undefined;
+        const children = Object.getOwnPropertyDescriptor(node, 'childNodes')?.value as Node[] | undefined;
         if (children) for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
         for (const key of ['childNodes', 'parentNode', 'rawTagName']) {
           const descriptor = Object.getOwnPropertyDescriptor(node, key);
@@ -90,7 +90,7 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
             set(value: unknown) {
               descriptor.value = typeof value === 'object' && value ? originals.get(value) || value : value;
               restored.value = descriptor.value;
-              if (key === 'childNodes') for (const child of descriptor.value as HTMLElement[]) register(child);
+              if (key === 'childNodes') for (const child of descriptor.value as Node[]) register(child);
             }
           });
           // Instance setters must retain the operation's new value when instrumentation is removed.
@@ -108,13 +108,15 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
   const regexBudget =
     (sample.inputChars + sample.fixtureNodes) * 256 * (1 + Math.ceil(Math.log2(sample.inputChars + 1))) + 10_000;
   try {
-    for (const key of ['querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute']) {
+    // Register new nodes as the parser attaches them. Direct walks never need to enter a selector.
+    for (const key of ['appendChild', 'querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute']) {
       const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
-      check(descriptor?.value, `Missing selector: ${key}`);
+      check(descriptor?.value, `Missing DOM method: ${key}`);
       define(HTMLElement.prototype, key, {
         ...descriptor,
         value: function (this: HTMLElement, ...args: unknown[]) {
           register(this);
+          if (key === 'appendChild' && args[0] instanceof Node) register(args[0]);
           if (!setup && (key === 'getAttribute' || key === 'hasAttribute')) sample.domReads++;
           return Reflect.apply(descriptor.value, this, args);
         }

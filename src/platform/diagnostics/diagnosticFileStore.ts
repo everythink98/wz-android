@@ -7,7 +7,14 @@ import {
   normalizeNativeReadNetworkDiagnosticEvents,
   readNativeReadNetworkDiagnosticLines
 } from './nativeReadNetworkDiagnostics';
-import { diagnosticBuildContext, nativeDiagnosticJournal, readDiagnosticJournal } from './nativeDiagnosticJournal';
+import {
+  beforeDiagnosticDeadline,
+  DIAGNOSTIC_READ_TIMEOUT_MS,
+  diagnosticBuildContext,
+  DiagnosticDeadlineError,
+  nativeDiagnosticJournal,
+  readDiagnosticJournal
+} from './nativeDiagnosticJournal';
 import { installDiagnosticExceptionHandlers } from './diagnosticRuntime';
 
 const MAX_LOG_BYTES = 1024 * 1024;
@@ -140,28 +147,6 @@ function bufferedDiagnosticLines() {
     (diagnosticFlush.native.phase === 'occupied' ? diagnosticFlush.native.batch.lines : '') +
     (pending.phase === 'empty' ? '' : pending.lines.join(''))
   );
-}
-
-class DiagnosticDeadlineError extends Error {
-  constructor() {
-    super('diagnostic preparation timeout');
-  }
-}
-
-async function beforeDiagnosticDeadline<T>(read: () => Promise<T>, deadline: number): Promise<T> {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new DiagnosticDeadlineError();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      read(),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new DiagnosticDeadlineError()), remaining);
-      })
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 function flushPendingDiagnosticLines() {
@@ -446,7 +431,7 @@ function addNativeSource(timeline: DiagnosticTimeline, content: string, status: 
 }
 
 export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + DIAGNOSTIC_READ_TIMEOUT_MS;
   const bufferedJs = bufferedDiagnosticLines();
   flushPendingDiagnosticLines();
   closeActiveLogHandle();

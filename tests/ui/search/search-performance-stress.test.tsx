@@ -1,8 +1,8 @@
+import { candidatePlans } from '../../helpers/readPlans';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native';
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
 import { useDiscourseFilterPickers, useSearchCandidateQueries } from '@/features/search/DiscourseFilterPickers';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 
 // Request/state stress only: no native list geometry, keyboard latency or device FPS claim.
@@ -30,8 +30,7 @@ describe('search candidate pressure through production hooks', () => {
             picker: page,
             query,
             enabled: true,
-            readPlanScopes: { tags: 'stress', users: 'stress' },
-            sessionEpochs: initialForumSessionEpochs,
+            readPlans: candidatePlans('stress'),
             searchDiscourseTags,
             searchDiscourseUsers
           }),
@@ -66,8 +65,7 @@ describe('search candidate pressure through production hooks', () => {
     const tagRequest = { source: 'linuxdo' as const, query: '' };
     const reads = {
       enabled: true,
-      sessionEpochs: initialForumSessionEpochs,
-      readPlanScopes: { tags: 'shared', users: 'shared' },
+      readPlans: candidatePlans('shared'),
       searchDiscourseTags,
       searchDiscourseUsers: async () => [],
       userRequest: null
@@ -122,8 +120,7 @@ describe('search candidate pressure through production hooks', () => {
       ({ index }: { index: number }) =>
         useSearchCandidateQueries({
           enabled: true,
-          sessionEpochs: initialForumSessionEpochs,
-          readPlanScopes: { tags: 'stress', users: 'stress' },
+          readPlans: candidatePlans('stress'),
           tagRequest: { source: 'linuxdo', query: `tag-${index}` },
           userRequest: { source: 'linuxdo', term: `user-${index}` },
           searchDiscourseTags,

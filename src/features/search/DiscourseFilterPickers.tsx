@@ -4,7 +4,7 @@ import { Text, View } from 'react-native';
 import type { DiscourseTagOption, DiscourseUserOption } from '@/domain/forum/models';
 import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { DiscourseSearchFilter } from '@/domain/forum/searchFilters';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
@@ -23,8 +23,7 @@ type SearchUserCandidatesRequest = {
 };
 
 export type CandidateReads = {
-  sessionEpochs: ForumSessionEpochs;
-  readPlanScopes: { tags: string; users: string };
+  readPlans: { tags: ForumReadPlan; users: ForumReadPlan };
   searchDiscourseTags: (
     options: SearchTagCandidatesRequest & { signal?: AbortSignal }
   ) => Promise<DiscourseTagOption[]>;
@@ -47,9 +46,8 @@ function useCandidateQuery<Request extends object, Item>(
 }
 
 export function useSearchCandidateQueries({
-  sessionEpochs,
   enabled,
-  readPlanScopes,
+  readPlans,
   searchDiscourseTags,
   searchDiscourseUsers,
   tagRequest,
@@ -59,22 +57,18 @@ export function useSearchCandidateQueries({
   tagRequest: SearchTagCandidatesRequest | null;
   userRequest: SearchUserCandidatesRequest | null;
 }) {
-  const tagQueryKey = forumQueryKeys.searchTags({
-    categoryId: tagRequest?.categoryId,
-    query: tagRequest?.query || '',
-    readPlanScope: readPlanScopes.tags,
-    scope: sessionEpochs,
-    source: tagRequest?.source || 'linuxdo'
-  });
-  const userQueryKey = forumQueryKeys.searchUsers({
-    categoryId: userRequest?.categoryId,
-    readPlanScope: readPlanScopes.users,
-    scope: sessionEpochs,
-    source: userRequest?.source || 'linuxdo',
-    term: userRequest?.term || ''
-  });
-  const tags = useCandidateQuery(tagQueryKey, enabled ? tagRequest : null, searchDiscourseTags);
-  const users = useCandidateQuery(userQueryKey, enabled ? userRequest : null, searchDiscourseUsers);
+  const tagQueryKey = forumQueryKeys.searchTags(readPlans.tags, tagRequest?.query ?? '', tagRequest?.categoryId);
+  const userQueryKey = forumQueryKeys.searchUsers(readPlans.users, userRequest?.term ?? '', userRequest?.categoryId);
+  const tags = useCandidateQuery(
+    tagQueryKey,
+    enabled && readPlans.tags.state === 'ready' && tagRequest?.source === readPlans.tags.source ? tagRequest : null,
+    searchDiscourseTags
+  );
+  const users = useCandidateQuery(
+    userQueryKey,
+    enabled && readPlans.users.state === 'ready' && userRequest?.source === readPlans.users.source ? userRequest : null,
+    searchDiscourseUsers
+  );
   return { tags, users };
 }
 

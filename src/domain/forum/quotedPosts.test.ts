@@ -10,13 +10,17 @@ import {
 import type { Reply } from './models';
 import { parseForumContentHtml } from './html';
 
+function quoteMetadata(html: string) {
+  const quote = parseForumContentHtml(html).querySelector('aside');
+  if (!quote) throw new Error('Expected a quoted post.');
+  return discourseQuotedPostMetadataFromNode(quote, 'linuxdo');
+}
+
 describe('quoted post contract', () => {
   it('does not borrow the nested quote author or topic link for its outer excerpt', () => {
-    const root = parseForumContentHtml(
+    const metadata = quoteMetadata(
       '<aside class="quote" data-topic="42" data-post="3"><blockquote>Outer <aside class="quote" data-topic="84" data-post="7"><div class="title">Other: <a href="/t/topic/84">Nested</a></div></aside></blockquote></aside>'
     );
-    const quote = root.querySelector('aside')!;
-    const metadata = discourseQuotedPostMetadataFromNode(quote, 'linuxdo');
     expect(metadata?.reference).toEqual({ source: 'linuxdo', topicId: '42', postNumber: 3 });
     expect(metadata?.author).toBeUndefined();
     expect(metadata?.topicUrl).toBeUndefined();
@@ -36,14 +40,12 @@ describe('quoted post contract', () => {
     { src: 'file:///tmp/alice.png', avatar: undefined },
     { src: 'data:image/png;base64,iVBORw0KGgo=', avatar: undefined }
   ])('retains only resolved HTTP author avatars from "$src"', ({ src, avatar }) => {
-    const root = parseForumContentHtml(
+    const metadata = quoteMetadata(
       '<aside class="quote" data-topic="42" data-post="1" data-username="alice">' +
         `<div class="title"><img class="avatar" src="${src}"></div></aside>`
     );
-    const quote = root.querySelector('aside');
-    if (!quote) throw new Error('Expected a quoted post.');
 
-    expect(discourseQuotedPostMetadataFromNode(quote, 'linuxdo')?.author).toEqual({
+    expect(metadata?.author).toEqual({
       label: 'alice',
       username: 'alice',
       ...(avatar ? { avatar } : {})
@@ -51,15 +53,13 @@ describe('quoted post contract', () => {
   });
 
   it('finds the topic link outside the preferred title container when that container only has author text', () => {
-    const root = parseForumContentHtml(
+    const metadata = quoteMetadata(
       '<aside class="quote" data-topic="42" data-post="1">' +
         '<div class="title"><a href="https://linux.do/t/topic/42">Quoted topic</a>' +
         '<span class="quote-title__text-content">alice:</span></div></aside>'
     );
-    const quote = root.querySelector('aside');
-    if (!quote) throw new Error('Expected a quoted post.');
 
-    expect(discourseQuotedPostMetadataFromNode(quote, 'linuxdo')).toEqual({
+    expect(metadata).toEqual({
       reference: { source: 'linuxdo', topicId: '42', postNumber: 1 },
       author: { label: 'alice' },
       topicTitle: 'Quoted topic',
@@ -71,12 +71,11 @@ describe('quoted post contract', () => {
     { attribute: ' data-display-name="山月"', title: 'alice:', label: '山月' },
     { attribute: '', title: '山 月：', label: '山 月' }
   ])('keeps the quoted display name "$label" separate from its account', ({ attribute, title, label }) => {
-    const root = parseForumContentHtml(
+    const metadata = quoteMetadata(
       `<aside class="quote" data-topic="42" data-post="2" data-username="alice"${attribute}>` +
         `<div class="title"><img src="/user_avatar/linux.do/alice/48/1.png">${title}</div></aside>`
     );
-    const node = root.querySelector('aside')!;
-    expect(discourseQuotedPostMetadataFromNode(node, 'linuxdo')?.author).toMatchObject({ label, username: 'alice' });
+    expect(metadata?.author).toMatchObject({ label, username: 'alice' });
   });
 
   it.each([
@@ -87,15 +86,12 @@ describe('quoted post contract', () => {
       topicUrl: 'https://linux.do/t/topic/42'
     }
   ])('preserves linked authors separately from topic URL "$topicUrl"', ({ topicLink, topicTitle, topicUrl }) => {
-    const root = parseForumContentHtml(
+    const metadata = quoteMetadata(
       '<aside class="quote" data-topic="42" data-post="1">' +
         `<div class="title"><a href="/u/alice">alice</a>: ${topicLink}</div>` +
         '<blockquote>quoted body</blockquote></aside>'
     );
-    const quote = root.querySelector('aside');
-    if (!quote) throw new Error('Expected a quoted post.');
 
-    const metadata = discourseQuotedPostMetadataFromNode(quote, 'linuxdo');
     expect(metadata?.author).toEqual({ label: 'alice' });
     expect(metadata?.topicTitle).toBe(topicTitle);
     expect(metadata?.topicUrl).toBe(topicUrl);
@@ -109,15 +105,12 @@ describe('quoted post contract', () => {
   ])(
     'keeps topic title "$topicTitle" separate from author text "$authorText"',
     ({ authorText, topicTitle, author }) => {
-      const root = parseForumContentHtml(
+      const metadata = quoteMetadata(
         '<aside class="quote" data-topic="42" data-post="1">' +
           `<div class="title">${authorText}<span><a href="https://linux.do/t/topic/42">${topicTitle}</a></span></div>` +
           '<blockquote>quoted body</blockquote></aside>'
       );
-      const quote = root.querySelector('aside');
-      if (!quote) throw new Error('Expected a quoted post.');
 
-      const metadata = discourseQuotedPostMetadataFromNode(quote, 'linuxdo');
       expect(metadata?.author).toEqual(author);
       expect(metadata).toMatchObject({ topicTitle, topicUrl: 'https://linux.do/t/topic/42', preview: 'quoted body' });
     }
@@ -135,12 +128,10 @@ describe('quoted post contract', () => {
     });
     for (const topicUrl of ['https://linux.do/t/99', 'https://www.v2ex.com/t/42', 'https://evil.example/t/42']) {
       expect(topicForQuotedPost({ reference, topicUrl })).toBeNull();
-      const node = parseForumContentHtml(
+      const metadata = quoteMetadata(
         '<aside class="quote" data-topic="42" data-post="6">' +
           `<div class="title"><a href="/u/alice">alice</a>: <a href="${topicUrl}">Quoted topic</a></div></aside>`
-      ).querySelector('aside');
-      if (!node) throw new Error('Expected a quoted post.');
-      const metadata = discourseQuotedPostMetadataFromNode(node, 'linuxdo');
+      );
       expect(metadata?.topicUrl).toBe(topicUrl);
       expect(metadata && topicForQuotedPost(metadata)).toBeNull();
     }

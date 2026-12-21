@@ -81,6 +81,7 @@ function imageUploadFetcher(expected: { uri: string; name: string; type: string 
 }
 
 describe('reply image upload helpers', () => {
+  const photo = { uri: 'file:///cache/photo.png', name: 'photo.png', mimeType: 'image/png' };
   const localImage = { uri: 'file:///cache/wechat.jpg', name: 'wechat.jpg', mimeType: 'image/jpeg' };
   const nodeReceipt = (data: unknown, status = 200) =>
     mockUploadReceipt(Response.json(data, { status }), 'https://api.nodeimage.com/api/upload');
@@ -257,53 +258,21 @@ describe('reply image upload helpers', () => {
     expectCalledOnce({ releaseContext: nativeImage.releaseContext, releaseImage: nativeImage.releaseImage });
   });
 
-  it('normalizes selected image files before upload', () => {
-    expect(
-      normalizeReplyImageAsset({
-        uri: 'file:///cache/photo.JPG',
-        name: '',
-        mimeType: '',
-        size: 1024
-      })
-    ).toEqual({
-      uri: 'file:///cache/photo.JPG',
-      name: 'photo.JPG',
-      mimeType: 'image/jpeg',
-      size: 1024
-    });
-  });
+  function expectSelectedImage(name: string, mimeType: string) {
+    const uri = `file:///cache/${name}`;
+    const selection = { uri, name: '', mimeType: '', size: 1024 };
+    expect(normalizeReplyImageAsset(selection)).toEqual({ uri, name, mimeType, size: 1024 });
+  }
 
-  it('keeps a selected image whose system uri contains malformed percent encoding', () => {
-    expect(
-      normalizeReplyImageAsset({
-        uri: 'file:///cache/photo%broken.jpg',
-        name: '',
-        mimeType: '',
-        size: 1024
-      })
-    ).toEqual({
-      uri: 'file:///cache/photo%broken.jpg',
-      name: 'photo%broken.jpg',
-      mimeType: 'image/jpeg',
-      size: 1024
-    });
+  it.each([
+    ['normalizes selected image files before upload', 'photo.JPG'],
+    ['keeps a selected image whose system uri contains malformed percent encoding', 'photo%broken.jpg']
+  ])('%s', (_name, filename) => {
+    expectSelectedImage(filename, 'image/jpeg');
   });
 
   it('rejects non-images and oversized files', () => {
-    expect(
-      normalizeReplyImageAsset({
-        uri: 'file:///cache/photo.avif',
-        name: '',
-        mimeType: '',
-        size: 1024
-      })
-    ).toEqual({
-      uri: 'file:///cache/photo.avif',
-      name: 'photo.avif',
-      mimeType: 'image/avif',
-      size: 1024
-    });
-
+    expectSelectedImage('photo.avif', 'image/avif');
     expect(() =>
       normalizeReplyImageAsset({
         uri: 'file:///cache/file.txt',
@@ -447,7 +416,7 @@ describe('reply image upload helpers', () => {
     await expect(
       uploadNodeSeekReplyImage({
         apiKey: 'fixture',
-        file: { uri: 'file:///cache/photo.png', name: 'photo.png', mimeType: 'image/png' },
+        file: { ...photo },
         fetcher
       })
     ).rejects.toMatchObject({ message: '超过本次上传额度', reason: 'upload_rejected', uploadOutcome: 'rejected' });
@@ -510,11 +479,7 @@ describe('reply image upload helpers', () => {
     await expect(
       uploadNodeSeekReplyImage({
         apiKey: ' secret ',
-        file: {
-          uri: 'file:///cache/photo.png',
-          name: 'photo.png',
-          mimeType: 'image/png'
-        },
+        file: { ...photo },
         fetcher
       })
     ).resolves.toBe('https://cdn.nodeimage.com/i/a.png');
@@ -528,31 +493,23 @@ describe('reply image upload helpers', () => {
     await expect(
       uploadNodeSeekReplyImage({
         apiKey: ' ',
-        file: {
-          uri: 'file:///cache/photo.png',
-          name: 'photo.png',
-          mimeType: 'image/png'
-        },
+        file: { ...photo },
         fetcher: async () => new Response('{}')
       })
     ).rejects.toThrow('请先保存 NodeImage API Key');
   });
 
+  const isExpiredKey = (error: unknown) =>
+    error instanceof Error && error.message === 'API Key 无效' && isNodeImageApiKeyExpiredError(error);
+
   it('marks NodeImage 401 and 403 upload failures as expired API keys', async () => {
     await expect(
       uploadNodeSeekReplyImage({
         apiKey: 'old-secret',
-        file: {
-          uri: 'file:///cache/photo.png',
-          name: 'photo.png',
-          mimeType: 'image/png'
-        },
+        file: { ...photo },
         fetcher: async () => nodeReceipt({ message: 'API Key 无效' }, 403)
       })
-    ).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof Error && error.message === 'API Key 无效' && isNodeImageApiKeyExpiredError(error)
-    );
+    ).rejects.toSatisfy(isExpiredKey);
   });
 
   it('never replays the same NodeImage upload after an authorization failure', async () => {
@@ -568,17 +525,10 @@ describe('reply image upload helpers', () => {
     await expect(
       uploadNodeSeekReplyImage({
         apiKey: 'old-secret',
-        file: {
-          uri: 'file:///cache/photo.png',
-          name: 'photo.png',
-          mimeType: 'image/png'
-        },
+        file: { ...photo },
         fetcher
       })
-    ).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof Error && error.message === 'API Key 无效' && isNodeImageApiKeyExpiredError(error)
-    );
+    ).rejects.toSatisfy(isExpiredKey);
 
     expect(headers).toEqual(['old-secret']);
   });
@@ -586,11 +536,7 @@ describe('reply image upload helpers', () => {
   it('dry-runs a successful NodeSeek image upload into a floor reply payload without posting it', async () => {
     const imageUrl = await uploadNodeSeekReplyImage({
       apiKey: 'secret',
-      file: {
-        uri: 'file:///cache/photo.png',
-        name: 'photo.png',
-        mimeType: 'image/png'
-      },
+      file: { ...photo },
       fetcher: async () => nodeReceipt({ success: true, links: { direct: 'https://cdn.nodeimage.com/i/fake.png' } })
     });
     const markup = replyImageMarkupForSource('nodeseek', imageUrl, 'photo.png');

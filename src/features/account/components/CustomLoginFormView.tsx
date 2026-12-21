@@ -90,7 +90,7 @@ type LoginForm = Pick<
   | 'onSwitchBrowserOtpToGitHub'
   | 'onCancelBrowserOtpWait'
   | 'onOpenGitHubPathA'
-  | 'onOpenLegacyWebView'
+  | 'onOpenSiteLoginWebView'
   | 'onConfirmAmbiguousAccount'
   | 'onRetryAmbiguousAccount'
 >;
@@ -207,8 +207,7 @@ export function CustomLoginFormView({
 
   const isBusy = state.phase === 'clean_submit_stage2' || state.phase === 'session_init' || state.phase === 'verifying';
   const inlineProvider = getCustomLoginInlineProvider(state.site, state.yaohuoEngine);
-  const isInlineSolved =
-    state.phase === 'custom_form' && state.formSubstate === 'inline_ready' && state.inlineCaptcha !== null;
+  const isInlineSolved = state.phase === 'custom_form' && state.inlineCaptcha !== null;
   const primaryLabel = getCustomLoginPrimaryButtonLabel(state);
   const canPressSubmit =
     !isBusy &&
@@ -497,11 +496,11 @@ export function CustomLoginFormView({
           </>
         ) : null}
         <MenuButton
-          testID="login-method-legacy-webview"
+          testID="login-method-site-webview"
           icon={Globe}
           label="原站网页登录"
           disabled={isBusy}
-          onPress={dismissAnd(form.onOpenLegacyWebView)}
+          onPress={dismissAnd(form.onOpenSiteLoginWebView)}
         />
       </View>
     </View>

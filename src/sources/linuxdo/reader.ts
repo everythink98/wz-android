@@ -8,7 +8,6 @@ import {
 } from '@/platform/network/browserFetchIntent';
 import {
   fetchWithTimeout,
-  REQUEST_CANCELED_MESSAGE,
   RequestCanceledError,
   withAbortableTimeout,
   type RequestOptions
@@ -706,7 +705,7 @@ export function matchesLinuxDoFeedCategory(
 export async function getLinuxDoNewTopics(
   ids: readonly string[],
   options: LinuxDoOptions & { category?: string }
-): Promise<FeedResponse> {
+): Promise<FeedResponse<string>> {
   const requested = new Set(ids);
   if (
     !requested.size ||
@@ -1135,7 +1134,7 @@ export async function getLinuxDoFeed(
     category?: string;
     linuxDoFilter?: DiscourseFeedFilter;
   } = {}
-): Promise<FeedResponse> {
+): Promise<FeedResponse<string>> {
   options = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page =
     typeof options.page === 'number' && Number.isSafeInteger(options.page) && options.page >= 1 ? options.page : 1;
@@ -1218,7 +1217,7 @@ export async function getLinuxDoFeed(
       : { kind: 'ready' };
 
   while (scan.kind === 'reading') {
-    if (options.signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (options.signal?.aborted) throw new RequestCanceledError();
     const currentUpstreamPage = scan.page - 1;
     const firstLatest =
       (page === 1 || startCursor.origin === 'restart') &&
@@ -1347,7 +1346,7 @@ export async function getLinuxDoFeed(
   const nextCursor = scan.nextPosition
     ? encodeLinuxDoFeedCursor(scan.nextPosition, startCursor, cursorBinding, limit)
     : null;
-  const result: FeedResponse = {
+  const result: FeedResponse<string> = {
     items,
     ...(topicUpdates ? { topicUpdates } : {}),
     errors: {},
@@ -1521,7 +1520,7 @@ export async function getLinuxDoTopic(
   const firstPostBoostCount = firstPostRecord ? boostCountFromPost(firstPostRecord) : undefined;
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (options.signal?.aborted) {
-    throw new Error(REQUEST_CANCELED_MESSAGE);
+    throw new RequestCanceledError();
   }
   const preparedContent =
     preparedDeletedOpening?.preparedContent ||

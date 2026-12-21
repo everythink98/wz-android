@@ -8,10 +8,13 @@ import {
   refreshCompatibleSvgPoster
 } from './compatibleImageSources';
 import type { Fetcher } from '@/platform/network/request';
+import { decodeSvgDocument } from './svgPosterRendererResult';
 import * as svgPosterRenderer from './svgPosterRenderer';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 import { textFetcher } from '../../../tests/helpers/textFetcher';
 
+const svgResponse = { headers: { 'content-type': 'image/svg+xml' } };
+const smallSvg = '<svg width="10" height="5"></svg>';
 const complexSvg = readFileSync('tests/fixtures/complex-svg-document.svg', 'utf8');
 
 function poster(width: number, height: number, uri: string, documentWidth = width, documentHeight = height) {
@@ -74,12 +77,7 @@ describe('compatible remote image sources', () => {
 
   it('preserves the original complex SVG document while producing a poster artifact', async () => {
     const source = { uri: 'https://images.example.com/report.svg' };
-    const fetcher = vi.fn<Fetcher>(
-      async () =>
-        new Response(complexSvg, {
-          headers: { 'content-type': 'image/svg+xml; charset=utf-8' }
-        })
-    );
+    const fetcher = textFetcher(complexSvg, { headers: { 'content-type': 'image/svg+xml; charset=utf-8' } });
     const renderPoster = vi.fn(async () => poster(640, 360, 'file:///cache/report.png', 320, 180));
 
     const artifact = await recoverCompatibleSvgArtifact(source, { fetcher, renderPoster });
@@ -109,9 +107,11 @@ describe('compatible remote image sources', () => {
     ]);
     const base64 = bytes.toString('base64');
     const loose = base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    const fetchDocument = vi.spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument').mockResolvedValueOnce({
-      base64: `${loose.substring(0, 4)}!\n${loose.substring(4)}=ignored`
-    });
+    const fetchDocument = vi.spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument').mockResolvedValueOnce(
+      decodeSvgDocument({
+        base64: `${loose.substring(0, 4)}!\n${loose.substring(4)}=ignored`
+      })
+    );
     try {
       const artifact = await recoverCompatibleSvgArtifact(
         { uri: 'https://images.example.com/loose-native.svg' },
@@ -129,7 +129,7 @@ describe('compatible remote image sources', () => {
     const artifact = await recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/linked.svg' },
       {
-        fetcher: async () => new Response(Buffer.from(svg, 'utf8'), { headers: { 'content-type': 'image/svg+xml' } }),
+        fetcher: async () => new Response(Buffer.from(svg, 'utf8'), svgResponse),
         renderPoster: async () => poster(10, 5, 'file:///cache/linked.png')
       }
     );
@@ -145,7 +145,7 @@ describe('compatible remote image sources', () => {
     const renderPoster = vi.fn(async () => poster(3, 2, 'file:///cache/qualified.png'));
     const artifact = await recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/qualified.svg' },
-      { fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }), renderPoster }
+      { fetcher: async () => new Response(svg, svgResponse), renderPoster }
     );
     const encoded = Buffer.from(svg).toString('base64');
     expect(renderPoster).toHaveBeenCalledWith(encoded, expect.any(String), expect.any(Number), expect.any(AbortSignal));
@@ -160,9 +160,7 @@ describe('compatible remote image sources', () => {
       },
       uri: 'https://images.example.com/cache.svg'
     };
-    const fetcher = textFetcher('<svg width="10" height="5"></svg>', {
-      headers: { 'content-type': 'image/svg+xml' }
-    });
+    const fetcher = textFetcher(smallSvg, svgResponse);
     const renderPoster = vi.fn(async () => poster(10, 5, 'file:///cache/cache.png'));
 
     const [first, concurrent] = await Promise.all([
@@ -190,34 +188,20 @@ describe('compatible remote image sources', () => {
     const source = { uri: 'https://images.example.com/shared-body-consumers.svg' };
     const firstController = new AbortController();
     const secondController = new AbortController();
-    let settleFetch!: (response: Response) => void;
-    let sharedWorkSignal: AbortSignal | undefined;
-    const fetcher = vi.fn<Fetcher>(
-      (_input, init) =>
-        new Promise<Response>((resolve) => {
-          sharedWorkSignal = init?.signal || undefined;
-          settleFetch = resolve;
-        })
-    );
+    const response = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<Fetcher>(() => response.promise);
     const renderPoster = vi.fn(async () => poster(10, 5, 'file:///cache/shared-body-consumers.png'));
 
-    const first = recoverCompatibleSvgArtifact(source, {
-      fetcher,
-      renderPoster,
-      signal: firstController.signal
-    });
-    const second = recoverCompatibleSvgArtifact(source, {
-      fetcher,
-      renderPoster,
-      signal: secondController.signal
-    });
+    const recover = (signal: AbortSignal) => recoverCompatibleSvgArtifact(source, { fetcher, renderPoster, signal });
+    const first = recover(firstController.signal);
+    const second = recover(secondController.signal);
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
 
     firstController.abort();
 
     await expect(first).resolves.toBeNull();
-    expect(sharedWorkSignal?.aborted).toBe(false);
-    settleFetch(new Response('<svg width="10" height="5"></svg>', { headers: { 'content-type': 'image/svg+xml' } }));
+    expect(fetcher.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    response.resolve(new Response(smallSvg, svgResponse));
     await expect(second).resolves.toMatchObject({
       dimensions: { height: 5, width: 10 },
       requestIdentity: compatibleImageRequestIdentity(source)
@@ -256,7 +240,7 @@ describe('compatible remote image sources', () => {
     const blockingRenderPoster = vi.fn(
       () => new Promise<ReturnType<typeof poster>>((resolve) => posterResolvers.push(resolve))
     );
-    const fetcher = textFetcher('<svg width="10" height="5"></svg>', { headers: { 'content-type': 'image/svg+xml' } });
+    const fetcher = textFetcher(smallSvg, svgResponse);
     const first = recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/queued-cancel-blocker-1.svg' },
       { fetcher, renderPoster: blockingRenderPoster }
@@ -267,9 +251,7 @@ describe('compatible remote image sources', () => {
     );
     await vi.waitFor(() => expect(posterResolvers).toHaveLength(2));
     const queuedController = new AbortController();
-    const queuedFetcher = textFetcher('<svg width="10" height="5"></svg>', {
-      headers: { 'content-type': 'image/svg+xml' }
-    });
+    const queuedFetcher = textFetcher(smallSvg, svgResponse);
     const queuedRenderPoster = vi.fn(async () => poster(10, 5, 'file:///cache/queued-canceled.png'));
     const queued = recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/queued-canceled.svg' },
@@ -286,12 +268,7 @@ describe('compatible remote image sources', () => {
 
   it('rebuilds an evicted poster from the preserved SVG without another network request', async () => {
     const source = { uri: 'https://images.example.com/evicted-poster.svg' };
-    const fetcher = vi.fn<Fetcher>(
-      async () =>
-        new Response(complexSvg, {
-          headers: { 'content-type': 'image/svg+xml' }
-        })
-    );
+    const fetcher = textFetcher(complexSvg, svgResponse);
     const renderPoster = vi
       .fn()
       .mockResolvedValueOnce(poster(320, 180, 'file:///cache/evicted.png'))
@@ -321,123 +298,81 @@ describe('compatible remote image sources', () => {
   });
 
   it.each([
-    ['SMIL animate', '<svg><animate attributeName="opacity" from="0" to="1" /></svg>'],
-    ['SMIL animateTransform', '<svg><animateTransform attributeName="transform" type="rotate" /></svg>'],
-    ['SMIL animateMotion', '<svg><animateMotion path="M0,0 L1,1" /></svg>'],
-    ['SMIL set', '<svg><set attributeName="opacity" to="1" begin="1s" /></svg>'],
-    ['inline CSS animation', '<svg><rect style="animation: reveal 1s linear" /></svg>'],
+    ['SMIL animate', '<svg><animate attributeName="opacity" from="0" to="1" /></svg>', true],
+    ['SMIL animateTransform', '<svg><animateTransform attributeName="transform" type="rotate" /></svg>', true],
+    ['SMIL animateMotion', '<svg><animateMotion path="M0,0 L1,1" /></svg>', true],
+    ['SMIL set', '<svg><set attributeName="opacity" to="1" begin="1s" /></svg>', true],
+    ['inline CSS animation', '<svg><rect style="animation: reveal 1s linear" /></svg>', true],
     [
       'CSS animation property',
-      '<svg><style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }.panel { animation-name: reveal; }</style></svg>'
+      '<svg><style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }.panel { animation-name: reveal; }</style></svg>',
+      true
+    ],
+    ['plain markup', '<svg><rect width="1" height="1" /></svg>', false],
+    ['disabled animation', '<svg><rect style="animation: none" /></svg>', false],
+    ['disabled shorthand animation', '<svg><rect style="animation: 1s none" /></svg>', false],
+    ['duration-only animation', '<svg><rect style="animation: 0s" /></svg>', false],
+    ['disabled animation-name list', '<svg><style>.x { animation-name: none, none }</style></svg>', false],
+    [
+      'global animation-name resets',
+      '<svg><style>.x { animation-name: initial }.y { animation-name: unset }</style></svg>',
+      false
+    ],
+    [
+      'unused keyframes',
+      '<svg><style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }</style></svg>',
+      false
+    ],
+    [
+      'commented animation',
+      '<svg><!-- <animate attributeName="opacity" /> --><style>/* .x { animation: reveal 1s } */</style></svg>',
+      false
     ]
-  ])('detects %s as an animated SVG', async (_label, svg) => {
-    const source = { uri: `https://images.example.com/animated-${encodeURIComponent(_label)}.svg` };
+  ] as const)('detects animation in SVGs with %s', async (label, svg, animated) => {
+    const kind = animated ? 'animated' : 'static';
+    const source = { uri: `https://images.example.com/${kind}-${encodeURIComponent(label)}.svg` };
     const artifact = await recoverCompatibleSvgArtifact(source, {
-      fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }),
-      renderPoster: async () => poster(1, 1, 'file:///cache/animated.png')
+      fetcher: async () => new Response(svg, svgResponse),
+      renderPoster: async () => poster(1, 1, `file:///cache/${kind}.png`)
     });
-
-    expect(artifact?.animated).toBe(true);
+    expect(artifact?.animated).toBe(animated);
   });
 
   it.each([
-    ['plain markup', '<svg><rect width="1" height="1" /></svg>'],
-    ['disabled animation', '<svg><rect style="animation: none" /></svg>'],
-    ['disabled shorthand animation', '<svg><rect style="animation: 1s none" /></svg>'],
-    ['duration-only animation', '<svg><rect style="animation: 0s" /></svg>'],
-    ['disabled animation-name list', '<svg><style>.x { animation-name: none, none }</style></svg>'],
-    [
-      'global animation-name resets',
-      '<svg><style>.x { animation-name: initial }.y { animation-name: unset }</style></svg>'
-    ],
-    ['unused keyframes', '<svg><style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }</style></svg>'],
-    [
-      'commented animation',
-      '<svg><!-- <animate attributeName="opacity" /> --><style>/* .x { animation: reveal 1s } */</style></svg>'
-    ]
-  ])('keeps %s marked as a static SVG', async (label, svg) => {
-    const source = { uri: `https://images.example.com/static-${encodeURIComponent(label)}.svg` };
-    const artifact = await recoverCompatibleSvgArtifact(source, {
-      fetcher: async () =>
-        new Response(svg, {
-          headers: { 'content-type': 'image/svg+xml' }
-        }),
-      renderPoster: async () => poster(1, 1, 'file:///cache/static.png')
-    });
+    ['no-dimensions', '<svg><rect width="10" height="5" /></svg>', 90, 45, 90, 45],
+    ['one-dimension', '<svg width="100" viewBox="0 0 200 100"></svg>', 999, 999, 100, 50],
+    ['root-comment', '<!-- <svg viewBox="0 0 1 100"> --><svg viewBox="0 0 2 1"></svg>', 500, 500, 2, 1],
+    ['entity-dimensions', '<svg width="100" height="&#50;00" viewBox="0 0 1 1"></svg>', 100, 200, 100, 200]
+  ] as const)(
+    'uses native document dimensions and preserves poster size for %s',
+    async (name, svg, pw, ph, width, height) => {
+      const uri = 'file:///cache/' + name + '.png';
+      const artifact = await recoverCompatibleSvgArtifact(
+        { uri: 'https://images.example.com/' + name + '.svg' },
+        {
+          fetcher: async () => new Response(svg, svgResponse),
+          renderPoster: async () => poster(pw, ph, uri, width, height)
+        }
+      );
+      expect(artifact?.dimensions).toEqual({ width, height });
+      expect(artifact?.posterSource).toMatchObject({ height: ph, uri, width: pw });
+    }
+  );
 
-    expect(artifact?.animated).toBe(false);
-  });
-
-  it('uses poster dimensions only when the SVG has no intrinsic dimensions', async () => {
-    const artifact = await recoverCompatibleSvgArtifact(
-      { uri: 'https://images.example.com/no-dimensions.svg' },
-      {
-        fetcher: async () =>
-          new Response('<svg><rect width="10" height="5" /></svg>', {
-            headers: { 'content-type': 'image/svg+xml' }
-          }),
-        renderPoster: async () => poster(90, 45, 'file:///cache/no-dimensions.png')
-      }
-    );
-
-    expect(artifact?.dimensions).toEqual({ height: 45, width: 90 });
-    expect(artifact?.posterSource).toMatchObject({ height: 45, uri: 'file:///cache/no-dimensions.png', width: 90 });
-  });
-
-  it('derives a missing intrinsic dimension from the SVG viewBox aspect ratio', async () => {
-    const artifact = await recoverCompatibleSvgArtifact(
-      { uri: 'https://images.example.com/one-dimension.svg' },
-      {
-        fetcher: async () =>
-          new Response('<svg width="100" viewBox="0 0 200 100"></svg>', {
-            headers: { 'content-type': 'image/svg+xml' }
-          }),
-        renderPoster: async () => poster(999, 999, 'file:///cache/one-dimension.png', 100, 50)
-      }
-    );
-
-    expect(artifact?.dimensions).toEqual({ height: 50, width: 100 });
-  });
-
-  it('ignores SVG-shaped comments before the real document root', async () => {
-    const svg = '<!-- <svg viewBox="0 0 1 100"> --><svg viewBox="0 0 2 1"></svg>';
-    const artifact = await recoverCompatibleSvgArtifact(
-      { uri: 'https://images.example.com/root-comment.svg' },
-      {
-        fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }),
-        renderPoster: async () => poster(500, 500, 'file:///cache/root-comment.png', 2, 1)
-      }
-    );
-
-    expect(artifact?.dimensions).toEqual({ height: 1, width: 2 });
-  });
-
-  it('uses the native validated document dimensions instead of decoding raw attributes twice', async () => {
-    const svg = '<svg width="100" height="&#50;00" viewBox="0 0 1 1"></svg>';
-    const artifact = await recoverCompatibleSvgArtifact(
-      { uri: 'https://images.example.com/entity-dimensions.svg' },
-      {
-        fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }),
-        renderPoster: async () => poster(100, 200, 'file:///cache/entity-dimensions.png', 100, 200)
-      }
-    );
-
-    expect(artifact?.dimensions).toEqual({ height: 200, width: 100 });
-  });
-
-  it('rejects a non-SVG response without invoking the poster renderer', async () => {
-    const source = { uri: 'https://images.example.com/not-svg.png' };
-    const renderPoster = vi.fn(async () => poster(1, 1, 'file:///cache/not-svg.png'));
-
-    await expect(
-      recoverCompatibleSvgArtifact(source, {
-        fetcher: async () => new Response('<svg></svg>', { headers: { 'content-type': 'image/png' } }),
-        renderPoster
-      })
-    ).resolves.toBeNull();
-
+  async function expectRejectedSvg(uri: string, posterUri: string, fetcher: Fetcher) {
+    const source = { uri };
+    const renderPoster = vi.fn(async () => poster(1, 1, posterUri));
+    await expect(recoverCompatibleSvgArtifact(source, { fetcher, renderPoster })).resolves.toBeNull();
     expect(renderPoster).not.toHaveBeenCalled();
     expect(cachedCompatibleSvgArtifact(source)).toBeNull();
+  }
+
+  it('rejects a non-SVG response without invoking the poster renderer', async () => {
+    await expectRejectedSvg(
+      'https://images.example.com/not-svg.png',
+      'file:///cache/not-svg.png',
+      async () => new Response('<svg></svg>', { headers: { 'content-type': 'image/png' } })
+    );
   });
 
   it('keeps render-safe reads pure while recovery promotes the 32-entry LRU', async () => {
@@ -447,7 +382,7 @@ describe('compatible remote image sources', () => {
       recoverCompatibleSvgArtifact(
         { uri },
         {
-          fetcher: async () => new Response('<svg></svg>', { headers: { 'content-type': 'image/svg+xml' } }),
+          fetcher: async () => new Response('<svg></svg>', svgResponse),
           renderPoster
         }
       );
@@ -487,9 +422,7 @@ describe('compatible remote image sources', () => {
       maxActiveFetches = Math.max(maxActiveFetches, activeFetches);
       await gate;
       activeFetches -= 1;
-      return new Response('<svg width="1" height="1"></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
+      return new Response('<svg width="1" height="1"></svg>', svgResponse);
     });
     const recoveries = Array.from({ length: 32 }, (_, index) =>
       recoverCompatibleSvgArtifact(
@@ -549,9 +482,7 @@ describe('compatible remote image sources', () => {
           );
         });
       }
-      return new Response('<svg width="1" height="1"></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
+      return new Response('<svg width="1" height="1"></svg>', svgResponse);
     });
 
     try {
@@ -628,7 +559,7 @@ describe('compatible remote image sources', () => {
       recoverCompatibleSvgArtifact(
         { uri },
         {
-          fetcher: async () => new Response('<svg></svg>', { headers: { 'content-type': 'image/svg+xml' } }),
+          fetcher: async () => new Response('<svg></svg>', svgResponse),
           renderPoster: async () => poster(1, 1, `file:///cache/${encodeURIComponent(uri)}.png`)
         }
       );
@@ -660,25 +591,10 @@ describe('compatible remote image sources', () => {
         }
       })
     ],
-    [
-      'actual response bytes',
-      new Response(`<svg>${'x'.repeat(1024 * 1024)}</svg>`, {
-        headers: { 'content-type': 'image/svg+xml' }
-      })
-    ]
+    ['actual response bytes', new Response(`<svg>${'x'.repeat(1024 * 1024)}</svg>`, svgResponse)]
   ])('rejects an SVG over the 1 MiB limit by %s', async (label, response) => {
-    const source = { uri: `https://images.example.com/oversize-${encodeURIComponent(label)}.svg` };
-    const renderPoster = vi.fn(async () => poster(1, 1, 'file:///cache/oversize.png'));
-
-    await expect(
-      recoverCompatibleSvgArtifact(source, {
-        fetcher: async () => response.clone(),
-        renderPoster
-      })
-    ).resolves.toBeNull();
-
-    expect(renderPoster).not.toHaveBeenCalled();
-    expect(cachedCompatibleSvgArtifact(source)).toBeNull();
+    const uri = `https://images.example.com/oversize-${encodeURIComponent(label)}.svg`;
+    await expectRejectedSvg(uri, 'file:///cache/oversize.png', async () => response.clone());
   });
 
   it('accepts an exact 1 MiB SVG without rewriting or rescanning its body', async () => {
@@ -688,7 +604,7 @@ describe('compatible remote image sources', () => {
     const artifact = await recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/max.svg' },
       {
-        fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }),
+        fetcher: async () => new Response(svg, svgResponse),
         renderPoster
       }
     );
@@ -696,6 +612,57 @@ describe('compatible remote image sources', () => {
     expect(Buffer.byteLength(svg)).toBe(1024 * 1024);
     expect(Buffer.from(String(artifact?.documentDataUri).split(',')[1] || '', 'base64').toString()).toBe(svg);
     expect(renderPoster).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a stalled document body at the transport deadline while the enclosing render is still live', async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      const render = new AbortController();
+      const body = new ReadableStream<Uint8Array>({ cancel });
+      const response = new Response(body, svgResponse);
+      const read = svgPosterRenderer.fetchBoundedSvgDocument(
+        'https://images.example.com/stalled.svg',
+        {},
+        500,
+        render.signal,
+        'image',
+        async () => response
+      );
+      const result = expect(read).rejects.toMatchObject({ name: 'RequestTimeoutError' });
+      await vi.advanceTimersByTimeAsync(499);
+      expect(body.locked).toBe(true);
+      expect(cancel).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(render.signal.aborted).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(body.locked).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops a lengthless document at the byte budget and cancels the stream before rendering', async () => {
+    const cancel = vi.fn();
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1024 * 1024));
+          controller.enqueue(new Uint8Array([1]));
+        },
+        cancel
+      }),
+      svgResponse
+    );
+    const renderPoster = vi.fn();
+    const result = await recoverCompatibleSvgArtifact(
+      { uri: 'https://images.example.com/oversize-stream.svg' },
+      { fetcher: async () => response, renderPoster }
+    );
+    expect(result).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(renderPoster).not.toHaveBeenCalled();
   });
 
   it('rejects an oversized Blob before copying it into a JS ArrayBuffer', async () => {

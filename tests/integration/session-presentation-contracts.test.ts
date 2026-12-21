@@ -9,68 +9,56 @@ import { describe, expect, it } from 'vitest';
 import { createSiteAccountViews } from '@/features/more/accountCenter';
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 
+function sessionsFor(states?: Parameters<typeof createSiteSessionStates>[0]) {
+  return projectTestAccountSessions(createSiteSessionStates(states));
+}
+
 describe('site session prompts', () => {
   it('keeps a confirmed identity available while its account check is running', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'], isVerifying: true })
-      })
-    );
+    const sessions = sessionsFor({
+      nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'], isVerifying: true })
+    });
 
-    expect(authNoticeForSource('nodeseek', sessions, 'search')).toEqual({
-      kind: 'logged-in',
-      message: '已登录搜索。',
-      tone: 'neutral'
-    });
-    expect(authNoticeForSource('nodeseek', sessions, 'read')).toEqual({
-      kind: 'logged-in',
-      message: 'NodeSeek 已登录。',
-      tone: 'neutral'
-    });
-    expect(authNoticeForSource('nodeseek', sessions, 'action')).toEqual({
-      kind: 'logged-in',
-      message: 'NodeSeek 已登录。',
-      tone: 'neutral'
-    });
+    for (const [action, message] of [
+      ['search', '已登录搜索。'],
+      ['read', 'NodeSeek 已登录。'],
+      ['action', 'NodeSeek 已登录。']
+    ] as const) {
+      expect(authNoticeForSource('nodeseek', sessions, action), action).toEqual({
+        kind: 'logged-in',
+        message,
+        tone: 'neutral'
+      });
+    }
   });
 
   it('presents terminal unknown as retryable without losing public lanes', () => {
-    const confirmed = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
-        yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
-      })
-    );
+    const confirmed = sessionsFor({
+      nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
+      yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
+    });
     const sessions = {
       ...confirmed,
-      nodeseek: { ...confirmed.nodeseek, canWrite: false, identityTrust: 'unknown' as const },
-      yaohuo: { ...confirmed.yaohuo, canWrite: false, identityTrust: 'unknown' as const }
+      nodeseek: { ...confirmed.nodeseek, hasConfirmedAccount: false, identityTrust: 'unknown' as const },
+      yaohuo: { ...confirmed.yaohuo, hasConfirmedAccount: false, identityTrust: 'unknown' as const }
     };
 
-    expect(authNoticeForSource('nodeseek', sessions, 'search')).toEqual({
-      kind: 'identity-unavailable',
-      message: 'NodeSeek 账号状态暂不可确认，本次使用 Google 搜索页面；可在账号中心重试核对。',
-      tone: 'warning'
-    });
-    expect(authNoticeForSource('nodeseek', sessions, 'read')).toEqual({
-      kind: 'identity-unavailable',
-      message: 'NodeSeek 账号状态暂不可确认，本次使用匿名读取；写入暂不可用，可在账号中心重试核对。',
-      tone: 'warning'
-    });
-    expect(authNoticeForSource('nodeseek', sessions, 'action')).toEqual({
-      kind: 'identity-unavailable',
-      message: 'NodeSeek 账号状态暂不可确认，写入暂不可用，可在账号中心重试核对。',
-      tone: 'warning'
-    });
-    expect(authNoticeForSource('yaohuo', sessions, 'read')).toEqual({
-      kind: 'identity-unavailable',
-      message: '妖火账号状态暂不可确认，暂不能读取或写入，可在账号中心重试核对。',
-      tone: 'warning'
-    });
+    for (const [source, action, message] of [
+      ['nodeseek', 'search', 'NodeSeek 账号状态暂不可确认，本次使用 Google 搜索页面；可在账号中心重试核对。'],
+      ['nodeseek', 'read', 'NodeSeek 账号状态暂不可确认，本次使用匿名读取；写入暂不可用，可在账号中心重试核对。'],
+      ['nodeseek', 'action', 'NodeSeek 账号状态暂不可确认，写入暂不可用，可在账号中心重试核对。'],
+      ['yaohuo', 'read', '妖火账号状态暂不可确认，暂不能读取或写入，可在账号中心重试核对。']
+    ] as const) {
+      expect(authNoticeForSource(source, sessions, action), `${source} ${action}`).toEqual({
+        kind: 'identity-unavailable',
+        message,
+        tone: 'warning'
+      });
+    }
   });
 
   it('explains the external NodeSeek search without showing a logged-in notice', () => {
-    const sessions = projectTestAccountSessions(createSiteSessionStates());
+    const sessions = sessionsFor();
     const prompt = authNoticeForSource('nodeseek', sessions, 'search');
 
     expect(prompt).toEqual({
@@ -81,13 +69,11 @@ describe('site session prompts', () => {
   });
 
   it('projects one expired NodeSeek session consistently into More, Search, and Topic permissions', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createTestSiteSession('nodeseek', { status: 'expired', cookieSummary: ['cf_clearance'] }),
-        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
-        yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
-      })
-    );
+    const sessions = sessionsFor({
+      nodeseek: createTestSiteSession('nodeseek', { status: 'expired', cookieSummary: ['cf_clearance'] }),
+      linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
+      yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
+    });
     const nodeSeekAccount = createSiteAccountViews(sessions, emptyCredentialSummaries()).find(
       (view) => view.site === 'nodeseek'
     );
@@ -99,39 +85,29 @@ describe('site session prompts', () => {
       message: 'NodeSeek 登录已失效；搜索将在 Google 页面打开。',
       tone: 'danger'
     });
-    expect(sessions.nodeseek.canWrite).toBe(false);
-    expect([sessions.linuxdo.canWrite, sessions.yaohuo.canWrite]).toEqual([true, true]);
+    expect(sessions.nodeseek.hasConfirmedAccount).toBe(false);
+    expect([sessions.linuxdo.hasConfirmedAccount, sessions.yaohuo.hasConfirmedAccount]).toEqual([true, true]);
   });
 
   it('uses site-specific search hints instead of one generic login prompt', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
-        linuxdo: createTestSiteSession('linuxdo'),
-        yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sidyaohuo'] })
-      })
-    );
+    const sessions = sessionsFor({
+      nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
+      linuxdo: createTestSiteSession('linuxdo'),
+      yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sidyaohuo'] })
+    });
 
-    expect(authNoticeForSource('nodeseek', sessions, 'search')).toEqual({
-      kind: 'verified',
-      message: '未登录搜索将在 Google 页面打开。',
-      tone: 'neutral'
-    });
-    expect(authNoticeForSource('linuxdo', sessions, 'search')).toEqual({
-      kind: 'anonymous',
-      message: '未登录搜索将在 Google 页面打开。',
-      tone: 'neutral'
-    });
-    expect(authNoticeForSource('yaohuo', sessions, 'search')).toEqual({
-      kind: 'login-expired',
-      message: '妖火登录已失效，请重新登录。',
-      tone: 'danger'
-    });
+    for (const [source, kind, tone, message] of [
+      ['nodeseek', 'verified', 'neutral', '未登录搜索将在 Google 页面打开。'],
+      ['linuxdo', 'anonymous', 'neutral', '未登录搜索将在 Google 页面打开。'],
+      ['yaohuo', 'login-expired', 'danger', '妖火登录已失效，请重新登录。']
+    ] as const) {
+      expect(authNoticeForSource(source, sessions, 'search'), source).toEqual({ kind, message, tone });
+    }
     expect(authNoticeForSource('v2ex', sessions, 'search')).toBeNull();
   });
 
   it('uses action messages that match the source capability', () => {
-    const sessions = projectTestAccountSessions(createSiteSessionStates());
+    const sessions = sessionsFor();
 
     expect(authNoticeForSource('nodeseek', sessions, 'action')?.message || '').toBe(
       '请先在“更多”里登录并检测 NodeSeek Cookie。'
@@ -142,11 +118,9 @@ describe('site session prompts', () => {
   });
 
   it('uses read messages that keep V2EX out of login-specific copy', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        yaohuo: createTestSiteSession('yaohuo')
-      })
-    );
+    const sessions = sessionsFor({
+      yaohuo: createTestSiteSession('yaohuo')
+    });
 
     expect(authNoticeForSource('yaohuo', sessions, 'read')).toEqual({
       kind: 'login-required',

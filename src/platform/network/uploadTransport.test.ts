@@ -15,9 +15,35 @@ import {
   UPLOAD_SINGLE_SHOT_HEADER,
   uploadTransportFromInit,
   withUploadTransport,
+  type UploadTransportOptions,
   type UploadProgressEvent
 } from './request';
 import { sendUploadViaXhr } from './uploadTransport';
+
+function post(url: string, init: RequestInit = {}, options: UploadTransportOptions = {}) {
+  const fake = new FakeUploadXhr();
+  const pending = sendUploadViaXhr(url, { method: 'POST', ...init }, options, () => fake.asXhr());
+  return { fake, pending };
+}
+
+function trackUpload(
+  path: string,
+  body: string,
+  timeouts: Pick<UploadTransportOptions, 'stallTimeoutMs' | 'responseTimeoutMs'> = {}
+) {
+  const events: UploadProgressEvent[] = [];
+  const upload = post(
+    'https://example.invalid/' + path,
+    { body },
+    { ...timeouts, onProgress: (event) => events.push(event) }
+  );
+  return { ...upload, events };
+}
+
+function expectDetached(xhr: FakeUploadXhr) {
+  expect(xhr.listenerCount()).toBe(0);
+  expect(xhr.upload.listenerCount()).toBe(0);
+}
 
 describe('upload transport XHR state machine', () => {
   beforeEach(() => {
@@ -91,8 +117,7 @@ describe('upload transport XHR state machine', () => {
     expect(await response.clone().text()).toBe('{"data":"https://cdn.example/img.png"}');
     expect(await response.text()).toBe('{"data":"https://cdn.example/img.png"}');
     expect(fake.responseUrlReadStates).toEqual([4]);
-    expect(fake.listenerCount()).toBe(0);
-    expect(fake.upload.listenerCount()).toBe(0);
+    expectDetached(fake);
 
     expect(events).toEqual([
       { phase: 'sending', indeterminate: true },
@@ -103,59 +128,38 @@ describe('upload transport XHR state machine', () => {
     ]);
   });
 
-  it('copies tuple and record headers and omits single-shot header off Android', async () => {
-    platform.OS = 'ios';
-    const tupleXhr = new FakeUploadXhr();
-    const tuplePending = sendUploadViaXhr(
-      'https://example.invalid/upload',
-      {
-        method: 'POST',
+  it.each([
+    {
+      kind: 'tuple',
+      init: {
         credentials: 'include',
         headers: [
           ['X-One', '1'],
           ['X-Two', '2']
         ]
-      },
-      {},
-      () => tupleXhr.asXhr()
-    );
-    expect(tupleXhr.withCredentials).toBe(true);
-    expect(tupleXhr.requestHeaders['x-one']).toBe('1');
-    expect(tupleXhr.requestHeaders['x-two']).toBe('2');
-    expect(tupleXhr.requestHeaders[UPLOAD_SINGLE_SHOT_HEADER.toLowerCase()]).toBeUndefined();
-    tupleXhr.emitReceiveResponse(200, null, 'https://example.invalid/upload');
-    tupleXhr.finish('load');
-    await expect(tuplePending).resolves.toMatchObject({ status: 200 });
-
-    const recordXhr = new FakeUploadXhr();
-    const recordPending = sendUploadViaXhr(
-      'https://example.invalid/upload',
-      {
-        method: 'POST',
-        headers: { 'X-Custom': 'val', [UPLOAD_SINGLE_SHOT_HEADER]: '1' }
-      },
-      {},
-      () => recordXhr.asXhr()
-    );
-    expect(recordXhr.withCredentials).toBe(true);
-    expect(recordXhr.requestHeaders['x-custom']).toBe('val');
-    expect(recordXhr.requestHeaders[UPLOAD_SINGLE_SHOT_HEADER.toLowerCase()]).toBeUndefined();
-    recordXhr.emitReceiveResponse(200, null, 'https://example.invalid/upload');
-    recordXhr.finish('load');
-    await expect(recordPending).resolves.toMatchObject({ status: 200 });
+      } satisfies RequestInit,
+      expected: { 'x-one': '1', 'x-two': '2' }
+    },
+    {
+      kind: 'record',
+      init: { headers: { 'X-Custom': 'val', [UPLOAD_SINGLE_SHOT_HEADER]: '1' } },
+      expected: { 'x-custom': 'val' }
+    }
+  ])('copies $kind headers and omits single-shot header off Android', async ({ init, expected }) => {
+    platform.OS = 'ios';
+    const url = 'https://example.invalid/upload';
+    const { fake, pending } = post(url, init);
+    expect(fake.withCredentials).toBe(true);
+    expect(fake.requestHeaders).toMatchObject(expected);
+    expect(fake.requestHeaders[UPLOAD_SINGLE_SHOT_HEADER.toLowerCase()]).toBeUndefined();
+    fake.emitReceiveResponse(200, null, url);
+    fake.finish('load');
+    await expect(pending).resolves.toMatchObject({ status: 200 });
   });
 
   it('handles small fast uploads directly from sending to receiving to load and disarms stall timeout', async () => {
     vi.useFakeTimers();
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/small',
-      { method: 'POST', body: 'ok' },
-      { onProgress: (event) => events.push(event), stallTimeoutMs: 1_000, responseTimeoutMs: 5_000 },
-      () => fake.asXhr()
-    );
+    const { fake, pending, events } = trackUpload('small', 'ok', { stallTimeoutMs: 1_000, responseTimeoutMs: 5_000 });
 
     await vi.advanceTimersByTimeAsync(500);
     fake.emitReceiveResponse(200, 'content-type: text/plain\r\n', 'https://example.invalid/small');
@@ -174,17 +178,10 @@ describe('upload transport XHR state machine', () => {
   });
 
   it('does not settle at HEADERS_RECEIVED or readystatechange(DONE) with status=200 when mid-body drop fires error', async () => {
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
     let settledCount = 0;
     let rejection: unknown;
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/drop-mid-body',
-      { method: 'POST', body: 'payload' },
-      { onProgress: (event) => events.push(event) },
-      () => fake.asXhr()
-    ).then(
+    const { fake, pending: request, events } = trackUpload('drop-mid-body', 'payload');
+    const pending = request.then(
       () => {
         settledCount += 1;
       },
@@ -282,15 +279,10 @@ describe('upload transport XHR state machine', () => {
 
   it('triggers stallTimeoutMs as RequestTimeoutError when loaded stays stagnant or zero and ignores sync abort inside xhr.abort()', async () => {
     vi.useFakeTimers();
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/stall',
-      { method: 'POST', body: 'payload' },
-      { onProgress: (event) => events.push(event), stallTimeoutMs: 4_000, responseTimeoutMs: 10_000 },
-      () => fake.asXhr()
-    );
+    const { fake, pending } = trackUpload('stall', 'payload', {
+      stallTimeoutMs: 4_000,
+      responseTimeoutMs: 10_000
+    });
     const assertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
 
     // Repeated loaded=0 must NOT reset stallTimeoutMs.
@@ -310,22 +302,16 @@ describe('upload transport XHR state machine', () => {
 
     await assertion;
     expect(fake.abortCount).toBe(1);
-    expect(fake.listenerCount()).toBe(0);
-    expect(fake.upload.listenerCount()).toBe(0);
+    expectDetached(fake);
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it('tracks defensive progressRegressed without resetting stallTimeoutMs', async () => {
     vi.useFakeTimers();
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/regressed',
-      { method: 'POST', body: 'payload' },
-      { onProgress: (event) => events.push(event), stallTimeoutMs: 3_000, responseTimeoutMs: 5_000 },
-      () => fake.asXhr()
-    );
+    const { fake, pending, events } = trackUpload('regressed', 'payload', {
+      stallTimeoutMs: 3_000,
+      responseTimeoutMs: 5_000
+    });
 
     fake.emitUploadProgress(600, 1000);
     await vi.advanceTimersByTimeAsync(1_500);
@@ -347,15 +333,10 @@ describe('upload transport XHR state machine', () => {
 
   it('ignores RN lengthComputable=true when total <= 0 and emits indeterminate uploading progress', async () => {
     vi.useFakeTimers();
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/unknown-total',
-      { method: 'POST', body: 'streamed' },
-      { onProgress: (event) => events.push(event), stallTimeoutMs: 3_000, responseTimeoutMs: 5_000 },
-      () => fake.asXhr()
-    );
+    const { fake, pending, events } = trackUpload('unknown-total', 'streamed', {
+      stallTimeoutMs: 3_000,
+      responseTimeoutMs: 5_000
+    });
 
     fake.emitUploadProgress(1024, 0);
     await vi.advanceTimersByTimeAsync(2_000);
@@ -378,17 +359,12 @@ describe('upload transport XHR state machine', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('treats loaded > total as invalid total (indeterminate uploading + stallTimeoutMs) and resumes valid progress until exact completion or HEADERS_RECEIVED', async () => {
+  it('resumes valid progress after loaded exceeds total and switches to response timeout at exact completion', async () => {
     vi.useFakeTimers();
-    const fake = new FakeUploadXhr();
-    const events: UploadProgressEvent[] = [];
-
-    const pending = sendUploadViaXhr(
-      'https://example.invalid/loaded-gt-total',
-      { method: 'POST', body: 'streamed' },
-      { onProgress: (event) => events.push(event), stallTimeoutMs: 4_000, responseTimeoutMs: 1_000 },
-      () => fake.asXhr()
-    );
+    const { fake, pending, events } = trackUpload('loaded-gt-total', 'streamed', {
+      stallTimeoutMs: 4_000,
+      responseTimeoutMs: 1_000
+    });
     let settled = false;
     void pending.then(
       () => {
@@ -440,41 +416,35 @@ describe('upload transport XHR state machine', () => {
     await assertion;
     expect(fake.abortCount).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
 
-    // HEADERS_RECEIVED after loaded > total + valid progress also switches to receiving with responseTimeoutMs.
-    const headersXhr = new FakeUploadXhr();
-    const headersEvents: UploadProgressEvent[] = [];
-    const headersPending = sendUploadViaXhr(
-      'https://example.invalid/loaded-gt-total-headers',
-      { method: 'POST', body: 'streamed' },
-      { onProgress: (event) => headersEvents.push(event), stallTimeoutMs: 4_000, responseTimeoutMs: 1_000 },
-      () => headersXhr.asXhr()
-    );
-    headersXhr.emitUploadProgress(20, 10);
+  it('switches to response timeout at headers after over-total and valid progress', async () => {
+    vi.useFakeTimers();
+    const { fake, events, pending } = trackUpload('loaded-gt-total-headers', 'streamed', {
+      stallTimeoutMs: 4_000,
+      responseTimeoutMs: 1_000
+    });
+    fake.emitUploadProgress(20, 10);
     await vi.advanceTimersByTimeAsync(2_000);
-    headersXhr.emitUploadProgress(21, 30);
-    headersXhr.emitReceiveResponse(
-      200,
-      'content-type: text/plain\r\n',
-      'https://example.invalid/loaded-gt-total-headers'
-    );
-    expect(headersEvents.map((event) => event.phase)).toEqual(['sending', 'uploading', 'uploading', 'receiving']);
-    const headersTimeout = expect(headersPending).rejects.toBeInstanceOf(RequestTimeoutError);
+    fake.emitUploadProgress(21, 30);
+    fake.emitReceiveResponse(200, 'content-type: text/plain\r\n', 'https://example.invalid/loaded-gt-total-headers');
+    expect(events.map((event) => event.phase)).toEqual(['sending', 'uploading', 'uploading', 'receiving']);
+    const headersTimeout = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
     await vi.advanceTimersByTimeAsync(1_000);
     await headersTimeout;
-    expect(headersXhr.abortCount).toBe(1);
+    expect(fake.abortCount).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
 
-    // Stalling after loaded > total fires stallTimeoutMs (4000ms), NOT responseTimeoutMs (1000ms).
-    const stallXhr = new FakeUploadXhr();
-    const stallPending = sendUploadViaXhr(
+  it('keeps the stall timeout after loaded exceeds total with no further progress', async () => {
+    vi.useFakeTimers();
+    const { fake, pending } = post(
       'https://example.invalid/loaded-gt-total-stall',
-      { method: 'POST', body: 'streamed' },
-      { stallTimeoutMs: 4_000, responseTimeoutMs: 1_000 },
-      () => stallXhr.asXhr()
+      { body: 'streamed' },
+      { stallTimeoutMs: 4_000, responseTimeoutMs: 1_000 }
     );
     let stallSettled = false;
-    void stallPending.then(
+    void pending.then(
       () => {
         stallSettled = true;
       },
@@ -483,13 +453,13 @@ describe('upload transport XHR state machine', () => {
       }
     );
     await vi.advanceTimersByTimeAsync(500);
-    stallXhr.emitUploadProgress(20, 10);
+    fake.emitUploadProgress(20, 10);
     await vi.advanceTimersByTimeAsync(3_500);
     expect(stallSettled).toBe(false);
-    const stallAssertion = expect(stallPending).rejects.toBeInstanceOf(RequestTimeoutError);
+    const stallAssertion = expect(pending).rejects.toBeInstanceOf(RequestTimeoutError);
     await vi.advanceTimersByTimeAsync(500);
     await stallAssertion;
-    expect(stallXhr.abortCount).toBe(1);
+    expect(fake.abortCount).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -556,8 +526,7 @@ describe('upload transport XHR state machine', () => {
     midController.abort();
     await expect(midPending).rejects.toBeInstanceOf(RequestCanceledError);
     expect(midXhr.abortCount).toBe(1);
-    expect(midXhr.listenerCount()).toBe(0);
-    expect(midXhr.upload.listenerCount()).toBe(0);
+    expectDetached(midXhr);
 
     // Late callbacks after cancellation must be ignored.
     const countBeforeLate = midEvents.length;
@@ -585,8 +554,7 @@ describe('upload transport XHR state machine', () => {
     expect(syncXhr.sendCount).toBe(0);
     expect(syncXhr.abortCount).toBe(0);
     expect(onBeforeSend).not.toHaveBeenCalled();
-    expect(syncXhr.listenerCount()).toBe(0);
-    expect(syncXhr.upload.listenerCount()).toBe(0);
+    expectDetached(syncXhr);
   });
 
   it('invokes onBeforeSend only after local prep and sending progress, preserves exact errors, and skips xhr.send on failure', async () => {
@@ -617,8 +585,7 @@ describe('upload transport XHR state machine', () => {
     expect(order).toEqual(['progress:sending', 'beforeSend']);
     expect(identityXhr.sendCount).toBe(0);
     expect(identityXhr.abortCount).toBe(0);
-    expect(identityXhr.listenerCount()).toBe(0);
-    expect(identityXhr.upload.listenerCount()).toBe(0);
+    expectDetached(identityXhr);
     expect(vi.getTimerCount()).toBe(0);
 
     // RequestCanceledError from onBeforeSend is preserved and skips xhr.send/abort.
@@ -638,7 +605,7 @@ describe('upload transport XHR state machine', () => {
     await expect(cancelPending).rejects.toBe(cancelError);
     expect(cancelXhr.sendCount).toBe(0);
     expect(cancelXhr.abortCount).toBe(0);
-    expect(cancelXhr.listenerCount()).toBe(0);
+    expectDetached(cancelXhr);
     expect(vi.getTimerCount()).toBe(0);
 
     // Local XHR prep failure (ReadableStream body) never invokes onBeforeSend.
@@ -674,100 +641,82 @@ describe('upload transport XHR state machine', () => {
     ).rejects.toBeInstanceOf(TypeError);
     expect(committedBeforeSend).toHaveBeenCalledTimes(1);
     expect(sendThrowXhr.sendCount).toBe(1);
-    expect(sendThrowXhr.listenerCount()).toBe(0);
-    expect(sendThrowXhr.upload.listenerCount()).toBe(0);
+    expectDetached(sendThrowXhr);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('handles native timeout/abort events, null-body statuses, 3xx redirects, invalid statuses, missing responseURL, and sync send errors', async () => {
-    // Native timeout event.
-    const timeoutXhr = new FakeUploadXhr();
-    const timeoutPending = sendUploadViaXhr('https://example.invalid/t', { method: 'POST' }, {}, () =>
-      timeoutXhr.asXhr()
-    );
-    timeoutXhr.finish('timeout');
-    await expect(timeoutPending).rejects.toBeInstanceOf(RequestTimeoutError);
+  it.each([
+    ['timeout', 't', RequestTimeoutError],
+    ['abort', 'a', RequestCanceledError]
+  ] as const)('rejects a native %s event', async (event, path, error) => {
+    const { fake, pending } = post('https://example.invalid/' + path);
+    fake.finish(event);
+    await expect(pending).rejects.toBeInstanceOf(error);
+  });
 
-    // External xhr abort event.
-    const abortXhr = new FakeUploadXhr();
-    const abortPending = sendUploadViaXhr('https://example.invalid/a', { method: 'POST' }, {}, () => abortXhr.asXhr());
-    abortXhr.finish('abort');
-    await expect(abortPending).rejects.toBeInstanceOf(RequestCanceledError);
+  it.each([204, 205, 304])('drops the response body for %i', async (status) => {
+    const url = 'https://example.invalid/null-body';
+    const { fake, pending } = post(url);
+    fake.emitReceiveResponse(status, 'x-test: ok\r\n', url);
+    fake.responseText = 'ignored-body';
+    fake.finish('load');
+    const response = await pending;
+    expect(response.status).toBe(status);
+    expect(response.url).toBe(url);
+    expect(await response.text()).toBe('');
+  });
 
-    // Null-body statuses (204, 205, 304).
-    for (const status of [204, 205, 304]) {
-      const fake = new FakeUploadXhr();
-      const pending = sendUploadViaXhr('https://example.invalid/null-body', { method: 'POST' }, {}, () => fake.asXhr());
-      fake.emitReceiveResponse(status, 'x-test: ok\r\n', 'https://example.invalid/null-body');
-      fake.responseText = 'ignored-body';
-      fake.finish('load');
-      const response = await pending;
-      expect(response.status).toBe(status);
-      expect(response.url).toBe('https://example.invalid/null-body');
-      expect(await response.text()).toBe('');
-    }
+  it('keeps status, location and original URL on a 307 redirect', async () => {
+    const url = 'http://127.0.0.1:39082/redirect-307';
+    const { fake, pending } = post(url);
+    fake.emitReceiveResponse(307, 'Location: http://127.0.0.1:39083/sink\r\n', url);
+    fake.finish('load');
+    const response = await pending;
+    expect(response.status).toBe(307);
+    expect(response.url).toBe(url);
+    expect(response.headers.get('location')).toBe('http://127.0.0.1:39083/sink');
+  });
 
-    // 307 redirect keeps status, Location, and origin responseURL.
-    const redirectXhr = new FakeUploadXhr();
-    const redirectPending = sendUploadViaXhr('http://127.0.0.1:39082/redirect-307', { method: 'POST' }, {}, () =>
-      redirectXhr.asXhr()
-    );
-    redirectXhr.emitReceiveResponse(
-      307,
-      'Location: http://127.0.0.1:39083/sink\r\n',
-      'http://127.0.0.1:39082/redirect-307'
-    );
-    redirectXhr.finish('load');
-    const redirectResponse = await redirectPending;
-    expect(redirectResponse.status).toBe(307);
-    expect(redirectResponse.url).toBe('http://127.0.0.1:39082/redirect-307');
-    expect(redirectResponse.headers.get('location')).toBe('http://127.0.0.1:39083/sink');
+  it('leaves the response URL empty when the native response has none', async () => {
+    const { fake, pending } = post('https://example.invalid/no-url');
+    fake.emitReceiveResponse(200, null, undefined);
+    fake.finish('load');
+    expect((await pending).url).toBe('');
+  });
 
-    // Missing responseURL leaves response.url empty (never fabricates from input).
-    const emptyUrlXhr = new FakeUploadXhr();
-    const emptyUrlPending = sendUploadViaXhr('https://example.invalid/no-url', { method: 'POST' }, {}, () =>
-      emptyUrlXhr.asXhr()
-    );
-    emptyUrlXhr.emitReceiveResponse(200, null, undefined);
-    emptyUrlXhr.finish('load');
-    const emptyUrlResponse = await emptyUrlPending;
-    expect(emptyUrlResponse.url).toBe('');
+  it.each([0, 199, 600, Number.NaN])('rejects an invalid HTTP status %s', async (status) => {
+    const url = 'https://example.invalid/bad';
+    const { fake, pending } = post(url);
+    fake.emitReceiveResponse(status, null, url);
+    fake.finish('load');
+    await expect(pending).rejects.toBeInstanceOf(TypeError);
+  });
 
-    // Invalid HTTP statuses reject with TypeError.
-    for (const invalidStatus of [0, 199, 600, Number.NaN]) {
-      const badXhr = new FakeUploadXhr();
-      const badPending = sendUploadViaXhr('https://example.invalid/bad', { method: 'POST' }, {}, () => badXhr.asXhr());
-      badXhr.emitReceiveResponse(invalidStatus, null, 'https://example.invalid/bad');
-      badXhr.finish('load');
-      await expect(badPending).rejects.toBeInstanceOf(TypeError);
-    }
-
-    // Synchronous xhr.send() error cleans up timers & listeners and rejects with TypeError.
+  it('cleans up listeners and timers on synchronous send failure', async () => {
     vi.useFakeTimers();
     const throwXhr = new FakeUploadXhr();
     throwXhr.throwOnSend = new Error('native send boom');
     await expect(
       sendUploadViaXhr('https://example.invalid/throw', { method: 'POST', body: 'x' }, {}, () => throwXhr.asXhr())
     ).rejects.toBeInstanceOf(TypeError);
-    expect(throwXhr.listenerCount()).toBe(0);
-    expect(throwXhr.upload.listenerCount()).toBe(0);
+    expectDetached(throwXhr);
     expect(vi.getTimerCount()).toBe(0);
+  });
 
-    // Throwing progress observer never corrupts upload settlement.
-    const resilientXhr = new FakeUploadXhr();
-    const resilientPending = sendUploadViaXhr(
+  it('settles uploads even when the observer throws', async () => {
+    vi.useFakeTimers();
+    const { fake, pending } = post(
       'https://example.invalid/observer-error',
-      { method: 'POST', body: 'x' },
+      { body: 'x' },
       {
         onProgress: () => {
           throw new Error('ui observer bug');
         }
-      },
-      () => resilientXhr.asXhr()
+      }
     );
-    resilientXhr.emitUploadProgress(50, 100);
-    resilientXhr.emitReceiveResponse(200, null, 'https://example.invalid/observer-error');
-    resilientXhr.finish('load');
-    await expect(resilientPending).resolves.toMatchObject({ status: 200 });
+    fake.emitUploadProgress(50, 100);
+    fake.emitReceiveResponse(200, null, 'https://example.invalid/observer-error');
+    fake.finish('load');
+    await expect(pending).resolves.toMatchObject({ status: 200 });
   });
 });

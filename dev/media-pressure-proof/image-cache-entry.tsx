@@ -166,6 +166,7 @@ function Step({ command, loadsRef }: { command: Command; loadsRef: { current: nu
   const { topic } = command;
   const { registerImagePreviewDescriptors, openImagePreview, closeImagePreview, imagePreview } =
     useImagePreviewController({
+      beforeSave: async () => undefined,
       contentSource: topic ? 'nodeseek' : null,
       contentWidth: width,
       notify: noop,

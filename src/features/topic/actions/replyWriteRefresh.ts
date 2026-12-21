@@ -5,6 +5,9 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { createEditedReplyUpdater } from '@/sources/replyContent';
 import {
+  mapReplyPages,
+  matchesReplyRefreshTarget,
+  removeReplyFromPage,
   replyCursor,
   replaceReplyPage,
   type ReplyCursorPosition,
@@ -13,15 +16,9 @@ import {
   type ReplyWindow
 } from '../model/replyPagination';
 import type { ReplyRefreshCommand } from '../model/types';
-import {
-  mapReplyPages,
-  matchesReplyRefreshTarget,
-  removeRepliesForRefresh,
-  replaceConfirmedReplyBody,
-  shouldApplyEditedReplyFallback
-} from './actionHelpers';
+import { shouldApplyEditedReplyFallback } from './actionHelpers';
 
-type ReplyWrite = Exclude<ReplyRefreshCommand, { kind: 'manual' | 'partial' }>;
+export type ReplyWrite = Exclude<ReplyRefreshCommand, { kind: 'manual' | 'partial' }>;
 
 export function replyWriteCursor(
   command: ReplyWrite,
@@ -84,7 +81,12 @@ export async function readAfterReplyWrite(
     signal: AbortSignal,
     trace: DiagnosticTrace
   ) => Promise<ReplyPage>
-): Promise<{ page: ReplyPage; createdTarget?: ReplyLocationTarget }> {
+): Promise<{ pages: [ReplyPage]; createdTarget?: ReplyLocationTarget }> {
+  async function readPage(order: ReplyOrder, cursor: ReplyPageParam) {
+    const page = await loadReplyPage(refreshedDetail, order, cursor, signal, trace);
+    return command.kind === 'deleted' ? removeReplyFromPage(page, command) : page;
+  }
+
   if (command.kind === 'created' && usesCreatedReplyTarget(command, refreshedDetail.source)) {
     const target = command.createdTarget;
     markDiagnosticStage(trace, 'apply', {
@@ -92,16 +94,10 @@ export async function readAfterReplyWrite(
       hasTarget: Boolean(target)
     });
     if (!target) throw new Error('回复已提交，但原站未返回可定位的评论');
-    const page = await loadReplyPage(
-      refreshedDetail,
-      replyOrder,
-      {
-        kind: 'target',
-        target: { floor: target.floor, ...(target.pageHint ? { pageHint: target.pageHint } : {}) }
-      },
-      signal,
-      trace
-    );
+    const page = await readPage(replyOrder, {
+      kind: 'target',
+      target: { floor: target.floor, ...(target.pageHint ? { pageHint: target.pageHint } : {}) }
+    });
     const match = findReplyLocation(page.items, target);
     const matched = Boolean(match && match.floor === target.floor);
     markDiagnosticStage(trace, 'apply', {
@@ -112,61 +108,62 @@ export async function readAfterReplyWrite(
     });
     if (!matched) throw new Error('回复已提交，但回读未找到该评论');
 
-    return { page, createdTarget: replyLocationTarget(match, page.currentPage) };
+    return { pages: [page], createdTarget: replyLocationTarget(match, page.currentPage) };
   }
   const known =
     typeof refreshedDetail.replyCount === 'number'
       ? refreshedDetail.replyCount > 0
       : refreshedDetail.source === 'nodeseek';
   if (position.kind === 'start' && replyOrder === 'oldest' && known) {
-    const tail = await loadReplyPage(refreshedDetail, 'newest', { kind: 'start' }, signal, trace);
+    const tail = await readPage('newest', { kind: 'start' });
     const createdTarget = replyLocationTarget(tail.items[0], tail.currentPage);
     if (!createdTarget) throw new Error('原站未返回可定位的最新回复');
-    const page = await loadReplyPage(
-      refreshedDetail,
-      'oldest',
-      { kind: 'target', target: createdTarget },
-      signal,
-      trace
-    );
-    return { page, createdTarget };
+    const page = await readPage('oldest', { kind: 'target', target: createdTarget });
+    return { pages: [page], createdTarget };
   }
-  const page = await loadReplyPage(refreshedDetail, replyOrder, position, signal, trace);
-  if (command.kind !== 'created') return { page };
+  const page = await readPage(replyOrder, position);
+  if (command.kind !== 'created') return { pages: [page] };
   if (!page.items.length) throw new Error('原站未返回可确认的最新回复');
   return {
-    page,
+    pages: [page],
     createdTarget: replyLocationTarget(replyOrder === 'newest' ? page.items[0] : page.items.at(-1), page.currentPage)
   };
 }
 
-export function planReplyWriteUpdate(command: ReplyWrite, source: Source, position: ReplyPageParam, page: ReplyPage) {
-  const deleted = command.kind === 'deleted' ? command.target : undefined;
+export function planReplyWriteUpdate(
+  command: ReplyWrite,
+  source: Source,
+  position: ReplyPageParam,
+  refreshedPage: ReplyPage
+) {
+  const deleted = command.kind === 'deleted' ? command : undefined;
   const edited =
     command.kind === 'edited'
       ? { commentId: command.target.commentId, contentMarkdown: command.contentMarkdown }
       : undefined;
-  const refreshedPage = { ...page, items: removeRepliesForRefresh(page.items, deleted) };
   const confirmedEdit =
     edited && isDiscourseSource(source)
       ? findReplyLocation(refreshedPage.items, { commentId: edited.commentId })
       : undefined;
-  const replaceEditedBody =
-    edited && confirmedEdit
-      ? (items: Reply[]) => replaceConfirmedReplyBody(items, edited.commentId, confirmedEdit, edited.contentMarkdown)
-      : undefined;
 
   function updateWindow(cached: ReplyWindow | undefined) {
+    if (deleted && cached && position.kind === 'cursor') {
+      const pages = mapReplyPages(cached.pages, deleted);
+      return replaceReplyPage({ ...cached, pages }, position, refreshedPage);
+    }
     const window = replaceReplyPage(cached, position, refreshedPage);
     if (position.kind !== 'cursor' || !cached) return window;
-    const update = deleted
-      ? (items: Reply[]) => removeRepliesForRefresh(items, deleted)
-      : shouldApplyEditedReplyFallback(refreshedPage.items, edited, source)
-        ? createEditedReplyUpdater(edited, source)
-        : undefined;
+    const update = shouldApplyEditedReplyFallback(refreshedPage.items, edited, source)
+      ? createEditedReplyUpdater(edited, source)
+      : undefined;
 
     if (update) window.pages = mapReplyPages(window.pages, update);
     return window;
   }
-  return { confirmedEdit, replaceEditedBody, updateWindow };
+  if (edited && confirmedEdit)
+    return {
+      edit: { reply: confirmedEdit, submitted: { ...edited, floor: confirmedEdit.floor } },
+      updateWindow: undefined
+    };
+  return { edit: undefined, updateWindow };
 }

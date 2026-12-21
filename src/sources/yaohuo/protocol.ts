@@ -92,10 +92,7 @@ export function extractYaohuoUserIdFromHref(href?: string) {
   return id && /^[1-9]\d*$/.test(id) ? id : undefined;
 }
 
-export function nextYaohuoPageHref(
-  root: ReturnType<typeof parseHtml>,
-  acceptsHref: (href: string) => boolean = () => true
-) {
+function nextYaohuoPageHref(root: ReturnType<typeof parseHtml>, acceptsHref: (href: string) => boolean = () => true) {
   return yaohuoNextPageLinks(root).find((href) => /[?&]page=\d+/i.test(href) && acceptsHref(href)) || '';
 }
 

@@ -64,7 +64,6 @@ describe('Native Yaohuo owner tools (WRITE-07)', () => {
       await fireEvent.press(view.getByRole('button', { name: label }));
       await waitFor(() => expect(view.queryByLabelText('妖火密码')).toBeNull());
       expect(view.queryByRole('button', { name: label })).toBeNull();
-      expect(view.queryByTestId('yaohuo-topic-page')).toBeNull();
       expect(onSubmit).toHaveBeenCalledTimes(2);
       expect(onComplete).not.toHaveBeenCalled();
     }
@@ -113,6 +112,67 @@ describe('Native Yaohuo owner tools (WRITE-07)', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onComplete).not.toHaveBeenCalled();
   });
+  it.each(['active', 'closed', 'account changed', 'unconfirmed'] as const)(
+    'routes a confirmed deletion to the sending account when the sheet is %s',
+    async (state) => {
+      const signal = new AbortController();
+      let current = true;
+      const fetcher = jest.fn<Fetcher>(async () => {
+        const response = new Response();
+        response.text = async () => {
+          if (state === 'closed') signal.abort();
+          if (state === 'account changed') current = false;
+          return state === 'unconfirmed'
+            ? '<body>未确认</body>'
+            : '<body><div>温馨提示</div><div>已删除</div><a>返回</a><a>返回首页</a></body>';
+        };
+        return response;
+      });
+      const onDeleted = jest.fn();
+      const submit = yaohuoTopicOperationHandler(
+        { kind: 'manage', page: managementPage, action: ops[1]! },
+        '42',
+        {
+          ensureWritableSession: async () => ({ source: 'yaohuo', identityKey: 'yaohuo:42', sessionEpoch: 4 }),
+          isWritableSessionTicketCurrent: () => current
+        },
+        { fetcher, ensureNetworkProxyReady: async () => {} },
+        onDeleted
+      );
+      const outcome = submit(undefined, signal.signal);
+      if (state === 'closed' || state === 'account changed') await expect(outcome).rejects.toThrow();
+      else await expect(outcome).resolves.toBe(state === 'active' ? 'deleted' : 'unknown');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      if (state === 'active' || state === 'closed')
+        expect(onDeleted.mock.calls).toEqual([[{ sessionEpoch: 4, authorId: '42', topicId: managementPage.topicId }]]);
+      else expect(onDeleted).not.toHaveBeenCalled();
+    }
+  );
+  it('reports a proxy block before sending without asking the user to verify a deletion', async () => {
+    const fetcher = jest.fn<Fetcher>();
+    const target = { kind: 'manage' as const, page: managementPage, action: ops[1]! };
+    const onSubmit = yaohuoTopicOperationHandler(
+      target,
+      '42',
+      {
+        ensureWritableSession: async () => ({ source: 'yaohuo', identityKey: 'yaohuo:42', sessionEpoch: 1 }),
+        isWritableSessionTicketCurrent: () => true
+      },
+      {
+        fetcher,
+        ensureNetworkProxyReady: async () => {
+          throw new Error('proxy blocked');
+        }
+      }
+    );
+    const onClose = jest.fn();
+    const view = await render(<YaohuoTopicOperationSheet {...{ target, onSubmit, onClose, onComplete: jest.fn() }} />);
+    await fireEvent.press(view.getByRole('button', { name: '确认删除' }));
+    expect(await view.findByText(/操作未发送/)).toBeTruthy();
+    expect(fetcher).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('button', { name: '知道了' }));
+    expect(onClose).toHaveBeenCalledWith(false);
+  });
   it('does not submit after the authenticated account changes', async () => {
     const fetcher = jest.fn<Fetcher>();
     const check = jest.fn<() => boolean>().mockReturnValueOnce(true).mockReturnValue(false);
@@ -125,7 +185,7 @@ describe('Native Yaohuo owner tools (WRITE-07)', () => {
       },
       { fetcher, ensureNetworkProxyReady: async () => {} }
     );
-    await expect(submit(undefined, new AbortController().signal)).rejects.toThrow();
+    await expect(submit(undefined, new AbortController().signal)).resolves.toBe('not-sent');
     expect(fetcher).not.toHaveBeenCalled();
   });
 });

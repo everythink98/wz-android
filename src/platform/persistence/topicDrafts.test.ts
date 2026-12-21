@@ -1,43 +1,15 @@
 import { casePairs } from '../../../tests/helpers/casePairs';
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { TopicDraft, TopicSubmissionAttempt } from '@/domain/forum/topicComposer';
 
-const harness = vi.hoisted(() => ({ directory: '', connections: [] as { close(): void }[], fail: '' }));
-vi.mock('expo-sqlite', async () => {
-  const { openFileBackedSqlite } = await import('../../../tests/helpers/fileBackedSqlite');
-  const { join } = await import('node:path');
-  return {
-    openDatabaseAsync: async (name: string) => {
-      return openFileBackedSqlite(join(harness.directory, name), harness.connections, (sql) => {
-        if (harness.fail && sql.includes(harness.fail)) {
-          harness.fail = '';
-          throw new Error('disk unavailable');
-        }
-      });
-    }
-  };
-});
+const { composerStorage, composerDraft } = await vi.hoisted(() => import('../../../tests/helpers/composerStorage'));
+const harness = composerStorage('wz-topic-drafts-', 'disk unavailable');
+vi.mock('expo-sqlite', () => ({ openDatabaseAsync: harness.openDatabaseAsync }));
 
-const draft = (revision = 1, identityKey = 'nodeseek:42'): TopicDraft => ({
-  id: 'draft-one',
-  source: 'nodeseek',
-  identityKey,
-  revision,
-  updatedAt: revision,
-  title: '标题',
-  body: '需要保留的正文',
-  mode: 'source',
-  categoryId: 'daily',
-  rank: 0,
-  attachments: [],
-  pendingNodeSeekPolls: []
-});
+const draft = (revision = 1, identityKey = 'nodeseek:42') =>
+  composerDraft('标题', '需要保留的正文', revision, identityKey);
 const attempt = (saved = draft(), id = 'attempt-one'): TopicSubmissionAttempt => ({
   id,
   source: saved.source,
@@ -48,22 +20,13 @@ const attempt = (saved = draft(), id = 'attempt-one'): TopicSubmissionAttempt =>
   status: 'sending'
 });
 const load = () => import('./topicDrafts');
-const inspect = () => {
-  const db = new DatabaseSync(join(harness.directory, 'topic-drafts.db'));
-  harness.connections.push(db);
-  return db;
-};
+const inspect = () => harness.inspect('topic-drafts.db');
 
 beforeEach(() => {
   vi.resetModules();
-  harness.fail = '';
-  harness.directory = mkdtempSync(join(tmpdir(), 'wz-topic-drafts-'));
+  harness.setup();
 });
-afterEach(() => {
-  harness.connections.forEach((db) => db.close());
-  harness.connections = [];
-  rmSync(harness.directory, { recursive: true, force: true });
-});
+afterEach(harness.dispose);
 
 describe('topic drafts and publication receipts', () => {
   it('retries a failed initialization for the next queued read and reuses its retained connection', async () => {
@@ -213,6 +176,20 @@ describe('topic drafts and publication receipts', () => {
     expect(await store.loadTopicDraft('nodeseek', 'nodeseek:42')).toBeNull();
     expect(await store.saveTopicDraft({ ...next, revision: 100 })).toBe(false);
     expect(await store.saveTopicDraft(draft(100))).toBe(false);
+  });
+
+  it('never grants a continuation for a discarded revision even when a later receipt confirms it', async () => {
+    const store = await load();
+    const first = draft();
+    const sending = attempt(first);
+    await store.saveTopicDraft(first);
+    await store.beginTopicSubmissionAttempt(sending);
+    expect(await store.discardTopicDraft(first.source, first.identityKey, first.id, first.revision)).toBe(true);
+    expect(await store.settleTopicSubmissionAttempt(sending, { status: 'posted', message: '已确认' })).toBe(true);
+    expect(await store.saveTopicDraft({ ...first, revision: first.revision + 1 }, first.revision, sending.id)).toBe(
+      false
+    );
+    expect(await store.loadTopicDraft(first.source, first.identityKey)).toBeNull();
   });
 
   it('keeps a settled edit receipt until a newer submission has incorporated its baseline', async () => {

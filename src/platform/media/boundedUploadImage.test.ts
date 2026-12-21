@@ -34,6 +34,33 @@ const mib = 1024 * 1024;
 const rules = { allowedExtensions: ['jpg', 'png', 'gif', 'svg', 'webp'], maxImageBytes: 4 * mib };
 const asset = { uri: 'file:///original.jpg', name: 'original.jpg', mimeType: 'image/jpeg' };
 
+function binaryHeader(value: string) {
+  return Uint8Array.from(value, (c) => c.charCodeAt(0));
+}
+
+function saveWebp(uri: string, size: number) {
+  native.files.set(uri, { size, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
+  native.saveAsync.mockResolvedValue({ uri });
+  return uri;
+}
+
+function pngInput(name: string, size: number) {
+  const input = { ...asset, name, mimeType: 'image/png' };
+  native.files.set(input.uri, { size, header: binaryHeader('\x89PNG\r\n\x1a\n') });
+  return input;
+}
+
+function scaledSize(width: number, height: number) {
+  const bounds = native.manipulate.mock.calls.at(-1)?.[1] as { maxWidth: number; maxHeight: number };
+  const scale = Math.min(1, bounds.maxWidth / width, bounds.maxHeight / height);
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+const mif1Heic = binaryHeader('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic');
+const miafMif1 = binaryHeader('\x00\x00\x00\x14ftypmiaf\x00\x00\x00\x00mif1');
+const savedHeif = { uri: 'file:///draft/saved.heif', name: 'saved.heif', mimeType: 'image/heif' };
+const uploadRules = (...allowedExtensions: string[]) => ({ allowedExtensions, maxImageBytes: 4 * mib });
+
 describe('bounded upload image', () => {
   beforeEach(() => {
     native.files.clear();
@@ -48,9 +75,7 @@ describe('bounded upload image', () => {
   });
   it('prepares an oversized photo from disk and checks the real output again before sending', async () => {
     native.files.set(asset.uri, { size: Math.floor(6.2 * mib), header: Uint8Array.of(0xff, 0xd8, 0xff) });
-    const uri = 'file:///thumbnail.webp';
-    native.files.set(uri, { size: Math.floor(1.4 * mib), header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-    native.saveAsync.mockResolvedValue({ uri });
+    const uri = saveWebp('file:///thumbnail.webp', Math.floor(1.4 * mib));
     const result = await prepareBoundedUploadImage(asset, rules, 20 * mib);
     expect(native.manipulate).toHaveBeenCalledWith(asset.uri, { maxWidth: 1920, maxHeight: 1920 });
     expect(native.saveAsync).toHaveBeenCalledWith({ format: 'webp', compress: 0.85 });
@@ -76,9 +101,7 @@ describe('bounded upload image', () => {
       const bytes = widePngWithMetadata(animated);
       const input = { uri: 'file:///wide.png', name: 'wide.png', mimeType: 'image/png' };
       native.files.set(input.uri, { size: bytes.length, header: bytes });
-      const uri = 'file:///small.webp';
-      native.files.set(uri, { size: 42, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-      native.saveAsync.mockResolvedValue({ uri });
+      const uri = saveWebp('file:///small.webp', 42);
       const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
       expect(result.file).toMatchObject({
         uri: animated ? input.uri : uri,
@@ -115,12 +138,10 @@ describe('bounded upload image', () => {
     'applies native length and width bounds when processing normal high-res %s',
     async (extension, mimeType, head, size, limit) => {
       const input = { ...asset, name: 'input.' + extension, mimeType };
-      native.files.set(input.uri, { size, header: Uint8Array.from(head, (value) => value.charCodeAt(0)) });
+      native.files.set(input.uri, { size, header: binaryHeader(head) });
       if (extension === 'heic') native.getSize.mockRejectedValue(new Error('encoded dimensions unavailable'));
       else native.getSize.mockResolvedValue({ width: 3840, height: 2160 });
-      const uri = 'file:///small.webp';
-      native.files.set(uri, { size: 100 * 1024, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-      native.saveAsync.mockResolvedValue({ uri });
+      const uri = saveWebp('file:///small.webp', 100 * 1024);
       const result = await prepareBoundedUploadImage(
         input,
         { allowedExtensions: [extension, 'webp'], maxImageBytes: limit },
@@ -135,58 +156,45 @@ describe('bounded upload image', () => {
     ['tall scrolling screenshot', { width: 1080, height: 10000 }],
     ['ultra-wide banner', { width: 10000, height: 1080 }]
   ] as const)('keeps a within-limit %s at full readable resolution', async (_label, dimensions) => {
-    const input = { ...asset, name: 'long.png', mimeType: 'image/png' };
-    native.files.set(input.uri, {
-      size: 2 * mib,
-      header: Uint8Array.from('\x89PNG\r\n\x1a\n', (c) => c.charCodeAt(0))
-    });
+    const input = pngInput('long.png', 2 * mib);
     native.getSize.mockResolvedValue(dimensions);
     const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
     expect(result.file).toMatchObject({ uri: input.uri, name: 'long.png', mimeType: 'image/png', size: 2 * mib });
     expect(native.manipulate).not.toHaveBeenCalled();
   });
 
-  it('downscales a within-limit extra-wide scrolling screenshot without crushing its short edge to 1920 long-edge', async () => {
-    const input = { ...asset, name: 'wide-long.png', mimeType: 'image/png' };
-    native.files.set(input.uri, {
-      size: 2 * mib,
-      header: Uint8Array.from('\x89PNG\r\n\x1a\n', (c) => c.charCodeAt(0))
-    });
-    native.getSize.mockResolvedValue({ width: 2160, height: 10000 });
-    const uri = 'file:///wide-long.webp';
-    native.files.set(uri, { size: 600 * 1024, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-    native.saveAsync.mockResolvedValue({ uri });
-    const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
-    expect(result.file.uri).toBe(uri);
-    expect(native.manipulate).toHaveBeenCalledWith(input.uri, { maxWidth: 8606, maxHeight: 8606 });
-  });
+  it.each([
+    { name: 'wide-long', width: 2160, height: 10000, size: 2 * mib, converted: 600 * 1024, bound: 8606 },
+    { name: 'very-tall', width: 1080, height: 20000, size: 5 * mib, converted: 1.5 * mib, bound: 16383 }
+  ])(
+    'keeps the short edge readable and WebP-safe for $name screenshots',
+    async ({ name, width, height, size, converted, bound }) => {
+      const input = pngInput(name + '.png', size);
+      native.getSize.mockResolvedValue({ width, height });
+      const uri = saveWebp('file:///' + name + '.webp', converted);
+      const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
+      expect(result.file.uri).toBe(uri);
+      expect(native.manipulate).toHaveBeenCalledWith(input.uri, { maxWidth: bound, maxHeight: bound });
+    }
+  );
 
   it('keeps an over-limit tall scrolling screenshot readable on pass 1 and scales gently when PNG-only', async () => {
     const input = { ...asset, name: 'scrolling.png', mimeType: 'image/png' };
     const header = widePngWithMetadata(false);
     native.files.set(input.uri, { size: 5 * mib, header });
     native.getSize.mockResolvedValue({ width: 1080, height: 10000 });
-    native.render.mockImplementation(async () => {
-      const bounds = native.manipulate.mock.calls.at(-1)?.[1] as { maxWidth: number; maxHeight: number };
-      const scale = Math.min(1, bounds.maxWidth / 1080, bounds.maxHeight / 10000);
-      return {
-        width: Math.max(1, Math.round(1080 * scale)),
-        height: Math.max(1, Math.round(10000 * scale)),
-        saveAsync: native.saveAsync,
-        release: native.release
-      };
-    });
+    native.render.mockImplementation(async () => ({
+      ...scaledSize(1080, 10000),
+      saveAsync: native.saveAsync,
+      release: native.release
+    }));
     native.saveAsync.mockImplementation(async () => {
       const pass = native.saveAsync.mock.calls.length;
       const uri = `file:///scrolling-pass-${pass}.png`;
       native.files.set(uri, { size: pass === 1 ? 5 * mib : Math.floor(3.4 * mib), header });
       return { uri };
     });
-    const result = await prepareBoundedUploadImage(
-      input,
-      { allowedExtensions: ['png'], maxImageBytes: 4 * mib },
-      20 * mib
-    );
+    const result = await prepareBoundedUploadImage(input, uploadRules('png'), 20 * mib);
     expect(native.manipulate.mock.calls.map(([, bounds]) => bounds)).toEqual([
       { maxWidth: 10000, maxHeight: 10000 },
       { maxWidth: 8228, maxHeight: 8228 }
@@ -194,21 +202,6 @@ describe('bounded upload image', () => {
     expect(result.file.size).toBe(Math.floor(3.4 * mib));
     result.cleanup();
     expect([...native.files.keys()]).toEqual([input.uri]);
-  });
-
-  it('caps extreme-height over-limit screenshots to WebP-safe max edge without crushing width to 1920 long-edge', async () => {
-    const input = { ...asset, name: 'very-tall.png', mimeType: 'image/png' };
-    native.files.set(input.uri, {
-      size: 5 * mib,
-      header: Uint8Array.from('\x89PNG\r\n\x1a\n', (c) => c.charCodeAt(0))
-    });
-    native.getSize.mockResolvedValue({ width: 1080, height: 20000 });
-    const uri = 'file:///very-tall.webp';
-    native.files.set(uri, { size: 1.5 * mib, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-    native.saveAsync.mockResolvedValue({ uri });
-    const result = await prepareBoundedUploadImage(input, rules, 20 * mib);
-    expect(result.file.uri).toBe(uri);
-    expect(native.manipulate).toHaveBeenCalledWith(input.uri, { maxWidth: 16383, maxHeight: 16383 });
   });
 
   it.each([
@@ -226,10 +219,7 @@ describe('bounded upload image', () => {
     'recognizes a valid %s preamble (%s) and preserves the original file',
     async (extension, _format, mimeType, header) => {
       const input = { ...asset, name: 'input.' + extension, mimeType };
-      native.files.set(input.uri, {
-        size: header.length,
-        header: Uint8Array.from(header, (value) => value.charCodeAt(0))
-      });
+      native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
       const result = await prepareBoundedUploadImage(
         input,
         { allowedExtensions: [extension], maxImageBytes: mib },
@@ -244,10 +234,7 @@ describe('bounded upload image', () => {
     ['heif', 'image/heif', '\x00\x00\x00\x14ftypmiaf\x00\x00\x00\x00mif1']
   ] as const)('recognizes MIAF-major %s via compatible brands', async (extension, mimeType, header) => {
     const input = { ...asset, name: 'miaf.' + extension, mimeType };
-    native.files.set(input.uri, {
-      size: header.length,
-      header: Uint8Array.from(header, (value) => value.charCodeAt(0))
-    });
+    native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
     const result = await prepareBoundedUploadImage(input, { allowedExtensions: [extension], maxImageBytes: mib }, mib);
     expect(result.file).toMatchObject({ uri: input.uri, mimeType });
     expect(validateUploadArtifact(result.file, mib, { allowedExtensions: [extension], maxImageBytes: mib })).toBe(
@@ -255,112 +242,73 @@ describe('bounded upload image', () => {
     );
   });
 
-  it('accepts a persisted HEIF draft with mif1+heic brands when site allows heif and keeps compatible MIME types', async () => {
-    const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
-    const miafMif1 = Uint8Array.from('\x00\x00\x00\x14ftypmiaf\x00\x00\x00\x00mif1', (c) => c.charCodeAt(0));
-    const heifRules = { allowedExtensions: ['heif'], maxImageBytes: 4 * mib };
-    const heicRules = { allowedExtensions: ['heic'], maxImageBytes: 4 * mib };
+  it.each([
+    ['saved.heif', 'image/heif', 256 * 1024, mif1Heic, 'heif'],
+    ['large.heif', 'image/heif', Math.floor(1.5 * mib), mif1Heic, 'heif'],
+    ['saved.heic', 'image/heic', 200 * 1024, miafMif1, 'heic']
+  ] as const)(
+    'preserves a compatible HEIF draft %s without a transcode target',
+    async (name, mimeType, size, header, extension) => {
+      const input = { uri: 'file:///draft/' + name, name, mimeType };
+      const allowed = uploadRules(extension);
+      native.files.set(input.uri, { size, header });
+      expect(validateUploadArtifact(input, allowed.maxImageBytes, allowed)).toBe(size);
+      const prepared = await prepareBoundedUploadImage(input, allowed, 20 * mib);
+      expect(prepared.file).toMatchObject({ ...input, size });
+      expect(validateUploadArtifact(prepared.file, allowed.maxImageBytes, allowed)).toBe(size);
+    }
+  );
 
-    const savedHeif = { uri: 'file:///draft/saved.heif', name: 'saved.heif', mimeType: 'image/heif' };
-    native.files.set(savedHeif.uri, { size: 256 * 1024, header: mif1Heic });
-    expect(validateUploadArtifact(savedHeif, heifRules.maxImageBytes, heifRules)).toBe(256 * 1024);
-    expect(validateUploadArtifact({ ...savedHeif, mimeType: 'image/heic' }, heifRules.maxImageBytes, heifRules)).toBe(
-      256 * 1024
-    );
-    const preparedHeif = await prepareBoundedUploadImage(savedHeif, heifRules, 20 * mib);
-    expect(preparedHeif.file).toMatchObject({
-      uri: savedHeif.uri,
-      name: 'saved.heif',
-      mimeType: 'image/heif',
-      size: 256 * 1024
-    });
-    expect(validateUploadArtifact(preparedHeif.file, heifRules.maxImageBytes, heifRules)).toBe(256 * 1024);
-
-    // Within-limit (> 512 KiB) HEIF with no transcode target still preserves original and validates cleanly.
-    const largeWithinLimit = { uri: 'file:///draft/large.heif', name: 'large.heif', mimeType: 'image/heif' };
-    native.files.set(largeWithinLimit.uri, { size: Math.floor(1.5 * mib), header: mif1Heic });
-    const keptLarge = await prepareBoundedUploadImage(largeWithinLimit, heifRules, 20 * mib);
-    expect(keptLarge.file).toMatchObject({
-      uri: largeWithinLimit.uri,
-      name: 'large.heif',
-      mimeType: 'image/heif',
-      size: Math.floor(1.5 * mib)
-    });
-    expect(validateUploadArtifact(keptLarge.file, heifRules.maxImageBytes, heifRules)).toBe(Math.floor(1.5 * mib));
-
-    // Compatible HEIC filename with mif1-only or mif1+heic container also validates under HEIC rules.
-    const savedHeicFromMif1 = { uri: 'file:///draft/saved.heic', name: 'saved.heic', mimeType: 'image/heic' };
-    native.files.set(savedHeicFromMif1.uri, { size: 200 * 1024, header: miafMif1 });
-    expect(validateUploadArtifact(savedHeicFromMif1, heicRules.maxImageBytes, heicRules)).toBe(200 * 1024);
-    const preparedHeic = await prepareBoundedUploadImage(savedHeicFromMif1, heicRules, 20 * mib);
-    expect(preparedHeic.file).toMatchObject({ uri: savedHeicFromMif1.uri, name: 'saved.heic', mimeType: 'image/heic' });
-
-    const savedHeicWithHeifMime = { uri: 'file:///draft/compat.heic', name: 'compat.heic', mimeType: 'image/heif' };
-    native.files.set(savedHeicWithHeifMime.uri, { size: 200 * 1024, header: mif1Heic });
-    expect(validateUploadArtifact(savedHeicWithHeifMime, heicRules.maxImageBytes, heicRules)).toBe(200 * 1024);
+  it.each([
+    ['saved.heif', 'image/heic', 256 * 1024, 'heif'],
+    ['compat.heic', 'image/heif', 200 * 1024, 'heic']
+  ] as const)('accepts compatible MIME for %s', (name, mimeType, size, extension) => {
+    const input = { uri: 'file:///draft/' + name, name, mimeType };
+    native.files.set(input.uri, { size, header: mif1Heic });
+    expect(validateUploadArtifact(input, 4 * mib, uploadRules(extension))).toBe(size);
   });
 
-  it('still rejects mismatched MIME, mismatched extension, disallowed format, and enforces byte limits on mif1+heic', async () => {
-    const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
-    const heifFile = { uri: 'file:///draft/saved.heif', name: 'saved.heif', mimeType: 'image/heif' };
-    native.files.set(heifFile.uri, { size: 256 * 1024, header: mif1Heic });
-
-    // Mismatched MIME types must still be rejected.
-    expect(() =>
-      validateUploadArtifact({ ...heifFile, mimeType: 'image/jpeg' }, 4 * mib, {
-        allowedExtensions: ['heif', 'jpg'],
-        maxImageBytes: 4 * mib
-      })
-    ).toThrow('图片类型与文件内容不一致');
-    expect(() =>
-      validateUploadArtifact({ ...heifFile, mimeType: 'image/png' }, 4 * mib, {
-        allowedExtensions: ['heif', 'png'],
-        maxImageBytes: 4 * mib
-      })
-    ).toThrow('图片类型与文件内容不一致');
-
-    // Mismatched filename extension must still be rejected.
-    const spoofedPng = { uri: heifFile.uri, name: 'fake.png', mimeType: 'image/png' };
-    expect(() =>
-      validateUploadArtifact(spoofedPng, 4 * mib, { allowedExtensions: ['png', 'heif'], maxImageBytes: 4 * mib })
-    ).toThrow('图片格式与文件名不一致');
-    await expect(
-      prepareBoundedUploadImage(spoofedPng, { allowedExtensions: ['png', 'heif'], maxImageBytes: 4 * mib }, 20 * mib)
-    ).rejects.toThrow('图片格式与文件名不一致');
-
-    // Disallowed extensions (neither heif allowed, or only heic allowed) must still be rejected.
-    for (const allowedExtensions of [['jpg', 'png'], ['heic']]) {
-      expect(() => validateUploadArtifact(heifFile, 4 * mib, { allowedExtensions, maxImageBytes: 4 * mib })).toThrow(
-        'linux.do 当前不允许此图片格式'
-      );
-      await expect(
-        prepareBoundedUploadImage(heifFile, { allowedExtensions, maxImageBytes: 4 * mib }, 20 * mib)
-      ).rejects.toThrow('linux.do 当前不允许此图片格式');
-    }
-
-    // Over-limit mif1+heic still enforces maxImageBytes and compresses when a transcode target is allowed.
-    native.files.set(heifFile.uri, { size: 5 * mib, header: mif1Heic });
-    expect(() =>
-      validateUploadArtifact(heifFile, 4 * mib, { allowedExtensions: ['heif'], maxImageBytes: 4 * mib })
-    ).toThrow('4.0 MiB');
-    await expect(
-      prepareBoundedUploadImage(heifFile, { allowedExtensions: ['heif'], maxImageBytes: 4 * mib }, 20 * mib)
-    ).rejects.toThrow('无可用的图片压缩格式');
-
-    const convertedUri = 'file:///cache/saved.webp';
-    native.files.set(convertedUri, { size: mib, header: new TextEncoder().encode('RIFF1234WEBPVP8 ') });
-    native.saveAsync.mockResolvedValueOnce({ uri: convertedUri });
-    const compressed = await prepareBoundedUploadImage(
-      heifFile,
-      { allowedExtensions: ['heif', 'webp'], maxImageBytes: 4 * mib },
-      20 * mib
+  it.each([
+    ['jpg', 'image/jpeg'],
+    ['png', 'image/png']
+  ])('rejects an incompatible %s MIME for HEIF', (extension, mimeType) => {
+    native.files.set(savedHeif.uri, { size: 256 * 1024, header: mif1Heic });
+    const file = { ...savedHeif, mimeType };
+    expect(() => validateUploadArtifact(file, 4 * mib, uploadRules('heif', extension))).toThrow(
+      '图片类型与文件内容不一致'
     );
-    expect(compressed.file).toMatchObject({ uri: convertedUri, name: 'saved.webp', mimeType: 'image/webp', size: mib });
-    expect(
-      validateUploadArtifact(compressed.file, 4 * mib, { allowedExtensions: ['heif', 'webp'], maxImageBytes: 4 * mib })
-    ).toBe(mib);
+  });
+
+  it.each([
+    { name: 'fake.png', mimeType: 'image/png', allowed: uploadRules('png', 'heif'), error: '图片格式与文件名不一致' },
+    ...[uploadRules('jpg', 'png'), uploadRules('heic')].map((allowed) => ({
+      ...savedHeif,
+      allowed,
+      error: 'linux.do 当前不允许此图片格式'
+    }))
+  ])(
+    'rejects $name both before and after preparation under $allowed.allowedExtensions',
+    async ({ name, mimeType, allowed, error }) => {
+      const file = { uri: savedHeif.uri, name, mimeType };
+      native.files.set(file.uri, { size: 256 * 1024, header: mif1Heic });
+      expect(() => validateUploadArtifact(file, 4 * mib, allowed)).toThrow(error);
+      await expect(prepareBoundedUploadImage(file, allowed, 20 * mib)).rejects.toThrow(error);
+    }
+  );
+
+  it('enforces the HEIF limit and converts only when a transcode target is allowed', async () => {
+    native.files.set(savedHeif.uri, { size: 5 * mib, header: mif1Heic });
+    const plain = uploadRules('heif');
+    expect(() => validateUploadArtifact(savedHeif, 4 * mib, plain)).toThrow('4.0 MiB');
+    await expect(prepareBoundedUploadImage(savedHeif, plain, 20 * mib)).rejects.toThrow('无可用的图片压缩格式');
+    const uri = saveWebp('file:///cache/saved.webp', mib);
+    const allowed = uploadRules('heif', 'webp');
+    const compressed = await prepareBoundedUploadImage(savedHeif, allowed, 20 * mib);
+    expect(native.saveAsync).toHaveBeenCalledTimes(1);
+    expect(compressed.file).toMatchObject({ uri, name: 'saved.webp', mimeType: 'image/webp', size: mib });
+    expect(validateUploadArtifact(compressed.file, 4 * mib, allowed)).toBe(mib);
     compressed.cleanup();
-    expect(native.files.has(convertedUri)).toBe(false);
+    expect(native.files.has(uri)).toBe(false);
   });
 
   it.each([
@@ -368,10 +316,7 @@ describe('bounded upload image', () => {
     ['jxl-container', '\x00\x00\x00\x0cJXL \r\n\x87\n']
   ] as const)('detects %s before running TextDecoder for SVG inspection', async (_label, header) => {
     const input = { ...asset, name: 'photo.jxl', mimeType: 'image/jxl' };
-    native.files.set(input.uri, {
-      size: header.length,
-      header: Uint8Array.from(header, (value) => value.charCodeAt(0))
-    });
+    native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
     const decodeSpy = vi.spyOn(TextDecoder.prototype, 'decode');
     try {
       const result = await prepareBoundedUploadImage(input, { allowedExtensions: ['jxl'], maxImageBytes: mib }, mib);
@@ -385,10 +330,7 @@ describe('bounded upload image', () => {
   it('does not scan compatible brands past a corrupt ftyp box with size < 16', async () => {
     const input = { ...asset, name: 'corrupt.avif', mimeType: 'image/avif' };
     const header = '\x00\x00\x00\x00ftypisom\x00\x00\x00\x00avif';
-    native.files.set(input.uri, {
-      size: header.length,
-      header: Uint8Array.from(header, (value) => value.charCodeAt(0))
-    });
+    native.files.set(input.uri, { size: header.length, header: binaryHeader(header) });
     await expect(
       prepareBoundedUploadImage(input, { allowedExtensions: ['avif'], maxImageBytes: mib }, mib)
     ).rejects.toThrow('无法识别图片格式');
@@ -487,22 +429,14 @@ describe('bounded upload image', () => {
     const input = { ...asset, name: 'dense.png', mimeType: 'image/png' };
     const header = widePngWithMetadata(false);
     native.files.set(input.uri, { size: 5 * mib, header });
-    native.render.mockImplementation(async () => {
-      const bounds = native.manipulate.mock.calls.at(-1)?.[1] as { maxWidth: number; maxHeight: number };
-      const scale = Math.min(1, bounds.maxWidth / 3840, bounds.maxHeight / 2160);
-      return {
-        width: Math.max(1, Math.round(3840 * scale)),
-        height: Math.max(1, Math.round(2160 * scale)),
-        saveAsync: native.saveAsync,
-        release: native.release
-      };
-    });
+    native.render.mockImplementation(async () => ({
+      ...scaledSize(3840, 2160),
+      saveAsync: native.saveAsync,
+      release: native.release
+    }));
     native.saveAsync.mockImplementation(async () => {
       const pass = native.saveAsync.mock.calls.length;
-      const bounds = native.manipulate.mock.calls.at(-1)?.[1] as { maxWidth: number; maxHeight: number };
-      const scale = Math.min(1, bounds.maxWidth / 3840, bounds.maxHeight / 2160);
-      const width = Math.max(1, Math.round(3840 * scale));
-      const height = Math.max(1, Math.round(2160 * scale));
+      const { width, height } = scaledSize(3840, 2160);
       const pixelRatio = (width * height) / (1920 * 1080);
       // Simulate pass 1 narrowly over 4 MiB and slight resampling deflate inflation (~3%) on downscale.
       const size = pass === 1 ? Math.floor(4.08 * mib) : Math.floor(4.08 * mib * pixelRatio * 1.03);
@@ -510,11 +444,7 @@ describe('bounded upload image', () => {
       native.files.set(uri, { size, header });
       return { uri };
     });
-    const result = await prepareBoundedUploadImage(
-      input,
-      { allowedExtensions: ['png'], maxImageBytes: 4 * mib },
-      20 * mib
-    );
+    const result = await prepareBoundedUploadImage(input, uploadRules('png'), 20 * mib);
     expect(result.file.size).toBeLessThanOrEqual(4 * mib);
     expect(native.manipulate.mock.calls.map(([, bounds]) => bounds)).toEqual([
       { maxWidth: 1920, maxHeight: 1920 },

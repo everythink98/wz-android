@@ -82,7 +82,7 @@ export function createDiscourseReadingRuntime({
   send: (batch: ReadingBatch, identity: string, signal: AbortSignal, context: ReadingSendContext) => Promise<void>;
   now?: () => number;
   onError?: (error: unknown) => void;
-  onVerificationRequired?: (recovery: LinuxDoReadingRecovery) => void;
+  onVerificationRequired: (recovery: LinuxDoReadingRecovery) => void;
 }) {
   // Use integer clock boundaries so consecutive intervals retain fractional time without sending fractional timings.
   const now = () => Math.floor(clock());
@@ -302,7 +302,7 @@ export function createDiscourseReadingRuntime({
     sessions.forEach((session) => session.foreground(false));
     honorRetryAfter((error as { retryAfterMs?: number }).retryAfterMs);
     record(batch, 'paused');
-    if (appActive) onVerificationRequired?.(ownRecovery);
+    if (appActive) onVerificationRequired(ownRecovery);
   };
   const pump = () => {
     clearWake();
@@ -547,7 +547,7 @@ export function createDiscourseReadingRuntime({
       appActive = active;
       if (!active) cancelRecoveryWait();
       const recovery = recoveryAttempt();
-      if (active && recovery) onVerificationRequired?.(recovery.handle);
+      if (active && recovery) onVerificationRequired(recovery.handle);
     },
     verified() {
       if (recoveryGate.phase === 'paused') {

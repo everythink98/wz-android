@@ -1,28 +1,18 @@
-import {
-  hashKey,
-  queryOptions,
-  QueryClient,
-  useQueryClient,
-  type InfiniteData,
-  type QueryKey
-} from '@tanstack/react-query';
-import { useCallback, useSyncExternalStore } from 'react';
+import { hashKey, queryOptions, QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SearchSort } from '@/domain/forum/feed';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { SourceSearchFilter } from '@/domain/forum/searchFilters';
-import { isSessionSource, type DiscourseSource, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import { isRecord } from '@/domain/forum/html';
+import {
+  isSessionSource,
+  sourceValues,
+  type DiscourseSource,
+  type NotificationSource
+} from '@/domain/forum/sourceCatalog';
 import type { FeedSource, ReplyOrder, Source } from '@/domain/forum/models';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
-import type { RequestDispatchState } from '@/platform/network/request';
-import { uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from './sessionEpochs';
-
-function sessionEpochKey(source: FeedSource, epochs: ForumSessionEpochs) {
-  if (source === 'all') {
-    return epochs;
-  }
-  return isSessionSource(source) ? epochs[source] : 0;
-}
+import type { AggregateForumReadPlan, ForumReadPlan } from '@/domain/forum/readPlan';
+import { shareReadResult } from './queryEntry';
 
 const libraryQueryRoot = ['reader-library'] as const;
 const libraryCollectionKey = (collection: ReaderPageRequest['collection']) =>
@@ -39,7 +29,6 @@ export const readerLibraryQueryKeys = {
 };
 
 export const accountQueryKeys = {
-  all: ['account'] as const,
   snapshot: (source: Source) => ['account', source, 'snapshot'] as const
 };
 
@@ -63,139 +52,85 @@ export function linuxDoPollCapabilitiesQuery(
   });
 }
 
-// Pending writes must survive the cleanup of site read caches.
-const writeReceiptRootKey = ['forum-write-receipts'] as const;
-const writeReceiptSourceKey = (source: Source) => [...writeReceiptRootKey, source] as const;
-
-type ReceiptOwner = { identityKey: string; sessionEpoch: number };
-export type WriteReceiptTarget = ReceiptOwner & { targetKey: string };
-
-export const forumWriteReceiptKeys = {
-  source: writeReceiptSourceKey,
-  notificationRead: (source: NotificationSource, scope: WriteReceiptTarget) =>
-    [...writeReceiptSourceKey(source), 'notification-read', scope] as const,
-  topicActions: (source: AccountDataSource, scope: ReceiptOwner & { topicKey: string }) =>
-    [...writeReceiptSourceKey(source), 'topic-actions', scope] as const,
-  replySubmission: (source: AccountDataSource, scope: WriteReceiptTarget, fingerprint: string) =>
-    [...writeReceiptSourceKey(source), 'reply-submission', scope, fingerprint] as const,
-  replyChange: (source: AccountDataSource, scope: ReceiptOwner & { actionKey: string }) =>
-    [...writeReceiptSourceKey(source), 'reply-change', scope] as const,
-  uploadUncertain: (source: AccountDataSource, scope: WriteReceiptTarget) =>
-    [...writeReceiptSourceKey(source), 'upload-uncertain', scope] as const,
-  nodeSeekPoll: (scope: ReceiptOwner & { pollId: string; kind: 'vote' | 'lock' }) =>
-    [...writeReceiptSourceKey('nodeseek'), 'poll', scope] as const,
-  discoursePolicy: (account?: ReceiptOwner) =>
-    [
-      ...writeReceiptSourceKey('linuxdo'),
-      'policy',
-      account ? { identityKey: account.identityKey, sessionEpoch: account.sessionEpoch } : null
-    ] as const
-};
-
-export function useWriteReceiptData<Value>(key: QueryKey | null) {
-  const client = useQueryClient();
-  const cache = client.getQueryCache();
-  const queryHash = key && client.defaultQueryOptions({ queryKey: key }).queryHash;
-  const subscribe = useCallback(
-    (listener: () => void) =>
-      queryHash === null
-        ? () => {}
-        : cache.subscribe(({ query }) => {
-            if (query.queryHash === queryHash) listener();
-          }),
-    [cache, queryHash]
-  );
-  return useSyncExternalStore(subscribe, () =>
-    queryHash === null ? undefined : cache.get<Value>(queryHash)?.state.data
-  );
-}
-
-export function useUploadReceiptLock(key: QueryKey | null) {
-  const receipt = useWriteReceiptData<UploadReceipt>(key);
-  return receipt === true || Boolean(receipt && receipt.length);
-}
-
-type UploadReceipt = boolean | readonly (symbol | object)[];
-
-export function createUploadReceiptAttempt(client: QueryClient, key: QueryKey) {
-  const pendingUploads = () => {
-    const state = client.getQueryState<UploadReceipt>(key);
-    // A boolean receipt written by an older client owns this exact cache state.
-    return state?.data === true ? [state] : state?.data || [];
-  };
-  const reviewed = new Set(pendingUploads());
-  const upload = Symbol('upload');
-  let phase: 'active' | 'received' | 'uncertain' | 'confirmed' = 'active';
-  return {
-    needsReview: reviewed.size > 0,
-    async transfer<T>(
-      signal: AbortSignal,
-      ownsReceipt: () => boolean,
-      task: (dispatch: RequestDispatchState, received: () => void) => Promise<T>
-    ): Promise<T> {
-      const dispatch = { mayHaveSent: false };
-      const interrupted = (error?: unknown) => {
-        if (phase !== 'active' || !uploadOutcomeIsUnknown(dispatch, error) || !ownsReceipt()) return;
-        phase = 'uncertain';
-        const concurrent = pendingUploads().filter((token) => !reviewed.has(token));
-        client.setQueryData<UploadReceipt>(key, [...concurrent, upload]);
-      };
-      const abort = () => interrupted();
-      signal.addEventListener('abort', abort, { once: true });
-      try {
-        return await task(dispatch, () => {
-          if (phase === 'active') phase = 'received';
-        });
-      } catch (error) {
-        if (!signal.aborted) interrupted(error);
-        throw error;
-      } finally {
-        signal.removeEventListener('abort', abort);
-      }
-    },
-    confirm() {
-      if (phase === 'confirmed') return;
-      phase = 'confirmed';
-      if (!client.getQueryState(key)) return;
-      const pending = pendingUploads();
-      const concurrent = pending.filter((token) => token !== upload && !reviewed.has(token));
-      if (concurrent.length === 0) client.removeQueries({ queryKey: key, exact: true });
-      else if (concurrent.length < pending.length) client.setQueryData<UploadReceipt>(key, concurrent);
-    }
-  };
-}
-
-export function linuxDoPrivateConversationTarget(conversationId: string) {
-  return `linuxdo-pm:${conversationId}`;
-}
-
-type ReadScope<Site extends FeedSource = Source> = {
-  source: Site;
-  scope: ForumSessionEpochs;
-  readPlanScope?: string;
-};
-
-type FeedKeyOptions = ReadScope<FeedSource> & {
+type FeedKeyOptions = {
   category?: string;
   feedFilter?: string;
-  enabledSourcesKey?: string;
 };
-type SearchKeyOptions = ReadScope & {
+type SearchKeyOptions = {
   filter?: SourceSearchFilter;
   lane: 'pages' | 'preview';
   query: string;
   sort: SearchSort;
 };
-type SearchCandidateScope = ReadScope & { categoryId?: string };
-type TopicScope = ReadScope & { topicId: string };
+
+function readIdentity(plan: ForumReadPlan) {
+  return { sessionEpoch: plan.sessionEpoch, readPlanScope: plan.cacheScope };
+}
+
+function listIdentity(plan: ForumReadPlan | AggregateForumReadPlan) {
+  if (plan.source !== 'all') return readIdentity(plan);
+  const sessionEpoch = Object.fromEntries(
+    plan.sites.filter((site) => isSessionSource(site.source)).map((site) => [site.source, site.sessionEpoch])
+  );
+  return { sessionEpoch, readPlanScope: plan.cacheScope, ...aggregateSources(plan.sites.map((site) => site.source)) };
+}
+
 type NotificationScope = { source: NotificationSource; identityKey: string; sessionEpoch: number };
 type NotificationListScope = { source: NotificationSource | 'all'; identityKey: string };
 
-function readPlan(readPlanScope?: string) {
-  return readPlanScope ? { readPlanScope } : {};
+export function forumQueryKind(key: QueryKey) {
+  return key[0] === 'forum' && typeof key[2] === 'string' ? key[2] : undefined;
 }
 
+// A partial query match must distinguish a source set from every superset, even when empty.
+function aggregateSources(enabled: readonly Source[]) {
+  return { enabledSources: Object.fromEntries(sourceValues.map((site) => [site, enabled.includes(site)])) };
+}
+
+export function topicListFor(key: QueryKey, source: Source, epoch: number) {
+  const [root, owner, kind, filters, lane] = key;
+  if (root !== 'forum' || (owner !== source && owner !== 'all')) return;
+  if (isRecord(filters)) {
+    const session = filters.sessionEpoch;
+    const listEpoch = isRecord(session) ? session[source] : session;
+    if (listEpoch !== undefined && listEpoch !== epoch) return;
+  }
+  if (kind === 'feed') {
+    const enabled = isRecord(filters) && filters.enabledSources;
+    if (isRecord(enabled) && !enabled[source]) return;
+    return 'feed';
+  }
+  if (kind === 'search' || kind === 'semantic-search') return 'search';
+  if (kind === 'user' && lane === 'topics') return 'user-topics';
+}
+
+const feedPrefix = (source: FeedSource) => ['forum', source, 'feed'] as const;
+
+// Only these window descendants publish pages that can receive a confirmed reply change.
+const replyPageReads = ['refresh', 'target-floor', 'rebuild-start'] as const;
+const replyPageRead = (key: QueryKey, kind: (typeof replyPageReads)[number]) => [...key, kind] as const;
+
+// Prefixes are only for selecting views. A single read must supply its access plan.
+export const forumQueryScopes = {
+  topic: (source: Source, sessionEpoch: number, topicId: string) =>
+    ['forum', source, 'topic', { sessionEpoch, topicId }] as const,
+  quotes: (source: Source, sessionEpoch: number, topicId: string) =>
+    ['forum', source, 'topic-reply', { sessionEpoch, topicId }] as const,
+  user: (source: Source, sessionEpoch: number, userId: string) =>
+    ['forum', source, 'user', { sessionEpoch, userId }] as const,
+  feeds: (source: AccountDataSource, sessionEpoch: number) =>
+    [
+      [...feedPrefix(source), { sessionEpoch }],
+      [...feedPrefix('all'), { sessionEpoch: { [source]: sessionEpoch } }]
+    ] as const,
+  search: (source: Source, sessionEpoch: number, lane: SearchKeyOptions['lane']) =>
+    ['forum', source, 'search', { sessionEpoch, lane }] as const
+};
+
 export const forumQueryKeys = {
+  feedPrefix,
+  aggregate: (kind: 'categories' | 'feed', enabled: readonly Source[]) =>
+    ['forum', 'all', kind, aggregateSources(enabled)] as const,
   all: ['forum'] as const,
   linuxDoPollCapabilities: (identityKey: string | undefined, sessionEpoch: number | undefined) =>
     ['forum', 'linuxdo', 'poll-capabilities', { identityKey, sessionEpoch }] as const,
@@ -203,152 +138,50 @@ export const forumQueryKeys = {
     ['forum', 'linuxdo', 'upload-rules', { identityKey, sessionEpoch }] as const,
   source: (source: FeedSource) => ['forum', source] as const,
   v2exNodeDirectory: ['forum', 'v2ex', 'node-directory'] as const,
-  searchAuthorLabels: (sessionEpoch: number, readPlanScope: string) =>
-    ['forum', 'linuxdo', 'search-author-labels', { sessionEpoch, readPlanScope }] as const,
+  searchAuthorLabels: (plan: ForumReadPlan) =>
+    ['forum', plan.source, 'search-author-labels', readIdentity(plan)] as const,
   accountDataPrefix,
   nodeSeekHomepage: (userId: string, sessionEpoch: number) =>
     [...accountDataPrefix('nodeseek', 'homepage-overview'), { userId, sessionEpoch }] as const,
-  accountData: ({
-    source,
-    kind,
-    userId,
-    sessionEpoch,
-    readPlanScope
-  }: {
-    source: AccountDataSource;
-    kind: AccountDataKind;
-    userId: string;
-    sessionEpoch: number;
-    readPlanScope: string;
-  }) => [...accountDataPrefix(source, kind), { userId, sessionEpoch, readPlanScope }] as const,
-  categories: (
-    source: FeedSource,
-    scope: ForumSessionEpochs = initialForumSessionEpochs,
-    enabledSourcesKey?: string,
-    readPlanScope?: string
-  ) =>
+  accountData: ({ plan, kind, userId }: { plan: ForumReadPlan; kind: AccountDataKind; userId: string }) => {
+    if (!isSessionSource(plan.source)) throw new Error('当前来源不支持账号读取');
+    return [...accountDataPrefix(plan.source, kind), { userId, ...readIdentity(plan) }] as const;
+  },
+  categories: (plan: ForumReadPlan | AggregateForumReadPlan) =>
+    ['forum', plan.source, 'categories', listIdentity(plan)] as const,
+  feed: (plan: ForumReadPlan | AggregateForumReadPlan, { category, feedFilter }: FeedKeyOptions = {}) =>
     [
-      'forum',
-      source,
-      'categories',
-      {
-        ...readPlan(readPlanScope),
-        sessionEpoch: sessionEpochKey(source, scope),
-        ...(source === 'all' && enabledSourcesKey !== undefined ? { enabledSources: enabledSourcesKey } : {})
-      }
+      ...feedPrefix(plan.source),
+      { category: category || null, ...listIdentity(plan), feedFilter: feedFilter || null }
     ] as const,
-  feed: ({ category, feedFilter, enabledSourcesKey, readPlanScope, scope, source }: FeedKeyOptions) =>
+  search: (plan: ForumReadPlan, { filter, lane, query, sort }: SearchKeyOptions) =>
+    ['forum', plan.source, 'search', { lane, ...readIdentity(plan), filter: filter || null, query, sort }] as const,
+  searchTags: (plan: ForumReadPlan, query: string, categoryId?: string) =>
+    ['forum', plan.source, 'search-tags', { categoryId: categoryId || null, ...readIdentity(plan), query }] as const,
+  searchUsers: (plan: ForumReadPlan, term: string, categoryId?: string) =>
+    ['forum', plan.source, 'search-users', { categoryId: categoryId || null, ...readIdentity(plan), term }] as const,
+  semanticSearch: (plan: ForumReadPlan, query: string) =>
+    ['forum', plan.source, 'semantic-search', { ...readIdentity(plan), query }] as const,
+  topic: (plan: ForumReadPlan, topicId: string, expectPrivateMessage?: boolean) =>
     [
       'forum',
-      source,
-      'feed',
-      {
-        category: category || null,
-        ...readPlan(readPlanScope),
-        sessionEpoch: sessionEpochKey(source, scope),
-        feedFilter: feedFilter || null,
-        ...(source === 'all' && enabledSourcesKey !== undefined ? { enabledSources: enabledSourcesKey } : {})
-      }
-    ] as const,
-  search: ({ filter, lane, query, sort, readPlanScope, scope, source }: SearchKeyOptions) =>
-    [
-      'forum',
-      source,
-      'search',
-      {
-        lane,
-        ...readPlan(readPlanScope),
-        sessionEpoch: sessionEpochKey(source, scope),
-        filter: filter || null,
-        query,
-        sort
-      }
-    ] as const,
-  searchTags: ({ categoryId, query, readPlanScope, scope, source }: SearchCandidateScope & { query: string }) =>
-    [
-      'forum',
-      source,
-      'search-tags',
-      {
-        categoryId: categoryId || null,
-        ...readPlan(readPlanScope),
-        sessionEpoch: sessionEpochKey(source, scope),
-        query
-      }
-    ] as const,
-  searchUsers: ({ categoryId, term, readPlanScope, scope, source }: SearchCandidateScope & { term: string }) =>
-    [
-      'forum',
-      source,
-      'search-users',
-      { categoryId: categoryId || null, ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), term }
-    ] as const,
-  semanticSearch: (query: string, scope: ForumSessionEpochs, readPlanScope?: string) =>
-    [
-      'forum',
-      'linuxdo',
-      'semantic-search',
-      { ...readPlan(readPlanScope), sessionEpoch: scope.linuxdo, query }
-    ] as const,
-  topic: ({
-    expectPrivateMessage,
-    topicId,
-    readPlanScope,
-    scope,
-    source
-  }: TopicScope & { expectPrivateMessage?: boolean }) =>
-    [
-      'forum',
-      source,
+      plan.source,
       'topic',
-      {
-        ...(expectPrivateMessage ? { expectPrivateMessage } : {}),
-        ...readPlan(readPlanScope),
-        sessionEpoch: sessionEpochKey(source, scope),
-        topicId
-      }
+      { ...(expectPrivateMessage ? { expectPrivateMessage } : {}), ...readIdentity(plan), topicId }
     ] as const,
-  replies: (topicQueryKey: readonly unknown[], order: ReplyOrder, readPlanScope?: string, windowOwner?: string) =>
-    [
-      ...topicQueryKey,
-      'replies',
-      { order, ...readPlan(readPlanScope), ...(windowOwner ? { windowOwner } : {}) }
-    ] as const,
+  replies: (topicQueryKey: readonly unknown[], order: ReplyOrder, readPlanScope: string, windowOwner?: string) =>
+    [...topicQueryKey, 'replies', { order, readPlanScope, ...(windowOwner ? { windowOwner } : {}) }] as const,
+  openingRefresh: (topicKey: QueryKey) => [...topicKey, 'edit-refresh'] as const,
+  replyPageRead,
   replyRefresh: (repliesQueryKey: readonly unknown[], page: number, offset: number | null, limit: number) =>
-    [...repliesQueryKey, 'refresh', { limit, offset, page }] as const,
-  reply: ({ postNumber, topicId, readPlanScope, scope, source }: TopicScope & { postNumber: number }) =>
-    [
-      'forum',
-      source,
-      'topic-reply',
-      { ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), postNumber, topicId }
-    ] as const,
-  user: ({ userId, readPlanScope, scope, source }: ReadScope & { userId: string }) =>
-    [
-      'forum',
-      source,
-      'user',
-      { ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), userId }
-    ] as const,
-  userResolution: ({
-    readPlanScope,
-    scope,
-    username
-  }: {
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    username: string;
-  }) =>
-    [
-      'forum',
-      'nodeseek',
-      'user-resolution',
-      {
-        ...readPlan(readPlanScope),
-        sessionEpoch: scope.nodeseek,
-        username: username.trim()
-      }
-    ] as const,
+    [...replyPageRead(repliesQueryKey, 'refresh'), { limit, offset, page }] as const,
+  reply: (plan: ForumReadPlan, topicId: string, postNumber: number) =>
+    ['forum', plan.source, 'topic-reply', { ...readIdentity(plan), postNumber, topicId }] as const,
+  user: (plan: ForumReadPlan, userId: string) =>
+    ['forum', plan.source, 'user', { ...readIdentity(plan), userId }] as const,
+  userResolution: (plan: ForumReadPlan, username: string) =>
+    ['forum', plan.source, 'user-resolution', { ...readIdentity(plan), username: username.trim() }] as const,
+  userRefresh: (userKey: QueryKey, owner: string) => [...userKey, 'refresh', { owner }] as const,
   userLane: (userKey: readonly unknown[], lane: 'topics' | 'replies') => [...userKey, lane] as const,
   emojiUrls: (source: DiscourseSource | null) => ['forum', source || 'none', 'emoji-urls'] as const,
   interactionConfig: (sessionEpoch: number) => ['forum', 'linuxdo', 'interaction-config', { sessionEpoch }] as const,
@@ -371,25 +204,45 @@ export const forumQueryKeys = {
     ['forum', source, 'notifications', 'detail', { identityKey, notificationId, sessionEpoch }] as const,
   notificationSnapshot: ({ identityKey, sessionEpoch, source }: NotificationScope) =>
     ['forum', source, 'notifications', 'snapshot', { identityKey, sessionEpoch }] as const,
-  level: (source: Source) => ['forum', source, 'level'] as const,
   levelProfilePrefix,
-  levelProfile: ({
-    sessionEpochs,
-    source,
-    readPlanScope
-  }: {
-    sessionEpochs: ForumSessionEpochs;
-    source: Source;
-    readPlanScope: string;
-  }) =>
-    [...levelProfilePrefix(source), { sessionEpoch: sessionEpochKey(source, sessionEpochs), readPlanScope }] as const
+  levelProfile: (plan: ForumReadPlan) => [...levelProfilePrefix(plan.source), readIdentity(plan)] as const
 };
+
+export function notificationQueries(
+  source: NotificationListScope['source'],
+  include: (owner: { identityKey?: string; snapshot: boolean }) => boolean
+) {
+  return {
+    queryKey: forumQueryKeys.notifications(source),
+    predicate: ({ queryKey }: { queryKey: QueryKey }) => {
+      const [, , , kind, scope] = queryKey;
+      const identityKey =
+        scope && typeof scope === 'object' && 'identityKey' in scope && typeof scope.identityKey === 'string'
+          ? scope.identityKey
+          : undefined;
+      return include({ identityKey, snapshot: kind === 'snapshot' });
+    }
+  };
+}
 
 export const forumMutationKeys = {
   topic: (source: Source, topicId: string) => ['forum', source, 'mutation', 'topic', topicId] as const
 };
 
-export function forumReplyWindowKeys(queryClient: QueryClient, topicKey: QueryKey, readPlanScope: string): QueryKey[] {
+// Refresh, target and rebuild queries belong to the same window as their parent.
+export function forumReplyWindowOwner(key: QueryKey): string | undefined {
+  if (key[0] !== 'forum' || key[2] !== 'topic' || key[4] !== 'replies') return;
+  const options = key[5];
+  if (options && typeof options === 'object' && 'windowOwner' in options && typeof options.windowOwner === 'string')
+    return options.windowOwner;
+}
+
+export function forumReplyWindowKeys(
+  queryClient: QueryClient,
+  topicKey: QueryKey,
+  readPlanScope: string,
+  includeStaged = false
+): QueryKey[] {
   return (['oldest', 'newest'] as const).flatMap((order): QueryKey[] => {
     const shared = forumQueryKeys.replies(topicKey, order, readPlanScope);
     return [
@@ -398,13 +251,15 @@ export function forumReplyWindowKeys(queryClient: QueryClient, topicKey: QueryKe
         .getQueryCache()
         .findAll({
           queryKey: shared,
-          predicate: ({ queryKey, queryHash }) => {
-            if (queryKey.length !== shared.length) return false;
-            const options = queryKey.at(-1);
-            if (!options || typeof options !== 'object' || !('windowOwner' in options)) return false;
+          predicate: ({ queryKey }) => {
+            const staged = queryKey.length > shared.length;
+            if (staged && (!includeStaged || !replyPageReads.some((kind) => queryKey[shared.length] === kind)))
+              return false;
+            const owner = forumReplyWindowOwner(queryKey);
             return (
-              typeof options.windowOwner === 'string' &&
-              queryHash === hashKey(forumQueryKeys.replies(topicKey, order, readPlanScope, options.windowOwner))
+              (owner !== undefined || staged) &&
+              hashKey(queryKey.slice(0, shared.length)) ===
+                hashKey(forumQueryKeys.replies(topicKey, order, readPlanScope, owner))
             );
           }
         })
@@ -413,8 +268,29 @@ export function forumReplyWindowKeys(queryClient: QueryClient, topicKey: QueryKe
   });
 }
 
-export function createAppQueryClient() {
-  const client = new QueryClient({
+// A read has one publication point, whether it was started by a screen, prefetch or recovery.
+// Reply windows preserve page identity when pages are prepended.
+class ForumQueryClient extends QueryClient {
+  override getQueryDefaults(key: QueryKey) {
+    const defaults = super.getQueryDefaults(key);
+    const kind = forumQueryKind(key);
+    const window = kind === 'topic' && key[4] === 'replies';
+    if (
+      window ||
+      (kind === 'topic' && key.length === 4) ||
+      kind === 'topic-reply' ||
+      kind === 'feed' ||
+      (kind === 'search' && key[1] === 'yaohuo') ||
+      (kind === 'user' && (key[4] === 'topics' || key[4] === 'refresh'))
+    ) {
+      defaults.structuralSharing = shareReadResult(this, key, !window);
+    }
+    return defaults;
+  }
+}
+
+export function createAppQueryClient(): QueryClient {
+  const client = new ForumQueryClient({
     defaultOptions: {
       queries: {
         refetchOnMount: false,
@@ -428,12 +304,7 @@ export function createAppQueryClient() {
       }
     }
   });
-  client.setQueryDefaults(writeReceiptRootKey, { gcTime: Infinity });
   return client;
 }
 
 export const appQueryClient = createAppQueryClient();
-
-export function keepFirstQueryPage<Page, Cursor>(previous: InfiniteData<Page, Cursor> | undefined) {
-  return previous ? { pages: previous.pages.slice(0, 1), pageParams: previous.pageParams.slice(0, 1) } : previous;
-}

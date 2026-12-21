@@ -79,15 +79,15 @@ if (Platform.OS === 'android') {
 
 type TopicSelectionContextValue = {
   cancelSelection: (() => void) | null;
-  enabled: boolean;
-  sessionKey: string;
+  rowIds: ReadonlyMap<string, string> | null;
+  sessionHash: number;
   registerHorizontalTarget: (id: string, target: SelectionHorizontalTarget) => () => void;
 };
 
 const TopicSelectionContext = createContext<TopicSelectionContextValue>({
   cancelSelection: null,
-  enabled: false,
-  sessionKey: '',
+  rowIds: null,
+  sessionHash: 0,
   registerHorizontalTarget: () => () => undefined
 });
 const TopicSelectionRowContext = createContext(false);
@@ -103,20 +103,21 @@ function nativeRowId(sessionHash: number, rowKey: string) {
   return `topic-selection-${(hashPart(rowKey, sessionHash) >>> 0).toString(36)}`;
 }
 
-function nativeRowsFor(sessionKey: string, items: readonly TopicSelectionItem[]) {
-  const seen = new Set<string>();
+function nativeRowsFor(sessionKey: string, items: readonly TopicSelectionItem[], existingIds?: Map<string, string>) {
+  const rowIds = existingIds || new Map<string, string>();
   const sessionHash = hashPart(sessionKey);
   let revision = FNV_OFFSET;
   const rows = items.map((item) => {
-    seen.add(item.rowKey);
+    const nativeId = existingIds?.get(item.rowKey) ?? nativeRowId(sessionHash, item.rowKey);
+    if (!existingIds) rowIds.set(item.rowKey, nativeId);
     revision = hashPart(item.documentId, revision);
     revision = hashPart(item.rowKey, revision);
     revision = hashPart(item.selectionToken, revision);
-    return { ...item, nativeId: nativeRowId(sessionHash, item.rowKey) };
+    return { ...item, nativeId };
   });
-  const valid = seen.size === items.length && !seen.has('');
+  const valid = rowIds.size === items.length && !rowIds.has('');
   const documentKey = `${sessionKey}:${(revision >>> 0).toString(36)}`;
-  return { sessionKey, documentKey, rows, valid };
+  return { sessionKey, sessionHash, documentKey, rows, rowIds, valid };
 }
 
 export function TopicSelectionSurface({
@@ -138,18 +139,16 @@ export function TopicSelectionSurface({
   const committed = useRef<ReturnType<typeof nativeRowsFor> | null>(null);
   const snapshot = useMemo(() => {
     const previous = committed.current;
-    if (
+    const sameRows =
       previous?.sessionKey === sessionKey &&
       previous.rows.length === items.length &&
-      items.every((item, index) => {
-        const row = previous.rows[index];
-        return (
-          item.documentId === row.documentId && item.rowKey === row.rowKey && item.selectionToken === row.selectionToken
-        );
-      })
-    )
-      return previous;
-    return nativeRowsFor(sessionKey, items);
+      items.every((item, index) => item.rowKey === previous.rows[index].rowKey);
+    if (!sameRows) return nativeRowsFor(sessionKey, items);
+    const unchanged = items.every((item, index) => {
+      const row = previous.rows[index];
+      return item.documentId === row.documentId && item.selectionToken === row.selectionToken;
+    });
+    return unchanged ? previous : nativeRowsFor(sessionKey, items, previous.rowIds);
   }, [items, sessionKey]);
   useCommitRefValue(committed, snapshot);
   const { documentKey } = snapshot;
@@ -300,11 +299,11 @@ export function TopicSelectionSurface({
   const context = useMemo(
     () => ({
       cancelSelection: nativeEnabled ? cancelSelection : null,
-      enabled: nativeEnabled,
-      sessionKey,
+      rowIds: nativeEnabled ? snapshot.rowIds : null,
+      sessionHash: snapshot.sessionHash,
       registerHorizontalTarget
     }),
-    [cancelSelection, nativeEnabled, sessionKey, registerHorizontalTarget]
+    [cancelSelection, nativeEnabled, snapshot.rowIds, snapshot.sessionHash, registerHorizontalTarget]
   );
 
   if (Platform.OS !== 'android' || !NativeForumSelection) {
@@ -341,11 +340,10 @@ export function useTopicSelectionCancel() {
 }
 
 export function useTopicSelectionHorizontalTarget(offset: SharedValue<number>, maximum: SharedValue<number>) {
-  const { enabled, sessionKey, registerHorizontalTarget } = useContext(TopicSelectionContext);
+  const { rowIds, sessionHash, registerHorizontalTarget } = useContext(TopicSelectionContext);
   const opening = useContext(TopicSelectionRowContext);
   const id = useId();
-  const nativeID =
-    enabled && opening ? `topic-horizontal-${(hashPart(id, hashPart(sessionKey)) >>> 0).toString(36)}` : undefined;
+  const nativeID = rowIds && opening ? `topic-horizontal-${(hashPart(id, sessionHash) >>> 0).toString(36)}` : undefined;
   useLayoutEffect(() => {
     if (nativeID) return registerHorizontalTarget(nativeID, { offset, maximum });
   }, [nativeID, offset, maximum, registerHorizontalTarget]);
@@ -353,13 +351,10 @@ export function useTopicSelectionHorizontalTarget(offset: SharedValue<number>, m
 }
 
 export function useTopicSelectionRowRef(rowKey?: string) {
-  const { enabled, sessionKey } = useContext(TopicSelectionContext);
+  const { rowIds } = useContext(TopicSelectionContext);
   const ref = useRef<ViewInstance>(null);
-  return {
-    active: enabled,
-    nativeID: enabled && rowKey ? nativeRowId(hashPart(sessionKey), rowKey) : undefined,
-    ref
-  };
+  const nativeID = rowKey ? rowIds?.get(rowKey) : undefined;
+  return { active: rowKey === undefined ? Boolean(rowIds) : Boolean(nativeID), nativeID, ref };
 }
 
 export function TopicSelectionRowProvider({ active, children }: { active: boolean; children: ReactNode }) {

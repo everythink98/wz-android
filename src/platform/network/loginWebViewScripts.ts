@@ -1,6 +1,7 @@
 import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from './nodeSeekGuestControls';
-import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
+import { LINUXDO_URL, NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
+import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 
 function throttledReportScheduleJs(inactiveGuard: string, activeObserverCheck: string) {
   return `  const THROTTLE_MS = 120;
@@ -245,6 +246,56 @@ ${throttledReportScheduleJs('stopped || window.__WZ_LINUXDO_PAGE_OBSERVER__ !== 
 })();
 true;
 `;
+
+export function parseTrustedLinuxDoPathname(url?: string) {
+  if (typeof url !== 'string' || !/^https:\/\/linux\.do(?:\/|$|\?|#)/.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.origin !== LINUXDO_URL || parsed.username || parsed.password || parsed.port) return null;
+    return parsed.pathname;
+  } catch {
+    return null;
+  }
+}
+
+function parseLinuxDoDocumentKey(documentKey: unknown, nativeUrl: string) {
+  if (typeof documentKey !== 'string' || documentKey.length > 2048) return null;
+  const clockSeparator = documentKey.lastIndexOf(':');
+  if (clockSeparator <= 0) return null;
+  const documentUrl = documentKey.slice(0, clockSeparator);
+  const documentClock = documentKey.slice(clockSeparator + 1);
+  if (!/^https:\/\/linux\.do\//.test(documentUrl)) return null;
+  // Android's WebMessageListener reports the sender origin; the legacy bridge reports its full URL.
+  if (nativeUrl !== LINUXDO_URL && nativeUrl !== `${LINUXDO_URL}/` && nativeUrl !== documentUrl) return null;
+  if (!/^\d+(?:\.\d+)?$/.test(documentClock)) return null;
+  const clockNum = Number(documentClock);
+  if (!Number.isFinite(clockNum) || !(clockNum > 0)) return null;
+  const pathname = parseTrustedLinuxDoPathname(documentUrl);
+  if (!pathname) return null;
+  return {
+    documentKey,
+    documentUrl,
+    documentClock: clockNum,
+    documentInstance: `${LINUXDO_URL}:${documentClock}`,
+    pathname
+  };
+}
+
+export function parseLinuxDoWebViewMessage(data: Record<string, unknown>, nativeUrl: string) {
+  if (data?.type !== 'linuxdo-webview') return null;
+  const pageStatus = data.status === 'logged-in' || data.status === 'logged-out' ? data.status : 'unknown';
+  return {
+    probeId: data.probeId,
+    userAgent: typeof data.userAgent === 'string' ? sanitizeWebViewUserAgent(data.userAgent) : undefined,
+    document: parseLinuxDoDocumentKey(data.documentKey, nativeUrl),
+    state: {
+      pageStatus,
+      hasInterstitial: data.hasInterstitial === true,
+      hasChallengeMarker: typeof data.hasChallengeMarker === 'boolean' ? data.hasChallengeMarker : undefined,
+      hasSessionInitialization: data.hasSessionInitialization === true
+    }
+  } as const;
+}
 
 const NODEIMAGE_API_BASE_URL = 'https://api.nodeimage.com';
 const NODEIMAGE_AUTH_NONCE_PATTERN = /^[0-9a-f]{32}$/;

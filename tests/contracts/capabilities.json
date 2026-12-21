@@ -1,53 +1,669 @@
 {
-  "app": [
-    "NAV-01",
-    "NAV-02",
-    "NAV-03",
-    "FEED-01",
-    "FEED-02",
-    "FEED-03",
-    "FEED-04",
-    "SEARCH-01",
-    "SEARCH-02",
-    "SEARCH-03",
-    "SEARCH-04",
-    "TOPIC-01",
-    "TOPIC-02",
-    "TOPIC-03",
-    "TOPIC-04",
-    "USER-01",
-    "USER-02",
-    "LIBRARY-01",
-    "LIBRARY-02",
-    "LIBRARY-03",
-    "ACCOUNT-01",
-    "ACCOUNT-02",
-    "ACCOUNT-03",
-    "ACCOUNT-04",
-    "ACCOUNT-05",
-    "STORE-01",
-    "STORE-02",
-    "STORE-03",
-    "STORE-04",
-    "STORE-05",
-    "NOTIFY-01",
-    "NOTIFY-02",
-    "NOTIFY-03",
-    "WRITE-01",
-    "WRITE-02",
-    "WRITE-03",
-    "WRITE-04",
-    "WRITE-05",
-    "WRITE-06",
-    "WRITE-07",
-    "DATA-01",
-    "DATA-02",
-    "DATA-03",
-    "MORE-01",
-    "MORE-02",
-    "MORE-03",
-    "MORE-04",
-    "MORE-05"
-  ],
-  "release": ["RELEASE-01", "RELEASE-02"]
+  "app": {
+    "NAV-01": {
+      "title": "底栏整格点击与角标",
+      "owners": ["src/app/AppNavigator.tsx"],
+      "tests": ["tests/ui/app/app-navigator.test.tsx"],
+      "aliases": ["底部导航", "底部栏", "导航栏", "热区"]
+    },
+    "NAV-02": {
+      "title": "站内链接与楼层深链",
+      "owners": [
+        "src/app/useAppDeepLinkNavigation.ts",
+        "src/app/useAppTopicNavigationRuntime.ts",
+        "src/app/useAppLifecycleRuntime.ts"
+      ],
+      "tests": ["tests/ui/app/app-deep-link-navigation.test.tsx"]
+    },
+    "NAV-03": {
+      "title": "嵌套页面与返回顺序",
+      "owners": [
+        "src/app/useAppBackHandler.ts",
+        "src/app/AppNavigator.tsx",
+        "src/app/AppRoutes.tsx",
+        "src/app/AppComposition.tsx",
+        "src/app/useAppRuntime.tsx"
+      ],
+      "tests": ["tests/ui/app/app-navigation.test.tsx", "tests/ui/app/app-runtime-startup.test.tsx"]
+    },
+    "FEED-01": {
+      "title": "首页聚合与来源切换",
+      "owners": [
+        "src/features/feed/FeedRoute.tsx",
+        "src/features/feed/useFeedSelection.ts",
+        "src/features/feed/useFeedController.ts",
+        "src/sources/feedRead.ts",
+        "src/app/routes/useReadingRoutes.ts"
+      ],
+      "tests": [
+        "tests/ui/feed/feed-controller-session.test.tsx",
+        "tests/ui/feed/feed-navigation-motion.test.tsx",
+        "tests/ui/feed/feed-screen.test.tsx",
+        "tests/ui/app/app-runtime-startup.test.tsx"
+      ],
+      "aliases": ["帖子流", "首页切换"]
+    },
+    "FEED-02": {
+      "title": "帖子列表与已读状态",
+      "owners": ["src/features/feed/FeedScreen.tsx", "src/features/feed/useFeedController.ts"],
+      "tests": ["tests/ui/feed/feed-screen.test.tsx"]
+    },
+    "FEED-03": {
+      "title": "收藏与筛选",
+      "owners": ["src/features/feed/FeedScreen.tsx", "src/features/feed/useFeedSelection.ts"],
+      "tests": ["tests/ui/feed/feed-screen.test.tsx"]
+    },
+    "FEED-04": {
+      "title": "分类排序、刷新与分页",
+      "owners": [
+        "src/features/feed/useFeedController.ts",
+        "src/features/feed/useFeedSelection.ts",
+        "src/sources/feedRead.ts",
+        "src/app/useForumCatalogRuntime.ts"
+      ],
+      "tests": ["tests/ui/feed/feed-controller-session.test.tsx", "tests/ui/feed/feed-navigation-motion.test.tsx"],
+      "aliases": ["首页分页", "列表刷新"]
+    },
+    "SEARCH-01": {
+      "title": "聚合搜索与预览",
+      "owners": [
+        "src/features/search/useSearchController.ts",
+        "src/features/search/SearchScreen.tsx",
+        "src/sources/searchRead.ts",
+        "src/sources/readAggregation.ts",
+        "src/features/search/SearchRoute.tsx",
+        "src/app/routes/useReadingRoutes.ts"
+      ],
+      "tests": ["tests/ui/search/search-screen.test.tsx"],
+      "aliases": ["全站搜索"]
+    },
+    "SEARCH-02": {
+      "title": "单站搜索与搜索历史",
+      "owners": [
+        "src/features/search/useRecentSearchHistory.ts",
+        "src/features/search/useSearchController.ts",
+        "src/sources/searchRead.ts"
+      ],
+      "tests": ["tests/ui/search/search-controller-history.test.tsx", "tests/ui/search/search-controller-v2ex.test.tsx"]
+    },
+    "SEARCH-03": {
+      "title": "作者、节点、时间筛选与高级搜索",
+      "owners": [
+        "src/features/search/SearchFilterForm.tsx",
+        "src/features/search/useSearchController.ts",
+        "src/platform/android/forumSearchCustomTab.ts"
+      ],
+      "tests": ["tests/ui/search/search-screen.test.tsx", "tests/ui/search/search-controller-sov2ex.test.tsx"]
+    },
+    "SEARCH-04": {
+      "title": "结果分页、失败与验证恢复",
+      "owners": ["src/features/search/useSearchPagination.ts", "src/features/search/useSearchController.ts"],
+      "tests": ["tests/ui/search/search-controller-recovery.test.tsx"]
+    },
+    "TOPIC-01": {
+      "title": "主题阅读定位、正文、回复与阅读统计",
+      "owners": [
+        "src/features/topic/useTopicController.ts",
+        "src/features/topic/useTopicReadingEntry.ts",
+        "src/features/topic/components/TopicContentList.tsx",
+        "src/sources/readGateway.ts",
+        "src/sources/readingDelivery.ts",
+        "src/platform/query/discourseReadingRuntime.ts",
+        "src/features/topic/TopicRoute.tsx",
+        "src/app/routes/useTopicRoutes.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/topic-reading-entry.test.tsx",
+        "tests/ui/topic/topic-components.test.tsx",
+        "src/platform/query/discourseReadingRuntime.test.ts"
+      ],
+      "aliases": ["阅读恢复", "进度恢复", "主题详情", "阅读进度", "跳楼", "断点续读", "评论区"]
+    },
+    "TOPIC-02": {
+      "title": "主题图片加载、千图预览、引用、附件与评论视频",
+      "actions": [
+        {
+          "aliases": ["评论视频", "视频播放", "视频播放不了", "评论区视频", "播放按钮"],
+          "owners": [
+            "src/ui/content/ForumContentVideo.tsx",
+            "src/features/topic/media/ManagedTopicContentVideo.tsx",
+            "src/platform/media/mediaPlaybackSession.tsx",
+            "patches/expo-video+58.0.14.patch"
+          ],
+          "tests": [
+            "scripts/check-reply-video-gestures.mjs",
+            "src/platform/media/mediaPlaybackSession.test.ts",
+            "tests/androidTest/expo-video/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt",
+            "tests/ui/topic/topic-image-loading.test.tsx"
+          ]
+        },
+        {
+          "aliases": ["图片卸载", "图片释放", "离屏", "回收", "主题图片加载", "图片缓存", "千图"],
+          "owners": [
+            "src/features/topic/media/TopicBodyMediaCoordinator.tsx",
+            "src/features/topic/media/ManagedTopicMediaImage.tsx",
+            "src/features/topic/components/TopicContentList.tsx",
+            "src/platform/media/imageObservation.ts",
+            "src/platform/media/imageLoadDiagnostics.ts",
+            "patches/expo-image+58.0.19.patch"
+          ],
+          "tests": [
+            "tests/ui/topic/topic-media-coordinator.test.tsx",
+            "src/platform/media/imageLoadDiagnostics.test.ts",
+            "tests/ui/topic/media-pressure.test.tsx",
+            "tests/ui/topic/topic-image-loading.test.tsx",
+            "src/platform/diagnostics/diagnostics.test.ts"
+          ]
+        },
+        {
+          "aliases": ["图片预览", "千图预览", "原图", "缩略图", "保存图片"],
+          "owners": [
+            "src/ui/media/ImagePreviewModal.tsx",
+            "src/features/topic/media/useImagePreviewController.ts",
+            "src/ui/media/PreviewPageLoadLayer.tsx",
+            "src/features/topic/components/TopicImageGallery.tsx",
+            "src/platform/media/svgPosterRenderer.ts"
+          ],
+          "tests": ["tests/ui/topic/image-preview.test.tsx", "tests/ui/topic/image-preview-controller.test.tsx"]
+        },
+        {
+          "aliases": ["引用", "附件"],
+          "owners": ["src/features/topic/components/TopicContentList.tsx"],
+          "tests": ["tests/ui/topic/topic-rich-text-selection.test.tsx"]
+        }
+      ]
+    },
+    "TOPIC-03": {
+      "title": "楼层定位、排序、筛选与页内查找",
+      "owners": [
+        "src/features/topic/components/TopicContentList.tsx",
+        "src/features/topic/useTopicLocationRequest.ts",
+        "src/features/topic/useTopicViewportPosition.ts",
+        "src/features/topic/components/ReplyItem.tsx",
+        "src/features/topic/useTopicReplyWindow.ts",
+        "src/features/topic/useTopicReadingEntry.ts",
+        "src/sources/replyWindows.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/topic-reply-pagination.test.tsx",
+        "tests/ui/topic/topic-reply-filters.test.tsx",
+        "tests/ui/shared/flash-list-scroll-correction.test.tsx",
+        "tests/ui/topic/topic-reading-entry.test.tsx"
+      ],
+      "aliases": ["评论", "评论区", "回帖", "楼层", "回复列表", "滚动锚点", "评论补页"]
+    },
+    "TOPIC-04": {
+      "title": "主题收藏、分享与刷新",
+      "owners": [
+        "src/features/topic/TopicScreen.tsx",
+        "src/features/topic/actions/useTopicActionsController.ts",
+        "src/features/topic/shareTopic.ts",
+        "src/features/topic/components/TopicShareSheet.tsx",
+        "src/features/topic/components/TopicSharePaper.tsx",
+        "src/platform/media/topicShareCapture.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/topic-share-options.test.tsx",
+        "tests/ui/topic/topic-share-sheet.test.tsx",
+        "tests/ui/topic/topic-action-bar.test.tsx"
+      ]
+    },
+    "USER-01": {
+      "title": "用户主页、身份与活动",
+      "owners": [
+        "src/features/user/UserScreen.tsx",
+        "src/features/user/useUserController.ts",
+        "src/features/user/UserRoute.tsx",
+        "src/app/routes/useReadingRoutes.ts"
+      ],
+      "tests": ["tests/ui/user/user-controller-session.test.tsx", "tests/ui/user/user-activity-reads.test.tsx"]
+    },
+    "USER-02": {
+      "title": "用户关注、资料与返回",
+      "owners": ["src/features/user/UserScreen.tsx", "src/features/user/useUserController.ts"],
+      "tests": ["tests/ui/user/user-screen.test.tsx", "tests/ui/user/user-route.test.tsx"]
+    },
+    "LIBRARY-01": {
+      "title": "本地收藏",
+      "owners": [
+        "src/features/library/LibraryScreen.tsx",
+        "src/features/library/useReaderDataActionsController.ts",
+        "src/features/library/LibraryRoute.tsx",
+        "src/app/routes/useReadingRoutes.ts"
+      ],
+      "tests": ["tests/ui/library/library-screen.test.tsx", "tests/ui/library/reader-data-controller.test.tsx"]
+    },
+    "LIBRARY-02": {
+      "title": "关注列表",
+      "owners": ["src/features/library/LibraryScreen.tsx", "src/features/library/LibraryRouteRuntime.tsx"],
+      "tests": ["tests/ui/library/library-route.test.tsx", "tests/ui/library/library-screen.test.tsx"]
+    },
+    "LIBRARY-03": {
+      "title": "浏览历史与删除",
+      "owners": ["src/features/library/LibraryScreen.tsx", "src/features/library/useReaderDataActionsController.ts"],
+      "tests": ["tests/ui/library/history-initial-layout.test.tsx", "tests/ui/library/reader-data-controller.test.tsx"]
+    },
+    "ACCOUNT-01": {
+      "title": "账号状态与会话隔离",
+      "owners": [
+        "src/features/account/useAccountRuntime.ts",
+        "src/sources/accountRead.ts",
+        "src/features/account/useLocalIdentityRestore.ts",
+        "src/features/account/openAccountSurface.ts",
+        "src/sources/presenceTransport.ts",
+        "src/features/account/useAccountSessionAccess.ts",
+        "src/features/account/useAccountSessionRequests.ts",
+        "src/features/account/accountSessionSnapshot.ts",
+        "src/features/account/useAccountStatusController.ts",
+        "src/features/account/useAccountReconciliation.ts",
+        "src/features/account/useAccountCenterCommands.ts",
+        "src/features/account/useSiteLogout.ts"
+      ],
+      "tests": ["tests/ui/account/account-runtime.test.tsx", "tests/ui/account/account-status-controller.test.tsx"],
+      "aliases": ["登录态", "账号恢复", "账号核对", "退出登录", "退出站点"]
+    },
+    "ACCOUNT-02": {
+      "title": "站点登录、浏览器交接与验证恢复",
+      "actions": [
+        {
+          "aliases": ["账号登录", "站点登录", "浏览器交接"],
+          "owners": [
+            "src/features/account/useCustomLoginController.ts",
+            "src/domain/session/customLoginMachine.ts",
+            "src/features/account/useAccountRuntime.ts",
+            "src/platform/android/androidWebViewUserAgent.ts",
+            "src/features/account/useAuthSurfacePreparation.ts",
+            "src/features/account/useLinuxDoCookieBarrier.ts",
+            "src/features/account/useAccountReconciliation.ts"
+          ],
+          "tests": [
+            "tests/ui/account/account-runtime.test.tsx",
+            "src/domain/session/customLoginMachine.test.ts",
+            "tests/ui/account/unified-login-modal.test.tsx",
+            "tests/ui/account/session-controller-browser-flow.test.tsx",
+            "tests/ui/account/account-controller.test.tsx"
+          ]
+        },
+        {
+          "aliases": ["安全验证", "403恢复", "网页验证", "验证关闭", "CF验证", "验证恢复"],
+          "owners": [
+            "src/features/account/useAccountRuntime.ts",
+            "src/features/account/verificationRecovery.ts",
+            "src/features/account/useAccountVerification.ts",
+            "src/features/account/useVerificationController.ts",
+            "src/features/account/useNodeSeekRecoveryIntent.ts",
+            "src/features/account/linuxDoCloseHandoff.ts",
+            "src/platform/query/readRecovery.ts",
+            "src/domain/session/sessionContracts.ts",
+            "src/features/account/components/AccountVerificationPage.tsx"
+          ],
+          "tests": [
+            "tests/ui/account/account-runtime.test.tsx",
+            "src/features/account/verificationRecovery.test.ts",
+            "tests/ui/account/verification-handoff.test.tsx",
+            "src/features/account/useVerificationController.test.ts",
+            "tests/ui/account/linuxdo-reading-runtime.test.tsx"
+          ]
+        }
+      ]
+    },
+    "ACCOUNT-03": {
+      "title": "本机凭据保存与可信登录页填入",
+      "owners": [
+        "src/features/account/credentialFillSession.ts",
+        "src/features/account/useAccountCredentialController.ts",
+        "src/platform/storage/credentialWriteGate.ts",
+        "src/features/account/useAccountCenterCommands.ts"
+      ],
+      "tests": [
+        "src/features/account/useAccountCredentialController.test.ts",
+        "src/platform/storage/credentialWriteGate.test.ts",
+        "tests/ui/account/unified-login-modal.test.tsx"
+      ],
+      "aliases": ["账号密码", "可信登录", "填充"]
+    },
+    "ACCOUNT-04": {
+      "title": "站点服务与签到",
+      "owners": [
+        "src/features/account/useLinuxDoCreditAuthController.ts",
+        "src/features/account/useNodeSeekCheckInController.ts",
+        "src/sources/accountAttendance.ts",
+        "src/features/more/NodeSeekCreditsRoute.tsx",
+        "src/features/more/LinuxDoCreditRoute.tsx",
+        "src/features/account/useNodeSeekAttendance.ts",
+        "src/app/routes/useMoreRoutes.ts"
+      ],
+      "tests": [
+        "tests/ui/account/account-runtime.test.tsx",
+        "tests/ui/account/nodeseek-check-in-controller.test.tsx",
+        "tests/ui/account/account-site-panels.test.tsx"
+      ],
+      "aliases": ["LDC", "信用分"]
+    },
+    "ACCOUNT-05": {
+      "title": "系统身份认证与本机凭据保护",
+      "owners": ["src/features/account/useAccountCredentialController.ts", "src/platform/storage/credentialVault.ts"],
+      "tests": [
+        "src/features/account/useAccountCredentialController.test.ts",
+        "tests/ui/account/account-controller.test.tsx",
+        "tests/ui/account/unified-login-modal.test.tsx",
+        "src/platform/storage/credentialVault.test.ts"
+      ],
+      "aliases": ["生物识别", "指纹"]
+    },
+    "STORE-01": {
+      "title": "士多游客目录与商品详情",
+      "owners": [
+        "src/features/store/CatalogScreen.tsx",
+        "src/sources/storeGateway.ts",
+        "src/features/store/ProductScreen.tsx",
+        "src/features/store/MerchantScreen.tsx"
+      ],
+      "tests": ["tests/ui/store/catalog.test.tsx"]
+    },
+    "STORE-02": {
+      "title": "士多连接与身份隔离",
+      "owners": [
+        "src/features/store/useStoreConnection.ts",
+        "src/sources/storeAuthorization.ts",
+        "src/features/store/ConnectSheet.tsx",
+        "src/app/routes/useMoreRoutes.ts",
+        "src/features/account/useLinuxDoCookieBarrier.ts"
+      ],
+      "tests": ["tests/ui/store/store-route.test.tsx", "tests/ui/account/store-access.test.tsx"]
+    },
+    "STORE-03": {
+      "title": "我的士多与商品互动",
+      "owners": [
+        "src/features/store/personalWrite.ts",
+        "src/sources/linuxdo/storeCollections.ts",
+        "src/features/store/PersonalScreen.tsx",
+        "src/features/store/StoreMessagesScreen.tsx",
+        "src/features/store/FavoritesScreen.tsx",
+        "src/features/store/CouponsScreen.tsx",
+        "src/features/store/CouponScreen.tsx"
+      ],
+      "tests": ["tests/ui/store/personal.test.tsx"]
+    },
+    "STORE-04": {
+      "title": "核价、兑换与订单",
+      "owners": [
+        "src/features/store/useCheckout.ts",
+        "src/features/store/useOrderDetail.ts",
+        "src/sources/linuxdo/storeOrders.ts",
+        "src/features/store/OrdersScreen.tsx",
+        "src/features/store/OrderDetailScreen.tsx"
+      ],
+      "tests": ["tests/ui/store/checkout.test.tsx", "tests/ui/store/orders.test.tsx"]
+    },
+    "STORE-05": {
+      "title": "收银台与支付核对",
+      "owners": [
+        "src/features/store/useOrderDetail.ts",
+        "src/features/store/useCheckout.ts",
+        "src/features/store/CheckoutScreen.tsx"
+      ],
+      "tests": ["tests/ui/store/orders.test.tsx", "tests/ui/store/checkout.test.tsx"]
+    },
+    "NOTIFY-01": {
+      "title": "消息列表与已读",
+      "owners": [
+        "src/features/notifications/NotificationRoute.tsx",
+        "src/features/notifications/useNotificationsRuntime.ts",
+        "src/features/notifications/notificationListReads.ts",
+        "src/features/notifications/notificationRecoveryOwner.ts",
+        "src/sources/notificationGateway.ts",
+        "src/app/routes/useNotificationRoute.ts"
+      ],
+      "tests": [
+        "tests/ui/notifications/notifications-route.test.tsx",
+        "tests/ui/notifications/notification-read-lifecycle.test.tsx"
+      ],
+      "aliases": ["通知列表", "未读", "消息恢复"]
+    },
+    "NOTIFY-02": {
+      "title": "消息详情与私信",
+      "owners": [
+        "src/features/notifications/NotificationDetailRoute.tsx",
+        "src/features/notifications/useNotificationConversationReply.tsx",
+        "src/features/notifications/useNotificationReplyOperation.ts",
+        "src/sources/notificationGateway.ts"
+      ],
+      "tests": [
+        "tests/ui/notifications/notification-detail-route.test.tsx",
+        "tests/ui/notifications/private-reply-handoff.test.tsx",
+        "tests/ui/notifications/notification-reply-route.test.tsx"
+      ],
+      "aliases": ["私信回复", "消息回复", "消息发送"]
+    },
+    "NOTIFY-03": {
+      "title": "系统通知、角标与后台刷新",
+      "owners": [
+        "src/features/notifications/NotificationSettingsRoute.tsx",
+        "src/platform/notifications/notificationWorker.ts",
+        "src/app/notificationBackgroundTask.ts",
+        "src/features/account/useAccountSessionAccess.ts",
+        "src/app/routes/useNotificationRoute.ts"
+      ],
+      "tests": [
+        "tests/ui/notifications/notification-settings-route.test.tsx",
+        "tests/ui/notifications/notifications-route.test.tsx",
+        "src/platform/notifications/notificationWorker.test.ts",
+        "tests/ui/notifications/notifications-runtime.test.tsx"
+      ],
+      "aliases": ["推送", "后台通知"]
+    },
+    "WRITE-01": {
+      "title": "回复与发送核对",
+      "owners": [
+        "src/features/topic/actions/useTopicReplyActions.ts",
+        "src/ui/composer/StructuredReplyComposer.tsx",
+        "src/sources/replyReceipt.ts",
+        "src/sources/composerGateway.ts",
+        "src/features/topic/actions/useTopicActionMutations.ts",
+        "src/features/topic/actions/topicActionDelivery.ts",
+        "src/platform/query/forumReplySubmission.ts",
+        "src/platform/network/writeOutcome.ts"
+      ],
+      "tests": ["tests/ui/topic/topic-reply-submission.test.tsx", "src/platform/query/forumReplySubmission.test.ts"],
+      "aliases": ["评论", "回复评论", "楼层回复", "评论发送", "回复回执"]
+    },
+    "WRITE-02": {
+      "title": "编辑与删除",
+      "owners": [
+        "src/features/topic/actions/useTopicActionsController.ts",
+        "src/features/topic/actions/useTopicReplyActions.ts",
+        "src/sources/topicActionGateway.ts",
+        "src/ui/controls/YaohuoTopicOperationSheet.tsx",
+        "src/features/topic/actions/useTopicActionMutations.ts",
+        "src/features/topic/actions/useDiscoursePostActions.ts"
+      ],
+      "tests": ["tests/ui/topic/topic-actions-controller.test.tsx", "tests/ui/topic/topic-reply-changes.test.tsx"],
+      "aliases": ["删帖", "修改帖子", "删除楼层"]
+    },
+    "WRITE-03": {
+      "title": "互动与投票",
+      "owners": [
+        "src/features/topic/actions/useTopicActionsController.ts",
+        "src/sources/topicInteractions.ts",
+        "src/features/topic/actions/useTopicInteractions.ts",
+        "src/features/topic/actions/useTopicPollActions.ts",
+        "src/features/topic/actions/useDiscoursePostActions.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/topic-polls.test.tsx",
+        "tests/ui/topic/topic-actions-controller.test.tsx",
+        "tests/ui/topic/topic-discourse-reactions.test.tsx"
+      ],
+      "aliases": ["点赞", "打赏"]
+    },
+    "WRITE-04": {
+      "title": "图片上传与取消",
+      "owners": [
+        "src/features/topic-composer/useTopicAttachmentUploadController.ts",
+        "src/features/topic-composer/useTopicComposerController.ts",
+        "src/features/topic/actions/useTopicReplyMedia.ts",
+        "src/sources/imageUpload.ts",
+        "src/sources/composerMedia.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/topic-reply-uploads.test.tsx",
+        "tests/ui/topic-composer/topic-draft-controller.test.tsx",
+        "tests/ui/topic-composer/create-topic-screen.test.tsx"
+      ],
+      "aliases": ["上传图片", "上传失败", "附件上传", "上传回执"]
+    },
+    "WRITE-05": {
+      "title": "结构化编辑与键盘",
+      "owners": [
+        "src/ui/composer/ComposerKeyboardHost.tsx",
+        "src/features/topic/actions/useTopicEditorTools.ts",
+        "src/ui/composer/StructuredReplyComposer.tsx",
+        "scripts/run-composer-device-proof.mjs",
+        "src/ui/composer/editorRuntime.tsx",
+        "src/ui/composer/css.d.ts"
+      ],
+      "tests": [
+        "tests/ui/topic/composer-keyboard-viewport.test.tsx",
+        "tests/ui/topic/structured-reply-composer.test.tsx",
+        "tests/ui/topic/composer-keyboard-host.test.tsx",
+        "tests/ui/topic/composer-keyboard-handoff.test.tsx"
+      ],
+      "aliases": ["编辑器", "富文本", "输入法", "拼音"]
+    },
+    "WRITE-06": {
+      "title": "星尘支付",
+      "owners": ["src/features/topic/actions/stardustPayments.ts", "src/features/topic/actions/useTopicStardust.ts"],
+      "tests": [
+        "tests/ui/topic/stardust-reads.test.tsx",
+        "tests/ui/topic/topic-stardust.test.tsx",
+        "src/features/topic/actions/stardustPayments.test.ts"
+      ]
+    },
+    "WRITE-07": {
+      "title": "发帖、草稿与核对",
+      "owners": [
+        "src/features/topic-composer/useTopicComposerController.ts",
+        "src/sources/topicPublishing.ts",
+        "src/features/topic-composer/TopicComposerRoute.tsx",
+        "src/features/topic-composer/TopicComposerScreen.tsx",
+        "src/app/routes/useTopicRoutes.ts"
+      ],
+      "tests": [
+        "tests/ui/topic-composer/create-topic-screen.test.tsx",
+        "tests/ui/topic-composer/topic-submit-controller.test.tsx",
+        "tests/ui/topic-composer/topic-draft-controller.test.tsx"
+      ],
+      "aliases": ["新建主题", "发布主题"]
+    },
+    "DATA-01": {
+      "title": "本地数据与命令排序",
+      "owners": [
+        "src/platform/storage/readerDataStore.ts",
+        "src/app/readerCommandQueue.ts",
+        "src/app/useReaderRuntime.ts"
+      ],
+      "tests": ["src/platform/storage/readerDataStore.test.ts"],
+      "aliases": ["阅读数据", "持久化"]
+    },
+    "DATA-02": {
+      "title": "数据迁移与回滚",
+      "owners": ["src/platform/storage/readerDatabase.ts", "scripts/run-reader-storage-device-proof.mjs"],
+      "tests": [
+        "src/platform/storage/readerDataStore.test.ts",
+        "src/platform/storage/sqliteExecutor.test.ts",
+        "tests/tooling/reader-storage-device-proof.test.ts"
+      ],
+      "aliases": ["数据库升级", "数据回滚"]
+    },
+    "DATA-03": {
+      "title": "备份、导入与恢复",
+      "owners": [
+        "src/domain/reader/readerBackup.ts",
+        "src/features/more/useBackupStatusController.ts",
+        "src/platform/storage/backupImportFile.ts",
+        "src/platform/storage/backupExport.ts"
+      ],
+      "tests": [
+        "src/domain/reader/readerBackup.test.ts",
+        "tests/ui/more/backup-status-controller.test.tsx",
+        "src/platform/storage/backupImportFile.test.ts"
+      ],
+      "aliases": ["数据恢复", "备份恢复", "导出"]
+    },
+    "MORE-01": {
+      "title": "代理与网络设置",
+      "owners": ["src/platform/network/useNetworkProxyRuntime.ts", "src/features/more/NetworkSettingsRoute.tsx"],
+      "tests": ["tests/ui/more/network-proxy-controller.test.tsx"]
+    },
+    "MORE-02": {
+      "title": "诊断日志",
+      "owners": [
+        "src/features/more/useDiagnosticLogController.ts",
+        "src/platform/diagnostics/diagnosticBootstrap.ts",
+        "src/app/useAppDiagnosticsRuntime.ts"
+      ],
+      "tests": ["tests/ui/more/more-screen.test.tsx"]
+    },
+    "MORE-03": {
+      "title": "外观与阅读偏好",
+      "owners": ["src/features/more/ReadingSettingsRoute.tsx", "src/app/useAppTheme.ts"],
+      "tests": ["tests/ui/more/more-screen.test.tsx"]
+    },
+    "MORE-04": {
+      "title": "更新、下载与断点续传",
+      "owners": ["src/platform/update/useAppUpdateRuntime.ts", "src/features/more/components/MoreUpdatePanel.tsx"],
+      "tests": [
+        "tests/ui/more/app-update-runtime.test.tsx",
+        "tests/androidUnit/expo-file-system/expo/modules/filesystem/DownloadResponseTest.kt"
+      ]
+    },
+    "MORE-05": {
+      "title": "内容源管理与切换清理",
+      "owners": ["src/domain/reader/contentSourcePreferences.ts", "src/app/useContentSourceQueryCleanup.ts"],
+      "tests": ["tests/ui/app/content-source-navigation.test.tsx", "tests/ui/app/content-source-query-cleanup.test.tsx"]
+    }
+  },
+  "release": {
+    "RELEASE-01": {
+      "title": "版本、签名与产物",
+      "owners": [
+        "scripts/release-android.mjs",
+        "scripts/release-environment.mjs",
+        "scripts/android-artifact.mjs",
+        "scripts/build-android-test.mjs",
+        "scripts/device-proof-build.mjs",
+        "scripts/android-test-build.gradle",
+        "scripts/run-verify.mjs"
+      ],
+      "tests": [
+        "tests/tooling/release-workflow.test.ts",
+        "tests/tooling/release-packaging.test.ts",
+        "scripts/android-artifact.test.mjs",
+        "tests/tooling/device-proof-build.test.ts"
+      ],
+      "aliases": ["构建身份", "源码指纹", "专项包"]
+    },
+    "RELEASE-02": {
+      "title": "实装身份、启动与设备回放",
+      "owners": [
+        "scripts/smoke-android.mjs",
+        "scripts/run-device-replay.mjs",
+        "scripts/agent-device-runtime.mjs",
+        "scripts/sensitive-replay.mjs",
+        "scripts/replay-selection.mjs",
+        "scripts/test-plan.mjs",
+        "scripts/run-visual-device.mjs",
+        "src/app/useAppStartupRuntime.ts",
+        "src/app/useInitialForegroundRuntime.ts"
+      ],
+      "tests": [
+        "tests/tooling/android-smoke-guard.test.ts",
+        "scripts/gesture-session.test.mjs",
+        "scripts/replay-batch.test.mjs",
+        "scripts/test-plan.test.mjs"
+      ],
+      "aliases": ["视觉验收", "设备占用", "会话冲突"]
+    }
+  }
 }

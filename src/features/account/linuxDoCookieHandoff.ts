@@ -1,11 +1,12 @@
 import { CancelledError } from '@tanstack/react-query';
+import type { AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import type { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 
 type CookiePreparation = {
   owner: AbortSignal;
   promise: Promise<void>;
 };
-type MountReceipt = { phase: 'unmounted' } | { phase: 'mounted'; waiters: Set<() => void> };
+type MountedDocument = 'account' | 'custom-login' | AuthSurfaceTicket;
 type CookieBarrierReason = Parameters<typeof setLinuxDoCookieResponseBarrier>[1];
 type CookieReleaseIntent = {
   generation: number;
@@ -18,7 +19,8 @@ type CookieRelease =
   | { phase: 'unconfirmed'; intent: CookieReleaseIntent };
 
 export function createLinuxDoCookieHandoff() {
-  let mount: MountReceipt = { phase: 'unmounted' };
+  const mounted = new Set<MountedDocument>();
+  let unmount: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let preparation: CookiePreparation | null = null;
   let handoff: Promise<void> | null = null;
   let companion: Promise<void> | null = null;
@@ -60,17 +62,10 @@ export function createLinuxDoCookieHandoff() {
     return attempt.promise;
   };
   const releaseWaiters = () => {
-    if (mount.phase !== 'mounted') return;
-    const waiters = [...mount.waiters];
-    mount.waiters.clear();
-    waiters.forEach((resolve) => resolve());
+    unmount?.resolve();
+    unmount = undefined;
   };
-  const awaitUnmount = () =>
-    mount.phase === 'unmounted'
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => {
-          if (mount.phase === 'mounted') mount.waiters.add(resolve);
-        });
+  const awaitUnmount = () => (mounted.size ? (unmount ??= Promise.withResolvers<void>()).promise : Promise.resolve());
 
   return {
     awaitUnmount,
@@ -87,13 +82,9 @@ export function createLinuxDoCookieHandoff() {
       if (!pending) return Promise.resolve();
       return pending.phase === 'applying' ? pending.promise : releaseBarrier(pending.intent);
     },
-    observeMount(mounted: boolean) {
-      if (mounted) {
-        if (mount.phase === 'unmounted') mount = { phase: 'mounted', waiters: new Set() };
-      } else {
-        releaseWaiters();
-        mount = { phase: 'unmounted' };
-      }
+    observeMount(document: MountedDocument, attached: boolean) {
+      if (attached) mounted.add(document);
+      else if (mounted.delete(document) && !mounted.size) releaseWaiters();
     },
     prepare({
       owner,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createStagedProofFiles } from '../../scripts/staged-proof-files.mjs';
+import { expectCauses, thrownBy } from './proofErrors';
 
 function stage(files: string[], remove: (file: string) => void) {
   const lease = createStagedProofFiles(remove);
@@ -29,14 +30,8 @@ describe('staged device proof file release', () => {
       if (file === 'last') throw last;
     });
 
-    let failure: unknown;
-    try {
-      stage(['first', 'middle', 'last'], remove).release();
-    } catch (error) {
-      failure = error;
-    }
-    if (!(failure instanceof AggregateError)) throw new Error('Missing cleanup failure');
-    expect(failure.errors).toEqual([first, last]);
+    const failure = thrownBy(() => stage(['first', 'middle', 'last'], remove).release());
+    expectCauses(failure, first, last);
     expect(remove.mock.calls).toEqual([['first'], ['middle'], ['last']]);
   });
 
@@ -85,14 +80,8 @@ describe('staged device proof file release', () => {
       const lease = stage(['first'], () => {
         throw cleanup;
       });
-      let failure: unknown;
-      try {
-        lease.release({ kind: 'failed', error });
-      } catch (caught) {
-        failure = caught;
-      }
-      if (!(failure instanceof AggregateError)) throw new Error('Missing combined failure');
-      expect(failure.errors).toEqual([error, cleanup]);
+      const failure = thrownBy(() => lease.release({ kind: 'failed', error }));
+      expectCauses(failure, error, cleanup);
     }
   );
 });

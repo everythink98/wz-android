@@ -2,7 +2,7 @@ import { type RefObject, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import type { LoginWebViewDiagnosticState } from '../useAccountController';
+import type { LoginTransportState } from '../loginPanelDiagnostics';
 import { useWebViewLoadDeadline } from './useWebViewLoadDeadline';
 
 type AutomaticCheckPhase = 'available' | 'consumed' | 'failed' | 'failed-consumed';
@@ -41,7 +41,7 @@ export function useNodeSeekLoginWebView({
   webViewRef: RefObject<WebView | null>;
   onCheck: () => void;
   onSetLoading: (value: boolean) => void;
-  onWebViewState: (state: LoginWebViewDiagnosticState, attempt?: number) => void;
+  onWebViewState: (state: LoginTransportState, attempt?: number) => void;
 }) {
   const [page, setPage] = useState<LoginPage>({ error: '', key: 0, stage: 'unsettled' });
   const current = useCommittedRef({ visible: visible && !webViewBlockMessage, key: page.key });
@@ -70,7 +70,7 @@ export function useNodeSeekLoginWebView({
     });
     return () => subscription.remove();
   }, [visible]);
-  const failForRemount = (state: LoginWebViewDiagnosticState, error: string) => {
+  const failForRemount = (state: LoginTransportState, error: string) => {
     transitionCheck('fail');
     onWebViewState(state, credentialAttempt);
     onSetLoading(false);

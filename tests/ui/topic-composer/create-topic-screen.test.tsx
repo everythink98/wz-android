@@ -1,3 +1,4 @@
+import { readyToolbar } from '../../helpers/composerToolbar';
 import { createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { nativeHostMocks, presetNativeTag } from '../nativeHostMocks';
 import { postedMessages } from '../composerHostMessages';
@@ -40,7 +41,8 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { focusManager } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { webViewMessage } from '../../helpers/nativeEvents';
+import { hostCommand, sendEditorMessage } from '../topic/composerEvents';
+import { nonEmptyRichSnapshot } from '../topic/replySnapshot';
 import { expectLabels, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 
 type Controller = ComponentProps<typeof TopicComposerScreen>['controller'];
@@ -78,13 +80,32 @@ let mockUseRealEditor = false;
 const mockKeyboardStreams = new Set<{ height: { value: number }; state: { value: number } }>();
 const mockKeyboardFrames = new Set<() => void>();
 
-async function keyboardFrame(height: number, state = height > 0 ? KeyboardState.OPEN : KeyboardState.CLOSED) {
+function captureAnimationFrames() {
+  const frames: FrameRequestCallback[] = [];
+  const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
+  const drawFrame = (timestamp = 0) => frames.splice(0).forEach((callback) => callback(timestamp));
+  return { frame, drawFrame, frames };
+}
+
+function setKeyboardValues(height: number, state?: number) {
+  mockKeyboardStreams.forEach((keyboard) => {
+    keyboard.height.value = height;
+    if (state !== undefined) keyboard.state.value = state;
+  });
+}
+
+function keyboardFrame(
+  height: number,
+  state: number = height > 0 ? KeyboardState.OPEN : KeyboardState.CLOSED,
+  drawFrame?: () => void
+) {
+  return applyInsets(height, state, drawFrame);
+}
+function applyInsets(height: number, state?: number, drawFrame?: () => void) {
   return act(() => {
-    mockKeyboardStreams.forEach((keyboard) => {
-      keyboard.height.value = height;
-      keyboard.state.value = state;
-    });
+    setKeyboardValues(height, state);
     mockKeyboardFrames.forEach((frame) => frame());
+    drawFrame?.();
   });
 }
 
@@ -294,6 +315,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     errors: {},
     saveStatus: '已保存',
     attempt: null,
+    receiptRecovery: undefined,
     draftSites: {},
     emojiUrls: {},
     editorRef: { current: null },
@@ -315,11 +337,11 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     removeAttachment: jest.fn(async () => undefined),
     insertMarkup: jest.fn(async () => undefined),
     editorServices: {
-      loadYaohuoEmoji: async () => [],
-      loadPollCapabilities: async () => ({ groups: [], canUseStaffResults: false }),
-      loadTemplates: async () => [],
-      resolveUpload: async () => '',
-      useTemplate: async () => undefined
+      onLoadYaohuoEmoji: async () => [],
+      onLoadLinuxDoPollCapabilities: async () => ({ groups: [], canUseStaffResults: false }),
+      onLoadLinuxDoTemplates: async () => [],
+      onResolveLinuxDoUpload: async () => '',
+      onUseLinuxDoTemplate: async () => undefined
     },
     reloadContext: jest.fn(),
     retryDraft: jest.fn(),
@@ -387,6 +409,47 @@ function renderDraft(initialDraft: TopicDraft, overrides?: Partial<Controller>) 
   return render(draftScreen(initialDraft, overrides));
 }
 
+function editorBridge(view: Awaited<ReturnType<typeof render>>) {
+  const webView = view.getByTestId('structured-composer-webview');
+  const emit = (type: string, payload: object) => sendEditorMessage(webView, type, payload);
+  const ready = () => emit('READY', { documentEpoch: 0, revision: 0 });
+  const load = async () => {
+    await fireEvent(webView, 'loadEnd');
+    await ready();
+  };
+  const request = (requestId: string, action: string, data: object) =>
+    emit('REQUEST_HOST_ACTION', { requestId, action, documentEpoch: 0, data });
+  return { webView, emit, load, ready, request };
+}
+
+async function renderKeyboardEditor(source: TopicCreationSource) {
+  mockUseRealEditor = true;
+  const draft = draftFor(source);
+  const view = await renderDraft(draft);
+  const { webView, emit: send, ready } = editorBridge(view);
+  const initialSource = webView.props.source;
+  await ready();
+  const expectExpanded = () => {
+    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
+    expect(view.queryByLabelText('查看标题与标签')).toBeNull();
+  };
+  const returnFromPanel = async () => {
+    await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
+    await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
+  };
+  return { view, draft, webView, initialSource, send, expectExpanded, returnFromPanel };
+}
+
+function draftAttempt(draft: TopicDraft, id: string) {
+  const { source, identityKey, revision } = draft;
+  return { source, identityKey, draftId: draft.id, revision, id, startedAt: 1 };
+}
+
+function uploadedFile(id: string, uri: string, markup: string, size = 100): TopicDraftAttachment {
+  const name = uri.split('/').at(-1)!;
+  const mimeType = name.endsWith('.pdf') ? 'application/pdf' : 'text/plain';
+  return { id, uri, name, size, mimeType, kind: 'attachment', status: 'uploaded', description: '', markup };
+}
 describe('Create topic screen', () => {
   afterEach(async () => {
     jest.useRealTimers();
@@ -396,6 +459,21 @@ describe('Create topic screen', () => {
       restoreNativeKeyboardFixture();
     }
   });
+
+  function draftWithTag(id: number, name: string) {
+    const draft = draftFor('linuxdo');
+    if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+    draft.tags = [{ id, name }];
+    return draft;
+  }
+  function availableTags() {
+    return {
+      tags: [
+        { id: 1, name: '技术' },
+        { id: 2, name: '交流' }
+      ]
+    };
+  }
 
   async function withTagSearchFakeTimers<T>(run: () => Promise<T>) {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'requestAnimationFrame', 'cancelAnimationFrame'] });
@@ -466,26 +544,21 @@ describe('Create topic screen', () => {
     const { draft, editContext } = draftForEdit('linuxdo', rights);
     const submit = jest.fn<Controller['submit']>();
     const view = await renderDraft(draft, { editing: true, editContext, hasChanges: false, submit });
-    const web = view.getByTestId('structured-composer-webview');
-    await fireEvent(web, 'loadEnd');
-    const emit = (type: string, payload: object) =>
-      fireEvent(web, 'message', webViewMessage({ type, payload: { documentEpoch: 0, ...payload } }));
-    await emit('READY', { revision: 0 });
+    const { emit, load } = editorBridge(view);
+    await load();
     expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
-    await emit('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false });
+    await emit('STATE_CHANGED', {
+      documentEpoch: 0,
+      revision: 1,
+      mode: 'rich',
+      isEmpty: false,
+      canUndo: true,
+      canRedo: false
+    });
     expect(view.getByRole('button', { name: '保存修改' })).toBeEnabled();
     await press(view.getByRole('button', { name: '保存修改' }));
     expect(submit).toHaveBeenCalledTimes(1);
-    await emit('SNAPSHOT', {
-      snapshot: {
-        revision: 2,
-        mode: 'rich',
-        isEmpty: false,
-        markdown: draft.body,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
-    });
+    await emit('SNAPSHOT', { documentEpoch: 0, snapshot: nonEmptyRichSnapshot(2, draft.body) });
     expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
   });
 
@@ -493,12 +566,7 @@ describe('Create topic screen', () => {
     const rights = { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false };
     const { draft, editContext } = draftForEdit('linuxdo', rights);
     const attempt = {
-      source: draft.source,
-      identityKey: draft.identityKey,
-      draftId: draft.id,
-      revision: draft.revision,
-      id: 'conflict',
-      startedAt: 1,
+      ...draftAttempt(draft, 'conflict'),
       status: 'conflict',
       result: { status: 'conflict', message: '原站内容已变化' }
     } as const;
@@ -538,15 +606,25 @@ describe('Create topic screen', () => {
     expect(view.getByText('追加悬赏金额无效')).toBeTruthy();
     expect(view.getByLabelText('追加悬赏妖晶（选填）')).toBeTruthy();
   });
+  it('offers a local save only when the site has already confirmed publication', async () => {
+    const draft = draftFor('nodeseek');
+    const message = '发帖成功。本机记录保存失败。';
+    const retry = jest.fn(async () => undefined);
+    const view = await renderDraft(draft, {
+      attempt: { ...draftAttempt(draft, 'local'), status: 'posted', result: { status: 'posted', message: '发帖成功' } },
+      receiptRecovery: { message, retry }
+    });
+    expect(view.getAllByText(message)).toHaveLength(1);
+    expectNoTexts(view, '上次发布结果尚未确认，请先到原站核对。', '已核对，未发布', '到原站核对');
+    expect(view.getByRole('button', { name: '发布' })).toBeDisabled();
+    await press(view.getByRole('button', { name: '重试保存本机记录' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
   it('shows an in-flight publication as progress and offers reconciliation only after the request ends', async () => {
     const draft = draftFor('linuxdo');
     const attempt = {
-      id: 'sending',
-      source: draft.source,
-      identityKey: draft.identityKey,
-      draftId: draft.id,
-      revision: draft.revision,
-      startedAt: 1,
+      ...draftAttempt(draft, 'sending'),
       status: 'sending' as const
     };
     const view = await renderDraft(draft, { busy: true, attempt });
@@ -701,7 +779,10 @@ describe('Create topic screen', () => {
     const addEventListener = jest.fn<typeof ReactNative.Linking.addEventListener>(() => subscription);
     const linking = { addEventListener, getInitialURL: async () => null };
     function NativeStackHarness({ appActive }: { appActive: boolean }) {
-      const ready = useAppDeepLinkNavigation(linking);
+      const ready = useAppDeepLinkNavigation(linking, undefined, {
+        onDiscourseAuthRedirect: () => undefined,
+        onInitialUrlRead: () => undefined
+      });
       return (
         <SafeAreaProvider
           initialMetrics={{
@@ -752,7 +833,7 @@ describe('Create topic screen', () => {
     await act(async () => {
       if (status === 'posted')
         mockRouteInput.onPosted({ ...parseForumTopicLink('https://linux.do/t/194260')!, title: '已发布' });
-      else mockRouteInput.onAccepted();
+      else mockRouteInput.closeEditor();
       if (deepLink) onUrl({ url: 'https://linux.do/t/176543' });
     });
     if (!deepLink) {
@@ -771,17 +852,7 @@ describe('Create topic screen', () => {
 
   it('keeps an in-progress file picker on the same route and retires the attachment panel on a warm topic link', async () => {
     const draft = draftFor('linuxdo');
-    const attachment = {
-      id: 'proof',
-      uri: 'file:///draft/proof.pdf',
-      name: 'proof.pdf',
-      size: 82,
-      mimeType: 'application/pdf',
-      kind: 'attachment',
-      status: 'uploaded',
-      description: '',
-      markup: '[proof](https://example.test/proof.pdf)'
-    } as const;
+    const attachment = uploadedFile('proof', 'file:///draft/proof.pdf', '[proof](https://example.test/proof.pdf)', 82);
     draft.attachments = [attachment];
     const picker = Promise.withResolvers<string | undefined>();
     const pickAttachments = jest.fn<Controller['pickAttachments']>(() => picker.promise);
@@ -793,7 +864,7 @@ describe('Create topic screen', () => {
     await openTopicMore(view);
     await press(view.getByLabelText('附件 1'));
     await press(view.getByLabelText('选择附件'));
-    expect(pickAttachments).toHaveBeenCalledWith('attachment');
+    expect(pickAttachments).toHaveBeenCalledWith('attachment', 'panel');
     await view.rerender(<NativeStackHarness appActive={false} />);
     expect(navigationRef.getCurrentRoute()?.name).toBe('TopicComposer');
     expect(view.getByLabelText('移出草稿 proof.pdf')).toBeTruthy();
@@ -827,11 +898,13 @@ describe('Create topic screen', () => {
       const pendingUpload = Promise.withResolvers<string>();
       let uploads = 0;
       const acceptSnapshot = jest.fn<Controller['acceptSnapshot']>();
-      const pickAttachments = jest.fn<Controller['pickAttachments']>(async (_kind, _hostInsert, onPickerOpening) => {
-        onPickerOpening?.();
-        uploads += 1;
-        return await pendingUpload.promise;
-      });
+      const pickAttachments = jest.fn<Controller['pickAttachments']>(
+        async (_kind, _insertionOwner, onPickerOpening) => {
+          onPickerOpening?.();
+          uploads += 1;
+          return await pendingUpload.promise;
+        }
+      );
       mockRouteController = controllerFor(draft, { pickAttachments, acceptSnapshot });
       const previousAppStateCalls = jest.mocked(ReactNative.AppState.addEventListener).mock.calls.length;
       const initialAppState = ReactNative.AppState.currentState;
@@ -849,9 +922,7 @@ describe('Create topic screen', () => {
         { wrapper: QueryTestWrapper }
       );
       try {
-        const webView = view.getByTestId('structured-composer-webview');
-        const emit = (type: string, payload: object) =>
-          fireEvent(webView, 'message', webViewMessage({ type, payload }));
+        const { webView, emit, request, load } = editorBridge(view);
         const sent = (): ComposerHostMessage[] => postedMessages(webView);
         const setAppForeground = async (active: boolean) => {
           const next = active ? 'active' : 'background';
@@ -867,28 +938,14 @@ describe('Create topic screen', () => {
           });
         };
 
-        await fireEvent(webView, 'loadEnd');
-        await emit('READY', { documentEpoch: 0, revision: 0 });
+        await load();
         webView.props.postMessageMock.mockClear();
 
-        await completeKeyboardAction(() =>
-          emit('REQUEST_HOST_ACTION', {
-            requestId: 'video-upload-1',
-            action: 'upload-video',
-            data: { uploadId: 'video-anchor', documentEpoch: 0 }
-          })
-        );
-        expect(sent()).toContainEqual({
-          type: 'COMMAND',
-          payload: { name: 'begin-image-upload', uploadId: 'video-anchor', documentEpoch: 0 }
-        });
-        await emit('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          uploadId: 'video-anchor',
-          documentEpoch: 0,
-          accepted: true
-        });
-        await waitFor(() => expect(pickAttachments).toHaveBeenCalledWith('video', true, expect.any(Function)));
+        await completeKeyboardAction(() => request('video-upload-1', 'upload-video', { uploadId: 'video-anchor' }));
+        const anchor = { uploadId: 'video-anchor', documentEpoch: 0 };
+        expect(sent()).toContainEqual(hostCommand('begin-image-upload', anchor));
+        await emit('UPLOAD_COMMAND_RESULT', { command: 'begin-image-upload', ...anchor, accepted: true });
+        await waitFor(() => expect(pickAttachments).toHaveBeenCalledWith('video', 'editor', expect.any(Function)));
         expect(uploads).toBe(1);
 
         if (scenario === 'upload-before-visible-true') {
@@ -929,13 +986,15 @@ describe('Create topic screen', () => {
           await act(() => pendingUpload.resolve(markup));
         }
 
-        const finishWithMarkup = sent().filter(
-          (entry) =>
-            entry.type === 'COMMAND' &&
-            entry.payload.name === 'finish-image-upload' &&
-            typeof entry.payload.markdown === 'string' &&
-            entry.payload.markdown.length > 0
-        );
+        const uploadedCommands = () =>
+          sent().filter(
+            (entry) =>
+              entry.type === 'COMMAND' &&
+              entry.payload.name === 'finish-image-upload' &&
+              typeof entry.payload.markdown === 'string' &&
+              entry.payload.markdown.length > 0
+          );
+        const finishWithMarkup = uploadedCommands();
         const hostResults = sent().flatMap((entry) =>
           entry.type === 'COMMAND' &&
           entry.payload.name === 'host-action-result' &&
@@ -946,14 +1005,9 @@ describe('Create topic screen', () => {
 
         if (scenario === 'route-blur' || scenario === 'owner-obscured') {
           expect(finishWithMarkup).toHaveLength(0);
-          expect(hostResults).toContainEqual({
-            type: 'COMMAND',
-            payload: {
-              name: 'host-action-result',
-              requestId: 'video-upload-1',
-              error: '编辑文档已变化，请重新选择'
-            }
-          });
+          expect(hostResults).toContainEqual(
+            hostCommand('host-action-result', { requestId: 'video-upload-1', error: '编辑文档已变化，请重新选择' })
+          );
           expect(editorBody).toBe(draft.body);
           expect(acceptSnapshot).not.toHaveBeenCalled();
           return;
@@ -964,17 +1018,7 @@ describe('Create topic screen', () => {
           finishWithMarkup,
           errors: hostResults.map((entry) => entry.payload.error).filter(Boolean)
         }).toEqual({
-          finishWithMarkup: [
-            {
-              type: 'COMMAND',
-              payload: {
-                name: 'finish-image-upload',
-                uploadId: 'video-anchor',
-                documentEpoch: 0,
-                markdown: markup
-              }
-            }
-          ],
+          finishWithMarkup: [hostCommand('finish-image-upload', { ...anchor, markdown: markup })],
           errors: []
         });
 
@@ -984,42 +1028,16 @@ describe('Create topic screen', () => {
             ? finishWithMarkup[0].payload.markdown
             : undefined;
         editorBody = `${editorBody}\n${insertedMarkup ?? ''}`;
-        await emit('UPLOAD_COMMAND_RESULT', {
-          command: 'finish-image-upload',
-          uploadId: 'video-anchor',
-          documentEpoch: 0,
-          accepted: true
-        });
-        await emit('SNAPSHOT', {
-          documentEpoch: 0,
-          snapshot: {
-            revision: 1,
-            markdown: editorBody,
-            mode: 'rich',
-            isEmpty: false,
-            validationIssues: [],
-            pendingNodeSeekPolls: []
-          }
-        });
-        expect(sent()).toContainEqual({
-          type: 'COMMAND',
-          payload: { name: 'host-action-result', requestId: 'video-upload-1' }
-        });
+        await emit('UPLOAD_COMMAND_RESULT', { command: 'finish-image-upload', ...anchor, accepted: true });
+        await emit('SNAPSHOT', { documentEpoch: 0, snapshot: nonEmptyRichSnapshot(1, editorBody) });
+        expect(sent()).toContainEqual(hostCommand('host-action-result', { requestId: 'video-upload-1' }));
         expect(editorBody).toContain(markup);
         expect(acceptSnapshot).toHaveBeenCalledWith(expect.objectContaining({ markdown: editorBody }), draft.id);
 
         if (scenario === 'upload-before-visible-true') {
           await view.rerender(<NativeStackHarness appActive />);
           expect(uploads).toBe(1);
-          expect(
-            sent().filter(
-              (entry) =>
-                entry.type === 'COMMAND' &&
-                entry.payload.name === 'finish-image-upload' &&
-                typeof entry.payload.markdown === 'string' &&
-                entry.payload.markdown.length > 0
-            )
-          ).toHaveLength(1);
+          expect(uploadedCommands()).toHaveLength(1);
         }
       } finally {
         ReactNative.AppState.currentState = initialAppState;
@@ -1037,31 +1055,9 @@ describe('Create topic screen', () => {
       isAttachmentUploadInProgress: () => inProgress
     };
     const view = await renderDraft(draft, overrides);
-    const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
-    await fireEvent(webView, 'loadEnd');
-    await emit('READY', { documentEpoch: 0, revision: 0 });
-    await emit('TOOLBAR_STATE', {
-      documentEpoch: 0,
-      state: {
-        blockquote: false,
-        bold: false,
-        bulletList: false,
-        code: false,
-        codeBlock: false,
-        heading: 0,
-        italic: false,
-        orderedList: false,
-        strike: false,
-        table: false,
-        taskList: false,
-        underline: false,
-        link: false,
-        imageBusy: false,
-        builder: null,
-        mode: 'rich'
-      }
-    });
+    const { webView, emit, load, request } = editorBridge(view);
+    await load();
+    await emit('TOOLBAR_STATE', { documentEpoch: 0, state: readyToolbar });
     const imageButton = view.getByLabelText('图片');
     expect(imageButton).toBeEnabled();
     webView.props.postMessageMock.mockClear();
@@ -1069,38 +1065,15 @@ describe('Create topic screen', () => {
     // The upload reservation is already owned even before React renders attachmentPhase.
     inProgress = true;
     await fireEvent.press(imageButton);
-    await completeKeyboardAction(() =>
-      emit('REQUEST_HOST_ACTION', {
-        requestId: 'queued-toolbar-upload',
-        action: 'upload-image',
-        data: { documentEpoch: 0, uploadId: 'other-image' }
-      })
-    );
+    await completeKeyboardAction(() => request('queued-toolbar-upload', 'upload-image', { uploadId: 'other-image' }));
     const commands = postedMessages(webView);
-    expect(commands).toContainEqual({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: 'queued-toolbar-upload',
-        error: '请等待当前上传完成'
-      }
-    });
-    expect(commands).not.toContainEqual({
-      type: 'COMMAND',
-      payload: {
-        name: 'toolbar-action',
-        documentEpoch: 0,
-        action: 'upload-image'
-      }
-    });
-    expect(commands).not.toContainEqual({
-      type: 'COMMAND',
-      payload: {
-        name: 'begin-image-upload',
-        documentEpoch: 0,
-        uploadId: 'other-image'
-      }
-    });
+    expect(commands).toContainEqual(
+      hostCommand('host-action-result', { requestId: 'queued-toolbar-upload', error: '请等待当前上传完成' })
+    );
+    expect(commands).not.toContainEqual(hostCommand('toolbar-action', { documentEpoch: 0, action: 'upload-image' }));
+    expect(commands).not.toContainEqual(
+      hostCommand('begin-image-upload', { documentEpoch: 0, uploadId: 'other-image' })
+    );
 
     await view.rerender(draftScreen(draft, { ...overrides, attachmentPhase: 'uploading' }));
     expect(view.getByLabelText('图片')).toBeDisabled();
@@ -1127,27 +1100,19 @@ describe('Create topic screen', () => {
     const draft = draftFor('linuxdo');
     const url = 'https://cdn.example.invalid/image.png';
     const shortUrl = 'upload://panel-photo.png';
-    const resolveUpload = jest.fn<Controller['editorServices']['resolveUpload']>(async () => url);
+    const resolveUpload = jest.fn<Controller['editorServices']['onResolveLinuxDoUpload']>(async () => url);
     const overrides: Partial<Controller> = {
       attachmentPhase: 'uploading',
       isAttachmentUploadInProgress: () => true,
-      editorServices: { ...controllerFor(draft).editorServices, resolveUpload }
+      editorServices: { ...controllerFor(draft).editorServices, onResolveLinuxDoUpload: resolveUpload }
     };
     const view = await renderDraft(draft, overrides);
-    const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
-    await fireEvent(webView, 'loadEnd');
-    await emit('READY', { documentEpoch: 0, revision: 0 });
-    await emit('REQUEST_HOST_ACTION', {
-      requestId: 'panel-image-url',
-      action: 'resolve-linuxdo-upload',
-      documentEpoch: 0,
-      data: { shortUrl }
-    });
-    expect(postedMessages(webView)).toContainEqual({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: 'panel-image-url', result: { url } }
-    });
+    const { webView, load, request } = editorBridge(view);
+    await load();
+    await request('panel-image-url', 'resolve-linuxdo-upload', { shortUrl });
+    expect(postedMessages(webView)).toContainEqual(
+      hostCommand('host-action-result', { requestId: 'panel-image-url', result: { url } })
+    );
     expect(resolveUpload).toHaveBeenCalledWith(shortUrl);
   });
 
@@ -1156,35 +1121,19 @@ describe('Create topic screen', () => {
     const draft = draftFor('yaohuo');
     const pickAttachments = jest.fn<Controller['pickAttachments']>();
     const view = await renderDraft(draft, { context: null, pickAttachments });
-    const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
-    await fireEvent(webView, 'loadEnd');
-    await emit('READY', { documentEpoch: 0, revision: 0 });
+    const { webView, load, request } = editorBridge(view);
+    await load();
     webView.props.postMessageMock.mockClear();
     jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mockClear();
 
-    await emit('REQUEST_HOST_ACTION', {
-      requestId: 'video-without-rules',
-      action: 'upload-video',
-      data: { documentEpoch: 0, uploadId: 'without-rules' }
-    });
-    expect(postedMessages(webView)).toContainEqual({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: 'video-without-rules',
-        error: '请先加载当前站点的发帖设置'
-      }
-    });
+    await request('video-without-rules', 'upload-video', { uploadId: 'without-rules' });
+    expect(postedMessages(webView)).toContainEqual(
+      hostCommand('host-action-result', { requestId: 'video-without-rules', error: '请先加载当前站点的发帖设置' })
+    );
     expect(jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand)).not.toHaveBeenCalled();
-    expect(postedMessages(webView)).not.toContainEqual({
-      type: 'COMMAND',
-      payload: {
-        name: 'begin-image-upload',
-        documentEpoch: 0,
-        uploadId: 'without-rules'
-      }
-    });
+    expect(postedMessages(webView)).not.toContainEqual(
+      hostCommand('begin-image-upload', { documentEpoch: 0, uploadId: 'without-rules' })
+    );
     expect(pickAttachments).not.toHaveBeenCalled();
     await view.unmount();
   });
@@ -1222,10 +1171,7 @@ describe('Create topic screen', () => {
       [120, KeyboardState.CLOSING, 96],
       [0, KeyboardState.CLOSED, 0]
     ] as const) {
-      mockKeyboardStreams.forEach((keyboard) => {
-        keyboard.height.value = height;
-        keyboard.state.value = state;
-      });
+      setKeyboardValues(height, state);
       expect(padding()).toBe(expectedPadding);
     }
   });
@@ -1298,9 +1244,8 @@ describe('Create topic screen', () => {
   it('releases the page keyboard viewport while a modal or another activity owns input', async () => {
     mockUseRealEditor = true;
     const view = await renderDraft(draftFor('nodeseek'));
-    const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', webViewMessage({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }));
+    const { webView, load } = editorBridge(view);
+    await load();
     const messages = () => postedMessages(webView);
     const padding = keyboardPaddingReader(view);
     expect(mockKeyboardStreams.size).toBe(1);
@@ -1379,32 +1324,20 @@ describe('Create topic screen', () => {
   });
 
   it('waits for the embedded viewport native hide completion before dispatching an image picker', async () => {
-    const frames: FrameRequestCallback[] = [];
-    const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
+    const { frame, drawFrame } = captureAnimationFrames();
     try {
       const view = await renderDraft(draftFor('nodeseek'));
-      const keyboardFrame = async (height: number, state: number) =>
-        act(() => {
-          mockKeyboardStreams.forEach((keyboard) => {
-            keyboard.height.value = height;
-            keyboard.state.value = state;
-          });
-          mockKeyboardFrames.forEach((callback) => callback());
-          frames.splice(0).forEach((callback) => callback(0));
-        });
-      await keyboardFrame(336, KeyboardState.CLOSING);
+      const advance = (height: number, state: number) => keyboardFrame(height, state, drawFrame);
+      await advance(336, KeyboardState.CLOSING);
       const opened = jest.fn();
       const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
       const waiting = mockStructuredProps.awaitKeyboardSettled!().then(opened);
-      await keyboardFrame(0, KeyboardState.CLOSING);
+      await advance(0, KeyboardState.CLOSING);
       expect(opened).not.toHaveBeenCalled();
       await act(() => acknowledgeKeyboardHidesSince(firstCommand));
-      await keyboardFrame(0, KeyboardState.CLOSED);
+      await advance(0, KeyboardState.CLOSED);
       expect(opened).not.toHaveBeenCalled();
-      await keyboardFrame(0, KeyboardState.CLOSED);
+      await advance(0, KeyboardState.CLOSED);
       await waiting;
       expect(opened).toHaveBeenCalledTimes(1);
       expect(mockKeyboardStreams.size).toBe(1);
@@ -1435,12 +1368,7 @@ describe('Create topic screen', () => {
           if (collapsed) expect(StyleSheet.flatten(button.props.style).flexShrink).toBe(1);
         }
       };
-      await act(() => {
-        mockKeyboardStreams.forEach((keyboard) => {
-          keyboard.height.value = 283;
-        });
-        mockKeyboardFrames.forEach((frame) => frame());
-      });
+      await applyInsets(283);
       expectMetadata(true);
       const title = view.getByLabelText('帖子标题', { includeHiddenElements: true });
       await fireEvent(title, 'focus');
@@ -1451,12 +1379,7 @@ describe('Create topic screen', () => {
       expectMetadata(true);
       // Native insets reach zero before the queued React keyboard update commits.
       mockQueuedJS = [];
-      await act(() => {
-        mockKeyboardStreams.forEach((keyboard) => {
-          keyboard.height.value = 0;
-        });
-        mockKeyboardFrames.forEach((frame) => frame());
-      });
+      await applyInsets(0);
       expectMetadata(true);
       await act(() => {
         const queued = mockQueuedJS!;
@@ -1469,47 +1392,32 @@ describe('Create topic screen', () => {
     }
   });
   it('keeps metadata compact while a tools-to-body return waits for its first native keyboard frame', async () => {
-    mockUseRealEditor = true;
-    const view = await renderDraft(draftFor('linuxdo'));
-    const webView = view.getByTestId('structured-composer-webview');
-    const source = webView.props.source;
-    const send = async (type: string, payload: object) => {
-      await fireEvent(webView, 'message', webViewMessage({ type, payload }));
-    };
-    await send('READY', { documentEpoch: 0, revision: 0 });
+    const { view, webView, send, initialSource, expectExpanded, returnFromPanel } =
+      await renderKeyboardEditor('linuxdo');
     await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-    await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
-    await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
+    await returnFromPanel();
     expect(view.queryByLabelText('帖子标题')).toBeNull();
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
     expect(webView.props.requestFocusMock).toHaveBeenCalledTimes(1);
     await keyboardFrame(283);
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
     await keyboardFrame(0);
-    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-    expect(view.queryByLabelText('查看标题与标签')).toBeNull();
+    expectExpanded();
     await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
     await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
     expect(view.getByLabelText('帖子标题')).toBeTruthy();
     expect(view.getByTestId('structured-composer-webview')).toBe(webView);
-    expect(webView.props.source).toBe(source);
+    expect(webView.props.source).toBe(initialSource);
     expect(JSON.parse(view.getByTestId('draft-state').props.children).body).toBe('正文');
   });
   it('does not retain a handoff when the body already owns an open keyboard without a tools panel', async () => {
-    mockUseRealEditor = true;
-    const view = await renderDraft(draftFor('linuxdo'));
-    const editor = view.getByTestId('structured-composer-webview');
-    const send = async (type: string, payload: object) => {
-      await fireEvent(editor, 'message', webViewMessage({ type, payload }));
-    };
-    await send('READY', { documentEpoch: 0, revision: 0 });
+    const { view, webView: editor, send, expectExpanded } = await renderKeyboardEditor('linuxdo');
     await keyboardFrame(283, KeyboardState.OPEN);
     await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
     await keyboardFrame(120, KeyboardState.CLOSING);
     await keyboardFrame(0, KeyboardState.CLOSED);
-    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-    expect(view.queryByLabelText('查看标题与标签')).toBeNull();
+    expectExpanded();
     expect(view.getByTestId('structured-composer-webview')).toBe(editor);
   });
   it.each([
@@ -1520,19 +1428,12 @@ describe('Create topic screen', () => {
   ] as const)(
     'keeps the $source return pending through an older keyboard hide (finishesHide=$finishesHide)',
     async ({ source, finishesHide }) => {
-      mockUseRealEditor = true;
-      const view = await renderDraft(draftFor(source));
-      const editor = view.getByTestId('structured-composer-webview');
-      const send = async (type: string, payload: object) => {
-        await fireEvent(editor, 'message', webViewMessage({ type, payload }));
-      };
-      await send('READY', { documentEpoch: 0, revision: 0 });
+      const { view, webView: editor, send, expectExpanded, returnFromPanel } = await renderKeyboardEditor(source);
       await keyboardFrame(283, KeyboardState.OPEN);
       await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
       // A return intent can reach JS before the old hide has reached zero.
       await keyboardFrame(240, KeyboardState.CLOSING);
-      await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
-      await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
+      await returnFromPanel();
       await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
       expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
       if (finishesHide) {
@@ -1547,8 +1448,7 @@ describe('Create topic screen', () => {
       // Once the new keyboard owns focus, a later ordinary hide must expand metadata.
       await keyboardFrame(120, KeyboardState.CLOSING);
       await keyboardFrame(0, KeyboardState.CLOSED);
-      expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-      expect(view.queryByLabelText('查看标题与标签')).toBeNull();
+      expectExpanded();
       expect(view.getByTestId('structured-composer-webview')).toBe(editor);
       expect(JSON.parse(view.getByTestId('draft-state').props.children).body).toBe('正文');
     }
@@ -1570,17 +1470,9 @@ describe('Create topic screen', () => {
   it.each(['title', 'inactive', 'read-only', 'new-draft', 'panel', 'preview'] as const)(
     'cancels an unstarted body keyboard handoff when the %s takes ownership',
     async (owner) => {
-      mockUseRealEditor = true;
-      const draft = draftFor('linuxdo');
-      const view = await renderDraft(draft);
-      const webView = view.getByTestId('structured-composer-webview');
-      const send = async (type: string, payload: object) => {
-        await fireEvent(webView, 'message', webViewMessage({ type, payload }));
-      };
-      await send('READY', { documentEpoch: 0, revision: 0 });
+      const { view, draft, send, expectExpanded, returnFromPanel } = await renderKeyboardEditor('linuxdo');
       await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
-      await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
-      await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
+      await returnFromPanel();
       expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
       if (owner === 'title') {
         const title = view.getByLabelText('帖子标题', { includeHiddenElements: true });
@@ -1601,8 +1493,7 @@ describe('Create topic screen', () => {
         await send('REQUEST_HOST_ACTION', { requestId: 'preview', action: 'preview-topic' });
         await send('REQUEST_HOST_ACTION', { requestId: 'edit', action: 'preview-topic' });
       }
-      expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-      expect(view.queryByLabelText('查看标题与标签')).toBeNull();
+      expectExpanded();
       expect(JSON.parse(view.getByTestId('draft-state').props.children).body).toBe('正文');
     }
   );
@@ -1651,7 +1542,7 @@ describe('Create topic screen', () => {
       }
       const onPickerOpening = jest.fn();
       await completeKeyboardAction(() => mockStructuredProps.onUploadImage?.(onPickerOpening));
-      expect(pickAttachments).toHaveBeenCalledWith('image', true, onPickerOpening);
+      expect(pickAttachments).toHaveBeenCalledWith('image', 'editor', onPickerOpening);
       await openTopicMore(view);
       const label = source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
       await press(view.getByLabelText(label));
@@ -1667,24 +1558,14 @@ describe('Create topic screen', () => {
     await renderDraft(draft, { pickAttachments });
     const onPickerOpening = jest.fn();
     expect(await mockStructuredProps.onUploadVideo?.(onPickerOpening)).toBe(markup);
-    expect(pickAttachments).toHaveBeenCalledWith('video', true, onPickerOpening);
+    expect(pickAttachments).toHaveBeenCalledWith('video', 'editor', onPickerOpening);
   });
 
   it('keeps uploaded images out of the LinuxDo file panel while retaining both records', async () => {
     const draft = draftFor('linuxdo');
     draft.attachments = [
       photoAttachment('file:///draft/photo.png', 'uploaded'),
-      {
-        id: 'file',
-        uri: 'file:///draft/a.txt',
-        name: 'a.txt',
-        size: 100,
-        mimeType: 'text/plain',
-        kind: 'attachment',
-        status: 'uploaded',
-        description: '',
-        markup: '[a.txt|attachment](upload://a.txt)'
-      }
+      uploadedFile('file', 'file:///draft/a.txt', '[a.txt|attachment](upload://a.txt)')
     ];
     const view = await renderDraft(draft);
     await openTopicMore(view);
@@ -1708,19 +1589,7 @@ describe('Create topic screen', () => {
         photoAttachment('file:///photo.png', 'uploaded'),
         ...(kind === 'image-only'
           ? []
-          : [
-              {
-                id: 'document',
-                uri: 'file:///a.pdf',
-                name: 'a.pdf',
-                size: 100,
-                mimeType: 'application/pdf',
-                kind: 'attachment' as const,
-                status: 'uploaded' as const,
-                description: '',
-                markup: '[a.pdf|attachment](upload://a.pdf)'
-              }
-            ])
+          : [uploadedFile('document', 'file:///a.pdf', '[a.pdf|attachment](upload://a.pdf)')])
       ];
       const context = { ...linuxdoContext, allowedExtensions: kind === 'file-mixed' ? ['png'] : ['pdf'] };
       if (kind === 'unknown-file') {
@@ -1803,9 +1672,9 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('重试上传 failed.png')).toBeTruthy();
     expect(view.getAllByText(/上传结果待核对/)).toHaveLength(2);
     await press(view.getByLabelText('核对后重传 unknown.png'));
-    expect(uploadFiles).toHaveBeenCalledWith([draft.attachments[3]]);
+    expect(uploadFiles).toHaveBeenCalledWith([draft.attachments[3]], 'panel');
     await press(view.getByLabelText('上传并插入 queued.png'));
-    expect(uploadFiles).toHaveBeenCalledWith([draft.attachments[0]]);
+    expect(uploadFiles).toHaveBeenCalledWith([draft.attachments[0]], 'panel');
     expect(view.getByText('移出草稿不会删除已插入的正文链接，也不会删除网站上的文件。')).toBeTruthy();
     await fireEvent(view.getByLabelText('queued.png 缩略图'), 'error');
     expect(view.queryByLabelText('queued.png 缩略图')).toBeNull();
@@ -1848,7 +1717,7 @@ describe('Create topic screen', () => {
       const onCheckAccount = jest.fn();
       const session = {
         ...sessions.yaohuo,
-        canWrite: false,
+        hasConfirmedAccount: false,
         identityTrust: 'unknown' as const,
         isVerifying: state === 'checking',
         ...(state === 'restore' ? { restoreFailed: true as const } : {}),
@@ -1909,18 +1778,11 @@ describe('Create topic screen', () => {
       const draft = draftFor(source);
       const editorRef = createRef<StructuredReplyComposerHandle>();
       const view = await renderDraft(draft, { editorRef });
-      const webView = view.getByTestId('structured-composer-webview');
+      const { webView, load, emit } = editorBridge(view);
       const postMessage = webView.props.postMessageMock;
-      await fireEvent(webView, 'loadEnd');
-      await fireEvent(
-        webView,
-        'message',
-        webViewMessage({ type: 'READY', payload: { revision: 0, documentEpoch: 0 } })
-      );
+      await load();
       const { pending } = await act(() => ({ pending: editorRef.current!.requestSnapshot() }));
-      const request = postMessage.mock.calls
-        .map(([raw]: [string]) => JSON.parse(raw))
-        .findLast((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT');
+      const request = postedMessages(webView).findLast((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT');
       const nextSessions = {
         ...sessions,
         [source]: {
@@ -1937,28 +1799,10 @@ describe('Create topic screen', () => {
       expect(
         view.getByTestId('structured-composer-webview', { includeHiddenElements: true }).props.postMessageMock
       ).toBe(postMessage);
-      const latest = {
-        revision: 1,
-        markdown: '尚未自动保存的输入',
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      };
-      await fireEvent(
-        webView,
-        'message',
-        webViewMessage({
-          type: 'SNAPSHOT',
-          payload: { requestId: request.payload.requestId, documentEpoch: 0, snapshot: latest }
-        })
-      );
+      const latest = nonEmptyRichSnapshot(1, '尚未自动保存的输入');
+      await emit('SNAPSHOT', { requestId: request.payload.requestId, documentEpoch: 0, snapshot: latest });
       await expect(pending!).resolves.toEqual(latest);
-      expect(
-        postMessage.mock.calls
-          .map(([raw]: [string]) => JSON.parse(raw))
-          .filter((event: { type: string }) => event.type === 'INIT')
-      ).toHaveLength(0);
+      expect(postedMessages(webView).filter((event: { type: string }) => event.type === 'INIT')).toHaveLength(0);
     }
   );
   it.each(['account', 'source'] as const)(
@@ -2090,15 +1934,8 @@ describe('Create topic screen', () => {
 
   it('keeps selected tags removable at the limit and retains them when finishing the panel', async () =>
     withTagSearchFakeTimers(async () => {
-      const draft = draftFor('linuxdo');
-      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-      draft.tags = [{ id: 1, name: '技术' }];
-      const searchTags = jest.fn<Controller['searchTags']>(async () => ({
-        tags: [
-          { id: 1, name: '技术' },
-          { id: 2, name: '交流' }
-        ]
-      }));
+      const draft = draftWithTag(1, '技术');
+      const searchTags = jest.fn<Controller['searchTags']>(async () => availableTags());
       const view = await renderDraft(draft, { searchTags, context: { ...linuxdoContext, maxTags: 1 } });
       await press(view.getByLabelText('标签 1'));
       await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked());
@@ -2123,9 +1960,7 @@ describe('Create topic screen', () => {
     'does not create infra when a result or the selection already contains Infra (selected $selected)',
     async ({ selected, serverTags }) =>
       withTagSearchFakeTimers(async () => {
-        const draft = draftFor('linuxdo');
-        if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-        if (selected) draft.tags = [{ id: 10, name: 'Infra' }];
+        const draft = selected ? draftWithTag(10, 'Infra') : draftFor('linuxdo');
         const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: serverTags }));
         const view = await renderDraft(draft, { searchTags });
         await press(view.getByLabelText(selected ? '标签 1' : '选择标签'));
@@ -2138,9 +1973,7 @@ describe('Create topic screen', () => {
 
   it('treats two result IDs with the same tag name as one selection', async () =>
     withTagSearchFakeTimers(async () => {
-      const draft = draftFor('linuxdo');
-      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-      draft.tags = [{ id: 10, name: 'Infra' }];
+      const draft = draftWithTag(10, 'Infra');
       const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: [{ id: 20, name: 'infra' }] }));
       const view = await renderDraft(draft, { searchTags });
       await press(view.getByLabelText('标签 1'));
@@ -2151,16 +1984,7 @@ describe('Create topic screen', () => {
 
   it('selects tags locally and refreshes stale rules once when reopening', async () =>
     withTagSearchFakeTimers(async () => {
-      const candidates = {
-        tags: [
-          { id: 1, name: '技术' },
-          { id: 2, name: '交流' }
-        ]
-      };
-      const searchTags = jest
-        .fn<Controller['searchTags']>()
-        .mockResolvedValueOnce(candidates)
-        .mockResolvedValue(candidates);
+      const searchTags = jest.fn<Controller['searchTags']>().mockResolvedValue(availableTags());
       const view = await renderDraft(draftFor('linuxdo'), { searchTags });
       await press(view.getByLabelText('选择标签'));
       expect(view.getByText('正在读取可用标签…')).toBeTruthy();
@@ -2200,14 +2024,12 @@ describe('Create topic screen', () => {
 
   it('does not cancel or repeat an in-flight search when removing a selected tag', async () =>
     withTagSearchFakeTimers(async () => {
-      let resolveSearch!: (result: TopicTagSearchResult) => void;
-      const draft = draftFor('linuxdo');
-      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-      draft.tags = [{ id: 1, name: '技术' }];
+      const pending = Promise.withResolvers<TopicTagSearchResult>();
+      const draft = draftWithTag(1, '技术');
       const searchTags = jest
         .fn<Controller['searchTags']>()
         .mockResolvedValueOnce({ tags: [{ id: 2, name: '交流' }] })
-        .mockImplementationOnce(() => new Promise((resolve) => (resolveSearch = resolve)));
+        .mockImplementationOnce(() => pending.promise);
       const view = await renderDraft(draft, { searchTags });
       await press(view.getByLabelText('标签 1'));
       await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeTruthy());
@@ -2217,7 +2039,7 @@ describe('Create topic screen', () => {
       await press(view.getByLabelText('移除标签 技术'));
       expect(signal?.aborted).toBe(false);
       await act(async () =>
-        resolveSearch({ tags: [{ id: 3, name: '新候选' }], requiredGroup: { name: '旧规则', minCount: 1 } })
+        pending.resolve({ tags: [{ id: 3, name: '新候选' }], requiredGroup: { name: '旧规则', minCount: 1 } })
       );
       expect(view.getByRole('checkbox', { name: '标签 新候选' })).toBeTruthy();
       expect(view.queryByText(/旧规则/)).toBeNull();
@@ -2230,39 +2052,27 @@ describe('Create topic screen', () => {
     'cancels a %s tag panel search and never reuses candidates across categories',
     async (hidden) =>
       withTagSearchFakeTimers(async () => {
-        let resolveOld!: (result: TopicTagSearchResult) => void;
+        const cancelled = Promise.withResolvers<TopicTagSearchResult>();
         const searchTags = jest
           .fn<Controller['searchTags']>()
           .mockResolvedValueOnce({ tags: [{ name: '原版块候选' }] })
-          .mockImplementationOnce(
-            () =>
-              new Promise((resolve) => {
-                resolveOld = resolve;
-              })
-          )
+          .mockImplementationOnce(() => cancelled.promise)
           .mockResolvedValue({ tags: [{ name: '新版块候选' }] });
         const initialDraft = draftFor('linuxdo');
         const view = await renderDraft(initialDraft, { searchTags });
         await press(view.getByLabelText('选择标签'));
         await waitFor(() => expect(view.getByLabelText('标签 原版块候选')).toBeTruthy());
-        await view.rerender(draftScreen(initialDraft, { searchTags, draft: { ...initialDraft, categoryId: '2' } }));
+        const next = { searchTags, draft: { ...initialDraft, categoryId: '2' } };
+        await view.rerender(draftScreen(initialDraft, next));
         expect(view.queryByLabelText('标签 原版块候选')).toBeNull();
         await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
         const signal = searchTags.mock.calls[1][1];
         if (hidden === 'closed') await press(view.getByRole('button', { name: '完成' }));
-        else
-          await view.rerender(
-            <Harness
-              active={false}
-              initialDraft={initialDraft}
-              overrides={{ searchTags, draft: { ...initialDraft, categoryId: '2' } }}
-            />
-          );
+        else await view.rerender(<Harness active={false} initialDraft={initialDraft} overrides={next} />);
         expect(signal?.aborted).toBe(true);
-        await act(async () => resolveOld({ tags: [{ name: '取消的候选' }] }));
+        await act(async () => cancelled.resolve({ tags: [{ name: '取消的候选' }] }));
         if (hidden === 'closed') await press(view.getByLabelText('选择标签'));
-        else
-          await view.rerender(draftScreen(initialDraft, { searchTags, draft: { ...initialDraft, categoryId: '2' } }));
+        else await view.rerender(draftScreen(initialDraft, next));
         expect(view.queryByLabelText('标签 取消的候选')).toBeNull();
         await waitFor(() => expect(view.getByLabelText('标签 新版块候选')).toBeTruthy());
       })
@@ -2270,22 +2080,19 @@ describe('Create topic screen', () => {
 
   it('ignores late tag results after query changes and retries a failed search', async () =>
     withTagSearchFakeTimers(async () => {
-      let resolveOld: ((result: TopicTagSearchResult) => void) | undefined;
+      const old = Promise.withResolvers<TopicTagSearchResult>();
       const searchTags = jest.fn<Controller['searchTags']>(async (query) => {
-        if (query === 'old')
-          return new Promise((resolve) => {
-            resolveOld = resolve;
-          });
+        if (query === 'old') return old.promise;
         throw new Error('标签连接暂时不可用');
       });
       const view = await renderDraft(draftFor('linuxdo'), { searchTags });
       await press(view.getByLabelText('选择标签'));
       await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
-      await waitFor(() => expect(resolveOld).toBeDefined());
+      await waitFor(() => expect(searchTags).toHaveBeenCalledWith('old', expect.any(AbortSignal)));
       await fireEvent.changeText(view.getByLabelText('搜索标签'), 'new');
       await waitFor(() => expect(view.getByRole('button', { name: '重试读取标签' })).toBeTruthy());
       expect(view.getByText('标签连接暂时不可用')).toBeTruthy();
-      await act(async () => resolveOld!({ tags: [{ name: '旧结果' }] }));
+      await act(async () => old.resolve({ tags: [{ name: '旧结果' }] }));
       expect(view.queryByLabelText('标签 旧结果')).toBeNull();
       searchTags.mockResolvedValue({ tags: [{ name: '新结果' }] });
       await press(view.getByRole('button', { name: '重试读取标签' }));
@@ -2343,7 +2150,7 @@ describe('Create topic screen', () => {
     await press(view.getByLabelText('编辑说明 a.txt'));
     expect(view.getByLabelText('a.txt 文件说明').props.value).toBe('本地文件介绍');
     await press(view.getByLabelText('选择本地文件'));
-    expect(pickAttachments).toHaveBeenCalledWith('yaohuo-file');
+    expect(pickAttachments).toHaveBeenCalledWith('yaohuo-file', 'panel');
     const state = JSON.parse(
       view.getByTestId('draft-state', { includeHiddenElements: true }).props.children
     ) as TopicDraft;
@@ -2412,12 +2219,7 @@ describe('Create topic screen', () => {
         overrides={{
           acknowledgeUnknown,
           attempt: {
-            id: 'unknown-post',
-            source: draft.source,
-            identityKey: draft.identityKey,
-            draftId: draft.id,
-            revision: draft.revision,
-            startedAt: 1,
+            ...draftAttempt(draft, 'unknown-post'),
             status: 'unknown',
             result: { status: 'unknown', message }
           }
@@ -2504,7 +2306,7 @@ describe('Create topic screen', () => {
     expect(mockStructuredProps.readOnly).toBe(false);
     expect(view.getByLabelText('选择附件')).toBeEnabled();
     await press(view.getByLabelText('选择附件'));
-    expect(pickAttachments).toHaveBeenCalledWith('attachment');
+    expect(pickAttachments).toHaveBeenCalledWith('attachment', 'panel');
   });
 
   it('waits for the attachment window native completion despite an earlier keyboardDidHide event', async () => {
@@ -2515,11 +2317,7 @@ describe('Create topic screen', () => {
       .spyOn(ReactNative.UIManager, 'dispatchViewManagerCommand')
       .mockImplementation(() => undefined)
       .mockClear();
-    const frames: FrameRequestCallback[] = [];
-    const requestFrame = jest
-      .spyOn(globalThis, 'requestAnimationFrame')
-      .mockImplementation((callback) => frames.push(callback));
-    const drawFrame = () => frames.splice(0).forEach((callback) => callback(performance.now()));
+    const { frame: requestFrame, drawFrame } = captureAnimationFrames();
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
     try {
       const view = await renderDraft(draftFor('linuxdo'), { pickAttachments });
@@ -2532,7 +2330,7 @@ describe('Create topic screen', () => {
       const complete = async (testID: string, requestId: number, pressDone: Promise<void>) => {
         await fireEvent(view.getByTestId(testID), 'keyboardHidden', { nativeEvent: { requestId, success: true } });
         await act(async () => {
-          drawFrame();
+          drawFrame(performance.now());
           await pressDone;
         });
       };
@@ -2545,13 +2343,13 @@ describe('Create topic screen', () => {
       expect(pickAttachments).not.toHaveBeenCalled();
       const modalHost = view.getByTestId('composer-modal-keyboard-host');
       await act(() => ReactNative.DeviceEventEmitter.emit('keyboardDidHide', {}));
-      await act(drawFrame);
+      await act(() => drawFrame(performance.now()));
       expect(view.getByTestId('composer-modal-keyboard-host')).toBe(modalHost);
       expect(pickAttachments).not.toHaveBeenCalled();
       expect(command).not.toHaveBeenCalledWith(73, 'cancelHide', [2]);
       await complete('composer-modal-keyboard-host', 2, selection.done);
       expect(pickAttachments).toHaveBeenCalledTimes(1);
-      expect(pickAttachments).toHaveBeenCalledWith('attachment');
+      expect(pickAttachments).toHaveBeenCalledWith('attachment', 'panel');
       await view.unmount();
     } finally {
       requestFrame.mockRestore();
@@ -2565,11 +2363,7 @@ describe('Create topic screen', () => {
     const original = draftFor('linuxdo');
     const replacement = { ...original, id: `${original.id}-replacement` };
     const view = await renderDraft(original);
-    const frames: FrameRequestCallback[] = [];
-    const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
+    const { frame, drawFrame, frames } = captureAnimationFrames();
     try {
       let opening!: Promise<void>;
       const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
@@ -2580,7 +2374,7 @@ describe('Create topic screen', () => {
       expect(frames.length).toBeGreaterThan(0);
       await view.rerender(draftScreen(original, { draft: replacement }));
       await act(async () => {
-        frames.splice(0).forEach((callback) => callback(0));
+        drawFrame();
         await opening;
       });
       expect(view.queryByLabelText('关闭发帖选项')).toBeNull();
@@ -2593,43 +2387,31 @@ describe('Create topic screen', () => {
 
   it('waits for the current tag search and respects both forbidden fields', async () =>
     withTagSearchFakeTimers(async () => {
-      let resolveSearch: ((result: TopicTagSearchResult) => void) | undefined;
-      const searchTags = jest.fn<Controller['searchTags']>(
-        () =>
-          new Promise((resolve) => {
-            resolveSearch = resolve;
-          })
+      const blocked = Promise.withResolvers<TopicTagSearchResult>();
+      const allowed = Promise.withResolvers<TopicTagSearchResult>();
+      const searchTags = jest.fn<Controller['searchTags']>((query) =>
+        query === 'blocked' ? blocked.promise : allowed.promise
       );
       const view = await renderDraft(draftFor('linuxdo'), { searchTags });
       await press(view.getByLabelText('选择标签'));
       await fireEvent.changeText(view.getByLabelText('搜索标签'), 'blocked');
       expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
       await waitFor(() => expect(searchTags).toHaveBeenCalledWith('blocked', expect.any(AbortSignal)));
-      await act(async () => resolveSearch!({ tags: [], forbidden: 'blocked', forbiddenMessage: '原站禁止创建此标签' }));
+      await act(async () =>
+        blocked.resolve({ tags: [], forbidden: 'blocked', forbiddenMessage: '原站禁止创建此标签' })
+      );
       expect(view.getByText('原站禁止创建此标签')).toBeTruthy();
       expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
       await fireEvent.changeText(view.getByLabelText('搜索标签'), 'allowed');
       await waitFor(() => expect(searchTags).toHaveBeenCalledWith('allowed', expect.any(AbortSignal)));
-      await act(async () => resolveSearch!({ tags: [] }));
+      await act(async () => allowed.resolve({ tags: [] }));
       await press(view.getByLabelText('创建标签“allowed”'));
       expect(view.getByLabelText('移除标签 allowed')).toBeTruthy();
     }));
 
   it('opens the failing field panel and retains its file on insertion failure', async () => {
     const initialDraft = draftFor('linuxdo');
-    initialDraft.attachments = [
-      {
-        id: 'a',
-        uri: 'file:///draft/a.pdf',
-        name: 'a.pdf',
-        size: 100,
-        mimeType: 'application/pdf',
-        kind: 'attachment',
-        status: 'uploaded',
-        description: '',
-        markup: '[a](https://example.com/a)'
-      }
-    ];
+    initialDraft.attachments = [uploadedFile('a', 'file:///draft/a.pdf', '[a](https://example.com/a)')];
     const removeAttachment = jest.fn<Controller['removeAttachment']>(async () => undefined);
     const insertMarkup = jest.fn<Controller['insertMarkup']>(async () => {
       throw new Error('编辑器尚未就绪');

@@ -1,4 +1,4 @@
-import type { ComposerHostMessage, composerEditorMessageSchema } from './structuredComposerBridge';
+import type { ComposerHostMessage, ComposerEditorMessage } from './structuredComposerBridge';
 
 type Upload = { readonly id: string; readonly epoch: number };
 type Submission = { readonly epoch: number };
@@ -6,10 +6,7 @@ type CommandPayload = Extract<ComposerHostMessage, { type: 'COMMAND' }>['payload
   uploadId: string;
   documentEpoch: number;
 };
-type CommandResult = Extract<
-  ReturnType<typeof composerEditorMessageSchema.parse>,
-  { type: 'UPLOAD_COMMAND_RESULT' }
->['payload'];
+type CommandResult = Extract<ComposerEditorMessage, { type: 'UPLOAD_COMMAND_RESULT' }>['payload'];
 type PendingCommand = {
   readonly id: string;
   readonly epoch: number;
@@ -89,7 +86,7 @@ export function createComposerWriteOperations(publishSubmission: (submission: Su
         send({ type: 'COMMAND', payload });
       });
     },
-    commandResult(result: CommandResult, documentEpoch: number) {
+    commandResult(result: CommandResult) {
       const pending = command;
       if (
         !pending ||
@@ -100,7 +97,7 @@ export function createComposerWriteOperations(publishSubmission: (submission: Su
         return;
       clearTimeout(pending.timer);
       command = null;
-      if (result.accepted && pending.epoch === documentEpoch) pending.resolve();
+      if (result.accepted) pending.resolve();
       else pending.reject(new Error('编辑器未接受上传位置，请退出预览后重试'));
     }
   };

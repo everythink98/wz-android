@@ -8,7 +8,7 @@ import {
 } from '@/domain/forum/yaohuoTopicManagement';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout, withSingleShotRequest } from '@/platform/network/request';
+import { fetchWithTimeout, withRequestBeforeSend, withSingleShotRequest } from '@/platform/network/request';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
 import {
   extractYaohuoTopicParts,
@@ -124,10 +124,12 @@ function validatedEntry(target: YaohuoTopicOperation) {
 export async function submitYaohuoTopicOperation(
   target: YaohuoTopicOperation,
   password: string | undefined,
-  options: TopicFormOptions & { authorId: string }
+  options: TopicFormOptions & { authorId: string; assertCurrent: () => void }
 ): Promise<YaohuoOperationResult> {
   const entry = validatedEntry(target);
   if (password === '' || (target.kind === 'edit' && password === undefined)) throw new Error('请输入密码');
+  const dispatch = { mayHaveSent: false };
+  const transport = { ...options, fetcher: withRequestBeforeSend(options.fetcher, options.assertCurrent, dispatch) };
   const agent = await resolveWebViewUserAgent(options.userAgent, options.signal);
   const send = (url: string, secret?: string) =>
     fetchWithTimeout(
@@ -147,7 +149,7 @@ export async function submitYaohuoTopicOperation(
         }),
         { owner: 'write', priority: 'write' }
       ),
-      options
+      transport
     );
   try {
     let url = entry;
@@ -173,12 +175,12 @@ export async function submitYaohuoTopicOperation(
     }
     if (target.action.kind === 'del') return isDeletionReceipt(root) ? 'deleted' : 'unknown';
     const { topicId, categoryId } = target.page;
-    const fresh = await readTopicFormPage('manage', '/bbs-' + topicId + '.html', options);
+    const fresh = await readTopicFormPage('manage', '/bbs-' + topicId + '.html', transport);
     const topic = parseYaohuoTopicDocument(fresh.root, fresh.root.toString(), { id: topicId, url: fresh.url });
     return topic.closed && topic.authorId === options.authorId && topic.yaohuoManagement?.categoryId === categoryId
       ? 'ended'
       : 'unknown';
   } catch {
-    return 'unknown';
+    return dispatch.mayHaveSent ? 'unknown' : 'not-sent';
   }
 }

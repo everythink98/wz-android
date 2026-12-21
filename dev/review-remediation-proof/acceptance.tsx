@@ -8,6 +8,7 @@ import { stageProofReader } from '../reader-storage-proof/seed';
 import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { Button, Text, ToastAndroid, View } from 'react-native';
+import { AppComposition } from '@/app/AppComposition';
 import { createEmptyReaderData, MAX_HISTORY_RECORDS, type ReaderData } from '@/domain/reader/readerData';
 import type { ForumNotification, NotificationMarkResult } from '@/domain/notifications/models';
 import {
@@ -105,10 +106,6 @@ function RecoveryProof({
   responder: RefObject<typeof fetch | null>;
 }) {
   const cold = mode === 'cold-recovery';
-  const [AppComposition] = useState(() => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports -- Only this mode owns the production splash lifecycle.
-    return (require('@/app/AppComposition') as typeof import('@/app/AppComposition')).AppComposition;
-  });
   const [mounted, setMounted] = useState(false);
   const [status, setStatus] = useState('准备恢复验收');
   const [notice, setNotice] = useState('');
@@ -387,9 +384,19 @@ function NotificationProof({ token }: { token: string }) {
   };
   const [gateway] = useState(() =>
     createNotificationGateway({
+      privateWriteAllowed: () => true,
+      requestSessionEpoch: () => 0,
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
       sourceAllowed: () => true,
       privateAccessAllowed: () => true,
-      readAccess: () => ({ identityKey: 'nodeseek:917', userId: '917' }),
+      readAccess: () => ({
+        fetcher: async () => {
+          throw new Error('Unexpected notification read');
+        },
+        identityKey: 'nodeseek:917',
+        userId: '917'
+      }),
       adapters: {
         ...notificationAdapters,
         nodeseek: {
@@ -440,7 +447,7 @@ function NotificationProof({ token }: { token: string }) {
     reportReadError: () => undefined,
     sessionEpochs: { nodeseek: 0, linuxdo: 0, yaohuo: 0, v2ex: 0 },
     activeSources: ['nodeseek'],
-    enabledNotificationSources: ['nodeseek'],
+    visibleNotificationSources: ['nodeseek'],
     identityKeys: { nodeseek: 'nodeseek:917' },
     identitySignature: 'nodeseek:917',
     backgroundEnabled: false,

@@ -1,7 +1,7 @@
 import type { Reply } from '@/domain/forum/models';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 
-import type { ReplyCursorPosition } from './replyPagination';
+import type { ReplyCommentIdRefreshTarget, ReplyCursorPosition, ReplyDeletion } from './replyPagination';
 
 export type ReplyFilter = 'all' | 'author' | 'images';
 
@@ -26,10 +26,6 @@ export interface ReplyEditTarget {
   cachedReply?: ReplyEditSnapshot;
 }
 
-type ReplyCommentIdRefreshTarget = { kind: 'comment-id'; commentId: number };
-
-export type ReplyRefreshTarget = ReplyCommentIdRefreshTarget | { kind: 'delete-path'; deletePath: string };
-
 export type ReplyRefreshCommand =
   | { kind: 'manual'; silent?: boolean }
   | { kind: 'partial'; silent?: boolean }
@@ -45,9 +41,8 @@ export type ReplyRefreshCommand =
       position?: ReplyCursorPosition;
       silent?: boolean;
     }
-  | {
+  | (ReplyDeletion & {
       kind: 'deleted';
-      target: ReplyRefreshTarget;
       position?: ReplyCursorPosition;
       silent?: boolean;
-    };
+    });

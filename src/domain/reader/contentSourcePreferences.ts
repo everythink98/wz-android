@@ -2,7 +2,6 @@ import {
   isNotificationSource,
   isSessionSource,
   sourceCatalog,
-  sourcesInCatalogOrder,
   sourceValues,
   type Source
 } from '@/domain/forum/sourceCatalog';
@@ -10,6 +9,11 @@ import {
 export interface ContentSourcePreference {
   source: Source;
   enabled: boolean;
+}
+
+export interface CommittedContentSources {
+  enabled: readonly Source[];
+  disableCounts: Partial<Record<Source, number>>;
 }
 
 export type ContentSourceEdit =
@@ -88,20 +92,53 @@ export function normalizeContentSourcePreferences(
   return normalized;
 }
 
-export function projectContentSourcePreferences(value: unknown, settled = true) {
+function selectSources(preferences: readonly ContentSourcePreference[]) {
   const orderedSources: Source[] = [];
   const enabledSources: Source[] = [];
-  if (settled) {
-    for (const { source, enabled } of normalizeContentSourcePreferences(value)) {
-      orderedSources.push(source);
-      if (enabled) enabledSources.push(source);
-    }
+  for (const { source, enabled } of preferences) {
+    orderedSources.push(source);
+    if (enabled) enabledSources.push(source);
   }
   return {
     orderedSources,
     enabledSources,
-    enabledSourcesKey: sourcesInCatalogOrder(enabledSources).join(','),
     sessionSources: enabledSources.filter(isSessionSource),
     notificationSources: enabledSources.filter(isNotificationSource)
+  };
+}
+
+export function projectContentSourcePreferences(value: unknown, settled = true) {
+  return selectSources(settled ? normalizeContentSourcePreferences(value) : []);
+}
+
+export function commitContentSources(
+  preferences: readonly ContentSourcePreference[],
+  previous?: CommittedContentSources
+): CommittedContentSources {
+  const enabled = preferences.filter((entry) => entry.enabled).map((entry) => entry.source);
+  const revoked = (previous?.enabled ?? sourceValues).filter((source) => !enabled.includes(source));
+  if (previous && !revoked.length && previous.enabled.length === enabled.length) return previous;
+  // Two SQLite commits can share one render. A re-enable must not erase an earlier revocation.
+  const disableCounts = { ...previous?.disableCounts };
+  for (const source of revoked) disableCounts[source] = (disableCounts[source] ?? 0) + 1;
+  return { enabled, disableCounts };
+}
+
+export function projectReaderSources(
+  visible: readonly ContentSourcePreference[],
+  committed: CommittedContentSources | undefined
+) {
+  // Recovery has default settings for rendering, but has yet to restore any source permissions.
+  const selection = selectSources(committed ? visible : []);
+  return {
+    orderedSources: selection.orderedSources,
+    visibleContentSources: selection.enabledSources,
+    visibleSessionSources: selection.sessionSources,
+    visibleNotificationSources: selection.notificationSources,
+    hasCommittedSourceSettings: committed !== undefined,
+    persistedNotificationAccess: {
+      enabled: committed?.enabled.filter(isNotificationSource) ?? [],
+      disableCounts: committed?.disableCounts ?? {}
+    }
   };
 }

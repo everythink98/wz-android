@@ -133,14 +133,15 @@ function topicIdValue(id: string) {
 }
 
 function assertYaohuoTopicIdentity(responseUrl: string, id: string) {
+  let url: URL;
   try {
-    const url = new URL(responseUrl);
-    const responseId = url.searchParams.get('id') || url.pathname.match(/\/bbs-(\d+)\.html$/i)?.[1];
-    if (responseId && topicIdValue(responseId) !== topicIdValue(id)) {
-      throw new Error('妖火主题身份不一致');
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message === '妖火主题身份不一致') throw error;
+    url = new URL(responseUrl);
+  } catch {
+    return;
+  }
+  const responseId = url.searchParams.get('id') || url.pathname.match(/\/bbs-(\d+)\.html$/i)?.[1];
+  if (responseId && topicIdValue(responseId) !== topicIdValue(id)) {
+    throw new Error('妖火主题身份不一致');
   }
 }
 
@@ -154,7 +155,7 @@ type YaohuoListRequest = DirectRequestOptions & {
   yaohuoFetcher?: Fetcher;
 };
 
-export async function getYaohuoFeedDirect(options: YaohuoListRequest): Promise<FeedResponse> {
+export async function getYaohuoFeedDirect(options: YaohuoListRequest): Promise<FeedResponse<string>> {
   return readYaohuoList(
     { kind: 'feed', classId: options.category?.trim() || undefined, scope: options.scope },
     options

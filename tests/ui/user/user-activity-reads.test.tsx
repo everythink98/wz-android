@@ -5,7 +5,6 @@ import { createNavigationContainerRef, NavigationContainer } from '@react-naviga
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { type Handoff, userActivityFixture } from './userActivityFixture';
 import { appQueryClient } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useUserController } from '@/features/user/useUserController';
 import { useAccountOverview } from '@/features/more/useAccountOverview';
 import { UserRoute } from '@/features/user/UserRoute';
@@ -34,6 +33,7 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
       renderHook(
         () =>
           useUserController({
+            onRetryIdentityStatus: () => undefined,
             active: true,
             notify,
             readerData: createEmptyReaderData(),
@@ -41,6 +41,7 @@ function setup(...args: Parameters<typeof userActivityFixture>) {
             openLogin: jest.fn(),
             showLinuxDoVerification: jest.fn(() => undefined),
             showNodeSeekVerification,
+            requestYaohuoVerification: jest.fn(() => true),
             showYaohuoLogin: jest.fn(),
             user
           }),
@@ -62,10 +63,10 @@ it('keeps a User activity error out of the shared Account profile status', async
   ).linuxdo;
   const userPage = await fixture.mount(user);
   try {
-    await waitFor(() => expect(userPage.result.current.userProfile?.replies).toHaveLength(1));
+    await waitFor(() => expect(userPage.result.current.activity.replies.items).toHaveLength(1));
     fixture.fail('replies');
     await actAndWait(() => expect(userPage.result.current.refreshUser()).resolves.toBe('failed'));
-    await waitFor(() => expect(userPage.result.current.userRepliesError).not.toBeNull());
+    await waitFor(() => expect(userPage.result.current.activity.replies.error).not.toBeNull());
     expect(userPage.result.current.userError).toBeNull();
   } finally {
     await userPage.unmount();
@@ -76,7 +77,6 @@ it('keeps a User activity error out of the shared Account profile status', async
         active: true,
         gateway: fixture.gateway,
         session,
-        sessionEpochs: initialForumSessionEpochs,
         site: 'linuxdo'
       }),
     { wrapper: QueryTestWrapper }
@@ -129,7 +129,7 @@ describe('NodeSeek profile error recovery', () => {
         url: 'https://www.nodeseek.com/member?t=alice'
       });
       if (target === 'topic page') {
-        await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('2'));
+        await waitFor(() => expect(hook.result.current.activity.topics.nextCursor).toBe('2'));
         await actAndWait(() => hook.result.current.loadMoreActivity('topics'));
       }
       await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
@@ -145,7 +145,7 @@ describe('NodeSeek profile error recovery', () => {
       if (target === 'topic page') {
         await act(async () => hook.rerender(undefined));
         await waitFor(() =>
-          expect(hook.result.current.userProfile?.topics?.map(({ id }) => id)).toEqual(['101', '202'])
+          expect(hook.result.current.activity.topics.items?.map(({ id }) => id)).toEqual(['101', '202'])
         );
       }
     }
@@ -157,11 +157,11 @@ describe('NodeSeek profile error recovery', () => {
       fail && ['topics', 'replies'].includes(laneFor(url)) ? new Response('', { status: 503 }) : undefined
     );
     const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
+    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
     fail = true;
     await actAndWait(() => hook.result.current.refreshUser());
-    await waitFor(() => expect(hook.result.current.userTopicsError).toBeTruthy());
-    expect(hook.result.current.userRepliesError).toBeTruthy();
+    await waitFor(() => expect(hook.result.current.activity.topics.error).toBeTruthy());
+    expect(hook.result.current.activity.replies.error).toBeTruthy();
     expect(fixture.notify).toHaveBeenCalledTimes(1);
   });
 
@@ -184,16 +184,17 @@ describe('NodeSeek profile error recovery', () => {
     });
     const hook = await fixture.mount();
     try {
-      await waitFor(() => expect(hook.result.current.userProfile?.replies).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
       await act(async () => {
         await hook.result.current.loadMoreActivity('topics');
         await hook.result.current.loadMoreActivity('replies');
       });
       await waitFor(() => {
-        expect(hook.result.current.userProfile?.topics).toHaveLength(2);
-        expect(hook.result.current.userProfile?.replies).toHaveLength(2);
+        expect(hook.result.current.activity.topics.items).toHaveLength(2);
+        expect(hook.result.current.activity.replies.items).toHaveLength(2);
       });
       const previous = hook.result.current.userProfile;
+      const previousActivity = hook.result.current.activity;
       refreshing = true;
       const { pending: refresh } = await actStart(() => hook.result.current.refreshUser());
       await waitFor(() => {
@@ -218,9 +219,11 @@ describe('NodeSeek profile error recovery', () => {
       expect(whileRefreshing).toEqual({ headerBusy: true, results: previous });
       expect(afterDuplicate).toBe(beforeDuplicate);
       expect(hook.result.current.userProfile).toBe(previous);
+      for (const lane of ['topics', 'replies'] as const)
+        expect(hook.result.current.activity[lane].items).toBe(previousActivity[lane].items);
       await waitFor(() => {
         expect(hook.result.current.userBusy).toBe(false);
-        expect(hook.result.current.userRepliesError).not.toBeNull();
+        expect(hook.result.current.activity.replies.error).not.toBeNull();
       });
     } finally {
       repliesResponse.resolve(new Response('activity unavailable', { status: 503 }));
@@ -246,26 +249,20 @@ describe('NodeSeek profile error recovery', () => {
         return Response.json({ success: true, [lane === 'topics' ? 'discussions' : 'comments']: [row] });
       });
       const hook = await fixture.mount();
-      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
       await actAndWait(() => hook.result.current.loadMoreActivity(lane));
-      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(2));
+      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(2));
       failing = true;
       await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
-      await waitFor(() =>
-        expect(
-          lane === 'topics' ? hook.result.current.userTopicsError : hook.result.current.userRepliesError
-        ).not.toBeNull()
-      );
-      expect(hook.result.current.userProfile?.[lane]).toHaveLength(2);
+      await waitFor(() => expect(hook.result.current.activity[lane].error).not.toBeNull());
+      expect(hook.result.current.activity[lane].items).toHaveLength(2);
       const before = fixture.urls.length;
       failing = false;
-      await actAndWait(() =>
-        lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies()
-      );
+      await actAndWait(() => hook.result.current.activity[lane].retry());
       expect(fixture.urls.slice(before).map((url) => [laneFor(url), new URL(url).searchParams.get('page')])).toEqual([
         [lane, '1']
       ]);
-      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
     }
   );
 
@@ -335,22 +332,16 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
       fixture.fail(lane);
       const hook = await fixture.mount();
       await waitFor(() => expect(hook.result.current.userProfile?.username).toBe('alice'));
-      await waitFor(() =>
-        expect(
-          lane === 'topics' ? hook.result.current.userTopicsError : hook.result.current.userRepliesError
-        ).not.toBeNull()
-      );
-      expect(hook.result.current.userProfile?.[lane]).toBeUndefined();
+      await waitFor(() => expect(hook.result.current.activity[lane].error).not.toBeNull());
+      expect(hook.result.current.activity[lane].items).toBeUndefined();
       const other = lane === 'topics' ? 'replies' : 'topics';
-      await waitFor(() => expect(hook.result.current.userProfile?.[other]).toHaveLength(1));
-      const good = hook.result.current.userProfile?.[other];
+      await waitFor(() => expect(hook.result.current.activity[other].items).toHaveLength(1));
+      const good = hook.result.current.activity[other].items;
       const before = fixture.urls.length;
       fixture.fail(undefined);
-      await actAndWait(() =>
-        lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies()
-      );
-      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
-      expect(hook.result.current.userProfile?.[other]).toBe(good);
+      await actAndWait(() => hook.result.current.activity[lane].retry());
+      await waitFor(() => expect(hook.result.current.activity[lane].items).toHaveLength(1));
+      expect(hook.result.current.activity[other].items).toBe(good);
       expect(fixture.urls.slice(before).some((url) => laneFor(url) === other)).toBe(false);
       expect(fixture.urls.slice(before)).toHaveLength(1);
     }
@@ -359,8 +350,8 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
   it('reads only the evidenced profile and activity endpoints for the first screen', async () => {
     const fixture = setup(source);
     const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
-    await waitFor(() => expect(hook.result.current.userProfile?.replies).toHaveLength(1));
+    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
+    await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
     expect(fixture.urls.filter((url) => laneFor(url) === 'details')).toHaveLength(1);
     if (source === 'linuxdo') {
       expect(hook.result.current.userProfile?.displayName).toBe('Alice 昵称');
@@ -372,21 +363,21 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
 
   it('distinguishes a successful empty activity result from a failed read', async () => {
     const hook = await setup(source, true).mount();
-    await waitFor(() => expect(hook.result.current.userProfile?.topics).toEqual([]));
-    await waitFor(() => expect(hook.result.current.userProfile?.replies).toEqual([]));
-    expect(hook.result.current.userTopicsError).toBeNull();
-    expect(hook.result.current.userRepliesError).toBeNull();
+    await waitFor(() => expect(hook.result.current.activity.topics.items).toEqual([]));
+    await waitFor(() => expect(hook.result.current.activity.replies.items).toEqual([]));
+    expect(hook.result.current.activity.topics.error).toBeNull();
+    expect(hook.result.current.activity.replies.error).toBeNull();
   });
 
   it.each(['topics', 'replies'] as const)('retains trusted %s data when a refresh fails', async (lane) => {
     const fixture = setup(source);
     const hook = await fixture.mount();
-    await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
-    await waitFor(() => expect(hook.result.current.userProfile?.replies).toHaveLength(1));
-    const previous = hook.result.current.userProfile?.[lane];
+    await waitFor(() => expect(hook.result.current.activity.topics.items).toHaveLength(1));
+    await waitFor(() => expect(hook.result.current.activity.replies.items).toHaveLength(1));
+    const previous = hook.result.current.activity[lane].items;
     fixture.fail(lane);
     await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
-    expect(hook.result.current.userProfile?.[lane]).toBe(previous);
+    expect(hook.result.current.activity[lane].items).toBe(previous);
     expect(hook.result.current.userError).toBeNull();
   });
 });
@@ -419,19 +410,14 @@ describe('Yaohuo user activity pagination', () => {
       });
       const hook = await fixture.mount();
       const initialCount = lane === 'topics' ? 30 : 1;
-      const activity = () => hook.result.current.userProfile?.[lane];
-      const continuation = () => {
-        const profile = hook.result.current.userProfile;
-        return lane === 'topics'
-          ? { hasMore: profile?.hasMoreTopics, cursor: profile?.nextTopicsCursor }
-          : { hasMore: profile?.hasMoreReplies, cursor: profile?.nextRepliesCursor };
-      };
+      const activity = () => hook.result.current.activity[lane].items;
+      const continuation = () => hook.result.current.activity[lane].nextCursor;
       const loadMore = () => hook.result.current.loadMoreActivity(lane);
       await waitFor(() => expect(activity()).toHaveLength(initialCount));
       await actAndWait(() => loadMore());
       await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
       await actAndWait(() => loadMore());
-      await waitFor(() => expect(continuation().hasMore).toBe(false));
+      await waitFor(() => expect(continuation()).toBeNull());
       const afterRedirect = continuation();
       await actAndWait(() => loadMore());
 
@@ -440,7 +426,7 @@ describe('Yaohuo user activity pagination', () => {
         items: activity()?.length,
         pagesRequested: fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)
       }).toEqual({
-        afterRedirect: { hasMore: false, cursor: null },
+        afterRedirect: null,
         items: initialCount + 1,
         pagesRequested: [1, 2, 3]
       });
@@ -474,11 +460,8 @@ describe('Yaohuo user activity pagination', () => {
     });
     const hook = await fixture.mount();
     const initialCount = lane === 'topics' ? 30 : 1;
-    const activity = () => hook.result.current.userProfile?.[lane];
-    const hasMore = () =>
-      lane === 'topics'
-        ? hook.result.current.userProfile?.hasMoreTopics
-        : hook.result.current.userProfile?.hasMoreReplies;
+    const activity = () => hook.result.current.activity[lane].items;
+    const hasMore = () => Boolean(hook.result.current.activity[lane].nextCursor);
     const loadMore = () => hook.result.current.loadMoreActivity(lane);
     await waitFor(() => expect(activity()).toHaveLength(initialCount));
     expect(hasMore()).toBe(true);

@@ -8,14 +8,28 @@ import {
 
 const confirmed: WritableSessionSnapshot = {
   source: 'nodeseek',
+  sourceEnabled: true,
   authenticated: true,
-  authSurfaceOpen: false,
+  sessionTransitionPending: false,
   identityKey: 'nodeseek:42',
   identityTrust: 'confirmed',
   sessionEpoch: 3
 };
 
 describe('writable session gate', () => {
+  it('refuses admission and stale tickets when a runtime omits source availability', async () => {
+    const incomplete = { ...confirmed };
+    Reflect.deleteProperty(incomplete, 'sourceEnabled');
+    const reconcile = vi.fn();
+    await expect(ensureWritableSessionTicket(() => incomplete, reconcile)).rejects.toMatchObject({
+      reason: 'source-disabled'
+    });
+    expect(
+      validateWritableSessionTicket({ source: 'nodeseek', identityKey: 'nodeseek:42', sessionEpoch: 3 }, incomplete)
+    ).toBe(false);
+    expect(reconcile).not.toHaveBeenCalled();
+  });
+
   it('does not probe a clean confirmed session', async () => {
     const reconcile = vi.fn();
 
@@ -66,7 +80,7 @@ describe('writable session gate', () => {
     expect(validateWritableSessionTicket(ticket, { ...confirmed, sessionEpoch: 4 })).toBe(false);
     expect(validateWritableSessionTicket(ticket, { ...confirmed, identityKey: 'nodeseek:84' })).toBe(false);
     expect(validateWritableSessionTicket(ticket, { ...confirmed, identityTrust: 'unknown' })).toBe(false);
-    expect(validateWritableSessionTicket(ticket, { ...confirmed, authSurfaceOpen: true })).toBe(false);
+    expect(validateWritableSessionTicket(ticket, { ...confirmed, sessionTransitionPending: true })).toBe(false);
   });
 
   it('fails closed before reconciliation and invalidates old tickets when its source is disabled', async () => {
@@ -102,7 +116,7 @@ describe('writable session gate', () => {
   it.each([
     { after: { authenticated: false, identityTrust: 'none' as const }, reason: 'login_required' },
     { after: { identityTrust: 'unknown' as const }, reason: 'identity_unavailable' },
-    { after: { authSurfaceOpen: true }, reason: 'identity_pending' },
+    { after: { sessionTransitionPending: true }, reason: 'identity_pending' },
     { after: { identityKey: 'nodeseek:84' }, reason: 'identity_changed' }
   ])('preserves $reason when reconciliation leaves the source enabled', async ({ after, reason }) => {
     let snapshot: WritableSessionSnapshot = { ...confirmed, identityTrust: 'unknown', sourceEnabled: true };
@@ -139,7 +153,7 @@ describe('writable session gate', () => {
     const reconcile = vi.fn();
 
     await expect(
-      ensureWritableSessionTicket(() => ({ ...confirmed, authSurfaceOpen: true }), reconcile)
+      ensureWritableSessionTicket(() => ({ ...confirmed, sessionTransitionPending: true }), reconcile)
     ).rejects.toMatchObject({ reason: 'identity_pending' });
     expect(reconcile).not.toHaveBeenCalled();
   });

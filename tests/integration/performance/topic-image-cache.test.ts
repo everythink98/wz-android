@@ -33,6 +33,7 @@ it('retains fifteen distinct compiled topics while warm and drops every inactive
       ]).toEqual([samples.animation, ...samples.photos]);
       const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(previews, 320, 3), {
         contentSource: 'nodeseek',
+        readLane: 'authenticated' as const,
         sessionIdentity: 'fixture'
       });
       expect(catalog.items).toHaveLength(256);

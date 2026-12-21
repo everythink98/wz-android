@@ -34,6 +34,7 @@ function setupReadingRuntime(fetcher: Fetcher) {
   const scope = () => 'alice';
   const sender = createLinuxDoReadingSender({ fetcher, scope, userAgent: () => 'fixture-agent' });
   const runtime = createDiscourseReadingRuntime({
+    onVerificationRequired: () => undefined,
     queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
     scope,
     send: (batch, identity, signal, context) =>
@@ -538,38 +539,19 @@ describe('LinuxDo reading transport', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['CSRF token invalid', '没有权限'])('refreshes only an explicit CSRF rejection: %s', async (message) => {
-    let posts = 0;
-    const fetcher = vi.fn<Fetcher>(async (url) =>
-      url.endsWith('/session/csrf')
-        ? json({ csrf: 'test' })
-        : ++posts === 1
-          ? json({ errors: [message] }, 403)
-          : new Response('')
-    );
+  function sendTimings(fetcher: Fetcher) {
     const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'test-agent' });
-    const result = send(batch, 'alice', new AbortController().signal);
-    if (message.includes('CSRF')) {
-      await result;
-      expect(fetcher).toHaveBeenCalledTimes(4);
-    } else {
-      await expect(result).rejects.toMatchObject({ status: 403 });
-      expect(fetcher).toHaveBeenCalledTimes(2);
-    }
-  });
+    return send(batch, 'alice', new AbortController().signal);
+  }
 
-  it.each(['BAD CSRF', '没有权限'])('classifies the original plain JSON error array: %s', async (message) => {
+  async function checkTimingsRejection(response: Response, refresh: boolean) {
     let posts = 0;
-    const fetcher = vi.fn<Fetcher>(async (url) =>
-      url.endsWith('/session/csrf')
-        ? json({ csrf: 'test' })
-        : ++posts === 1
-          ? new Response(JSON.stringify([message]), { status: 403, headers: { 'Content-Type': 'text/plain' } })
-          : new Response('')
-    );
-    const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'test-agent' });
-    const result = send(batch, 'alice', new AbortController().signal);
-    if (message === 'BAD CSRF') {
+    const fetcher = vi.fn<Fetcher>(async (url) => {
+      if (url.endsWith('/session/csrf')) return json({ csrf: 'test' });
+      return ++posts === 1 ? response : new Response('');
+    });
+    const result = sendTimings(fetcher);
+    if (refresh) {
       await result;
       expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
         '/session/csrf',
@@ -578,11 +560,22 @@ describe('LinuxDo reading transport', () => {
         '/topics/timings'
       ]);
     } else {
-      const error = await result.catch((error) => error);
-      expect(error).toMatchObject({ status: 403, reason: 'permission' });
-      expect(error).not.toHaveProperty('loginRequired');
+      await expect(result).rejects.toMatchObject({ status: 403, reason: 'permission' });
+      await expect(result).rejects.not.toHaveProperty('loginRequired');
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
+  }
+
+  it.each(['CSRF token invalid', '没有权限'])('refreshes only an explicit CSRF rejection: %s', async (message) => {
+    await checkTimingsRejection(json({ errors: [message] }, 403), message.includes('CSRF'));
+  });
+
+  it.each(['BAD CSRF', '没有权限'])('classifies the original plain JSON error array: %s', async (message) => {
+    const response = new Response(JSON.stringify([message]), {
+      status: 403,
+      headers: { 'Content-Type': 'text/plain' }
+    });
+    await checkTimingsRejection(response, message === 'BAD CSRF');
   });
 
   it.each([429, 500])('retries only a confirmed unprocessed rejection (HTTP %s)', async (status) => {
@@ -591,21 +584,16 @@ describe('LinuxDo reading transport', () => {
         ? json({ csrf: 'test' })
         : json({ errors: ['try later'] }, status, { 'Retry-After': '12' })
     );
-    const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'test-agent' });
-    const failure = await send(batch, 'alice', new AbortController().signal).catch((error) => error);
+    const failure = await sendTimings(fetcher).catch((error) => error);
     expect(failure.safeToRetry).toBe(status === 429 ? true : undefined);
     if (status === 429) expect(failure.retryAfterMs).toBe(12000);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  const rateLimit = { status: 429, safeToRetry: true, retryAfterMs: 60000 };
   it('preserves Retry-After when obtaining CSRF is rate limited before any timings POST', async () => {
     const fetcher = vi.fn<Fetcher>(async () => json({ errors: ['try later'] }, 429, { 'Retry-After': '60' }));
-    const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'test-agent' });
-    await expect(send(batch, 'alice', new AbortController().signal)).rejects.toMatchObject({
-      status: 429,
-      safeToRetry: true,
-      retryAfterMs: 60000
-    });
+    await expect(sendTimings(fetcher)).rejects.toMatchObject(rateLimit);
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/session/csrf']);
   });
 
@@ -618,12 +606,7 @@ describe('LinuxDo reading transport', () => {
           })
         : json({ csrf: 'test' })
     );
-    const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'test-agent' });
-    await expect(send(batch, 'alice', new AbortController().signal)).rejects.toMatchObject({
-      status: 429,
-      safeToRetry: true,
-      retryAfterMs: 60000
-    });
+    await expect(sendTimings(fetcher)).rejects.toMatchObject(rateLimit);
     expect(fetcher).toHaveBeenCalledTimes(path === '/session/csrf' ? 1 : 2);
   });
 

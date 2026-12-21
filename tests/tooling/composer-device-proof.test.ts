@@ -1,8 +1,10 @@
+import { androidInputs } from '../../scripts/android-artifact.mjs';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi, type Mock } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
+import { expectCauses, rejectionOf, thrownBy } from './proofErrors';
 import {
   assertComposerExpressionGeometry,
   assertComposerExpressionInsets
@@ -29,107 +31,99 @@ import {
   assertComposerSubmissionLocked,
   assertComposerSnapshotLimit,
   assertComposerImeDom,
+  assertReopenedDraft,
   composerCases,
-  composerSourceHash,
   assertTopicCreationReceipt,
   assertTopicEditReceipt,
   assertComposerProofAvd,
   composerReplayArgs,
   isTopicCreationReceiptSettled,
-  isTopicCreationViewReady,
+  isTopicEditorReady,
   recordComposerFailure,
   topicCreationCases
 } from '../../scripts/run-composer-device-proof.mjs';
 
+function openDom(...args: ConstructorParameters<typeof JSDOM>) {
+  const { window } = new JSDOM(...args);
+  onTestFinished(() => window.close());
+  return window;
+}
+
+function formatPanel(html: string) {
+  const { document, DOMRect } = openDom(html);
+  const panel = document.querySelector('div');
+  const button = document.querySelector('button');
+  if (!panel || !button) throw new Error('Format fixture unavailable');
+  panel.getBoundingClientRect = () => new DOMRect(0, 400, 400, 288);
+  button.getBoundingClientRect = () => new DOMRect(12, 455, 61, 48);
+  return { document, panel, button };
+}
+
 describe('composer device evidence', () => {
   it('recognizes the visible named format button through its real DOM hit target', () => {
-    const dom = new JSDOM(`<div role="dialog" aria-label="文字格式">
+    const { document, button } = formatPanel(`<div role="dialog" aria-label="文字格式">
       <button aria-label="粗体" aria-pressed="false"><svg></svg></button>
     </div>`);
-    try {
-      const document = dom.window.document;
-      const panel = document.querySelector('div');
-      const button = document.querySelector('button');
-      if (!panel || !button) throw new Error('Format fixture unavailable');
-      panel.getBoundingClientRect = () => new dom.window.DOMRect(0, 400, 400, 288);
-      button.getBoundingClientRect = () => new dom.window.DOMRect(12, 455, 61, 48);
-      Object.defineProperty(document, 'elementFromPoint', { value: () => button.firstElementChild });
-      expect(captureTopicFormatPanel(document)).toMatchObject({
-        panelVisible: true,
-        label: '粗体',
-        pressed: 'false',
-        enabled: true,
-        hit: true,
-        ready: true
-      });
-    } finally {
-      dom.window.close();
-    }
+    Object.defineProperty(document, 'elementFromPoint', { value: () => button.firstElementChild });
+    expect(captureTopicFormatPanel(document)).toMatchObject({
+      panelVisible: true,
+      label: '粗体',
+      pressed: 'false',
+      enabled: true,
+      hit: true,
+      ready: true
+    });
   });
 
   it.each(['hidden', 'disabled', 'covered', 'wrong-label', 'title-focus'])(
     'rejects an unavailable format button while retaining the actual panel visibility: %s',
     (condition) => {
-      const dom = new JSDOM(`<input aria-label="标题"><div role="dialog" aria-label="文字格式">
+      const { document, panel, button } =
+        formatPanel(`<input aria-label="标题"><div role="dialog" aria-label="文字格式">
         <button aria-label="粗体" aria-pressed="false"><svg></svg></button>
       </div><div id="cover"></div>`);
-      try {
-        const document = dom.window.document;
-        const panel = document.querySelector('div');
-        const button = document.querySelector('button');
-        if (!panel || !button) throw new Error('Format fixture unavailable');
-        panel.getBoundingClientRect = () => new dom.window.DOMRect(0, 400, 400, 288);
-        button.getBoundingClientRect = () => new dom.window.DOMRect(12, 455, 61, 48);
-        Object.defineProperty(document, 'elementFromPoint', {
-          value: () => (condition === 'covered' ? document.getElementById('cover') : button)
-        });
-        if (condition === 'hidden') panel.hidden = true;
-        if (condition === 'disabled' || condition === 'title-focus') button.disabled = true;
-        if (condition === 'wrong-label') button.setAttribute('aria-label', '斜体');
-        if (condition === 'title-focus') document.querySelector('input')?.focus();
+      Object.defineProperty(document, 'elementFromPoint', {
+        value: () => (condition === 'covered' ? document.getElementById('cover') : button)
+      });
+      if (condition === 'hidden') panel.hidden = true;
+      if (condition === 'disabled' || condition === 'title-focus') button.disabled = true;
+      if (condition === 'wrong-label') button.setAttribute('aria-label', '斜体');
+      if (condition === 'title-focus') document.querySelector('input')?.focus();
+      expect(captureTopicFormatPanel(document)).toMatchObject({
+        panelVisible: condition !== 'hidden',
+        ready: false
+      });
+      if (condition === 'covered')
         expect(captureTopicFormatPanel(document)).toMatchObject({
-          panelVisible: condition !== 'hidden',
-          ready: false
+          target: { id: 'cover', tag: 'div' },
+          hit: false,
+          centerInViewport: true
         });
-        if (condition === 'covered')
-          expect(captureTopicFormatPanel(document)).toMatchObject({
-            target: { id: 'cover', tag: 'div' },
-            hit: false,
-            centerInViewport: true
-          });
-        // A still-open panel must not satisfy the title-return oracle just because its button is unavailable.
-        if (condition === 'title-focus') {
-          panel.remove();
-          expect(captureTopicFormatPanel(document)).toMatchObject({ panelVisible: false, ready: false });
-        }
-      } finally {
-        dom.window.close();
+      // A still-open panel must not satisfy the title-return oracle just because its button is unavailable.
+      if (condition === 'title-focus') {
+        panel.remove();
+        expect(captureTopicFormatPanel(document)).toMatchObject({ panelVisible: false, ready: false });
       }
     }
   );
 
   it('requires a decoded, unoccluded editor image and observes node selection independently', () => {
-    const dom = new JSDOM(
+    const { document, DOMRect } = openDom(
       '<div class="ProseMirror"><div class="composer-image ProseMirror-selectednode"><img alt="wz-proof-image"></div></div><aside></aside>'
     );
-    try {
-      const document = dom.window.document;
-      const image = document.querySelector('img')!;
-      const cover = document.querySelector('aside');
-      let target: Element | null = cover;
-      image.getBoundingClientRect = () => new dom.window.DOMRect(4, 8, 128, 96);
-      Object.defineProperties(image, {
-        complete: { value: true },
-        naturalWidth: { value: 128 },
-        naturalHeight: { value: 96 }
-      });
-      Object.defineProperty(document, 'elementFromPoint', { value: () => target });
-      expect(captureComposerImageHit(document)).toMatchObject({ ready: false, hit: 'aside', selected: true });
-      target = image;
-      expect(captureComposerImageHit(document)).toMatchObject({ ready: true, hit: 'img', center: { x: 68, y: 56 } });
-    } finally {
-      dom.window.close();
-    }
+    const image = document.querySelector('img')!;
+    const cover = document.querySelector('aside');
+    let target: Element | null = cover;
+    image.getBoundingClientRect = () => new DOMRect(4, 8, 128, 96);
+    Object.defineProperties(image, {
+      complete: { value: true },
+      naturalWidth: { value: 128 },
+      naturalHeight: { value: 96 }
+    });
+    Object.defineProperty(document, 'elementFromPoint', { value: () => target });
+    expect(captureComposerImageHit(document)).toMatchObject({ ready: false, hit: 'aside', selected: true });
+    target = image;
+    expect(captureComposerImageHit(document)).toMatchObject({ ready: true, hit: 'img', center: { x: 68, y: 56 } });
   });
 
   it('distinguishes actual Chinese composition from ASCII, paste and synthetic composition', () => {
@@ -151,61 +145,56 @@ describe('composer device evidence', () => {
   });
 
   it('requires the intended expression image itself to be loaded before consecutive selections', () => {
-    const dom = new JSDOM(`<div data-expression-cache><div class="expression-grid">
+    const { document } = openDom(`<div data-expression-cache><div class="expression-grid">
       <button aria-label="ac01" aria-busy="true" data-image-status="loading"><img></button>
       <button aria-label="ac02" aria-busy="false" data-image-status="loaded"><img></button>
     </div></div>`);
-    try {
-      const document = dom.window.document;
-      const target = document.querySelector('button')!;
-      const image = target.querySelector('img')!;
-      const other = document.querySelectorAll('img')[1];
-      Object.defineProperties(other, { complete: { value: true }, naturalWidth: { value: 32 } });
-      const update = (status: string, complete: boolean, naturalWidth: number, busy = 'false') => {
-        target.setAttribute('data-image-status', status);
-        target.setAttribute('aria-busy', busy);
-        Object.defineProperties(image, {
-          complete: { configurable: true, value: complete },
-          naturalWidth: { configurable: true, value: naturalWidth }
-        });
-      };
-      update('loading', false, 0, 'true');
-      expect(other.complete && other.naturalWidth > 0).toBe(true);
-      expect(captureComposerExpressionTarget(document, 'ac01')).toMatchObject({
-        label: 'ac01',
-        status: 'loading',
-        ariaBusy: 'true',
-        imageComplete: false,
-        naturalWidth: 0,
-        ready: false
+    const target = document.querySelector('button')!;
+    const image = target.querySelector('img')!;
+    const other = document.querySelectorAll('img')[1];
+    Object.defineProperties(other, { complete: { value: true }, naturalWidth: { value: 32 } });
+    const update = (status: string, complete: boolean, naturalWidth: number, busy = 'false') => {
+      target.setAttribute('data-image-status', status);
+      target.setAttribute('aria-busy', busy);
+      Object.defineProperties(image, {
+        complete: { configurable: true, value: complete },
+        naturalWidth: { configurable: true, value: naturalWidth }
       });
-      for (const [status, complete, width, busy] of [
-        ['loading', true, 32, 'true'],
-        ['failed', true, 0, 'false'],
-        ['loaded', false, 32, 'false'],
-        ['loaded', true, 0, 'false'],
-        ['loaded', true, 32, 'true']
-      ] as const) {
-        update(status, complete, width, busy);
-        expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
-      }
-      update('loaded', true, 32);
-      expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(true);
-      target.setAttribute('aria-label', 'ac03');
+    };
+    update('loading', false, 0, 'true');
+    expect(other.complete && other.naturalWidth > 0).toBe(true);
+    expect(captureComposerExpressionTarget(document, 'ac01')).toMatchObject({
+      label: 'ac01',
+      status: 'loading',
+      ariaBusy: 'true',
+      imageComplete: false,
+      naturalWidth: 0,
+      ready: false
+    });
+    for (const [status, complete, width, busy] of [
+      ['loading', true, 32, 'true'],
+      ['failed', true, 0, 'false'],
+      ['loaded', false, 32, 'false'],
+      ['loaded', true, 0, 'false'],
+      ['loaded', true, 32, 'true']
+    ] as const) {
+      update(status, complete, width, busy);
       expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
-      target.setAttribute('aria-label', 'ac01，加载失败，点击重试');
-      update('failed', true, 0);
-      expect(captureComposerExpressionTarget(document, 'ac01')).toMatchObject({ status: 'failed', ready: false });
-      target.setAttribute('aria-label', 'ac01');
-      update('loaded', true, 32);
-      target.parentElement!.hidden = true;
-      expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
-      target.parentElement!.hidden = false;
-      target.parentElement!.parentElement!.hidden = true;
-      expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
-    } finally {
-      dom.window.close();
     }
+    update('loaded', true, 32);
+    expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(true);
+    target.setAttribute('aria-label', 'ac03');
+    expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
+    target.setAttribute('aria-label', 'ac01，加载失败，点击重试');
+    update('failed', true, 0);
+    expect(captureComposerExpressionTarget(document, 'ac01')).toMatchObject({ status: 'failed', ready: false });
+    target.setAttribute('aria-label', 'ac01');
+    update('loaded', true, 32);
+    target.parentElement!.hidden = true;
+    expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
+    target.parentElement!.hidden = false;
+    target.parentElement!.parentElement!.hidden = true;
+    expect(captureComposerExpressionTarget(document, 'ac01').ready).toBe(false);
   });
 
   it.each(['编辑测试主帖', '打开测试发帖'])(
@@ -247,40 +236,32 @@ describe('composer device evidence', () => {
     expect(commands.some(([command]) => command === 'press')).toBe(false);
   });
   it('captures the matching real bridge reply, forwards every message and restores the public bridge', () => {
-    const dom = new JSDOM('');
+    const window = openDom('');
     const forwarded: string[] = [];
     const bridge = { postMessage: (raw: string) => forwarded.push(raw) };
     const original = bridge.postMessage;
-    Object.defineProperty(dom.window, 'ReactNativeWebView', { value: bridge });
-    dom.window.addEventListener('message', (event: MessageEvent<string>) => {
+    Object.defineProperty(window, 'ReactNativeWebView', { value: bridge });
+    window.addEventListener('message', (event: MessageEvent<string>) => {
       const request = JSON.parse(event.data) as { payload: { requestId: string } };
       bridge.postMessage(JSON.stringify({ type: 'SNAPSHOT', payload: { requestId: 'unrelated' } }));
       bridge.postMessage(
         JSON.stringify({ type: 'ERROR', payload: { requestId: request.payload.requestId, code: 'too-long' } })
       );
     });
-    try {
-      expect(captureComposerSnapshotReply(dom.window, 'requested')).toEqual({
-        type: 'ERROR',
-        payload: { requestId: 'requested', code: 'too-long' }
-      });
-      expect(forwarded).toHaveLength(2);
-      expect(bridge.postMessage).toBe(original);
-    } finally {
-      dom.window.close();
-    }
+    expect(captureComposerSnapshotReply(window, 'requested')).toEqual({
+      type: 'ERROR',
+      payload: { requestId: 'requested', code: 'too-long' }
+    });
+    expect(forwarded).toHaveLength(2);
+    expect(bridge.postMessage).toBe(original);
   });
   it('rejects a silent snapshot runtime and restores its bridge after observation failure', () => {
-    const dom = new JSDOM('');
+    const window = openDom('');
     const bridge = { postMessage: () => undefined };
     const original = bridge.postMessage;
-    Object.defineProperty(dom.window, 'ReactNativeWebView', { value: bridge });
-    try {
-      expect(() => captureComposerSnapshotReply(dom.window, 'missing')).toThrow('did not answer');
-      expect(bridge.postMessage).toBe(original);
-    } finally {
-      dom.window.close();
-    }
+    Object.defineProperty(window, 'ReactNativeWebView', { value: bridge });
+    expect(() => captureComposerSnapshotReply(window, 'missing')).toThrow('did not answer');
+    expect(bridge.postMessage).toBe(original);
   });
   it('checks that native typing cannot change an in-flight draft or create a second POST', () => {
     const expected = {
@@ -389,20 +370,31 @@ describe('composer device evidence', () => {
     expect(() => assertComposerExpressionGeometry({ ...tall, editorHidden: true })).toThrow('draft preview');
     expect(() => assertComposerExpressionGeometry({ ...tall, header: rect(0, 50) })).toThrow('draft preview');
   });
+  it('verifies the visible editable draft even when Android only exposes the WebView', () => {
+    const frame = { identifier: 'structured-composer-webview', rect: { width: 240, height: 90 }, visibleToUser: true };
+    const body = { visible: true, editable: true, text: '另一页保存的新正文' };
+    const stale = { ...body, text: '旧正文' };
+    const hidden = { ...body, visible: false };
+    const check = (editors: (typeof body)[], node = frame) => assertReopenedDraft([node], { editors }, body.text);
+    expect(() => check([body])).not.toThrow();
+    expect(() => check([body], { ...frame, visibleToUser: false })).toThrow('hidden');
+    expect(() => check([body], { ...frame, rect: { width: 0, height: 90 } })).toThrow('hidden');
+    for (const editors of [
+      [stale, hidden],
+      [body, stale],
+      [{ ...body, editable: false }],
+      [{ ...body, text: body.text + '旧正文' }]
+    ])
+      expect(() => check(editors)).toThrow('editable draft');
+  });
   it('recognizes a base-URL composer whose DevTools URL is about:blank and rejects unrelated pages', () => {
-    const dom = new JSDOM('<base href="https://composer.local/"><div class="ProseMirror composer-document"></div>');
-    try {
-      const evidence = captureComposerImeDom(dom.window.document, 'read');
-      expect(evidence.url).toBe('about:blank');
-      expect(evidence.baseURI).toBe('https://composer.local/');
-      expect(() => assertComposerImeDom(evidence)).not.toThrow();
-      expect(() => assertComposerImeDom({ ...evidence, baseURI: 'https://example.com/' })).toThrow(
-        'not the initialized'
-      );
-      expect(() => assertComposerImeDom({ ...evidence, editors: [] })).toThrow('not the initialized');
-    } finally {
-      dom.window.close();
-    }
+    const window = openDom('<base href="https://composer.local/"><div class="ProseMirror composer-document"></div>');
+    const evidence = captureComposerImeDom(window.document, 'read');
+    expect(evidence.url).toBe('about:blank');
+    expect(evidence.baseURI).toBe('https://composer.local/');
+    expect(() => assertComposerImeDom(evidence)).not.toThrow();
+    expect(() => assertComposerImeDom({ ...evidence, baseURI: 'https://example.com/' })).toThrow('not the initialized');
+    expect(() => assertComposerImeDom({ ...evidence, editors: [] })).toThrow('not the initialized');
   });
   it('preserves 20 rounds of 512 distinguishable ASCII characters across fresh bounded native input batches', () => {
     const calls: string[][] = [];
@@ -456,60 +448,56 @@ describe('composer device evidence', () => {
     expect(composerImeEditEvidence(before, before + input + input, input).inputOccurrences).toBe(2);
   });
   it('observes the selected replacement and bounded native event history without moving the caret or changing text', () => {
-    const dom = new JSDOM('<div class="ProseMirror" contenteditable="true">keep old text</div>', {
+    const window = openDom('<div class="ProseMirror" contenteditable="true">keep old text</div>', {
       url: 'https://composer.local/'
     });
-    try {
-      const document = dom.window.document;
-      const editor = document.querySelector('.ProseMirror')!;
-      const range = document.createRange();
-      range.setStart(editor.firstChild!, 5);
-      range.setEnd(editor.firstChild!, 8);
-      document.getSelection()!.addRange(range);
-      const before = captureComposerImeDom(document, 'start');
-      expect(before.selection).toMatchObject({ collapsed: false, anchor: 5, focus: 8, text: 'old' });
-      for (const type of ['keydown', 'keyup'])
-        editor.dispatchEvent(new dom.window.KeyboardEvent(type, { bubbles: true, key: 'a' }));
-      for (let index = 0; index < 100; index += 1)
-        editor.dispatchEvent(
-          new dom.window.InputEvent('beforeinput', {
-            bubbles: true,
-            inputType: 'insertText',
-            data: `key${index}`,
-            isComposing: index === 0
-          })
-        );
-      const after = captureComposerImeDom(document, 'read');
-      expect(after.editors[0].text).toBe('keep old text');
-      expect(after.selection).toEqual(before.selection);
-      expect(after.events).toMatchObject({
-        count: 102,
-        counts: { keydown: 1, keyup: 1, beforeinput: 100 },
-        printableKeyChars: { keydown: 1, keyup: 1 },
-        inputTypes: { 'beforeinput:insertText': 100 },
-        dataChars: { beforeinput: 490 },
-        anomalyCount: 100
-      });
-      expect(after.events?.anomalies).toHaveLength(16);
-      expect(after.events?.first).toHaveLength(16);
-      expect(after.events?.last).toHaveLength(16);
-      expect(after.events?.first[0]).toMatchObject({
-        type: 'beforeinput',
-        inputType: 'insertText',
-        data: 'key0',
-        composing: true,
-        selection: { text: 'old', collapsed: false }
-      });
-      expect(after.events?.last.at(-1)).toMatchObject({ data: 'key99' });
-      editor.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true }));
-      const stopped = captureComposerImeDom(document, 'stop');
-      expect(stopped.events?.count).toBe(103);
-      expect(stopped.events?.last.at(-1)).toMatchObject({ type: 'input' });
-      editor.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true }));
-      expect(captureComposerImeDom(document, 'stop').events).toBeNull();
-    } finally {
-      dom.window.close();
-    }
+    const document = window.document;
+    const editor = document.querySelector('.ProseMirror')!;
+    const range = document.createRange();
+    range.setStart(editor.firstChild!, 5);
+    range.setEnd(editor.firstChild!, 8);
+    document.getSelection()!.addRange(range);
+    const before = captureComposerImeDom(document, 'start');
+    expect(before.selection).toMatchObject({ collapsed: false, anchor: 5, focus: 8, text: 'old' });
+    for (const type of ['keydown', 'keyup'])
+      editor.dispatchEvent(new window.KeyboardEvent(type, { bubbles: true, key: 'a' }));
+    for (let index = 0; index < 100; index += 1)
+      editor.dispatchEvent(
+        new window.InputEvent('beforeinput', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: `key${index}`,
+          isComposing: index === 0
+        })
+      );
+    const after = captureComposerImeDom(document, 'read');
+    expect(after.editors[0].text).toBe('keep old text');
+    expect(after.selection).toEqual(before.selection);
+    expect(after.events).toMatchObject({
+      count: 102,
+      counts: { keydown: 1, keyup: 1, beforeinput: 100 },
+      printableKeyChars: { keydown: 1, keyup: 1 },
+      inputTypes: { 'beforeinput:insertText': 100 },
+      dataChars: { beforeinput: 490 },
+      anomalyCount: 100
+    });
+    expect(after.events?.anomalies).toHaveLength(16);
+    expect(after.events?.first).toHaveLength(16);
+    expect(after.events?.last).toHaveLength(16);
+    expect(after.events?.first[0]).toMatchObject({
+      type: 'beforeinput',
+      inputType: 'insertText',
+      data: 'key0',
+      composing: true,
+      selection: { text: 'old', collapsed: false }
+    });
+    expect(after.events?.last.at(-1)).toMatchObject({ data: 'key99' });
+    editor.dispatchEvent(new window.InputEvent('input', { bubbles: true }));
+    const stopped = captureComposerImeDom(document, 'stop');
+    expect(stopped.events?.count).toBe(103);
+    expect(stopped.events?.last.at(-1)).toMatchObject({ type: 'input' });
+    editor.dispatchEvent(new window.InputEvent('input', { bubbles: true }));
+    expect(captureComposerImeDom(document, 'stop').events).toBeNull();
   });
   it('bounds repeated native input and refuses loss or duplication anywhere in the WebView document', () => {
     expect(composerImeStressLimits({})).toEqual({ cycles: 20, chars: 512, timeoutMs: 1200000 });
@@ -661,14 +649,26 @@ describe('composer device evidence', () => {
       expect(isTopicCreationReceiptSettled({ topic: { ...receipt.topic, writes } }, 'nodeseek', 'unknown')).toBe(true);
     expect(isTopicCreationReceiptSettled({ topic: { ...receipt.topic, writes: 1 } }, 'nodeseek', 'posted')).toBe(false);
   });
-  it('waits for the native editor initialization and draft restoration states to disappear', () => {
-    const title = { label: 'Local nodeseek topic proof' };
+  it('opens the restored draft for inspection once the user can choose 输入正文', () => {
+    const title = { type: 'android.widget.EditText', value: 'Local nodeseek topic proof' };
     const toolbar = { label: '发帖常用工具栏' };
-    expect(isTopicCreationViewReady([title, toolbar], 'nodeseek')).toBe(true);
-    expect(isTopicCreationViewReady([title], 'nodeseek')).toBe(false);
-    expect(isTopicCreationViewReady([title], 'linuxdo')).toBe(false);
+    const input = { type: 'android.widget.Button', label: '输入正文', enabled: true, visibleToUser: true };
+    const frame = { identifier: 'structured-composer-webview', rect: { width: 240, height: 90 }, visibleToUser: true };
+    const nodes = [title, toolbar, frame, input];
+    expect(isTopicEditorReady(nodes, title.value)).toBe(true);
+    expect(isTopicEditorReady([title, toolbar, input], title.value)).toBe(false);
+    expect(isTopicEditorReady([title, frame, input], title.value)).toBe(false);
+    expect(isTopicEditorReady([{ label: title.value }, toolbar, frame, input], title.value)).toBe(false);
+    const edited = { ...title, value: '中文主帖编辑验证' };
+    const reopened = [edited, toolbar, frame];
+    expect(isTopicEditorReady(nodes, edited.value)).toBe(false);
+    expect(isTopicEditorReady(reopened, edited.value)).toBe(false);
+    for (const change of [{ enabled: false }, { visibleToUser: false }, { type: 'android.widget.TextView' }])
+      expect(isTopicEditorReady([...reopened, { ...input, ...change }], edited.value)).toBe(false);
+    expect(isTopicEditorReady([...reopened, input], edited.value)).toBe(true);
+    expect(isTopicEditorReady([edited, toolbar, input, { ...frame, visibleToUser: false }], edited.value)).toBe(false);
     for (const label of ['正在初始化编辑器…', '编辑器初始化中', '正在恢复草稿…', '正在读取原站发帖规则…'])
-      expect(isTopicCreationViewReady([title, toolbar, { label }], 'nodeseek')).toBe(false);
+      expect(isTopicEditorReady([...nodes, { label }], title.value)).toBe(false);
   });
   it('accepts only the exact isolated proof AVD names', () => {
     for (const name of [
@@ -816,6 +816,10 @@ describe('composer device evidence', () => {
       ])
     );
     expect(ids).toContain('snapshot-nodeseek-source-over-limit');
+    for (const fontScale of [1, 1.3])
+      expect(composerCases).toContainEqual(
+        expect.objectContaining({ stress: 'long-draft', mode: 'source', fontScale })
+      );
   });
   it('requires durable topic outcomes, one dispatch and independent drafts', () => {
     const expectedTopic = { token: 'run-a', buildId: 'build-a', source: 'linuxdo', status: 'enqueued' };
@@ -907,27 +911,17 @@ describe('composer device evidence', () => {
   });
 });
 
-async function withComposerDomConnection(
-  run: (fixture: {
-    dom: Awaited<ReturnType<typeof connectComposerImeDom>>;
-    socket: FakeComposerSocket;
-    adb: Mock<(...args: string[]) => string>;
-    pending: Promise<unknown>[];
-  }) => Promise<void>,
-  configure?: (socket: FakeComposerSocket) => void
-) {
+async function openComposerConnection(configure?: (socket: FakeComposerSocket) => void) {
   vi.useFakeTimers();
   const sockets: FakeComposerSocket[] = [];
   const pending: Promise<unknown>[] = [];
-  const adb = vi.fn((...args: string[]) => {
+  const removePort = vi.fn((_endpoint: string) => '');
+  function adb(...args: string[]) {
     if (args.includes('pidof')) return '1212';
     if (args[0] === 'forward' && args[1] === 'tcp:0') return '37001';
-    if (args[0] === 'forward' && args[1] === '--remove') {
-      return '';
-    }
+    if (args[0] === 'forward' && args[1] === '--remove') return removePort(args[2]);
     throw new Error(`Unexpected fake adb: ${args.join(' ')}`);
-  });
-  const initialAdb = adb.getMockImplementation();
+  }
   class ConnectionSocket extends FakeComposerSocket {
     constructor() {
       super();
@@ -942,14 +936,9 @@ async function withComposerDomConnection(
     vi.fn(async () => Response.json([{ type: 'page', webSocketDebuggerUrl: 'ws://fake.invalid' }]))
   );
   let dom: Awaited<ReturnType<typeof connectComposerImeDom>> | undefined;
-  try {
-    dom = await connectComposerImeDom(adb);
-    const socket = sockets[0];
-    if (!socket) throw new Error('No actual connection socket created');
-    await run({ dom, socket, adb, pending });
-  } finally {
+  onTestFinished(async () => {
     try {
-      if (initialAdb) adb.mockImplementation(initialAdb);
+      removePort.mockImplementation(() => '');
       for (const socket of sockets) {
         socket.sendFailure = undefined;
         socket.closeFailure = undefined;
@@ -966,7 +955,22 @@ async function withComposerDomConnection(
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     }
+  });
+
+  dom = await connectComposerImeDom(adb);
+  const socket = sockets[0];
+  if (!socket) throw new Error('No actual connection socket created');
+  function observe(rpc: Promise<unknown>) {
+    const settled = vi.fn();
+    pending.push(
+      rpc.then(
+        () => settled('resolved'),
+        () => settled('rejected')
+      )
+    );
+    return settled;
   }
+  return { dom, socket, pending, observe, removePort };
 }
 
 class FakeComposerSocket extends EventTarget {
@@ -998,234 +1002,166 @@ class FakeComposerSocket extends EventTarget {
 }
 
 it('settles public text input with an empty protocol result while preserving evaluated values', async () => {
-  await withComposerDomConnection(async ({ dom, socket }) => {
-    const inserted = dom.insertText('public input 😀');
-    const evaluated = dom.evaluate('document.activeElement.className');
-    expect(socket.send.mock.calls.slice(-2).map(([raw]) => JSON.parse(raw))).toEqual([
-      { id: socket.requests[1], method: 'Input.insertText', params: { text: 'public input 😀' } },
-      {
-        id: socket.requests[2],
-        method: 'Runtime.evaluate',
-        params: { expression: 'document.activeElement.className', returnByValue: true }
-      }
-    ]);
-    socket.replyResult(socket.requests[1], {});
-    socket.reply(socket.requests[2], { className: 'cm-content' });
-    expect(await inserted).toEqual({});
-    expect(await evaluated).toEqual({ className: 'cm-content' });
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  const { dom, socket } = await openComposerConnection();
+  const inserted = dom.insertText('public input 😀');
+  const evaluated = dom.evaluate('document.activeElement.className');
+  expect(socket.send.mock.calls.slice(-2).map(([raw]) => JSON.parse(raw))).toEqual([
+    { id: socket.requests[1], method: 'Input.insertText', params: { text: 'public input 😀' } },
+    {
+      id: socket.requests[2],
+      method: 'Runtime.evaluate',
+      params: { expression: 'document.activeElement.className', returnByValue: true }
+    }
+  ]);
+  socket.replyResult(socket.requests[1], {});
+  socket.reply(socket.requests[2], { className: 'cm-content' });
+  expect(await inserted).toEqual({});
+  expect(await evaluated).toEqual({ className: 'cm-content' });
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it.each(['evaluate', 'insertText'] as const)(
   'retires a failed synchronous %s send timer and response listener',
   async (method) => {
-    await withComposerDomConnection(async ({ dom, socket }) => {
-      const failure = new Error('controlled send failure');
-      const remove = vi.spyOn(socket, 'removeEventListener');
-      socket.sendFailure = failure;
-      await expect(dom[method]('failed')).rejects.toBe(failure);
-      expect(vi.getTimerCount()).toBe(0);
-      expect(remove.mock.calls.filter(([event]) => event === 'message')).toHaveLength(1);
-    });
+    const { dom, socket } = await openComposerConnection();
+    const failure = new Error('controlled send failure');
+    const remove = vi.spyOn(socket, 'removeEventListener');
+    socket.sendFailure = failure;
+    await expect(dom[method]('failed')).rejects.toBe(failure);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(remove.mock.calls.filter(([event]) => event === 'message')).toHaveLength(1);
   }
 );
 
 it.each(['evaluate', 'insertText'] as const)(
   'settles an owned pending %s RPC when the connection is closed',
   async (method) => {
-    await withComposerDomConnection(async ({ dom, pending }) => {
-      let outcome = 'pending';
-      const waiting = dom[method]('pending').then(
-        () => {
-          outcome = 'resolved';
-        },
-        () => {
-          outcome = 'rejected';
-        }
-      );
-      pending.push(waiting);
-      dom.close();
-      await Promise.resolve();
-      expect(outcome).toBe('rejected');
-      expect(vi.getTimerCount()).toBe(0);
-    });
+    const { dom, observe } = await openComposerConnection();
+    const settled = observe(dom[method]('pending'));
+    dom.close();
+    await Promise.resolve();
+    expect(settled).toHaveBeenCalledExactlyOnceWith('rejected');
+    expect(vi.getTimerCount()).toBe(0);
   }
 );
 
 it('consumes the owned port cleanup once across repeated close', async () => {
-  await withComposerDomConnection(async ({ dom, adb }) => {
-    dom.close();
-    dom.close();
-    expect(adb.mock.calls.filter((args) => args[0] === 'forward' && args[1] === '--remove')).toHaveLength(1);
-  });
+  const { dom, removePort } = await openComposerConnection();
+  dom.close();
+  dom.close();
+  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
 });
 
 it('still removes the owned port when socket close throws', async () => {
-  await withComposerDomConnection(async ({ dom, socket, adb }) => {
-    const failure = new Error('controlled socket close failure');
-    socket.closeFailure = failure;
-    expect(() => dom.close()).toThrow(failure);
-    expect(adb.mock.calls.filter((args) => args[0] === 'forward' && args[1] === '--remove')).toHaveLength(1);
-    socket.closeFailure = undefined;
-    dom.close();
-    expect(socket.close).toHaveBeenCalledTimes(2);
-    expect(adb.mock.calls.filter((args) => args[0] === 'forward' && args[1] === '--remove')).toHaveLength(1);
-  });
+  const { dom, socket, removePort } = await openComposerConnection();
+  const failure = new Error('controlled socket close failure');
+  socket.closeFailure = failure;
+  expect(() => dom.close()).toThrow(failure);
+  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
+  socket.closeFailure = undefined;
+  dom.close();
+  expect(socket.close).toHaveBeenCalledTimes(2);
+  expect(removePort).toHaveBeenCalledExactlyOnceWith('tcp:37001');
 });
 
 it('keeps concurrent RPC identity and the existing request deadline', async () => {
-  await withComposerDomConnection(async ({ dom, socket, pending }) => {
-    const a = dom.evaluate('a');
-    const b = dom.evaluate('b');
-    socket.reply(socket.requests[2], 'b-result');
-    socket.reply(socket.requests[1], 'a-result');
-    expect(await Promise.all([a, b])).toEqual(['a-result', 'b-result']);
-    expect(vi.getTimerCount()).toBe(0);
-    const inputExpired = expect(dom.insertText('expired')).rejects.toThrow('Composer DOM capture timed out');
-    pending.push(inputExpired);
-    const expired = expect(dom.evaluate('expired')).rejects.toThrow('Composer DOM capture timed out');
-    pending.push(expired);
-    await vi.advanceTimersByTimeAsync(5000);
-    await Promise.all([expired, inputExpired]);
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  const { dom, socket, pending } = await openComposerConnection();
+  const a = dom.evaluate('a');
+  const b = dom.evaluate('b');
+  socket.reply(socket.requests[2], 'b-result');
+  socket.reply(socket.requests[1], 'a-result');
+  expect(await Promise.all([a, b])).toEqual(['a-result', 'b-result']);
+  expect(vi.getTimerCount()).toBe(0);
+  const inputExpired = expect(dom.insertText('expired')).rejects.toThrow('Composer DOM capture timed out');
+  pending.push(inputExpired);
+  const expired = expect(dom.evaluate('expired')).rejects.toThrow('Composer DOM capture timed out');
+  pending.push(expired);
+  await vi.advanceTimersByTimeAsync(5000);
+  await Promise.all([expired, inputExpired]);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it.each(['close', 'error'])('settles all owned RPCs after a native socket %s event', async (event) => {
-  await withComposerDomConnection(async ({ dom, socket, pending }) => {
-    const outcomes = ['pending', 'pending'];
-    for (const index of [0, 1]) {
-      pending.push(
-        (index === 0 ? dom.evaluate(String(index)) : dom.insertText(String(index))).then(
-          () => {
-            outcomes[index] = 'resolved';
-          },
-          () => {
-            outcomes[index] = 'rejected';
-          }
-        )
-      );
-    }
-    socket.dispatchEvent(new Event(event));
-    await Promise.resolve();
-    expect(outcomes).toEqual(['rejected', 'rejected']);
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  const { dom, socket, observe } = await openComposerConnection();
+  const evaluated = observe(dom.evaluate('0'));
+  const inserted = observe(dom.insertText('1'));
+  socket.dispatchEvent(new Event(event));
+  await Promise.resolve();
+  expect(evaluated).toHaveBeenCalledExactlyOnceWith('rejected');
+  expect(inserted).toHaveBeenCalledExactlyOnceWith('rejected');
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it('rejects a retired connection before allocating another RPC or timer', async () => {
-  await withComposerDomConnection(async ({ dom, socket, pending }) => {
-    dom.close();
-    const rejected = expect(dom.evaluate('retired')).rejects.toThrow('Composer DOM connection closed');
-    pending.push(rejected);
-    expect(socket.send).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
-    await rejected;
-  });
+  const { dom, socket, pending } = await openComposerConnection();
+  dom.close();
+  const rejected = expect(dom.evaluate('retired')).rejects.toThrow('Composer DOM connection closed');
+  pending.push(rejected);
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+  await rejected;
 });
 
 it('retries only the unconfirmed port cleanup after a successful socket close', async () => {
-  await withComposerDomConnection(async ({ dom, socket, adb }) => {
-    const original = adb.getMockImplementation();
-    if (!original) throw new Error('Missing fake adb');
-    const failure = new Error('controlled port removal failure');
-    adb.mockImplementation((...args) => {
-      if (args[0] === 'forward' && args[1] === '--remove') throw failure;
-      return original(...args);
-    });
-    let caught: unknown;
-    try {
-      dom.close();
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBe(failure);
-    adb.mockImplementation(original);
-    dom.close();
-    expect(socket.close).toHaveBeenCalledTimes(1);
-    expect(adb.mock.calls.filter((args) => args[0] === 'forward' && args[1] === '--remove')).toHaveLength(2);
+  const { dom, socket, removePort } = await openComposerConnection();
+  const failure = new Error('controlled port removal failure');
+  removePort.mockImplementation(() => {
+    throw failure;
   });
+  expect(thrownBy(() => dom.close())).toBe(failure);
+  removePort.mockImplementation(() => '');
+  dom.close();
+  expect(socket.close).toHaveBeenCalledTimes(1);
+  expect(removePort.mock.calls).toEqual([['tcp:37001'], ['tcp:37001']]);
 });
 
 it('preserves both socket and port cleanup failures', async () => {
-  await withComposerDomConnection(async ({ dom, socket, adb }) => {
-    const original = adb.getMockImplementation();
-    if (!original) throw new Error('Missing fake adb');
-    const socketFailure = new Error('controlled socket cleanup');
-    const portFailure = new Error('controlled port cleanup');
-    socket.closeFailure = socketFailure;
-    adb.mockImplementation((...args) => {
-      if (args[0] === 'forward' && args[1] === '--remove') throw portFailure;
-      return original(...args);
-    });
-    try {
-      let caught: unknown;
-      try {
-        dom.close();
-      } catch (error) {
-        caught = error;
-      }
-      if (!(caught instanceof AggregateError)) throw new Error('Missing compound cleanup failure');
-      expect(caught.errors).toHaveLength(2);
-      expect(caught.errors[0]).toBe(socketFailure);
-      expect(caught.errors[1]).toBe(portFailure);
-    } finally {
-      socket.closeFailure = undefined;
-      adb.mockImplementation(original);
-    }
+  const { dom, socket, removePort } = await openComposerConnection();
+  const socketFailure = new Error('controlled socket cleanup');
+  const portFailure = new Error('controlled port cleanup');
+  socket.closeFailure = socketFailure;
+  removePort.mockImplementation(() => {
+    throw portFailure;
   });
+  expectCauses(
+    thrownBy(() => dom.close()),
+    socketFailure,
+    portFailure
+  );
 });
 
 it('preserves the original connection failure when cleanup also fails', async () => {
   const original = new Error('controlled initial capture send');
   const cleanup = new Error('controlled initial capture close');
-  let caught: unknown;
-  try {
-    await withComposerDomConnection(
-      async () => {
-        throw new Error('Connection must not succeed');
-      },
-      (socket) => {
-        socket.sendFailure = original;
-        socket.closeFailure = cleanup;
-      }
-    );
-  } catch (error) {
-    caught = error;
-  }
-  if (!(caught instanceof AggregateError)) throw new Error('Missing connection and cleanup causes');
-  expect(caught.errors).toHaveLength(2);
-  expect(caught.errors[0]).toBe(original);
-  expect(caught.errors[1]).toBe(cleanup);
+  const error = await rejectionOf(
+    openComposerConnection((socket) => {
+      socket.sendFailure = original;
+      socket.closeFailure = cleanup;
+    })
+  );
+  expectCauses(error, original, cleanup);
 });
 
 it('retires completed RPC cancellation callbacks before closing the connection', async () => {
-  await withComposerDomConnection(async ({ dom, socket }) => {
-    const remove = vi.spyOn(socket, 'removeEventListener');
-    for (let index = 0; index < 25; index++) {
-      const reply = dom.evaluate(String(index));
-      socket.reply(socket.requests[socket.requests.length - 1], index);
-      expect(await reply).toBe(index);
-    }
-    const removed = () => remove.mock.calls.filter(([event]) => event === 'message').length;
-    expect(removed()).toBe(25);
-    dom.close();
-    expect(removed()).toBe(25);
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  const { dom, socket } = await openComposerConnection();
+  const remove = vi.spyOn(socket, 'removeEventListener');
+  for (let index = 0; index < 25; index++) {
+    const reply = dom.evaluate(String(index));
+    socket.reply(socket.requests[socket.requests.length - 1], index);
+    expect(await reply).toBe(index);
+  }
+  const removed = () => remove.mock.calls.filter(([event]) => event === 'message').length;
+  expect(removed()).toBe(25);
+  dom.close();
+  expect(removed()).toBe(25);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it('retires the opening wait when a native connection error precedes open', async () => {
   await expect(
-    withComposerDomConnection(
-      async () => {
-        throw new Error('Connection must not succeed');
-      },
-      (socket) => {
-        void Promise.resolve().then(() => socket.dispatchEvent(new Event('error')));
-      }
-    )
+    openComposerConnection((socket) => {
+      void Promise.resolve().then(() => socket.dispatchEvent(new Event('error')));
+    })
   ).rejects.toThrow('Composer DOM connection failed');
 });
 
@@ -1260,7 +1196,7 @@ it('invalidates a proof APK when native code, resources or its build input chang
       'app.json'
     ])
       write(file);
-    let previous = composerSourceHash(root);
+    let previous = androidInputs(root, 'dev/composer-proof/index.tsx').source;
     for (const file of [
       'modules/forum-platform/android/src/main/Example.kt',
       'modules/forum-platform/android/src/main/AndroidManifest.xml',
@@ -1270,13 +1206,13 @@ it('invalidates a proof APK when native code, resources or its build input chang
       'scripts/device-proof-build.mjs'
     ]) {
       write(file, 'changed build input');
-      const next = composerSourceHash(root);
+      const next = androidInputs(root, 'dev/composer-proof/index.tsx').source;
       expect(next).not.toBe(previous);
       previous = next;
     }
     write('modules/forum-platform/android/build/generated/output.kt', 'generated');
     write('modules/forum-platform/android/src/test/ExampleTest.kt', 'test-only');
-    expect(composerSourceHash(root)).toBe(previous);
+    expect(androidInputs(root, 'dev/composer-proof/index.tsx').source).toBe(previous);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

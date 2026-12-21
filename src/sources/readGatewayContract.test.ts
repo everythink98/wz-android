@@ -1,3 +1,5 @@
+import { inactiveReadingDependencies } from '../../tests/helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
@@ -30,7 +32,7 @@ import { forumReadEvidenceFetcher } from '../../tests/helpers/forumReadEvidence'
 import type { LinuxDoOptions } from '@/sources/linuxdo/reader';
 import { aggregateForumReadPlan, resolveForumReadPlan } from '@/domain/forum/readPlan';
 
-const EMPTY_FEED_PAGE: FeedResponse = { items: [], errors: {}, hasMore: false, nextPage: null };
+const EMPTY_FEED_PAGE: FeedResponse<string> = { items: [], errors: {}, hasMore: false, nextPage: null };
 
 function sampleTopic(source: Source, id: string, overrides: Partial<Topic> = {}): Topic {
   return {
@@ -150,13 +152,7 @@ function publishReadRotation(generation: number, source: Source) {
   readNetworkRuntimeMocks.sourceGenerations.set(source, generation);
 }
 
-type ReadGatewayTestDependencies = Omit<
-  Parameters<typeof createProductionReadGateway>[0],
-  'anonymousFetcher' | 'fetcher' | 'nodeSeekUserAgent' | 'readSessionRuntimeSnapshot'
-> & {
-  fetcher?: Fetcher;
-  anonymousFetcher?: Fetcher;
-  nodeSeekUserAgent?: () => string;
+type ReadGatewayTestDependencies = Partial<Parameters<typeof createProductionReadGateway>[0]> & {
   currentSessionEpoch?: (source: SessionSource) => number;
   isSourceAuthenticated?: (source: SessionSource) => boolean;
   isSourceReadBlocked?: (source: SessionSource) => boolean;
@@ -173,6 +169,12 @@ function createReadGateway(dependencies: ReadGatewayTestDependencies = {}) {
   } = dependencies;
   const fetcher = dependencies.fetcher ?? vi.fn();
   return createProductionReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
     ...productionDependencies,
     fetcher,
     anonymousFetcher: dependencies.anonymousFetcher || fetcher,
@@ -181,17 +183,47 @@ function createReadGateway(dependencies: ReadGatewayTestDependencies = {}) {
       readSessionRuntimeSnapshot ||
       ((source) => {
         const authenticated = isSourceAuthenticated?.(source) === true;
-        const authSurfaceOpen = isSourceReadBlocked?.(source) === true;
+        const sessionTransitionPending = isSourceReadBlocked?.(source) === true;
         return {
           source,
           authenticated,
-          authSurfaceOpen,
+          sessionTransitionPending,
           identityKey: authenticated ? `${source}:authenticated` : `${source}:anonymous`,
           identityTrust: authenticated ? 'confirmed' : 'none',
           sessionEpoch: currentSessionEpoch?.(source) ?? 0,
-          sourceEnabled: dependencies.getEnabledSources?.().includes(source) ?? true
+          sourceEnabled: dependencies.getVisibleContentSources?.().includes(source) ?? true
         };
       })
+  });
+}
+
+function gatewayWithRuntime(
+  readSessionRuntimeSnapshot: (source: SessionSource) => SessionRuntimeSnapshot,
+  fetcher: Fetcher,
+  anonymousFetcher: Fetcher
+) {
+  return createReadGateway({
+    readSessionRuntimeSnapshot,
+    fetcher,
+    anonymousFetcher,
+    nodeSeekUserAgent: () => 'NodeSeek UA'
+  });
+}
+
+function gatewayForSources(
+  getVisibleContentSources: () => readonly Source[],
+  fetcher: Fetcher = vi.fn(),
+  nodeSeekUserAgent = () => 'NodeSeek UA'
+) {
+  return createReadGateway({ getVisibleContentSources, fetcher, nodeSeekUserAgent });
+}
+
+function signedInNodeSeek(fetcher: Fetcher, currentSessionEpoch: () => number) {
+  return createReadGateway({
+    currentSessionEpoch,
+    fetcher,
+    isSourceAuthenticated: (source) => source === 'nodeseek',
+    nodeSeekUserAgent: () => 'NodeSeek UA'
   });
 }
 
@@ -204,7 +236,7 @@ function feedFetcherMock(url = 'https://www.v2ex.com/?tab=all', init?: RequestIn
 
 describe('source gateway read contract', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     readNetworkRuntimeMocks.generation = 7;
     readNetworkRuntimeMocks.triggerSource = null;
     readNetworkRuntimeMocks.sourceGenerations.clear();
@@ -241,7 +273,7 @@ describe('source gateway read contract', () => {
     return {
       source,
       authenticated: false,
-      authSurfaceOpen: false,
+      sessionTransitionPending: false,
       identityKey: `${source}:anonymous`,
       identityTrust: 'unknown',
       sessionEpoch: 2,
@@ -253,7 +285,7 @@ describe('source gateway read contract', () => {
   const pendingAuthRuntime = (source: SessionSource) =>
     runtime(source, {
       authenticated: true,
-      authSurfaceOpen: true,
+      sessionTransitionPending: true,
       identityKey: `${source}:authenticated`,
       identityTrust: 'confirmed'
     });
@@ -279,12 +311,7 @@ describe('source gateway read contract', () => {
         contentHtml: '<p>public</p>'
       });
     });
-    const gateway = createReadGateway({
-      anonymousFetcher,
-      fetcher: managedFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA',
-      readSessionRuntimeSnapshot: pendingAuthRuntime
-    });
+    const gateway = gatewayWithRuntime(pendingAuthRuntime, managedFetcher, anonymousFetcher);
 
     await expect(gateway.getTopic({ source: 'linuxdo', id: '42' })).resolves.toMatchObject({ id: '42' });
 
@@ -305,12 +332,7 @@ describe('source gateway read contract', () => {
     });
     const managedFetcher = vi.fn<Fetcher>();
     const anonymousFetcher = vi.fn<Fetcher>();
-    const gateway = createReadGateway({
-      anonymousFetcher,
-      fetcher: managedFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA',
-      readSessionRuntimeSnapshot: pendingAuthRuntime
-    });
+    const gateway = gatewayWithRuntime(pendingAuthRuntime, managedFetcher, anonymousFetcher);
 
     await expect(gateway.getCategories({ source: 'yaohuo' })).resolves.toMatchObject({
       items: [{ source: 'yaohuo', id: 'all', name: '全部' }]
@@ -327,12 +349,11 @@ describe('source gateway read contract', () => {
   it('settles unknown strict reads as retryable identity-unavailable without transport', async () => {
     const managedFetcher = vi.fn<Fetcher>();
     const anonymousFetcher = vi.fn<Fetcher>();
-    const gateway = createReadGateway({
-      anonymousFetcher,
-      fetcher: managedFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA',
-      readSessionRuntimeSnapshot: (source) => runtime(source, { identityTrust: 'unknown' })
-    });
+    const gateway = gatewayWithRuntime(
+      (source) => runtime(source, { identityTrust: 'unknown' }),
+      managedFetcher,
+      anonymousFetcher
+    );
 
     await expect(gateway.getFeed({ source: 'yaohuo' })).rejects.toMatchObject({
       reason: 'identity-unavailable',
@@ -355,16 +376,11 @@ describe('source gateway read contract', () => {
       await fetcher('https://linux.do/t/42.json');
       return sampleTopicDetail(source, id, { title: 'private', author: 'alice' });
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: vi.fn<Fetcher>(),
-      fetcher: managedFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA',
-      readSessionRuntimeSnapshot: () => snapshot
-    });
+    const gateway = gatewayWithRuntime(() => snapshot, managedFetcher, vi.fn<Fetcher>());
 
     const read = gateway.getTopic({ source: 'linuxdo', id: '42' });
     await vi.waitFor(() => expect(managedFetcher).toHaveBeenCalledTimes(1));
-    snapshot = { ...snapshot, authSurfaceOpen: true };
+    snapshot = { ...snapshot, sessionTransitionPending: true };
     response.resolve(new Response('private'));
 
     await expect(read).rejects.toThrow('请求已取消');
@@ -468,12 +484,11 @@ describe('source gateway read contract', () => {
         return EMPTY_FEED_PAGE;
       });
     }
-    const gateway = createReadGateway({
-      anonymousFetcher,
-      fetcher: managedFetcher,
-      readSessionRuntimeSnapshot: (source) => runtime(source, { identityTrust: 'none' }),
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = gatewayWithRuntime(
+      (source) => runtime(source, { identityTrust: 'none' }),
+      managedFetcher,
+      anonymousFetcher
+    );
 
     for (const source of ['linuxdo', 'nodeseek'] as const) {
       expect(gateway.getReadPlan(source, 'search')).toMatchObject({
@@ -489,11 +504,7 @@ describe('source gateway read contract', () => {
   it('rejects disabled direct reads before credentials, user agent, adapter, or transport', async () => {
     const fetcher = vi.fn();
     const nodeSeekUserAgent = vi.fn(() => 'NodeSeek UA');
-    const gateway = createReadGateway({
-      fetcher,
-      getEnabledSources: () => ['v2ex'] as const,
-      nodeSeekUserAgent
-    });
+    const gateway = gatewayForSources(() => ['v2ex'], fetcher, nodeSeekUserAgent);
 
     for (const read of [
       () => gateway.getFeed({ source: 'nodeseek' }),
@@ -509,11 +520,7 @@ describe('source gateway read contract', () => {
     const fetcher = vi.fn();
     const nodeSeekUserAgent = vi.fn(() => 'NodeSeek UA');
     const enabledSources = ['v2ex', 'nodeseek'] as const;
-    const gateway = createReadGateway({
-      fetcher,
-      getEnabledSources: () => enabledSources,
-      nodeSeekUserAgent
-    });
+    const gateway = gatewayForSources(() => enabledSources, fetcher, nodeSeekUserAgent);
 
     await gateway.getFeed({ source: 'all' });
 
@@ -523,11 +530,7 @@ describe('source gateway read contract', () => {
 
     forumMocks.getFeed.mockClear();
     nodeSeekUserAgent.mockClear();
-    const emptyGateway = createReadGateway({
-      fetcher,
-      getEnabledSources: () => [] as const,
-      nodeSeekUserAgent
-    });
+    const emptyGateway = gatewayForSources(() => [], fetcher, nodeSeekUserAgent);
 
     await expect(emptyGateway.getFeed({ source: 'all' })).resolves.toEqual({
       errors: {},
@@ -552,11 +555,7 @@ describe('source gateway read contract', () => {
       acceptForumReadResponse(response);
       return EMPTY_FEED_PAGE;
     });
-    const gateway = createReadGateway({
-      fetcher,
-      getEnabledSources: () => enabledSources,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = gatewayForSources(() => enabledSources, fetcher);
 
     const read = gateway.getFeed({ source: 'all' });
     await parsed.promise;
@@ -584,11 +583,7 @@ describe('source gateway read contract', () => {
       await finishRead.promise;
       return EMPTY_FEED_PAGE;
     });
-    const gateway = createReadGateway({
-      fetcher,
-      getEnabledSources: () => enabledSources,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = gatewayForSources(() => enabledSources, fetcher);
 
     const read = gateway.getFeed({ source: 'nodeseek' });
     await parsed.promise;
@@ -611,7 +606,7 @@ describe('source gateway read contract', () => {
     const nodeSeekUserAgent = vi.fn(() => 'NodeSeek UA');
     const gateway = createReadGateway({
       fetcher,
-      getEnabledSources: () => ['v2ex'] as const,
+      getVisibleContentSources: () => ['v2ex'] as const,
       isSourceAuthenticated,
       linuxDoUserAgent,
       nodeSeekUserAgent
@@ -624,11 +619,7 @@ describe('source gateway read contract', () => {
   });
 
   it('keeps a reordered all-source context current when its canonical set is unchanged', async () => {
-    const gateway = createReadGateway({
-      fetcher: vi.fn(),
-      getEnabledSources: () => ['v2ex', 'nodeseek'] as const,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = gatewayForSources(() => ['v2ex', 'nodeseek']);
 
     const plan = aggregateForumReadPlan('feed', [
       gateway.getReadPlan('nodeseek', 'feed'),
@@ -642,11 +633,7 @@ describe('source gateway read contract', () => {
 
   it('terminates an owned disabled-source trace as blocked', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const gateway = createReadGateway({
-      fetcher: vi.fn(),
-      getEnabledSources: () => ['v2ex'] as const,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = gatewayForSources(() => ['v2ex']);
 
     await expect(gateway.getFeed({ source: 'nodeseek' })).rejects.toMatchObject({
       reason: 'source-disabled',
@@ -671,12 +658,7 @@ describe('source gateway read contract', () => {
       ...testForumUser('nodeseek', '23042', 'lcy0828'),
       displayName: 'lcy0828'
     });
-    const gateway = createReadGateway({
-      currentSessionEpoch: () => 4,
-      fetcher,
-      isSourceAuthenticated: (source) => source === 'nodeseek',
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = signedInNodeSeek(fetcher, () => 4);
 
     await expect(gateway.resolveNodeSeekUser({ username: 'lcy0828', signal })).resolves.toMatchObject({
       id: '23042',
@@ -899,7 +881,7 @@ describe('source gateway read contract', () => {
       const pending = Promise.withResolvers<{ username: string }>();
       linuxDoLevelMocks.getLinuxDoLevelProfile.mockReturnValueOnce(pending.promise);
       const gateway = createReadGateway({
-        getEnabledSources: () => (enabled ? ['linuxdo'] : []),
+        getVisibleContentSources: () => (enabled ? ['linuxdo'] : []),
         readSessionRuntimeSnapshot: (source) =>
           runtime(source, {
             authenticated: true,
@@ -1260,35 +1242,21 @@ describe('source gateway read contract', () => {
     expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
   });
 
-  it('does not rebuild or replay a write-owned GET routed through the read boundary', async () => {
-    const fetcher = vi.fn<Fetcher>().mockRejectedValueOnce(new RequestTimeoutError());
-    forumMocks.getFeed.mockImplementationOnce(
-      feedFetcherMock(
-        'https://www.v2ex.com/write-like-get',
-        withBrowserFetchIntent({}, { owner: 'write', priority: 'write' })
-      )
-    );
-    const gateway = createReadGateway({ fetcher });
+  it.each([
+    ['write', 'write', 'https://www.v2ex.com/write-like-get'],
+    ['background', 'account', 'https://www.v2ex.com/background-check']
+  ] as const)(
+    'does not rebuild or replay a %s-owned GET routed through the read boundary',
+    async (priority, owner, url) => {
+      const fetcher = vi.fn<Fetcher>().mockRejectedValueOnce(new RequestTimeoutError());
+      forumMocks.getFeed.mockImplementationOnce(feedFetcherMock(url, withBrowserFetchIntent({}, { owner, priority })));
+      const gateway = createReadGateway({ fetcher });
 
-    await expect(gateway.getFeed({ source: 'v2ex' })).rejects.toBeInstanceOf(RequestTimeoutError);
-    expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not rebuild or replay a background-owned GET routed through the read boundary', async () => {
-    const fetcher = vi.fn<Fetcher>().mockRejectedValueOnce(new RequestTimeoutError());
-    forumMocks.getFeed.mockImplementationOnce(
-      feedFetcherMock(
-        'https://www.v2ex.com/background-check',
-        withBrowserFetchIntent({}, { owner: 'account', priority: 'background' })
-      )
-    );
-    const gateway = createReadGateway({ fetcher });
-
-    await expect(gateway.getFeed({ source: 'v2ex' })).rejects.toBeInstanceOf(RequestTimeoutError);
-    expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
+      await expect(gateway.getFeed({ source: 'v2ex' })).rejects.toBeInstanceOf(RequestTimeoutError);
+      expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it.each(['nodeseek', 'linuxdo'] as const)('leaves %s recovery behind its parsed WebView evidence', async (source) => {
     forumMocks.getFeed.mockRejectedValueOnce(new RequestTimeoutError());
@@ -1306,21 +1274,27 @@ describe('source gateway read contract', () => {
     expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
   });
 
+  function parsedEmptyPage(
+    parserVariant: 'rendered-list' | 'sov2ex-search' | 'embedded-list',
+    candidateCount: number,
+    isExpectedEmpty: boolean
+  ) {
+    return annotateSourceDiagnosticSummary(
+      { ...EMPTY_FEED_PAGE },
+      {
+        parserVariant,
+        candidateCount,
+        validCount: 0,
+        droppedCount: candidateCount,
+        isExpectedEmpty
+      }
+    );
+  }
+
   it('classifies an unexpected HTTP-success parse-empty adapter result as a failure', async () => {
     const events = captureDiagnosticEvents();
     const gateway = createReadGateway();
-    forumMocks.getFeed.mockResolvedValueOnce(
-      annotateSourceDiagnosticSummary(
-        { ...EMPTY_FEED_PAGE },
-        {
-          parserVariant: 'rendered-list',
-          candidateCount: 2,
-          validCount: 0,
-          droppedCount: 2,
-          isExpectedEmpty: false
-        }
-      )
-    );
+    forumMocks.getFeed.mockResolvedValueOnce(parsedEmptyPage('rendered-list', 2, false));
 
     await gateway.getFeed({ source: 'nodeseek' });
 
@@ -1338,18 +1312,7 @@ describe('source gateway read contract', () => {
   it('does not report a legal empty search page as parse-empty', async () => {
     const events = captureDiagnosticEvents();
     const gateway = createReadGateway();
-    forumMocks.searchTopics.mockResolvedValueOnce(
-      annotateSourceDiagnosticSummary(
-        { ...EMPTY_FEED_PAGE },
-        {
-          parserVariant: 'sov2ex-search',
-          candidateCount: 0,
-          validCount: 0,
-          droppedCount: 0,
-          isExpectedEmpty: true
-        }
-      )
-    );
+    forumMocks.searchTopics.mockResolvedValueOnce(parsedEmptyPage('sov2ex-search', 0, true));
 
     await gateway.searchTopics({ source: 'v2ex', query: 'no-result' });
 
@@ -1363,18 +1326,7 @@ describe('source gateway read contract', () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'load', { source: 'nodeseek' });
     const gateway = createReadGateway();
-    forumMocks.getFeed.mockResolvedValueOnce(
-      annotateSourceDiagnosticSummary(
-        { ...EMPTY_FEED_PAGE },
-        {
-          parserVariant: 'embedded-list',
-          candidateCount: 1,
-          validCount: 0,
-          droppedCount: 1,
-          isExpectedEmpty: false
-        }
-      )
-    );
+    forumMocks.getFeed.mockResolvedValueOnce(parsedEmptyPage('embedded-list', 1, false));
 
     await gateway.getFeed({ source: 'nodeseek' }, { trace });
     expect(events.map((event) => event.phase)).not.toContain('finish');
@@ -1641,12 +1593,7 @@ describe('source gateway read contract', () => {
       await finishAuxiliaryWork.promise;
       return EMPTY_FEED_PAGE;
     });
-    const gateway = createReadGateway({
-      currentSessionEpoch: () => generation,
-      fetcher,
-      isSourceAuthenticated: (source) => source === 'nodeseek',
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = signedInNodeSeek(fetcher, () => generation);
     const read = gateway.getFeed({ source: 'nodeseek' });
     await parsed.promise;
 
@@ -1686,6 +1633,7 @@ describe('source gateway read contract', () => {
     const ready = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
       queryClient: new QueryClient(),
       scope: () => 'reader',
       send: async () => undefined
@@ -1739,12 +1687,7 @@ describe('source gateway read contract', () => {
       acceptForumReadResponse(second);
       return EMPTY_FEED_PAGE;
     });
-    const gateway = createReadGateway({
-      currentSessionEpoch: () => generation,
-      fetcher,
-      isSourceAuthenticated: (source) => source === 'nodeseek',
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = signedInNodeSeek(fetcher, () => generation);
 
     await expect(gateway.getFeed({ source: 'nodeseek' })).rejects.toThrow('请求已取消');
     expect(firstCommit).toHaveBeenCalledTimes(1);
@@ -1879,7 +1822,7 @@ describe('source gateway read contract', () => {
       const pending = Promise.withResolvers<FeedResponse>();
       forumMocks.getFeed.mockReturnValueOnce(pending.promise);
       const gateway = createReadGateway({
-        getEnabledSources: () => ['nodeseek', 'v2ex'],
+        getVisibleContentSources: () => ['nodeseek', 'v2ex'],
         nodeSeekUserAgent: () => 'test',
         isSourceAuthenticated: () => true,
         currentSessionEpoch: () => epoch,

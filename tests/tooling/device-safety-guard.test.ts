@@ -97,16 +97,11 @@ describe('device safety guards for scripts and replay journeys', () => {
 
     expect(targets.length).toBeGreaterThan(0);
     expect(relativeTargets.some((relativeFile) => relativeFile.startsWith('scripts/'))).toBe(true);
-    expect(
-      relativeTargets.some(
-        (relativeFile) => relativeFile.startsWith('dev/') && relativeFile.toLowerCase().endsWith('.ad')
-      )
-    ).toBe(true);
-    expect(
-      relativeTargets.some(
-        (relativeFile) => relativeFile.startsWith('tests/') && relativeFile.toLowerCase().endsWith('.ad')
-      )
-    ).toBe(true);
+    for (const directory of ['dev/', 'tests/']) {
+      expect(relativeTargets.some((file) => file.startsWith(directory) && file.toLowerCase().endsWith('.ad'))).toBe(
+        true
+      );
+    }
 
     const violations = targets.flatMap((filePath) => {
       const relativeFile = path.relative(rootDir, filePath).replaceAll('\\', '/');
@@ -117,42 +112,27 @@ describe('device safety guards for scripts and replay journeys', () => {
   });
 
   it('rejects synthetic reinstall, uninstall, pm clear, and unguarded connectedDebugAndroidTest commands', () => {
-    expect(
-      findDestructiveDeviceCommandViolations('scripts/bad.mjs', 'run("agent-device reinstall com.wz.reader")')
-    ).toEqual(['scripts/bad.mjs: forbidden destructive device command (agent-device-reinstall)']);
-    expect(
-      findDestructiveDeviceCommandViolations('scripts/bad.mjs', 'run("agent-device uninstall com.wz.reader")')
-    ).toEqual(['scripts/bad.mjs: forbidden destructive device command (agent-device-uninstall)']);
-    expect(findDestructiveDeviceCommandViolations('scripts/bad.mjs', "runAgentDevice(['uninstall', appId])")).toEqual([
-      'scripts/bad.mjs: forbidden destructive device command (agent-device-uninstall)'
-    ]);
-    expect(findDestructiveDeviceCommandViolations('scripts/bad.mjs', "device('uninstall', appId)")).toEqual([
-      'scripts/bad.mjs: forbidden destructive device command (agent-device-uninstall)'
-    ]);
-    expect(findDestructiveDeviceCommandViolations('scripts/bad.mjs', "adb('uninstall', 'com.wz.reader')")).toEqual([
-      'scripts/bad.mjs: forbidden destructive device command (adb-uninstall)'
-    ]);
-    expect(findDestructiveDeviceCommandViolations('tests/device/bad.ad', 'shell pm clear com.wz.reader')).toEqual([
-      'tests/device/bad.ad: forbidden destructive device command (pm-clear)'
-    ]);
-    expect(findDestructiveDeviceCommandViolations('dev/bad.ad', 'shell pm uninstall com.wz.reader')).toEqual([
-      'dev/bad.ad: forbidden destructive device command (pm-uninstall)'
-    ]);
-    expect(
-      findDestructiveDeviceCommandViolations('dev/visual-gallery/bad.ad', 'reinstall com.wz.reader app.apk')
-    ).toEqual(['dev/visual-gallery/bad.ad: forbidden destructive device command (agent-device-reinstall)']);
-    expect(findDestructiveDeviceCommandViolations('dev/composer-proof/bad.ad', 'uninstall com.wz.reader')).toEqual([
-      'dev/composer-proof/bad.ad: forbidden destructive device command (agent-device-uninstall)'
-    ]);
-    expect(
-      findDestructiveDeviceCommandViolations('dev/review-remediation-proof/bad.ad', 'shell pm clear com.wz.reader')
-    ).toEqual(['dev/review-remediation-proof/bad.ad: forbidden destructive device command (pm-clear)']);
-    expect(
-      findDestructiveDeviceCommandViolations('dev/visual-gallery/bad.ad', 'gradlew :app:connectedDebugAndroidTest')
-    ).toEqual(['dev/visual-gallery/bad.ad: unguarded connectedDebugAndroidTest can uninstall packages']);
-    expect(findDestructiveDeviceCommandViolations('scripts/bad.mjs', 'gradlew :app:connectedDebugAndroidTest')).toEqual(
-      ['scripts/bad.mjs: unguarded connectedDebugAndroidTest can uninstall packages']
-    );
+    for (const [file, source, reason] of [
+      ['scripts/bad.mjs', 'run("agent-device reinstall com.wz.reader")', 'agent-device-reinstall'],
+      ['scripts/bad.mjs', 'run("agent-device uninstall com.wz.reader")', 'agent-device-uninstall'],
+      ['scripts/bad.mjs', "runAgentDevice(['uninstall', appId])", 'agent-device-uninstall'],
+      ['scripts/bad.mjs', "device('uninstall', appId)", 'agent-device-uninstall'],
+      ['scripts/bad.mjs', "adb('uninstall', 'com.wz.reader')", 'adb-uninstall'],
+      ['tests/device/bad.ad', 'shell pm clear com.wz.reader', 'pm-clear'],
+      ['dev/bad.ad', 'shell pm uninstall com.wz.reader', 'pm-uninstall'],
+      ['dev/visual-gallery/bad.ad', 'reinstall com.wz.reader app.apk', 'agent-device-reinstall'],
+      ['dev/composer-proof/bad.ad', 'uninstall com.wz.reader', 'agent-device-uninstall'],
+      ['dev/review-remediation-proof/bad.ad', 'shell pm clear com.wz.reader', 'pm-clear']
+    ]) {
+      expect(findDestructiveDeviceCommandViolations(file, source), source).toEqual([
+        `${file}: forbidden destructive device command (${reason})`
+      ]);
+    }
+    for (const file of ['dev/visual-gallery/bad.ad', 'scripts/bad.mjs']) {
+      expect(findDestructiveDeviceCommandViolations(file, 'gradlew :app:connectedDebugAndroidTest')).toEqual([
+        `${file}: unguarded connectedDebugAndroidTest can uninstall packages`
+      ]);
+    }
     expect(
       findDestructiveDeviceCommandViolations(
         'scripts/run-forum-selection-native-tests.mjs',

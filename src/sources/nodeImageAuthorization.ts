@@ -132,7 +132,7 @@ type NodeImageAuthRuntime = {
   identityKey: string;
   identityTrust: string;
   sessionEpoch: number;
-  sourceEnabled?: boolean;
+  sourceEnabled: boolean;
 };
 
 export function nodeImageAuthFlowCanAcceptMessage(
@@ -142,7 +142,7 @@ export function nodeImageAuthFlowCanAcceptMessage(
 ) {
   return (
     flow.state.phase !== 'terminal' &&
-    runtime.sourceEnabled !== false &&
+    runtime.sourceEnabled === true &&
     runtime.identityTrust === 'confirmed' &&
     runtime.identityKey === flow.owner.identityKey &&
     runtime.sessionEpoch === flow.owner.sessionEpoch &&

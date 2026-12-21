@@ -11,24 +11,27 @@ import {
 import { HeaderHeightContext } from '@react-navigation/elements';
 import {
   Platform,
-  Pressable,
   requireNativeComponent,
   StyleSheet,
+  useWindowDimensions,
   View,
   type LayoutChangeEvent,
   type ViewProps
 } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
-import { NavigationContainer, type CompositeScreenProps, type Theme } from '@react-navigation/native';
 import {
-  createBottomTabNavigator,
-  type BottomTabBarButtonProps,
-  type BottomTabScreenProps
-} from '@react-navigation/bottom-tabs';
+  NavigationContainer,
+  type CompositeScreenProps,
+  type EventArg,
+  type NavigationAction,
+  type Theme
+} from '@react-navigation/native';
+import { createBottomTabNavigator, type BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
 import { InnerScreen, ScreenContext } from 'react-native-screens';
+import NativeScreens from 'react-native-screens/src/fabric/NativeScreensModule';
 import DelayedFreeze from 'react-native-screens/src/components/helpers/DelayedFreeze';
-import { TabBarItemContent, tabNavItems } from '@/ui/navigation/NavBar';
+import { MainTabButton, tabNavItems } from '@/ui/navigation/NavBar';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
@@ -69,10 +72,16 @@ const MainTabScreen = forwardRef<ComponentRef<typeof InnerScreen>, ComponentProp
     );
   }
 );
-type NotificationsTabProps = CompositeScreenProps<
-  BottomTabScreenProps<MainTabParamList, 'notifications'>,
-  NativeStackScreenProps<RootStackParamList>
->;
+export type RouteLoaders = {
+  [Name in Exclude<keyof MainTabParamList, 'feed'>]: () => ComponentType<
+    CompositeScreenProps<BottomTabScreenProps<MainTabParamList, Name>, NativeStackScreenProps<RootStackParamList>>
+  >;
+} & {
+  [Name in Exclude<keyof RootStackParamList, 'MainTabs'>]: () => ComponentType<
+    NativeStackScreenProps<RootStackParamList, Name>
+  >;
+};
+
 function RouteBackdrop({ children }: { children: ReactNode }) {
   const headerHeight = useContext(HeaderHeightContext) ?? 0;
   return (
@@ -82,47 +91,19 @@ function RouteBackdrop({ children }: { children: ReactNode }) {
   );
 }
 
-function QuietTabBarButton(
-  props: BottomTabBarButtonProps & { item: (typeof tabNavItems)[number]; showBadge: boolean }
-) {
-  return (
-    <Pressable
-      role={props.role}
-      aria-label={props['aria-label']}
-      aria-selected={props['aria-selected']}
-      accessibilityLargeContentTitle={props.accessibilityLargeContentTitle}
-      accessibilityShowsLargeContentViewer={props.accessibilityShowsLargeContentViewer}
-      disabled={props.disabled}
-      style={props.style}
-      testID={props.testID}
-      onLongPress={props.onLongPress}
-      onPress={props.onPress}
-    >
-      <TabBarItemContent focused={props['aria-selected'] === true} item={props.item} showBadge={props.showBadge} />
-    </Pressable>
-  );
-}
-
 type MainTabsProps = {
   moreBadgeState: MoreBadgeState;
   FeedRouteComponent: ComponentType;
-  getNotificationsRoute: () => ComponentType<NotificationsTabProps>;
-  getMoreRoute: () => ComponentType;
-  getSearchRoute: () => ComponentType;
+  loaders: RouteLoaders;
   styles: AppStyles;
   onBottomTabBarLayout?: (event: LayoutChangeEvent) => void;
 };
 
-function MainTabsHost({
-  moreBadgeState,
-  FeedRouteComponent,
-  getNotificationsRoute,
-  getMoreRoute,
-  getSearchRoute,
-  styles,
-  onBottomTabBarLayout
-}: MainTabsProps) {
+function MainTabsHost({ moreBadgeState, FeedRouteComponent, loaders, styles, onBottomTabBarLayout }: MainTabsProps) {
   const bottom = useContext(SafeAreaInsetsContext)?.bottom;
+  const { scale } = useWindowDimensions();
+  // Fractional pixel insets can leave a dead pixel between adjacent buttons.
+  const tabBarStyle = [styles.nav, { paddingHorizontal: Math.round(10 * scale) / scale }];
   return (
     <NavigationBackdropProvider>
       <Tab.Navigator
@@ -145,14 +126,14 @@ function MainTabsHost({
             headerTitleAllowFontScaling: true,
             tabBarLabelPosition: 'below-icon',
             tabBarLabel: undefined,
-            tabBarStyle: [styles.nav, styles.navOverlay],
+            tabBarStyle,
             tabBarBackground: () => (
               <View style={StyleSheet.absoluteFill} onLayout={onBottomTabBarLayout}>
                 <NavigationGlass cropToViewport pauseWhenHidden />
               </View>
             ),
             tabBarItemStyle: styles.navItem,
-            tabBarButton: (props) => <QuietTabBarButton {...props} item={item} showBadge={showBadge} />,
+            tabBarButton: (props) => <MainTabButton {...props} item={item} showBadge={showBadge} />,
             tabBarButtonTestID: `main-tab-${item.value}`,
             tabBarAccessibilityLabel:
               item.value === 'more'
@@ -165,10 +146,10 @@ function MainTabsHost({
         }}
       >
         <Tab.Screen name="feed" component={FeedRouteComponent} options={{ title: '首页' }} />
-        <Tab.Screen name="search" getComponent={getSearchRoute} options={{ title: '搜索' }} />
+        <Tab.Screen name="search" getComponent={loaders.search} options={{ title: '搜索' }} />
         <Tab.Screen
           name="notifications"
-          getComponent={getNotificationsRoute}
+          getComponent={loaders.notifications}
           options={({ navigation }) => ({
             headerShown: true,
             headerShadowVisible: false,
@@ -185,29 +166,32 @@ function MainTabsHost({
             )
           })}
         />
-        <Tab.Screen name="more" getComponent={getMoreRoute} options={{ title: '我的' }} />
+        <Tab.Screen name="more" getComponent={loaders.more} options={{ title: '我的' }} />
       </Tab.Navigator>
     </NavigationBackdropProvider>
   );
 }
 
-type StackRoute<Name extends keyof RootStackParamList> = () => ComponentType<
-  NativeStackScreenProps<RootStackParamList, Name>
->;
+function handleTopicBack(event: EventArg<'beforeRemove', true, { action: NavigationAction }>) {
+  const {
+    target: topicKey,
+    data: { action }
+  } = event;
+  if (Platform.OS !== 'android' || !topicKey || (action.type !== 'GO_BACK' && action.type !== 'POP')) return;
+  // The router publishes its result after all removal listeners run. A selection,
+  // dialog or composer may consume Back. Only animate an accepted return to Feed.
+  queueMicrotask(() => {
+    if (event.defaultPrevented || !navigationRef.isReady()) return;
+    const routes = navigationRef.getRootState()?.routes;
+    const root = routes?.length === 1 ? routes[0] : undefined;
+    if (root?.name === 'MainTabs' && navigationRef.getCurrentRoute()?.name === 'feed') {
+      NativeScreens?.startRetainedFeedReturn?.(topicKey, root.key);
+    }
+  });
+}
 
 export const AppNavigator = memo(function AppNavigator({
   navigationTheme,
-  getLibraryRoute,
-  getNotificationDetailRoute,
-  getNotificationSettingsRoute,
-  getReadingSettingsRoute,
-  getNetworkSettingsRoute,
-  getNodeSeekCreditsRoute,
-  getLinuxDoStoreRoute,
-  getLinuxDoCreditRoute,
-  getTopicRoute,
-  getTopicComposerRoute,
-  getUserRoute,
   styles,
   theme,
   onReady,
@@ -215,21 +199,11 @@ export const AppNavigator = memo(function AppNavigator({
   ...tabs
 }: MainTabsProps & {
   navigationTheme: Theme;
-  getLibraryRoute: () => ComponentType;
-  getNotificationDetailRoute: StackRoute<'NotificationDetail'>;
-  getNotificationSettingsRoute: StackRoute<'NotificationSettings'>;
-  getReadingSettingsRoute: () => ComponentType;
-  getNetworkSettingsRoute: StackRoute<'NetworkSettings'>;
-  getNodeSeekCreditsRoute: StackRoute<'NodeSeekCredits'>;
-  getLinuxDoStoreRoute: StackRoute<'LinuxDoStore'>;
-  getLinuxDoCreditRoute: StackRoute<'LinuxDoCredit'>;
-  getTopicRoute: StackRoute<'Topic'>;
-  getTopicComposerRoute: StackRoute<'TopicComposer'>;
-  getUserRoute: StackRoute<'User'>;
   theme: ReaderTheme;
   onReady: () => void;
   onScreenChange: (screen: Screen, routeKey: string) => void;
 }) {
+  const { loaders } = tabs;
   const publishCurrentScreen = () => {
     const route = currentAppRoute();
     onScreenChange(route.screen, route.routeKey);
@@ -282,46 +256,46 @@ export const AppNavigator = memo(function AppNavigator({
               </ScreenContext.Provider>
             )}
           </Stack.Screen>
-          <Stack.Screen name="Topic" getComponent={getTopicRoute} />
-          <Stack.Screen name="TopicComposer" getComponent={getTopicComposerRoute} />
-          <Stack.Screen name="Library" getComponent={getLibraryRoute} options={{ headerShown: true, title: '收藏' }} />
+          <Stack.Screen name="Topic" getComponent={loaders.Topic} listeners={{ beforeRemove: handleTopicBack }} />
+          <Stack.Screen name="TopicComposer" getComponent={loaders.TopicComposer} />
+          <Stack.Screen name="Library" getComponent={loaders.Library} options={{ headerShown: true, title: '收藏' }} />
           <Stack.Screen
             name="NotificationDetail"
-            getComponent={getNotificationDetailRoute}
+            getComponent={loaders.NotificationDetail}
             options={{ headerShown: true, title: '消息详情' }}
           />
           <Stack.Screen
             name="NotificationSettings"
-            getComponent={getNotificationSettingsRoute}
+            getComponent={loaders.NotificationSettings}
             options={{ headerShown: true, title: '消息通知设置' }}
           />
           <Stack.Screen
             name="ReadingSettings"
-            getComponent={getReadingSettingsRoute}
+            getComponent={loaders.ReadingSettings}
             options={{ headerShown: true, title: '阅读设置' }}
           />
           <Stack.Screen
             name="NetworkSettings"
-            getComponent={getNetworkSettingsRoute}
+            getComponent={loaders.NetworkSettings}
             options={({ route }) => ({
               headerShown: route.params?.page !== 'proxies',
               title: route.params?.page === 'log' ? '网络日志' : '网络设置'
             })}
           />
-          <Stack.Screen name="User" getComponent={getUserRoute} />
+          <Stack.Screen name="User" getComponent={loaders.User} />
           <Stack.Screen
             name="NodeSeekCredits"
-            getComponent={getNodeSeekCreditsRoute}
+            getComponent={loaders.NodeSeekCredits}
             options={{ headerShown: true, title: '鸡腿流水' }}
           />
           <Stack.Screen
             name="LinuxDoCredit"
-            getComponent={getLinuxDoCreditRoute}
+            getComponent={loaders.LinuxDoCredit}
             options={{ headerShown: true, title: 'LDC 收支明细' }}
           />
           <Stack.Screen
             name="LinuxDoStore"
-            getComponent={getLinuxDoStoreRoute}
+            getComponent={loaders.LinuxDoStore}
             options={{ headerShown: false, freezeOnBlur: false }}
           />
         </Stack.Navigator>

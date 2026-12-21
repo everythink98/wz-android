@@ -1,5 +1,5 @@
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
-import { siteSessionStateFromEvents, type AccountStatusObservation } from '@/domain/session/siteSessionState';
+import { expiredSiteSession, type AccountStatusObservation } from '@/domain/session/siteSessionState';
 import type { ManagedCookieReadResult } from '@/platform/network/managedCookies';
 import type { Fetcher } from '@/platform/network/request';
 import { readLinuxDoAccountStatus } from '@/sources/linuxdo/accountStatus';
@@ -64,7 +64,7 @@ export function readAccountStatus(
     )
       throw error;
     return {
-      session: siteSessionStateFromEvents(source, [{ type: 'login-expired', message: '登录状态已失效' }])
+      session: expiredSiteSession(source)
     };
   });
 }

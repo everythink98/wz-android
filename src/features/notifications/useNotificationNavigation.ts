@@ -40,13 +40,11 @@ function latestNotificationResponseKey(fallback: string) {
 }
 
 export function useNotificationNavigation({
-  enabledSources,
   openSource,
   ownsRuntime,
   ready,
   sourceIsOperational
 }: {
-  enabledSources: readonly NotificationSource[];
   openSource: (source: NotificationSource) => boolean;
   ownsRuntime: () => boolean;
   ready: boolean;
@@ -55,9 +53,10 @@ export function useNotificationNavigation({
   const [openIntent] = useState(createNotificationOpenIntent);
   const navigate = useLatestCallback(openSource);
   useLayoutEffect(() => {
-    const removed = openIntent.removedSources(notificationSources.filter((source) => !enabledSources.includes(source)));
+    // A committed disable can invalidate a waiting tap even when the visible selection did not change.
+    const removed = openIntent.cancelUnavailable(sourceIsOperational);
     if (removed) finishDiagnosticTrace(removed.trace, 'canceled', { reason: 'source_disabled' });
-  }, [enabledSources, openIntent]);
+  });
 
   const dispatchNotification = useCallback(
     (request: NotificationOpenRequest) => {

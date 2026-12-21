@@ -1,3 +1,4 @@
+import { authenticatedReadScope } from '@/domain/forum/readPlan';
 import { isRecord } from '@/domain/forum/html';
 import type { Topic } from '@/domain/forum/models';
 import type { PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
@@ -17,13 +18,15 @@ import {
   readLinuxDoReplyEditTarget,
   readLinuxDoReplyTarget
 } from '@/sources/replyContent';
-import { discourseReplyChangeReceipt, discourseReplyReceipt } from '@/sources/replyReceipt';
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
+import { discourseReplyChangeReceipt } from '@/sources/replyReceipt';
 import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
 import {
   type DiscourseAction,
   type NodeSeekTopicAction,
   nodeSeekTopicActions,
   runDiscourseTopicAction,
+  submitLinuxDoReply,
   type YaohuoTopicAction
 } from '@/sources/topicActionGateway';
 import {
@@ -31,7 +34,7 @@ import {
   discourseWriteEvidence,
   isConfirmedNodeSeekAction
 } from '@/sources/topicInteractions';
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import type { ReplyEditTarget } from '../model/types';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import {
@@ -42,37 +45,53 @@ import {
   observeWriteDelivery,
   type TopicWriteDelivery,
   siteActionFailure,
+  TopicWriteFailure,
+  unconfirmedWriteFailure,
   writeDeliveryOutcome
 } from './topicActionDelivery';
-import type { TopicActionContext, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
+import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
 
-type YaohuoWriteOperation =
-  | { kind: 'vote' }
-  | { kind: 'favorite'; delivery: TopicWriteDelivery }
-  | { kind: 'reply' | 'delete-reply'; delivery: TopicWriteDelivery; beforeSend: () => void };
+type SiteWriteArgs = [trace: DiagnosticTrace, ticket: WritableSessionTicket];
+type BeforeSend = { beforeSend: () => void };
+type InteractionDelivery = { dispatchState: RequestDispatchState; notifyFailure: boolean };
+type NodeSeekCall =
+  | [NodeSeekTopicAction<'reply' | 'edit-reply'>, ...SiteWriteArgs, BeforeSend & { replyDelivery: TopicWriteDelivery }]
+  | [NodeSeekTopicAction<'create-poll'>, ...SiteWriteArgs, BeforeSend & { pollCreation: PendingNodeSeekPollCreation }]
+  | [NodeSeekTopicAction<'prepare-stardust'>, ...SiteWriteArgs, BeforeSend]
+  | [NodeSeekTopicAction<'send-stardust'>, ...SiteWriteArgs, BeforeSend & InteractionDelivery]
+  | [NodeSeekTopicAction<'interaction'>, ...SiteWriteArgs, Partial<BeforeSend> & InteractionDelivery];
 
-type NodeSeekRequestOptions = {
-  beforeSend?: () => void;
-  dispatchState?: RequestDispatchState;
-  notifyFailure?: boolean;
-  pollCreation?: PendingNodeSeekPollCreation;
-  replyDelivery?: TopicWriteDelivery;
-};
+type YaohuoReplyDelivery = BeforeSend & { delivery: TopicWriteDelivery };
+type YaohuoInteractionDelivery = { delivery: TopicWriteDelivery };
 
 type LinuxDoRequestOptions = {
-  // Route actions keep a receipt key. In-post interactions track uncertainty on the post itself.
-  interactionReceipt?: ({ key: string } | { delivery: TopicWriteDelivery }) & {
+  interactionReceipt?: {
+    delivery: TopicWriteDelivery;
     accepts: (body: unknown, status?: number) => boolean;
   };
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   replyDelivery?: TopicWriteDelivery;
-  replyChangeTopicId?: string;
   replyTopic?: Topic;
   editedReply?: ReplyEditTarget;
   signal?: AbortSignal;
   onUploadProgress?: (event: UploadProgressEvent) => void;
 };
+
+type ReplyWriteOptions = Required<Pick<LinuxDoRequestOptions, 'replyTopic' | 'replyDelivery' | 'beforeSend'>>;
+type UploadOptions = Required<
+  Pick<LinuxDoRequestOptions, 'replyTopic' | 'beforeSend' | 'dispatchState' | 'signal' | 'onUploadProgress'>
+> &
+  Pick<LinuxDoRequestOptions, 'editedReply'>;
+type InteractionOptions = Required<Pick<LinuxDoRequestOptions, 'interactionReceipt'>> &
+  Pick<LinuxDoRequestOptions, 'beforeSend'>;
+type LinuxDoReply = Extract<DiscourseAction, { type: 'reply' }>;
+type LinuxDoInteraction = Extract<
+  DiscourseAction,
+  {
+    type: 'set-like' | 'toggle-reaction' | 'create-boost' | 'delete-boost' | 'set-bookmark' | 'vote';
+  }
+>;
 
 export function useTopicSiteRequests(
   {
@@ -83,21 +102,17 @@ export function useTopicSiteRequests(
   }: Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'linuxDoUserAgent' | 'openLogin' | 'notify'>,
   {
     assertWritableTicket,
-    authenticatedFetcher,
-    assertReplyNotEnded,
-    setUnknownAction
-  }: Pick<
-    TopicWriteControls,
-    'assertWritableTicket' | 'authenticatedFetcher' | 'assertReplyNotEnded' | 'setUnknownAction'
-  >
+    reject401Fetcher,
+    assertReplyNotEnded
+  }: Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'assertReplyNotEnded'>
 ) {
   const runNodeSeekRequest = useCallback(
-    async (
-      request: NodeSeekTopicAction,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      { beforeSend, dispatchState, notifyFailure = true, pollCreation, replyDelivery }: NodeSeekRequestOptions = {}
-    ) => {
+    async (...[request, trace, ticket, options]: NodeSeekCall) => {
+      const beforeSend = 'beforeSend' in options ? options.beforeSend : undefined;
+      const dispatchState = 'dispatchState' in options ? options.dispatchState : undefined;
+      const notifyFailure = !('notifyFailure' in options) || options.notifyFailure;
+      const pollCreation = 'pollCreation' in options ? options.pollCreation : undefined;
+      const replyDelivery = 'replyDelivery' in options ? options.replyDelivery : undefined;
       assertWritableTicket(ticket);
       markDiagnosticStage(trace, 'credential', {
         source: 'nodeseek',
@@ -106,9 +121,9 @@ export function useTopicSiteRequests(
         credentialSource: 'managed-cookie-jar'
       });
       try {
-        const result = await request({
+        const result = await request.send({
           fetcher: withRequestBeforeSend(
-            observeWriteDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
+            observeWriteDelivery(withDiagnosticFetcher(trace, reject401Fetcher), replyDelivery),
             () => {
               assertWritableTicket(ticket);
               beforeSend?.();
@@ -119,7 +134,8 @@ export function useTopicSiteRequests(
         });
         // The remote object belongs to the captured account even if the UI ticket changed during the request.
         if (pollCreation) await pollCreation.persistResult(result);
-        const serverConfirmed = (!dispatchState && !replyDelivery) || isConfirmedNodeSeekAction(result);
+        const serverConfirmed =
+          request.kind !== 'prepare-stardust' && (request.kind === 'create-poll' || isConfirmedNodeSeekAction(result));
         markDiagnosticStage(trace, 'transport', {
           source: 'nodeseek',
           state: serverConfirmed ? 'confirmed' : 'body-ready',
@@ -136,7 +152,7 @@ export function useTopicSiteRequests(
         throw failure;
       }
     },
-    [assertWritableTicket, authenticatedFetcher, getNodeSeekUserAgent, notify]
+    [assertWritableTicket, reject401Fetcher, getNodeSeekUserAgent, notify]
   );
   const materializeNodeSeekPolls = useCallback(
     async ({
@@ -177,18 +193,35 @@ export function useTopicSiteRequests(
     },
     [assertWritableTicket, notify, runNodeSeekRequest]
   );
-  const runYaohuoRequest = useCallback(
-    async (
+  const runYaohuoRequest = useMemo(() => {
+    type Result = Extract<Awaited<ReturnType<YaohuoTopicAction['send']>>, { status: 'confirmed' }>;
+    function run(
+      request: YaohuoTopicAction<'reply'>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      operation: YaohuoReplyDelivery
+    ): Promise<NonNullable<Result['replyReceipt']>>;
+    function run(
+      request: YaohuoTopicAction<'delete-reply'>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      operation: YaohuoReplyDelivery
+    ): Promise<Result>;
+    function run(
+      request: YaohuoTopicAction<'favorite' | 'vote'>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      operation: YaohuoInteractionDelivery
+    ): Promise<Result>;
+    async function run(
       request: YaohuoTopicAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
-      operation: YaohuoWriteOperation
-    ) => {
+      operation: YaohuoReplyDelivery | YaohuoInteractionDelivery
+    ) {
       assertWritableTicket(ticket);
-      const writingReply = operation.kind === 'reply';
-      const replyOperation = operation.kind === 'reply' || operation.kind === 'delete-reply' ? operation : undefined;
-      const replyDelivery = replyOperation?.delivery;
-      const favoriteDelivery = operation.kind === 'favorite' ? operation.delivery : undefined;
+      const writingReply = request.kind === 'reply';
+      const replyOperation = 'beforeSend' in operation ? operation : undefined;
       try {
         if (replyOperation) {
           const cookieRead = await readManagedCookieHeader(request.cookieUrl);
@@ -203,7 +236,7 @@ export function useTopicSiteRequests(
         }
         assertWritableTicket(ticket);
         if (writingReply) assertReplyNotEnded();
-        const actionFetcher = withDiagnosticFetcher(trace, authenticatedFetcher);
+        const actionFetcher = withDiagnosticFetcher(trace, reject401Fetcher);
         const assertBeforeSend = () => {
           assertWritableTicket(ticket);
           if (writingReply) assertReplyNotEnded();
@@ -212,9 +245,7 @@ export function useTopicSiteRequests(
         const result = await request.send({
           trace,
           fetcher: (input, init) => {
-            const delivery = request.observesWrite(input, init?.method)
-              ? (favoriteDelivery ?? replyDelivery)
-              : undefined;
+            const delivery = request.observesWrite(input, init?.method) ? operation.delivery : undefined;
             return withRequestBeforeSend(
               observeWriteDelivery(actionFetcher, delivery, init?.method === 'GET' ? 'GET' : 'POST'),
               assertBeforeSend,
@@ -224,25 +255,59 @@ export function useTopicSiteRequests(
         });
         if (result.status === 'unknown') {
           assertWritableTicket(ticket);
-          if (!replyDelivery && !favoriteDelivery) notify(result.message);
           throw new HandledMutationError(result.message, 'failure', 'invalid_response');
         }
+        if (writingReply && !result.replyReceipt)
+          throw new HandledMutationError('妖火未确认回复，请先核对原帖', 'failure', 'invalid_response');
         markDiagnosticStage(trace, 'transport', { source: 'yaohuo', state: 'confirmed', serverConfirmed: true });
         assertWritableTicket(ticket, true);
-        return result;
+        return writingReply ? result.replyReceipt : result;
       } catch (error) {
         if (error instanceof HandledMutationError || canceledRequest(error)) throw error;
         if (isRawUnauthorized(error)) throw error;
         assertWritableTicket(ticket);
-        const failure = siteActionFailure(error);
-        if (!replyDelivery && !favoriteDelivery) notify(failure.message);
-        throw failure;
+        throw siteActionFailure(error);
       }
-    },
-    [assertReplyNotEnded, assertWritableTicket, authenticatedFetcher, notify]
-  );
-  const runLinuxDoRequest = useCallback(
-    async (
+    }
+    return run;
+  }, [assertReplyNotEnded, assertWritableTicket, reject401Fetcher]);
+  const runLinuxDoRequest = useMemo(() => {
+    function request(
+      action: LinuxDoReply,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      options: ReplyWriteOptions
+    ): Promise<ReplyWriteReceipt>;
+    function request(
+      action: LinuxDoInteraction,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      options: InteractionOptions
+    ): ReturnType<typeof runDiscourseTopicAction>;
+    function request(
+      action: Extract<DiscourseAction, { type: 'edit-post' }>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      options: ReplyWriteOptions & { editedReply: ReplyEditTarget }
+    ): ReturnType<typeof runDiscourseTopicAction>;
+    function request(
+      action: Extract<DiscourseAction, { type: 'delete-post' }>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      options: ReplyWriteOptions
+    ): ReturnType<typeof runDiscourseTopicAction>;
+    function request(
+      action: Extract<DiscourseAction, { type: 'upload' }>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket,
+      options: UploadOptions
+    ): ReturnType<typeof runDiscourseTopicAction>;
+    function request(
+      action: Extract<DiscourseAction, { type: 'get-post' }>,
+      trace: DiagnosticTrace,
+      ticket: WritableSessionTicket
+    ): ReturnType<typeof runDiscourseTopicAction>;
+    async function request(
       action: DiscourseAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
@@ -251,122 +316,130 @@ export function useTopicSiteRequests(
         beforeSend,
         dispatchState,
         replyDelivery,
-        replyChangeTopicId,
         replyTopic,
         editedReply,
         signal,
         onUploadProgress
       }: LinuxDoRequestOptions = {}
-    ) => {
+    ) {
       assertWritableTicket(ticket);
       beforeSend?.();
-      const delivery: TopicWriteDelivery | undefined =
-        replyDelivery ??
-        (interactionReceipt &&
-          ('delivery' in interactionReceipt ? interactionReceipt.delivery : { dispatchState: { mayHaveSent: false } }));
-      const markUnconfirmed = (key: string) => {
-        assertWritableTicket(ticket);
-        setUnknownAction(key, true);
-      };
-      const pendingVerification = () => {
-        const message = '操作结果待核对。再次点击可读取原站状态。';
-        notify(message);
-        return new HandledMutationError(message, 'failure', 'unconfirmed');
-      };
+      const delivery = replyDelivery ?? interactionReceipt?.delivery;
       try {
         assertWritableTicket(ticket);
         const assertBeforeSend = () => {
           assertWritableTicket(ticket);
           beforeSend?.();
         };
-        if (replyTopic) {
-          const scope = replyTopic.privateMessageScope;
-          if (scope && (scope.identityKey !== ticket.identityKey || scope.sessionEpoch !== ticket.sessionEpoch))
-            throw new HandledMutationError('私信所属登录会话已变化', 'stale', 'stale');
-          const options = {
-            signal,
-            fetcher: withRequestBeforeSend(authenticatedFetcher, assertBeforeSend),
-            linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: linuxDoUserAgent() },
-            expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
-          };
-          if (editedReply) await readLinuxDoReplyEditTarget(replyTopic.id, editedReply, options);
-          else {
-            const targetTopic = await readLinuxDoReplyTarget(replyTopic.id, options);
-            if (action.type === 'reply' && replyTopic.isPrivateMessage !== true) {
-              const targetCategoryId =
-                targetTopic.category_id === undefined || targetTopic.category_id === null
-                  ? replyTopic.categoryId
-                  : String(targetTopic.category_id);
-              const minPostLength = cachedLinuxDoCategoryMinPostLength(
-                targetCategoryId,
-                `authenticated:${ticket.sessionEpoch}`
-              );
-              if (minPostLength && action.content.trim().length < minPostLength) {
-                const message = `此版块回复至少需要 ${minPostLength} 个字符`;
-                notify(message);
-                throw new HandledMutationError(message, 'blocked', 'not_ready');
-              }
-            }
-          }
-          assertBeforeSend();
-        }
-        const result = await runDiscourseTopicAction(action, {
+        const change = action.type === 'edit-post' || action.type === 'delete-post';
+        const transport: Parameters<typeof runDiscourseTopicAction>[1] = {
           interactionAccepted: interactionReceipt?.accepts,
           fetcher: (input, init) =>
             withRequestBeforeSend(
-              observeWriteDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), delivery),
+              observeWriteDelivery(withDiagnosticFetcher(trace, reject401Fetcher), delivery),
               assertBeforeSend,
               init?.method && init.method !== 'GET' ? (dispatchState ?? delivery?.dispatchState) : undefined
             )(input, init),
           signal,
           onUploadProgress,
           userAgent: linuxDoUserAgent()
-        });
-        const accepted = interactionReceipt?.accepts(result, delivery?.status);
-        const evidence = discourseWriteEvidence(result, accepted ? 'applied' : undefined);
-        if (interactionReceipt && isRecord(result) && evidence === 'rejected') {
-          assertWritableTicket(ticket);
-          const message = discourseActionResponseMessage(result, '原站拒绝了这次操作');
-          notify(message);
-          throw new HandledMutationError(message, 'failure', 'site_notice', false, true);
+        };
+        const finishTransport = (serverConfirmed: boolean) => {
+          markDiagnosticStage(trace, 'transport', {
+            source: 'linuxdo',
+            state: serverConfirmed ? 'confirmed' : 'body-ready',
+            ...(serverConfirmed ? { serverConfirmed: true } : {})
+          });
+          assertWritableTicket(ticket, serverConfirmed);
+        };
+        if (change || action.type === 'reply' || action.type === 'upload') {
+          if (
+            !replyTopic ||
+            replyTopic.source !== 'linuxdo' ||
+            (action.type === 'reply' && String(action.topicId) !== replyTopic.id) ||
+            (action.type === 'edit-post' && action.postId !== editedReply?.commentId)
+          ) {
+            throw new HandledMutationError('回复目标已变化，请重新打开主题', 'stale', 'stale');
+          }
+          if (action.type !== 'delete-post') {
+            const scope = replyTopic.privateMessageScope;
+            if (scope && (scope.identityKey !== ticket.identityKey || scope.sessionEpoch !== ticket.sessionEpoch))
+              throw new HandledMutationError('私信所属登录会话已变化', 'stale', 'stale');
+            if (action.type === 'reply') {
+              const receipt = await submitLinuxDoReply(
+                action,
+                { ...transport, identityKey: ticket.identityKey },
+                replyTopic.isPrivateMessage === true
+                  ? { expectPrivateMessage: true }
+                  : {
+                      expectPrivateMessage: replyTopic.isPrivateMessage,
+                      validatePublicReply(targetTopic) {
+                        const targetCategoryId =
+                          targetTopic.category_id === undefined || targetTopic.category_id === null
+                            ? replyTopic.categoryId
+                            : String(targetTopic.category_id);
+                        const minPostLength = cachedLinuxDoCategoryMinPostLength(
+                          targetCategoryId,
+                          authenticatedReadScope(ticket.sessionEpoch)
+                        );
+                        if (minPostLength && action.content.trim().length < minPostLength) {
+                          const message = `此版块回复至少需要 ${minPostLength} 个字符`;
+                          notify(message);
+                          throw new HandledMutationError(message, 'blocked', 'not_ready');
+                        }
+                      }
+                    }
+              );
+              finishTransport(receipt.kind === 'confirmed' || receipt.kind === 'enqueued');
+              return receipt;
+            }
+            const options = {
+              signal,
+              fetcher: withRequestBeforeSend(reject401Fetcher, assertBeforeSend),
+              linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: linuxDoUserAgent() },
+              expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
+            };
+            if (editedReply) await readLinuxDoReplyEditTarget(replyTopic.id, editedReply, options);
+            else await readLinuxDoReplyTarget(replyTopic.id, options);
+            assertBeforeSend();
+          }
         }
-        if (interactionReceipt && (!accepted || evidence !== 'success')) {
-          if ('delivery' in interactionReceipt)
+        const result = await runDiscourseTopicAction(action, transport);
+        if (interactionReceipt) {
+          const accepted = interactionReceipt.accepts(result, delivery?.status);
+          const evidence = discourseWriteEvidence(result, accepted ? 'applied' : undefined);
+          if (isRecord(result) && evidence === 'rejected') {
+            assertWritableTicket(ticket);
+            const message = discourseActionResponseMessage(result, '原站拒绝了这次操作');
+            notify(message);
+            throw new HandledMutationError(message, 'failure', 'site_notice', false, true);
+          }
+          if (!accepted || evidence !== 'success')
             throw new HandledMutationError('原站未确认这次操作', 'failure', 'invalid_response', false, false);
-          markUnconfirmed(interactionReceipt.key);
-          throw pendingVerification();
         }
-        const receipt = action.type === 'reply' ? discourseReplyReceipt(result, String(action.topicId)) : undefined;
-        if (replyChangeTopicId && (action.type === 'edit-post' || action.type === 'delete-post')) {
+        if (change && replyTopic) {
           assertReplyChangeReceipt(
             discourseReplyChangeReceipt(result, {
-              topicId: replyChangeTopicId,
+              topicId: replyTopic.id,
               postId: action.postId,
               action: action.type
             })
           );
         }
-        const serverConfirmed = receipt
-          ? receipt.kind === 'confirmed' || receipt.kind === 'enqueued'
-          : Boolean(interactionReceipt) ||
-            !['toggle-reaction', 'set-like', 'create-boost', 'get-post'].includes(action.type);
-        markDiagnosticStage(trace, 'transport', {
-          source: 'linuxdo',
-          state: serverConfirmed ? 'confirmed' : 'body-ready',
-          ...(serverConfirmed ? { serverConfirmed: true } : {})
-        });
-        assertWritableTicket(ticket, action.type !== 'get-post' && (receipt ? serverConfirmed : true));
-        return result ?? true;
+        finishTransport(Boolean(interactionReceipt || (change && replyTopic)));
+        return result;
       } catch (error) {
+        const uncertain = delivery && writeDeliveryOutcome(delivery, error) === 'uncertain';
+        if (uncertain && (action.type === 'vote' || action.type === 'set-bookmark')) {
+          const message = '操作结果待核对。再次点击可读取原站状态。';
+          notify(message);
+          // Cancellation affects the UI, never the delivery evidence or the need for a readback.
+          throw new TopicWriteFailure('uncertain', unconfirmedWriteFailure(error, message));
+        }
         if (signal?.aborted || canceledRequest(error)) throw new RequestCanceledError();
         if (error instanceof HandledMutationError || isConfirmedUploadRejection(error)) throw error;
-        const uncertain = delivery && writeDeliveryOutcome(delivery, error) === 'uncertain';
-        const keyedInteraction = uncertain && interactionReceipt && 'key' in interactionReceipt;
-        if (keyedInteraction) markUnconfirmed(interactionReceipt.key);
-        // An expired account and an unconfirmed write are independent observations.
         if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error))
           throw error;
-        if (keyedInteraction) throw pendingVerification();
         const failure = siteActionFailure(error);
         if (isLoginRequiredError(error)) {
           const message = failure.message;
@@ -376,12 +449,15 @@ export function useTopicSiteRequests(
         if (!replyDelivery && !uncertain) notify(failure.message);
         throw failure;
       }
-    },
-    [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, setUnknownAction, openLogin]
-  );
+    }
+    return request;
+  }, [assertWritableTicket, reject401Fetcher, linuxDoUserAgent, notify, openLogin]);
   return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest };
 }
 
-type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
+export type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
 
-export type TopicWriteContext = TopicActionContext & TopicSiteRequests;
+export type SiteActionRequests = Pick<
+  TopicSiteRequests,
+  'runNodeSeekRequest' | 'runLinuxDoRequest' | 'runYaohuoRequest'
+>;

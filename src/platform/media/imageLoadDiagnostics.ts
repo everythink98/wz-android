@@ -1,3 +1,4 @@
+import { observeImage, observingImage } from './imageObservation';
 import { useEffect, useMemo, useRef } from 'react';
 import type { ImageURISource } from 'react-native';
 import { createTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
@@ -54,20 +55,40 @@ export function imageLoadDiagnosticAttempt(
         }
       }
     : source;
+  const observe = (transition: 'request' | 'loaded' | 'displayed' | 'failed' | 'released', cacheType?: string) =>
+    observingImage() &&
+    observeImage(trace, fields.mediaRef, imageConsumer, transition, {
+      appSessionId: trace.appSessionId,
+      traceId: trace.traceId,
+      ...(cacheType === 'memory' || cacheType === 'disk' || cacheType === 'none' ? { cache: cacheType } : {})
+    });
   return {
     nativeRequest: sourceWithTrace === source ? undefined : { sessionId: trace.appSessionId, traceId: trace.traceId },
     source: sourceWithTrace,
-    start: () => markDiagnosticStage(trace, 'intent', fields),
-    loaded: (cacheType?: string) =>
+    start: () => {
+      observe('request');
+      markDiagnosticStage(trace, 'intent', fields);
+    },
+    loaded: (cacheType?: string) => {
+      observe('loaded', cacheType);
       markDiagnosticStage(trace, 'parse', {
         ...fields,
         state: 'loaded',
         ...(cacheType === 'none' || cacheType === 'disk' || cacheType === 'memory' ? { cacheType } : {})
-      }),
-    displayed: () => finishDiagnosticTrace(trace, 'success', { ...fields, state: 'displayed' }),
-    failed: (error: unknown) =>
-      finishDiagnosticTrace(trace, 'failure', { ...fields, imageFailure: imageFailureKind(error) }),
-    canceled: () => finishDiagnosticTrace(trace, 'canceled', { ...fields, imageFailure: 'canceled' })
+      });
+    },
+    displayed: () => {
+      observe('displayed');
+      finishDiagnosticTrace(trace, 'success', { ...fields, state: 'displayed' });
+    },
+    failed: (error: unknown) => {
+      observe('failed');
+      finishDiagnosticTrace(trace, 'failure', { ...fields, imageFailure: imageFailureKind(error) });
+    },
+    canceled: () => {
+      observe('released');
+      finishDiagnosticTrace(trace, 'canceled', { ...fields, imageFailure: 'canceled' });
+    }
   };
 }
 

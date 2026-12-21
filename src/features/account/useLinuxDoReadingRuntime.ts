@@ -9,6 +9,11 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
+type ReadingSnapshot = SessionRuntimeSnapshot & { readRecheckPending: boolean };
+function readingPaused(snapshot: ReadingSnapshot) {
+  return snapshot.sessionTransitionPending || snapshot.readRecheckPending;
+}
+
 export function useLinuxDoReadingRuntime({
   appActive,
   verificationVisible,
@@ -22,7 +27,7 @@ export function useLinuxDoReadingRuntime({
   appActive: boolean;
   verificationVisible: boolean;
   fetcher: Fetcher;
-  snapshot: () => SessionRuntimeSnapshot;
+  snapshot: () => ReadingSnapshot;
   userAgent: () => string;
   onSessionExpired: (epoch: number) => void;
   requestAccountRecheck: RequestAccountRecheck;
@@ -41,7 +46,7 @@ export function useLinuxDoReadingRuntime({
     const lifetime = new AbortController();
     const scope = () => {
       const value = dependencies.current.snapshot();
-      return value.sourceEnabled !== false &&
+      return value.sourceEnabled === true &&
         value.authenticated &&
         value.identityTrust === 'confirmed' &&
         value.identityKey
@@ -50,7 +55,7 @@ export function useLinuxDoReadingRuntime({
     };
     const send = createLinuxDoReadingSender({
       fetcher: (input, init) => dependencies.current.fetcher(input, init),
-      scope: () => (dependencies.current.snapshot().authSurfaceOpen ? null : scope()),
+      scope: () => (readingPaused(dependencies.current.snapshot()) ? null : scope()),
       userAgent: () => dependencies.current.userAgent()
     });
     const runtime = createDiscourseReadingRuntime({
@@ -114,7 +119,7 @@ export function useLinuxDoReadingRuntime({
     // Account/source refs are committed before this hook; render-time snapshots may still be stale.
     runtime.sessionChanged();
   });
-  const canRead = appActive && !verificationVisible && !snapshot().authSurfaceOpen;
+  const canRead = appActive && !verificationVisible && !readingPaused(snapshot());
   useLayoutEffect(() => runtime.setAppActive(appActive), [appActive, runtime]);
   useEffect(() => {
     runtime.foreground(canRead);

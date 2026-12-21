@@ -16,7 +16,7 @@ export function createSessionReadPlan({
   getSourceEnabled: (source: Source) => boolean;
 }) {
   return (source: Source, operation: ForumReadOperation) => {
-    const authSurfaceOpen = isSessionSource(source) && getIdentityBarriers().includes(source);
+    const sessionTransitionPending = isSessionSource(source) && getIdentityBarriers().includes(source);
     const identityTrust = isSessionSource(source) ? getIdentityTrust?.(source) || 'confirmed' : undefined;
     return resolveForumReadPlan(
       source,
@@ -26,7 +26,7 @@ export function createSessionReadPlan({
         ? {
             source,
             authenticated: identityTrust === 'confirmed',
-            authSurfaceOpen,
+            sessionTransitionPending,
             identityKey: `${source}:test`,
             identityTrust: identityTrust!,
             sessionEpoch: getSessionEpochs()[source],

@@ -1,3 +1,5 @@
+import { evidence, evidenceKey } from './verification-evidence.mjs';
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -10,7 +12,7 @@ import { buildDeviceProof } from './device-proof-build.mjs';
 import { proofDeviceForSerial, withProofCheckpoint } from './review-proof-checkpoint.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const baselineDirectory = path.join(root, '.codex-tmp', 'visual-baselines', 'api35-standard');
+export const baselineDirectory = path.join(root, '.codex-tmp', 'visual-baselines', 'api35-standard');
 const scenes = [
   'search.idle.recent',
   'search.aggregate.partial',
@@ -19,6 +21,7 @@ const scenes = [
   'notifications.detail.error',
   'more.sources.mixed'
 ];
+export const visualRounds = (options) => (options['capture-baseline'] ? 3 : 1);
 export const visualFrames = [
   ...scenes.flatMap((scene) => ['light', 'dark'].map((theme) => ({ scene, theme, font: 1 }))),
   ...['search.idle.recent', 'user.profile.long'].map((scene) => ({ scene, theme: 'light', font: 1.4 }))
@@ -53,7 +56,7 @@ export function assertVisualEnvironment(expected, actual) {
   if (!isDeepStrictEqual(expected, actual)) throw new Error('Visual environment mismatch; baseline comparison refused');
 }
 
-function assertVisualFontFrames(directory) {
+export function assertVisualFontFrames(directory) {
   for (const frame of visualFrames.filter((frame) => frame.font > 1)) {
     const regular = PNG.sync.read(readFileSync(path.join(directory, `${frame.scene}-${frame.theme}-1.png`)));
     const enlarged = PNG.sync.read(readFileSync(path.join(directory, frame.name)));
@@ -89,7 +92,12 @@ export function loadApprovedVisualBaseline(directory) {
 
 function approveVisualBaseline(candidate) {
   const report = readJson(path.join(candidate, 'candidate.json'));
-  if (!report.stable || report.frames?.length !== visualFrames.length || report.restoration?.phase !== 'restored')
+  if (
+    report.status !== 'NEEDS_REVIEW' ||
+    !report.stable ||
+    report.frames?.length !== visualFrames.length ||
+    report.restoration?.phase !== 'restored'
+  )
     throw new Error('Candidate lacks three stable captures and a completed checkpoint restore');
   for (const frame of visualFrames) {
     const record = report.frames.find((item) => item.name === frame.name);
@@ -106,7 +114,17 @@ function approveVisualBaseline(candidate) {
     copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(baselineDirectory, frame.name));
   writeFileSync(
     path.join(baselineDirectory, 'baseline.json'),
-    JSON.stringify({ ...report, approvedAt: new Date().toISOString(), candidate: path.resolve(candidate) }, null, 2)
+    JSON.stringify(
+      {
+        ...report,
+        status: 'APPROVED',
+        scope: 'visual:baseline',
+        approvedAt: new Date().toISOString(),
+        candidate: path.resolve(candidate)
+      },
+      null,
+      2
+    )
   );
 }
 
@@ -141,14 +159,40 @@ async function main() {
   }
   if (!values.serial || Boolean(values.apk) === Boolean(values.build))
     throw new Error('Use --serial and exactly one of --apk / --build');
+  let build =
+    values.apk && checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/visual-gallery/index.ts' });
   const baseline = values['capture-baseline'] ? undefined : loadApprovedVisualBaseline(baselineDirectory);
   const version = assertAgentDeviceVersion(root);
   const device = proofDeviceForSerial(values.serial);
   const before = device.identity();
+  const { adb } = device;
+  const environment = {
+    avd: device.avd,
+    fingerprint: adb('shell', 'getprop', 'ro.build.fingerprint').trim(),
+    api: adb('shell', 'getprop', 'ro.build.version.sdk').trim(),
+    size: adb('shell', 'wm', 'size').trim(),
+    density: adb('shell', 'wm', 'density').trim(),
+    fontScale: adb('shell', 'settings', 'get', 'system', 'font_scale').trim(),
+    locale: adb('shell', 'getprop', 'persist.sys.locale').trim() || adb('shell', 'getprop', 'ro.product.locale').trim(),
+    navigation: adb('shell', 'settings', 'get', 'secure', 'navigation_mode').trim(),
+    timezone: adb('shell', 'getprop', 'persist.sys.timezone').trim(),
+    systemTheme: adb('shell', 'cmd', 'uimode', 'night').trim(),
+    toolVersion: version
+  };
+  if (
+    environment.api !== '35' ||
+    environment.size !== 'Physical size: 1080x2400' ||
+    environment.density !== 'Physical density: 420' ||
+    Number(environment.fontScale) !== 1 ||
+    environment.locale !== 'en-US'
+  )
+    throw new Error('Expected API35 / 1080x2400 / density420 / font1 / en-US; device settings were not changed');
+  if (baseline) assertVisualEnvironment(baseline.environment, environment);
   const runs = path.join(root, '.codex-tmp', 'visual-runs');
   mkdirSync(runs, { recursive: true });
   const directory = mkdtempSync(path.join(runs, 'capture-'));
   const apk = values.build ? buildGallery() : path.resolve(values.apk);
+  build ??= checkAndroidArtifact(root, apk, { entry: 'dev/visual-gallery/index.ts' });
   const started = Date.now();
   let report;
   try {
@@ -158,39 +202,16 @@ async function main() {
       device,
       prepare: () => installDeviceApk({ adb: device.adb, pkg: device.package, apk, expected: before }),
       run: async () => {
-        const { adb } = device;
-        const environment = {
-          avd: device.avd,
-          fingerprint: adb('shell', 'getprop', 'ro.build.fingerprint').trim(),
-          api: adb('shell', 'getprop', 'ro.build.version.sdk').trim(),
-          size: adb('shell', 'wm', 'size').trim(),
-          density: adb('shell', 'wm', 'density').trim(),
-          fontScale: adb('shell', 'settings', 'get', 'system', 'font_scale').trim(),
-          locale:
-            adb('shell', 'getprop', 'persist.sys.locale').trim() || adb('shell', 'getprop', 'ro.product.locale').trim(),
-          navigation: adb('shell', 'settings', 'get', 'secure', 'navigation_mode').trim(),
-          timezone: adb('shell', 'getprop', 'persist.sys.timezone').trim(),
-          systemTheme: adb('shell', 'cmd', 'uimode', 'night').trim(),
-          toolVersion: version
-        };
-        if (
-          environment.api !== '35' ||
-          environment.size !== 'Physical size: 1080x2400' ||
-          environment.density !== 'Physical density: 420' ||
-          Number(environment.fontScale) !== 1 ||
-          environment.locale !== 'en-US'
-        )
-          throw new Error('Expected API35 / 1080x2400 / density420 / font1 / en-US; device settings were not changed');
-        if (baseline) assertVisualEnvironment(baseline.environment, environment);
         report = {
           environment,
-          apkSha256: hashFile(apk),
-          revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
-          dirty: execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim(),
+          build,
+          apkSha256: build.sha256,
+          revision: build.revision,
+          dirty: build.dirty,
           frames: []
         };
         adb('shell', 'am', 'start', '-n', `${device.package}/.MainActivity`, '-f', '0x10008000');
-        const rounds = values['capture-baseline'] ? 3 : 1;
+        const rounds = visualRounds(values);
         for (let round = 1; round <= rounds; round++) {
           const target = path.join(directory, `round-${round}`);
           mkdirSync(target);
@@ -230,7 +251,7 @@ async function main() {
               args.push('-e', `${key}=${value}`);
             let output;
             try {
-              output = runAgentDevice(args, { capture: true, echoCapture: false });
+              output = runAgentDevice(args, { capture: true, echoCapture: false, timeout: 105_000 });
               assertCompleteDeviceReplay(readFileSync(junit, 'utf8'), replayFile, session);
             } catch (error) {
               writeFileSync(
@@ -280,6 +301,13 @@ async function main() {
     report = {
       ...outcome.result,
       restoration: outcome.checkpoint,
+      ...evidence({
+        scope: baseline ? 'visual:device' : 'visual:candidate',
+        status: baseline ? 'PASS' : 'NEEDS_REVIEW',
+        startedAt: started,
+        checks: outcome.result.frames.map((f) => f.name),
+        inputs: { build, environment, baseline: baseline ? evidenceKey([baseline.approvedAt, baseline.frames]) : null }
+      }),
       stable: Boolean(values['capture-baseline']),
       elapsedMs: Date.now() - started
     };
@@ -288,12 +316,23 @@ async function main() {
       JSON.stringify(report, null, 2)
     );
     console.log(
-      `${values['capture-baseline'] ? 'NEEDS_REVIEW: 3 stable captures' : 'DEVICE_REPLAY_PASS'}; ${visualFrames.length} frames; ${Math.round(report.elapsedMs / 1000)}s; ${directory}`
+      `${values['capture-baseline'] ? 'NEEDS_REVIEW: 3 stable captures' : 'VISUAL_DEVICE_PASS'}; ${visualFrames.length} frames; ${Math.round(report.elapsedMs / 1000)}s; ${directory}`
     );
   } catch (error) {
     writeFileSync(
       path.join(directory, 'result.json'),
-      JSON.stringify({ ...report, passed: false, error: String(error), restoration: error.checkpoint }, null, 2)
+      JSON.stringify(
+        {
+          ...report,
+          scope: 'visual:device',
+          status: 'FAIL',
+          passed: false,
+          error: String(error),
+          restoration: error.checkpoint
+        },
+        null,
+        2
+      )
     );
     throw new Error(`Visual suite failed; evidence: ${directory}`, { cause: error });
   }

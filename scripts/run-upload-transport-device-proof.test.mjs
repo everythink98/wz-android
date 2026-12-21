@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   formatUploadTransportProofSummary,
   NOT_VERIFIED_ON_ANDROID_FULL_CHAIN,
@@ -12,7 +11,7 @@ import {
   verifyUploadTransportCase
 } from './run-upload-transport-device-proof.mjs';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
 const TOKEN = '0123456789abcdef0123456789abcdef';
 const BUILD_ID = 'fedcba9876543210fedcba9876543210';
@@ -26,7 +25,7 @@ const PROOF_EXPECTATIONS = {
   portB: PORT_B
 };
 
-function makeBaseReceipt(caseId, overrides = {}) {
+function makeBaseReceipt(caseId, { progress, ...overrides } = {}) {
   return {
     token: TOKEN,
     buildId: BUILD_ID,
@@ -65,74 +64,60 @@ function makeBaseReceipt(caseId, overrides = {}) {
       anyFractionOutOfRange: false,
       phasesSeen: ['sending', 'receiving'],
       lateProgressCount: 0,
-      samples: []
+      samples: [],
+      ...progress
     },
     ...overrides
   };
 }
 
-function makeEmptyMetrics(serverBOverrides = {}) {
-  return {
-    serverA: {
-      port: PORT_A,
-      postCount: 0,
-      postCounts: {},
-      totalXWzHeaders: 0,
-      disconnectCount: 0,
-      requests: []
-    },
-    serverB: {
-      port: PORT_B,
-      connectionCount: 0,
-      requestCount: 0,
-      receivedBytes: 0,
-      connections: [],
-      ...serverBOverrides
-    }
+function makeMetrics(pathname, requestOverrides = {}, serverBOverrides = {}) {
+  const serverA = {
+    port: PORT_A,
+    postCount: 0,
+    postCounts: {},
+    totalXWzHeaders: 0,
+    disconnectCount: 0,
+    requests: []
   };
+  const serverB = {
+    port: PORT_B,
+    connectionCount: 0,
+    requestCount: 0,
+    receivedBytes: 0,
+    connections: [],
+    ...serverBOverrides
+  };
+  if (!pathname) return { serverA, serverB };
+  serverA.postCount = 1;
+  serverA.postCounts[pathname] = 1;
+  serverA.disconnectCount = requestOverrides.disconnectedByClient ? 1 : 0;
+  serverA.requests.push({
+    id: 1,
+    method: 'POST',
+    path: pathname,
+    query: '',
+    headerNames: ['content-length', 'content-type', 'host', 'x-api-key'],
+    xWzHeaders: [],
+    hasCookieHeader: false,
+    hasApiKeyHeader: true,
+    contentLengthHeader: '512',
+    receivedBodyBytes: 512,
+    bodyChunks: 1,
+    drainComplete: true,
+    aborted: false,
+    disconnectedByClient: false,
+    statusSent: 200,
+    startedAt: 1000,
+    endedAt: 1120,
+    durationMs: 120,
+    ...requestOverrides
+  });
+  return { serverA, serverB };
 }
 
-function makeMetrics(pathname, requestOverrides = {}, serverBOverrides = {}) {
-  return {
-    serverA: {
-      port: PORT_A,
-      postCount: 1,
-      postCounts: { [pathname]: 1 },
-      totalXWzHeaders: 0,
-      disconnectCount: requestOverrides.disconnectedByClient ? 1 : 0,
-      requests: [
-        {
-          id: 1,
-          method: 'POST',
-          path: pathname,
-          query: '',
-          headerNames: ['content-length', 'content-type', 'host', 'x-api-key'],
-          xWzHeaders: [],
-          hasCookieHeader: false,
-          hasApiKeyHeader: true,
-          contentLengthHeader: '512',
-          receivedBodyBytes: 512,
-          bodyChunks: 1,
-          drainComplete: true,
-          aborted: false,
-          disconnectedByClient: false,
-          statusSent: 200,
-          startedAt: 1000,
-          endedAt: 1120,
-          durationMs: 120,
-          ...requestOverrides
-        }
-      ]
-    },
-    serverB: {
-      port: PORT_B,
-      connectionCount: 0,
-      requestCount: 0,
-      receivedBytes: 0,
-      connections: [],
-      ...serverBOverrides
-    }
-  };
+function verify(caseId, receipt, metrics) {
+  return verifyUploadTransportCase({ caseId, receipt, metrics, ...PROOF_EXPECTATIONS });
 }
 
 test('selectUploadProofDevice refuses the main retained-data AVD and selects only the isolated proof AVD', () => {
@@ -155,90 +140,59 @@ test('selectUploadProofDevice refuses the main retained-data AVD and selects onl
 });
 
 test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/protocol regressions', () => {
-  const redirectOk = verifyUploadTransportCase({
-    caseId: 'redirect-307',
-    receipt: makeBaseReceipt('redirect-307', {
-      status: 307,
-      headers: {
-        location: `http://127.0.0.1:${PORT_B}/sink`,
-        'retry-after': null,
-        'cf-mitigated': null,
-        'content-type': 'application/json'
-      }
-    }),
-    metrics: makeMetrics('/redirect-307', { statusSent: 307 }),
-    ...PROOF_EXPECTATIONS
+  const location = `http://127.0.0.1:${PORT_B}/sink`;
+  const redirect = makeBaseReceipt('redirect-307', {
+    status: 307,
+    headers: { location, 'retry-after': null, 'cf-mitigated': null, 'content-type': 'application/json' }
   });
+  const redirectMetrics = makeMetrics('/redirect-307', { statusSent: 307 });
+  const redirectOk = verify('redirect-307', redirect, redirectMetrics);
   assert.equal(redirectOk.passed, true);
   assert.equal(redirectOk.serverBReceivedBytes, 0);
-
-  // Rejects non-zero Server B bytes.
   assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'redirect-307',
-        receipt: makeBaseReceipt('redirect-307', {
-          status: 307,
-          headers: { location: `http://127.0.0.1:${PORT_B}/sink` }
-        }),
-        metrics: makeMetrics(
-          '/redirect-307',
-          { statusSent: 307 },
-          { connectionCount: 1, requestCount: 1, receivedBytes: 42 }
-        ),
-        ...PROOF_EXPECTATIONS
-      }),
+    () => verify('redirect-307', { ...redirect, caseId: 'small-fast-200' }, redirectMetrics),
+    /receipt caseId mismatch/
+  );
+
+  const forwarded = makeMetrics(
+    '/redirect-307',
+    { statusSent: 307 },
+    { connectionCount: 1, requestCount: 1, receivedBytes: 42 }
+  );
+  assert.throws(
+    () => verify('redirect-307', { ...redirect, headers: { location } }, forwarded),
     /cross-origin Server B received traffic/
   );
 
-  // Rejects x-wz-* header leak.
   const leaked = makeMetrics('/small-fast-200');
   leaked.serverA.totalXWzHeaders = 1;
   assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'small-fast-200',
-        receipt: makeBaseReceipt('small-fast-200'),
-        metrics: leaked,
-        ...PROOF_EXPECTATIONS
-      }),
+    () => verify('small-fast-200', makeBaseReceipt('small-fast-200'), leaked),
     /internal x-wz-\* header leaked/
   );
 
-  // Rejects Case (a) resolving 200 instead of erroring on mid-body drop.
+  const dropped = makeBaseReceipt('headers-200-then-drop-mid-body', { outcome: 'load', status: 200 });
   assert.throws(
     () =>
-      verifyUploadTransportCase({
-        caseId: 'headers-200-then-drop-mid-body',
-        receipt: makeBaseReceipt('headers-200-then-drop-mid-body', { outcome: 'load', status: 200 }),
-        metrics: makeMetrics('/headers-200-then-drop-mid-body', { statusSent: 200 }),
-        ...PROOF_EXPECTATIONS
-      }),
+      verify(
+        'headers-200-then-drop-mid-body',
+        dropped,
+        makeMetrics('/headers-200-then-drop-mid-body', { statusSent: 200 })
+      ),
     /expected TypeError settlement/
   );
 
-  // Rejects Case (c) settling as RequestCanceledError instead of RequestTimeoutError.
-  assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'hang-after-upload-write',
-        receipt: makeBaseReceipt('hang-after-upload-write', {
-          outcome: 'error',
-          status: null,
-          errorName: 'RequestCanceledError',
-          isRequestCanceledError: true,
-          isRequestTimeoutError: false,
-          durationMs: 3100,
-          progress: {
-            ...makeBaseReceipt('hang-after-upload-write').progress,
-            phasesSeen: ['sending', 'uploading', 'waiting-response']
-          }
-        }),
-        metrics: makeMetrics('/hang-after-upload-write', { disconnectedByClient: true, statusSent: null }),
-        ...PROOF_EXPECTATIONS
-      }),
-    /expected RequestTimeoutError/
-  );
+  const canceled = makeBaseReceipt('hang-after-upload-write', {
+    outcome: 'error',
+    status: null,
+    errorName: 'RequestCanceledError',
+    isRequestCanceledError: true,
+    isRequestTimeoutError: false,
+    durationMs: 3100,
+    progress: { phasesSeen: ['sending', 'uploading', 'waiting-response'] }
+  });
+  const disconnected = makeMetrics('/hang-after-upload-write', { disconnectedByClient: true, statusSent: null });
+  assert.throws(() => verify('hang-after-upload-write', canceled, disconnected), /expected RequestTimeoutError/);
 });
 
 test('explicitly distinguishes android-full-chain vs android-simulated-event and validates D1 regression cases', () => {
@@ -250,28 +204,22 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
   );
   assert.equal(UPLOAD_TRANSPORT_CASE_VERIFICATION_KIND['cancel-in-sending-before-send'], 'android-full-chain');
 
-  // Rejects mislabeled simulated-event case claiming android-full-chain.
+  const mislabeled = makeBaseReceipt('unknown-total-indeterminate', {
+    verificationKind: 'android-full-chain',
+    progress: {
+      uploadingCount: 1,
+      phasesSeen: ['sending', 'uploading', 'receiving'],
+      samples: [{ atMs: 20, phase: 'uploading', loaded: 1024, indeterminate: true }]
+    }
+  });
+  const slowUpload = () => makeMetrics('/slow-upload-exceeds-fixed-timeout');
   assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'unknown-total-indeterminate',
-        receipt: makeBaseReceipt('unknown-total-indeterminate', {
-          verificationKind: 'android-full-chain',
-          progress: {
-            ...makeBaseReceipt('unknown-total-indeterminate').progress,
-            uploadingCount: 1,
-            phasesSeen: ['sending', 'uploading', 'receiving'],
-            samples: [{ atMs: 20, phase: 'uploading', loaded: 1024, indeterminate: true }]
-          }
-        }),
-        metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-        ...PROOF_EXPECTATIONS
-      }),
+    () => verify('unknown-total-indeterminate', mislabeled, slowUpload()),
     /expected verificationKind=android-simulated-event/
   );
 
-  // cancel-in-sending-before-send passes with mayHaveSent=false, Server A POST=0, Server B=0/0/0.
-  const cancelBeforeSendReceipt = makeBaseReceipt('cancel-in-sending-before-send', {
+  const cancel = 'cancel-in-sending-before-send';
+  const cancelBeforeSendReceipt = makeBaseReceipt(cancel, {
     outcome: 'error',
     status: null,
     errorName: 'RequestCanceledError',
@@ -279,7 +227,6 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
     mayHaveSent: false,
     observedSendingBeforeCancel: true,
     progress: {
-      ...makeBaseReceipt('cancel-in-sending-before-send').progress,
       totalProgressCount: 1,
       uploadingCount: 0,
       phasesSeen: ['sending'],
@@ -287,12 +234,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
       samples: [{ atMs: 1, phase: 'sending', indeterminate: true }]
     }
   });
-  const cancelBeforeSendOk = verifyUploadTransportCase({
-    caseId: 'cancel-in-sending-before-send',
-    receipt: cancelBeforeSendReceipt,
-    metrics: makeEmptyMetrics(),
-    ...PROOF_EXPECTATIONS
-  });
+  const cancelBeforeSendOk = verify(cancel, cancelBeforeSendReceipt, makeMetrics());
   assert.equal(cancelBeforeSendOk.passed, true);
   assert.equal(cancelBeforeSendOk.verificationKind, 'android-full-chain');
   assert.equal(cancelBeforeSendOk.mayHaveSent, false);
@@ -301,35 +243,20 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
   assert.equal(cancelBeforeSendOk.serverBReceivedBytes, 0);
   assert.equal(cancelBeforeSendOk.buildId, BUILD_ID);
 
-  // Rejects cancel-in-sending-before-send if mayHaveSent falsely became true.
   assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'cancel-in-sending-before-send',
-        receipt: { ...cancelBeforeSendReceipt, mayHaveSent: true },
-        metrics: makeEmptyMetrics(),
-        ...PROOF_EXPECTATIONS
-      }),
+    () => verify(cancel, { ...cancelBeforeSendReceipt, mayHaveSent: true }, makeMetrics()),
     /expected mayHaveSent === false/
   );
-
-  // Rejects cancel-in-sending-before-send if Server A received a POST.
   assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'cancel-in-sending-before-send',
-        receipt: cancelBeforeSendReceipt,
-        metrics: makeMetrics('/small-fast-200'),
-        ...PROOF_EXPECTATIONS
-      }),
+    () => verify(cancel, cancelBeforeSendReceipt, makeMetrics('/small-fast-200')),
     /expected Server A total POST === 0/
   );
 
   // loaded-gt-total-then-valid-progress passes with (20, 10) -> indeterminate uploading, (21, 30) -> fraction=0.7.
-  const loadedGtTotalReceipt = makeBaseReceipt('loaded-gt-total-then-valid-progress', {
+  const loadedGtTotal = 'loaded-gt-total-then-valid-progress';
+  const loadedGtTotalReceipt = makeBaseReceipt(loadedGtTotal, {
     verificationKind: 'android-simulated-event',
     progress: {
-      ...makeBaseReceipt('loaded-gt-total-then-valid-progress').progress,
       totalProgressCount: 4,
       uploadingCount: 2,
       uploadingLoadedSamples: 2,
@@ -344,34 +271,17 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
       ]
     }
   });
-  const loadedGtTotalOk = verifyUploadTransportCase({
-    caseId: 'loaded-gt-total-then-valid-progress',
-    receipt: loadedGtTotalReceipt,
-    metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-    ...PROOF_EXPECTATIONS
-  });
+  const loadedGtTotalOk = verify(loadedGtTotal, loadedGtTotalReceipt, slowUpload());
   assert.equal(loadedGtTotalOk.passed, true);
   assert.equal(loadedGtTotalOk.verificationKind, 'android-simulated-event');
   assert.equal(loadedGtTotalOk.serverAPostCount, 1);
   assert.equal(loadedGtTotalOk.serverBReceivedBytes, 0);
 
-  // Rejects loaded-gt-total-then-valid-progress if waiting-response was entered.
-  assert.throws(
-    () =>
-      verifyUploadTransportCase({
-        caseId: 'loaded-gt-total-then-valid-progress',
-        receipt: {
-          ...loadedGtTotalReceipt,
-          progress: {
-            ...loadedGtTotalReceipt.progress,
-            phasesSeen: ['sending', 'waiting-response', 'receiving']
-          }
-        },
-        metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-        ...PROOF_EXPECTATIONS
-      }),
-    /must never transition into waiting-response/
-  );
+  const waiting = {
+    ...loadedGtTotalReceipt,
+    progress: { ...loadedGtTotalReceipt.progress, phasesSeen: ['sending', 'waiting-response', 'receiving'] }
+  };
+  assert.throws(() => verify(loadedGtTotal, waiting, slowUpload()), /must never transition into waiting-response/);
 
   // Verifies explicit notVerifiedOnAndroidFullChain ledger, real coveredBy repo paths, and summary formatting.
   assert.deepEqual(

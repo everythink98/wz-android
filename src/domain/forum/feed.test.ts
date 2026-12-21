@@ -55,90 +55,19 @@ describe('Android feed logic helpers', () => {
     expect(dateTime('bad-date')).toBe(0);
   });
 
-  it('fills missing access requirements when merging duplicate topics', () => {
-    const merged = mergeTopics(
-      [topic],
-      [
-        {
-          ...topic,
-          accessRequirement: {
-            type: 'permission',
-            label: '需权限',
-            detail: 'This topic is private.'
-          }
-        }
-      ]
-    );
-
+  const permission = { type: 'permission', label: '需权限', detail: 'This topic is private.' } as const;
+  const generic = { type: 'level', label: '需等级' } as const;
+  const level2 = { ...generic, detail: 'Lv2' };
+  const level5 = { ...generic, detail: 'Lv5' };
+  it.each([
+    ['missing permission', undefined, permission, permission],
+    ['stale numeric level', level2, level5, level5],
+    ['less specific level', level5, generic, level5]
+  ] as const)('merges duplicate topics with %s', (_case, current, incoming, expected) => {
+    const first = current ? { ...topic, accessRequirement: { ...current } } : topic;
+    const merged = mergeTopics([first], [{ ...topic, accessRequirement: { ...incoming } }]);
     expect(merged).toHaveLength(1);
-    expect(merged[0].accessRequirement).toEqual({
-      type: 'permission',
-      label: '需权限',
-      detail: 'This topic is private.'
-    });
-  });
-
-  it('updates stale level access requirements when a duplicate topic has a newer real level', () => {
-    const merged = mergeTopics(
-      [
-        {
-          ...topic,
-          accessRequirement: {
-            type: 'level',
-            label: '需等级',
-            detail: 'Lv2'
-          }
-        }
-      ],
-      [
-        {
-          ...topic,
-          accessRequirement: {
-            type: 'level',
-            label: '需等级',
-            detail: 'Lv5'
-          }
-        }
-      ]
-    );
-
-    expect(merged).toHaveLength(1);
-    expect(merged[0].accessRequirement).toEqual({
-      type: 'level',
-      label: '需等级',
-      detail: 'Lv5'
-    });
-  });
-
-  it('keeps an explicit level when a duplicate topic only has a generic level marker', () => {
-    const merged = mergeTopics(
-      [
-        {
-          ...topic,
-          accessRequirement: {
-            type: 'level',
-            label: '需等级',
-            detail: 'Lv5'
-          }
-        }
-      ],
-      [
-        {
-          ...topic,
-          accessRequirement: {
-            type: 'level',
-            label: '需等级'
-          }
-        }
-      ]
-    );
-
-    expect(merged).toHaveLength(1);
-    expect(merged[0].accessRequirement).toEqual({
-      type: 'level',
-      label: '需等级',
-      detail: 'Lv5'
-    });
+    expect(merged[0].accessRequirement).toEqual(expected);
   });
 
   it('merges duplicate external links across sources while keeping forum topic links separate', () => {

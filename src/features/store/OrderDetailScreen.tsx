@@ -12,7 +12,7 @@ import { OrderAmounts } from './OrderAmounts';
 import { OrderStatus } from './OrderStatus';
 import { useStore } from './StoreContext';
 import { createOrderStyles } from './orderStyles';
-import { useOrderDetail } from './useOrderDetail';
+import { availableOrderActions, useOrderDetail } from './useOrderDetail';
 
 const refundLabels = new Map([
   ['requested', '等待卖家处理'],
@@ -152,9 +152,7 @@ function OrderDetailView({ orderNo }: { orderNo: string }) {
   const hint =
     order.canPay && !status?.features.orderPayment ? status?.message || '士多暂时无法支付。' : orderHint(order);
   const busy = phase !== 'ready';
-  const canCancel = order.canCancel && status?.features.orderCancel;
-  const canCheck = order.canRefresh && status?.features.orderPayment;
-  const canPay = order.canPay && order.amount !== undefined && status?.features.orderPayment;
+  const { paying: canPay, checking: canCheck, cancelling: canCancel } = availableOrderActions(order, status);
   const afterSale =
     refundLabels.has(order.refundStatus ?? '') ||
     ['paid', 'delivered', 'completed', 'refund_pending', 'refund_failed', 'refunded', 'external_dispute'].includes(

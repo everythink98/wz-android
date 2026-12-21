@@ -149,11 +149,33 @@ export async function verifyTopicDraftAttachments(draft: TopicDraft): Promise<To
   return { ...draft, attachments };
 }
 
+function removeUnusedFile(file: File | null, saved: TopicDraft | null) {
+  if (!file || saved?.attachments.some((item) => item.uri === file.uri)) return;
+  if (file.exists) file.delete();
+}
+
 /** Call only after the new draft (or its deletion) has durably committed. */
 export async function removeTopicDraftAttachmentFile(draft: DraftOwner, attachment: TopicDraftAttachment) {
   const file = ownedFile(draft, attachment);
-  if (!file) return;
-  const saved = await loadTopicDraft(draft.source, draft.identityKey, topicDraftTarget(draft));
-  if (saved?.attachments.some((item) => item.uri === attachment.uri)) return;
-  if (file.exists) file.delete();
+  if (file) removeUnusedFile(file, await loadTopicDraft(draft.source, draft.identityKey, topicDraftTarget(draft)));
+}
+
+export async function removeSubmittedTopicDraftAttachments(draft: TopicDraft, canRemove: () => boolean) {
+  if (!draft.attachments.length || !canRemove()) return;
+  let saved: TopicDraft | null;
+  try {
+    saved = await loadTopicDraft(draft.source, draft.identityKey, topicDraftTarget(draft));
+  } catch (error) {
+    recordDiagnosticError('media', 'delete', error);
+    return;
+  }
+  // A newer editor snapshot can still own these files before its queued save reaches SQLite.
+  if (!canRemove()) return;
+  for (const attachment of draft.attachments) {
+    try {
+      removeUnusedFile(ownedFile(draft, attachment), saved);
+    } catch (error) {
+      recordDiagnosticError('media', 'delete', error);
+    }
+  }
 }

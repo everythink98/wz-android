@@ -381,6 +381,12 @@ function topicDocument(body: string) {
 
 describe('NodeSeek rendered restricted notices', () => {
   const noticeDepth = 1024;
+
+  function parseBody(content: string) {
+    const document = parseNodeSeekPageDocument(`<title>NodeSeek</title><div id="nsk-body">${content}</div>`);
+    return parseRenderedNodeSeekTopicHtml(document, '42');
+  }
+
   function expectBoundedRejection(html: string) {
     const document = parseNodeSeekPageDocument(html);
     const { result: topic, units } = measureNoticeInput(html.length * 16, () =>
@@ -495,8 +501,7 @@ describe('NodeSeek rendered restricted notices', () => {
     ['media content wins', '<div class="post-content"><img></div><div class="notice">权限不足</div>', '<img>'],
     ['candidate media excluded', '<img class="post-content"><div class="notice">权限不足</div>', '权限不足']
   ])('preserves %s precedence and independent text boundaries', (_name, content, expected) => {
-    const document = parseNodeSeekPageDocument(`<title>NodeSeek</title><div id="nsk-body">${content}</div>`);
-    const topic = parseRenderedNodeSeekTopicHtml(document, '42');
+    const topic = parseBody(content);
     expect(topic?.contentHtml).toBe(expected);
     if (content.includes('<img>')) expect(topic?.accessRequirement).toBeUndefined();
   });
@@ -506,10 +511,7 @@ describe('NodeSeek rendered restricted notices', () => {
     '&amp;amp;#26435;&amp;amp;#38480;&amp;amp;#19981;&amp;amp;#36275;',
     '&am<span>p;#26435;</span>&amp;#38480;&amp;#19981;&amp;#36275;'
   ])('keeps escaped and element-separated entity spellings as plain text: %s', (text) => {
-    const document = parseNodeSeekPageDocument(
-      `<title>NodeSeek</title><div id="nsk-body"><div class="notice">${text}</div></div>`
-    );
-    expect(parseRenderedNodeSeekTopicHtml(document, '42')).toBeNull();
+    expect(parseBody(`<div class="notice">${text}</div>`)).toBeNull();
   });
 
   it.each(
@@ -519,26 +521,17 @@ describe('NodeSeek rendered restricted notices', () => {
       'second'
     )
   )('ignores permission words inside an actual %s element: %s', (tag, content) => {
-    const document = parseNodeSeekPageDocument(
-      `<title>NodeSeek</title><div id="nsk-body"><div class="notice"><${tag}>${content}</${tag}>ordinary</div></div>`
-    );
-    expect(parseRenderedNodeSeekTopicHtml(document, '42')).toBeNull();
+    expect(parseBody(`<div class="notice"><${tag}>${content}</${tag}>ordinary</div>`)).toBeNull();
   });
 
   it.each(['script', 'style'])('keeps visible notice text after an actual %s element', (tag) => {
-    const document = parseNodeSeekPageDocument(
-      `<title>NodeSeek</title><div id="nsk-body"><div class="notice"><${tag}>ordinary</${tag}>权限不足</div></div>`
-    );
-    const topic = parseRenderedNodeSeekTopicHtml(document, '42');
+    const topic = parseBody(`<div class="notice"><${tag}>ordinary</${tag}>权限不足</div>`);
     expect(topic?.contentHtml).toBe('权限不足');
     expect(topic?.accessRequirement).toEqual({ type: 'permission', label: '需权限', detail: '权限不足' });
   });
 
   it('recognizes visible literal markup without interpreting it as another HTML document', () => {
-    const document = parseNodeSeekPageDocument(
-      '<title>NodeSeek</title><div id="nsk-body"><div class="notice">&lt;script&gt;权限不足&lt;/script&gt;</div></div>'
-    );
-    const topic = parseRenderedNodeSeekTopicHtml(document, '42');
+    const topic = parseBody('<div class="notice">&lt;script&gt;权限不足&lt;/script&gt;</div>');
     expect(topic?.contentHtml).toBe('&lt;script&gt;权限不足&lt;/script&gt;');
     expect(topic?.accessRequirement).toEqual({
       type: 'permission',
@@ -548,10 +541,7 @@ describe('NodeSeek rendered restricted notices', () => {
   });
 
   it('treats a visible escaped whitespace spelling as readable content before a separate notice', () => {
-    const document = parseNodeSeekPageDocument(
-      '<title>NodeSeek</title><div id="nsk-body"><div class="post-content">&amp;nbsp;</div><div class="notice">权限不足</div></div>'
-    );
-    const topic = parseRenderedNodeSeekTopicHtml(document, '42');
+    const topic = parseBody('<div class="post-content">&amp;nbsp;</div><div class="notice">权限不足</div>');
     expect(topic?.contentHtml).toBe('&amp;nbsp;');
     expect(topic?.accessRequirement).toBeUndefined();
   });
@@ -848,6 +838,24 @@ describe('NodeSeek rendered poll content', () => {
 });
 
 describe('NodeSeek rendered poll work', () => {
+  function parseBoundedPolls(
+    content: string,
+    { readsPerElement = 384, copiedPerChar = 24, textPerChar = Infinity } = {}
+  ) {
+    const document = topicDocument(content);
+    const domBudget =
+      readsPerElement === Infinity ? Infinity : (document.root.querySelectorAll('*').length + 1) * readsPerElement;
+    return measureRenderedPollWork(
+      document.root,
+      domBudget,
+      document.html.length * copiedPerChar,
+      () => parseRenderedNodeSeekTopicHtml(document, '42'),
+      document.html.length * textPerChar
+    ).result;
+  }
+
+  const expectedPollIds = (count: number) => Array.from({ length: count }, (_, index) => String(index + 1));
+
   const controls = '<p>before</p><img src="/safe.png"><pre><code>nsapp://vote?id=99</code></pre><p>after</p>';
   const optionForm = (id: string, count: number, wrapping: boolean) =>
     `<form class="vote-form" data-vote-id="${id}"><legend>Question ${id}</legend>` +
@@ -891,14 +899,7 @@ describe('NodeSeek rendered poll work', () => {
 
   it.each([false, true])('reads wide option labels once while preserving wrapped-label priority (%s)', (wrapping) => {
     const count = 512;
-    const document = topicDocument(controls + optionForm('7', count, wrapping));
-    const elementCount = document.root.querySelectorAll('*').length + 1;
-    const { result: topic } = measureRenderedPollWork(
-      document.root,
-      elementCount * 384,
-      document.html.length * 24,
-      () => parseRenderedNodeSeekTopicHtml(document, '42')
-    );
+    const topic = parseBoundedPolls(controls + optionForm('7', count, wrapping));
 
     expect(topic?.polls?.[0].options).toEqual(
       Array.from({ length: count }, (_, index) => ({
@@ -918,15 +919,8 @@ describe('NodeSeek rendered poll work', () => {
     const forms = Array.from({ length: count }, (_, index) => optionForm(String(index + 1), 2, false)).join('');
     const nested = '<section>'.repeat(depth) + forms + '</section>'.repeat(depth);
     const content = panel === 'distant' ? `<div class="vote-panel">${nested}</div>` : nested;
-    const document = topicDocument(controls + content);
-    const elementCount = document.root.querySelectorAll('*').length + 1;
-    const { result: topic } = measureRenderedPollWork(document.root, elementCount * 384, Infinity, () =>
-      parseRenderedNodeSeekTopicHtml(document, '42')
-    );
-
-    expect(topic?.polls?.map((poll) => poll.id)).toEqual(
-      Array.from({ length: count }, (_, index) => String(index + 1))
-    );
+    const topic = parseBoundedPolls(controls + content, { copiedPerChar: Infinity });
+    expect(topic?.polls?.map((poll) => poll.id)).toEqual(expectedPollIds(count));
     const placeholders = Array.from(
       { length: count },
       (_, index) => `<forum-nodeseek-poll id="${index + 1}"></forum-nodeseek-poll>`
@@ -944,14 +938,8 @@ describe('NodeSeek rendered poll work', () => {
       Array.from({ length: count }, (_, index) => optionForm(String(index + 1), 2, false) + `separator${index}`).join(
         ''
       );
-    const document = topicDocument(content);
-    const { result: topic } = measureRenderedPollWork(document.root, Infinity, document.html.length * 24, () =>
-      parseRenderedNodeSeekTopicHtml(document, '42')
-    );
-
-    expect(topic?.polls?.map((poll) => poll.id)).toEqual(
-      Array.from({ length: count }, (_, index) => String(index + 1))
-    );
+    const topic = parseBoundedPolls(content, { readsPerElement: Infinity });
+    expect(topic?.polls?.map((poll) => poll.id)).toEqual(expectedPollIds(count));
     expect(topic?.contentHtml).toBe(
       controls +
         Array.from(
@@ -987,15 +975,7 @@ describe('NodeSeek rendered poll work', () => {
       const options =
         '<label><input type="radio" name="vote-item" value="a">A</label><label><input type="radio" name="vote-item" value="b">B</label>';
       const state = kind === 'linked state' ? '不公开 已关闭 已选择 nsapp://vote?id=77' : '公开投票';
-      const document = topicDocument(controls + open + options + state + '</form>'.repeat(depth));
-      const elementCount = document.root.querySelectorAll('*').length + 1;
-      const { result: topic } = measureRenderedPollWork(
-        document.root,
-        elementCount * 384,
-        document.html.length * 24,
-        () => parseRenderedNodeSeekTopicHtml(document, '42'),
-        document.html.length * 16
-      );
+      const topic = parseBoundedPolls(controls + open + options + state + '</form>'.repeat(depth), { textPerChar: 16 });
 
       expect(topic?.polls).toHaveLength(depth);
       expect(topic?.polls?.map((poll) => poll.id)).toEqual(
@@ -1025,15 +1005,7 @@ describe('NodeSeek rendered poll work', () => {
         )
         .join('') +
       '</form>'.repeat(count);
-    const document = topicDocument(controls + content);
-    const elementCount = document.root.querySelectorAll('*').length + 1;
-    const { result: topic } = measureRenderedPollWork(
-      document.root,
-      elementCount * 384,
-      document.html.length * 24,
-      () => parseRenderedNodeSeekTopicHtml(document, '42'),
-      document.html.length * 16
-    );
+    const topic = parseBoundedPolls(controls + content, { textPerChar: 16 });
 
     expect(topic?.polls).toHaveLength(count);
     expect(topic?.polls?.every((poll) => poll.title === 'Question')).toBe(true);

@@ -350,63 +350,42 @@ describe('Android feature helpers', () => {
     expect(highlightHtml('&fjlig; &unknown;', 'f j &')).toBe('<mark>f</mark><mark>j</mark> <mark>&amp;</mark>unknown;');
   });
 
+  function expectVisibleMatch(before: string, text: string, after: string) {
+    const html = before + text + after;
+    expect(highlightHtml(html, text), html).toBe(`${before}<mark>${text}</mark>${after}`);
+  }
+
   it('never inserts search highlights into quoted html attributes containing greater-than signs', () => {
-    expect(highlightHtml('<p><a title="VPS > private link">visible link</a></p>', 'link')).toBe(
-      '<p><a title="VPS > private link">visible <mark>link</mark></a></p>'
-    );
-    expect(highlightHtml("x<y, 'inline <b>keep</b>' <i>end</i>", 'keep')).toBe(
-      "x<y, 'inline <b><mark>keep</mark></b>' <i>end</i>"
-    );
-    expect(highlightHtml("<!-- don't keep --><b>keep</b>", 'keep')).toBe("<!-- don't keep --><b><mark>keep</mark></b>");
-    expect(highlightHtml('<a href=/search?q=boards>boards</a>', 'boards')).toBe(
-      '<a href=/search?q=boards><mark>boards</mark></a>'
-    );
-    expect(highlightHtml('<span data-分类="boards">boards</span>', 'boards')).toBe(
-      '<span data-分类="boards"><mark>boards</mark></span>'
-    );
-    expect(highlightHtml('<script>var x = "<!--";</script><p>visible</p><!-- real comment -->', 'visible')).toBe(
-      '<script>var x = "<!--";</script><p><mark>visible</mark></p><!-- real comment -->'
-    );
-    expect(highlightHtml('<style>/* <!-- */</style><p>visible</p><!-- real comment -->', 'visible')).toBe(
-      '<style>/* <!-- */</style><p><mark>visible</mark></p><!-- real comment -->'
-    );
+    expectVisibleMatch('<p><a title="VPS > private link">visible ', 'link', '</a></p>');
+    expectVisibleMatch("x<y, 'inline <b>", 'keep', "</b>' <i>end</i>");
+    expectVisibleMatch("<!-- don't keep --><b>", 'keep', '</b>');
+    expectVisibleMatch('<a href=/search?q=boards>', 'boards', '</a>');
+    expectVisibleMatch('<span data-分类="boards">', 'boards', '</span>');
+    expectVisibleMatch('<script>var x = "<!--";</script><p>', 'visible', '</p><!-- real comment -->');
+    expectVisibleMatch('<style>/* <!-- */</style><p>', 'visible', '</p><!-- real comment -->');
   });
 
   it('highlights strictly inside decoded text segments without rewriting URLs, bracketed attrs, conditionals, raw blocks, entities, or preformatted code', () => {
-    expect(
-      highlightHtml(
-        '<p><a href="/guides/boards">Read boards</a> <img src="https://cdn.example/guides/boards.png" alt="boards"></p>',
-        'boards'
-      )
-    ).toBe(
-      '<p><a href="/guides/boards">Read <mark>boards</mark></a> <img src="https://cdn.example/guides/boards.png" alt="boards"></p>'
+    expectVisibleMatch(
+      '<p><a href="/guides/boards">Read ',
+      'boards',
+      '</a> <img src="https://cdn.example/guides/boards.png" alt="boards"></p>'
     );
-    expect(highlightHtml('<a [foo]="boards" href="/guides/boards">boards</a>', 'boards')).toBe(
-      '<a [foo]="boards" href="/guides/boards"><mark>boards</mark></a>'
-    );
-    expect(highlightHtml('<img [src]="boards" src="/guides/boards.png" alt="boards"><p>boards</p>', 'boards')).toBe(
-      '<img [src]="boards" src="/guides/boards.png" alt="boards"><p><mark>boards</mark></p>'
-    );
-    expect(highlightHtml('<![if !boards]><p>boards</p><![endif]>', 'boards')).toBe(
-      '<![if !boards]><p><mark>boards</mark></p><![endif]>'
-    );
-    expect(highlightHtml('<script>var boards = 1;</script/><p>boards</p>', 'boards')).toBe(
-      '<script>var boards = 1;</script/><p><mark>boards</mark></p>'
-    );
-    expect(
-      highlightHtml('<script><!-- <script>var boards = "</script>boards"; --></script><p>boards</p>', 'boards')
-    ).toBe('<script><!-- <script>var boards = "</script>boards"; --></script><p><mark>boards</mark></p>');
-    expect(highlightHtml('<style>.boards{color:red}</style unused><p>boards</p>', 'boards')).toBe(
-      '<style>.boards{color:red}</style unused><p><mark>boards</mark></p>'
-    );
+    expectVisibleMatch('<a [foo]="boards" href="/guides/boards">', 'boards', '</a>');
+    expectVisibleMatch('<img [src]="boards" src="/guides/boards.png" alt="boards"><p>', 'boards', '</p>');
+    expectVisibleMatch('<![if !boards]><p>', 'boards', '</p><![endif]>');
+    expectVisibleMatch('<script>var boards = 1;</script/><p>', 'boards', '</p>');
+    expectVisibleMatch('<script><!-- <script>var boards = "</script>boards"; --></script><p>', 'boards', '</p>');
+    expectVisibleMatch('<style>.boards{color:red}</style unused><p>', 'boards', '</p>');
 
-    const comparisonMatch = highlightHtml('<p>x<y and boards</p>', 'y');
-    expect(comparisonMatch).toBe('<p>x&lt;<mark>y</mark> and boards</p>');
-    expect(stripHtml(comparisonMatch)).toBe('x<y and boards');
-
-    const comparisonSpanMatch = highlightHtml('<p>x<y</p>', 'x<y');
-    expect(comparisonSpanMatch).toBe('<p><mark>x&lt;y</mark></p>');
-    expect(stripHtml(comparisonSpanMatch)).toBe('x<y');
+    for (const [text, query, expected] of [
+      ['x<y and boards', 'y', '<p>x&lt;<mark>y</mark> and boards</p>'],
+      ['x<y', 'x<y', '<p><mark>x&lt;y</mark></p>']
+    ] as const) {
+      const match = highlightHtml(`<p>${text}</p>`, query);
+      expect(match).toBe(expected);
+      expect(stripHtml(match)).toBe(text);
+    }
 
     expect(highlightHtml('<p>A&amp;B</p>', 'A&B')).toBe('<p><mark>A&amp;B</mark></p>');
     expect(highlightHtml('<p>A &amp; B</p>', 'A & B')).toBe('<p><mark>A</mark> <mark>&amp;</mark> <mark>B</mark></p>');

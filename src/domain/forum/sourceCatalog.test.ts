@@ -21,9 +21,18 @@ describe('source capability catalog', () => {
     expect(isFeedFilterSource('yaohuo')).toBe(false);
   });
 
-  it('exposes semantic actions', () => {
-    expect(sourceSupportsTopicAction('linuxdo', 'like')).toBe(true);
-    expect(sourceSupportsTopicAction('v2ex', 'like')).toBe(false);
+  it.each([
+    ['like', ['nodeseek', 'linuxdo']],
+    ['edit-topic', ['nodeseek', 'linuxdo', 'yaohuo']],
+    ['edit-reply', ['nodeseek', 'linuxdo']],
+    ['delete-topic', ['yaohuo']],
+    ['delete-reply', ['linuxdo', 'yaohuo']],
+    ['manage-poll', ['nodeseek']],
+    ['pay', ['nodeseek']]
+  ] as const)('advertises %s only on supported sites', (action, supported) => {
+    const allowed = new Set<string>(supported);
+    for (const source of sourceValues)
+      expect(sourceSupportsTopicAction(source, action), source).toBe(allowed.has(source));
   });
 
   it('supports image uploads only where an upload path is known', () => {
@@ -33,15 +42,6 @@ describe('source capability catalog', () => {
       'yaohuo'
     ]);
     expect(sourceSupportsTopicAction(undefined, 'upload')).toBe(false);
-  });
-
-  it('advertises only confirmed NodeSeek management capabilities', () => {
-    expect(sourceSupportsTopicAction('nodeseek', 'edit')).toBe(true);
-    expect(sourceSupportsTopicAction('nodeseek', 'delete')).toBe(false);
-    expect(sourceSupportsTopicAction('nodeseek', 'manage-poll')).toBe(true);
-    expect(sourceSupportsTopicAction('linuxdo', 'manage-poll')).toBe(false);
-    expect(sourceSupportsTopicAction('nodeseek', 'pay')).toBe(true);
-    expect(sourceSupportsTopicAction('linuxdo', 'pay')).toBe(false);
   });
 
   it('keeps the canonical source and session order', () => {

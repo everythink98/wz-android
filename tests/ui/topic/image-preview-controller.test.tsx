@@ -1,3 +1,4 @@
+import { AuthenticatedMedia, authenticatedMediaLanes } from '../../helpers/media';
 import { casePairs } from '../../helpers/casePairs';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
@@ -8,7 +9,7 @@ import * as MediaLibrary from 'expo-media-library';
 import { compileForumContent, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import * as forumContentMedia from '@/domain/forum/forumContentMedia';
 import { imagePreviewDescriptorsForReplies } from '@/features/topic/model/replyListModel';
-import { useImagePreviewController as useRawImagePreviewController } from '@/features/topic/media/useImagePreviewController';
+import { useImagePreviewController } from '@/features/topic/media/useImagePreviewController';
 import { imagePreviewItemAt } from '@/platform/media/imagePreviewCatalog';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -43,27 +44,54 @@ jest.mock('expo-file-system/legacy', () => ({
   getInfoAsync: jest.fn(async (uri: string) => ({ exists: true, isDirectory: false, size: 12, uri }))
 }));
 
-const compiledPreviewImages = new Map<string, ReturnType<typeof compileForumContent>['previewImages']>();
+type PreviewOptions = Parameters<typeof useImagePreviewController>[0];
 
-function useImagePreviewController({
-  htmlParts,
-  scope = 'fixture',
-  ...options
-}: Omit<Parameters<typeof useRawImagePreviewController>[0], 'scope'> & { htmlParts?: string[]; scope?: string }) {
-  const controller = useRawImagePreviewController({ ...options, scope });
-  const cacheKey = htmlParts ? `${options.contentSource || 'nodeseek'}\n${htmlParts.join('\n')}` : '';
-  let previewImages = cacheKey ? compiledPreviewImages.get(cacheKey) : undefined;
-  if (cacheKey && !previewImages) {
-    previewImages = htmlParts!.flatMap(
-      (html) =>
-        compileForumContent({ html, role: 'opening', source: options.contentSource || 'nodeseek' }).previewImages
+function renderPreview(
+  contentSource: PreviewOptions['contentSource'],
+  { html, ...options }: Partial<Omit<PreviewOptions, 'contentSource'>> & { html?: string } = {},
+  wrapper: React.ComponentType<{ children: ReactNode }> = AuthenticatedMedia
+) {
+  const images =
+    html && compileForumContent({ html, role: 'opening', source: contentSource || 'nodeseek' }).previewImages;
+  return renderHook(
+    () => {
+      const controller = useImagePreviewController({
+        beforeSave: async () => undefined,
+        contentSource,
+        contentWidth: 360,
+        notify: jest.fn(),
+        scope: 'fixture',
+        ...options
+      });
+      useLayoutEffect(() => {
+        if (images) controller.registerImagePreviewDescriptors(images);
+      }, [controller.registerImagePreviewDescriptors]);
+      return controller;
+    },
+    { wrapper }
+  );
+}
+
+function sessionEpochHarness() {
+  let setEpoch: ((epoch: number) => void) | undefined;
+  function SessionEpochHarness({ children }: { children: ReactNode }) {
+    const [epoch, updateEpoch] = useState(0);
+    useLayoutEffect(() => {
+      setEpoch = updateEpoch;
+      return () => {
+        setEpoch = undefined;
+      };
+    }, []);
+    return (
+      <ForumSessionEpochProvider
+        readLanes={authenticatedMediaLanes}
+        sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: epoch }}
+      >
+        {children}
+      </ForumSessionEpochProvider>
     );
-    compiledPreviewImages.set(cacheKey, previewImages);
   }
-  useLayoutEffect(() => {
-    if (previewImages) controller.registerImagePreviewDescriptors(previewImages);
-  }, [controller.registerImagePreviewDescriptors, previewImages]);
-  return controller;
+  return { SessionEpochHarness, advance: () => act(() => setEpoch?.(1)) };
 }
 
 describe('Image preview controller', () => {
@@ -79,9 +107,7 @@ describe('Image preview controller', () => {
     const readPng = jest.fn(async () => png);
     const notify = jest.fn();
     const beforeSave = jest.fn(async () => undefined);
-    const hook = await renderHook(() =>
-      useImagePreviewController({ contentSource: 'linuxdo', contentWidth: 320, notify, beforeSave })
-    );
+    const hook = await renderPreview('linuxdo', { contentWidth: 320, notify, beforeSave });
     await act(() => hook.result.current.openImagePreview(cover));
     await act(() => hook.result.current.savePreviewImage());
     await act(() => hook.result.current.savePreviewImage({ cover: cover + '?different', readPng }));
@@ -101,14 +127,7 @@ describe('Image preview controller', () => {
     });
     const notify = jest.fn();
     mockSaveImageUriToLibrary.mockResolvedValue(undefined);
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        beforeSave,
-        contentSource: null,
-        contentWidth: 360,
-        notify
-      })
-    );
+    const hook = await renderPreview(null, { beforeSave, notify });
     await act(() => hook.result.current.openImagePreview(embedded));
     await act(async () => hook.result.current.savePreviewImage());
     expect(beforeSave).not.toHaveBeenCalled();
@@ -128,14 +147,7 @@ describe('Image preview controller', () => {
         })
     );
     const notify = jest.fn<(message: string) => void>();
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: null,
-        contentWidth: 360,
-        htmlParts: ['<p><img src="https://images.example/photo.jpg"></p>'],
-        notify
-      })
-    );
+    const hook = await renderPreview(null, { html: '<p><img src="https://images.example/photo.jpg"></p>', notify });
 
     await act(() => {
       hook.result.current.openImagePreview('https://images.example/photo.jpg');
@@ -155,9 +167,7 @@ describe('Image preview controller', () => {
 
   it('identifies the PNG format after saving an SVG preview and reports a conversion failure', async () => {
     const notify = jest.fn();
-    const hook = await renderHook(() =>
-      useImagePreviewController({ contentSource: 'nodeseek', contentWidth: 360, notify })
-    );
+    const hook = await renderPreview('nodeseek', { notify });
     await act(() => hook.result.current.openImagePreview('https://images.example/original.svg'));
     mockSaveImageUriToLibrary.mockResolvedValueOnce('svg-as-png').mockRejectedValueOnce(new Error('SVG 转换失败'));
     await act(() => hook.result.current.savePreviewImage());
@@ -174,9 +184,7 @@ describe('Image preview controller', () => {
         })
     );
     const notify = jest.fn();
-    const hook = await renderHook(() =>
-      useImagePreviewController({ contentSource: 'nodeseek', contentWidth: 360, notify })
-    );
+    const hook = await renderPreview('nodeseek', { notify });
     await act(() => hook.result.current.openImagePreview('https://www.nodeseek.com/a.png'));
     const pending = hook.result.current.savePreviewImage();
     await Promise.resolve();
@@ -189,6 +197,93 @@ describe('Image preview controller', () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it.each(['v2ex', 'nodeseek', 'linuxdo', 'yaohuo'] as const)(
+    'lets a reopened %s preview save immediately and discards a late download from the closed preview',
+    async (contentSource) => {
+      const { saveImageUriToLibrary } = jest.requireActual<{ saveImageUriToLibrary: SaveImage }>(
+        '@/platform/media/imageSave'
+      );
+      mockSaveImageUriToLibrary.mockImplementation(saveImageUriToLibrary);
+      const oldFile = { uri: 'file:///cache/image-saves/a.png', contentType: 'image/png', byteCount: 12 };
+      const newFile = { ...oldFile, uri: 'file:///cache/image-saves/b.png' };
+      const oldResponse = Promise.withResolvers<typeof oldFile>();
+      const newResponse = Promise.withResolvers<typeof newFile>();
+      mockImageDownload.createDownload.mockReturnValueOnce('save-a').mockReturnValueOnce('save-b');
+      mockImageDownload.download.mockReturnValueOnce(oldResponse.promise).mockReturnValueOnce(newResponse.promise);
+      const notify = jest.fn();
+      const hook = await renderPreview(contentSource, { notify });
+      let oldSave: Promise<void> | undefined;
+      let newSave: Promise<void> | undefined;
+      try {
+        await act(() => hook.result.current.openImagePreview('https://images.invalid/a.png'));
+        const staleSave = hook.result.current.savePreviewImage;
+        oldSave = staleSave();
+        await waitFor(() => expect(mockImageDownload.download).toHaveBeenCalledTimes(1));
+        await act(() => hook.result.current.closeImagePreview());
+        expect(mockImageDownload.cancelDownload.mock.calls).toEqual([['save-a']]);
+        await act(() => hook.result.current.openImagePreview('https://images.invalid/b.png'));
+        newSave = hook.result.current.savePreviewImage();
+        await waitFor(() => expect(mockImageDownload.download).toHaveBeenCalledTimes(2));
+        await actResolveAndWait(oldResponse, () => oldSave, oldFile);
+        expectNoCalls({ notify, create: MediaLibrary.Asset.create });
+        await act(() => hook.result.current.savePreviewImage());
+        expect(mockImageDownload.download).toHaveBeenCalledTimes(2);
+        await actResolveAndWait(newResponse, () => newSave, newFile);
+        await act(staleSave);
+        expect(mockImageDownload.download).toHaveBeenCalledTimes(2);
+        expect(MediaLibrary.Asset.create).toHaveBeenCalledTimes(1);
+        expect(MediaLibrary.Asset.create).toHaveBeenCalledWith(newFile.uri);
+        expect(notify.mock.calls).toEqual([['图片已保存']]);
+      } finally {
+        oldResponse.resolve(oldFile);
+        newResponse.resolve(newFile);
+        await actAndWait(() => Promise.all([oldSave, newSave]));
+        await hook.unmount();
+      }
+    }
+  );
+
+  it('saves the reopened photo once when an earlier save was queued as its preview closed', async () => {
+    const notify = jest.fn();
+    const beforeSave = jest.fn(async () => undefined);
+    const hook = await renderPreview('v2ex', { beforeSave, notify });
+    const uri = 'https://images.invalid/a.jpg';
+    await act(() => hook.result.current.openImagePreview(uri));
+    const queued = hook.result.current.savePreviewImage;
+    await act(async () => {
+      hook.result.current.closeImagePreview();
+      await queued();
+    });
+    expect(hook.result.current.imagePreview).toBeNull();
+    expectNoCalls({ beforeSave, mockSaveImageUriToLibrary, notify });
+
+    await act(() => hook.result.current.openImagePreview(uri));
+    await act(queued);
+    expectNoCalls({ beforeSave, mockSaveImageUriToLibrary, notify });
+    await act(() => hook.result.current.savePreviewImage());
+    expect(beforeSave).toHaveBeenCalledTimes(1);
+    expect(mockSaveImageUriToLibrary).toHaveBeenCalledTimes(1);
+    expect(mockSaveImageUriToLibrary).toHaveBeenCalledWith(uri, expect.anything(), expect.anything());
+    expect(notify.mock.calls).toEqual([['图片已保存']]);
+  });
+
+  it('finishes saving the chosen image when the reader pages within the same preview', async () => {
+    const notify = jest.fn();
+    const pending = Promise.withResolvers<void>();
+    mockSaveImageUriToLibrary.mockReturnValueOnce(pending.promise);
+    const hook = await renderPreview('v2ex', {
+      html: '<img src="https://images.invalid/a.jpg"><img src="https://images.invalid/b.jpg">',
+      notify
+    });
+    await act(() => hook.result.current.openImagePreview('https://images.invalid/a.jpg'));
+    const save = hook.result.current.savePreviewImage();
+    await act(() => hook.result.current.selectPreviewImage(1));
+    await actResolveAndWait(pending, () => save);
+    expect(hook.result.current.imagePreview?.index).toBe(1);
+    expect(mockSaveImageUriToLibrary.mock.calls.map(([uri]) => uri)).toEqual(['https://images.invalid/a.jpg']);
+    expect(notify.mock.calls).toEqual([['图片已保存']]);
+  });
+
   it('cancels the native save on a session change and prevents its late file from entering the library', async () => {
     const { saveImageUriToLibrary } = jest.requireActual<{ saveImageUriToLibrary: SaveImage }>(
       '@/platform/media/imageSave'
@@ -198,25 +293,17 @@ describe('Image preview controller', () => {
     const downloaded = { uri: 'file:///cache/image-saves/epoch.png', contentType: 'image/png', byteCount: 12 };
     mockImageDownload.createDownload.mockReturnValueOnce('old-save').mockReturnValueOnce('current-save');
     mockImageDownload.download.mockImplementationOnce(() => response.promise).mockResolvedValueOnce(downloaded);
-    let setEpoch: ((epoch: number) => void) | undefined;
-    function SessionEpochHarness({ children }: { children: ReactNode }) {
-      const [epoch, updateEpoch] = useState(0);
-      useLayoutEffect(() => {
-        setEpoch = updateEpoch;
-        return () => {
-          setEpoch = undefined;
-        };
-      }, []);
-      return (
-        <ForumSessionEpochProvider sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: epoch }}>
-          {children}
-        </ForumSessionEpochProvider>
-      );
-    }
+    const { SessionEpochHarness, advance } = sessionEpochHarness();
     const notify = jest.fn();
     const hook = await renderHook(
       ({ scope }: { scope: string }) =>
-        useImagePreviewController({ contentSource: 'nodeseek', contentWidth: 360, notify, scope }),
+        useImagePreviewController({
+          beforeSave: async () => undefined,
+          contentSource: 'nodeseek',
+          contentWidth: 360,
+          notify,
+          scope
+        }),
       { wrapper: SessionEpochHarness, initialProps: { scope: 'nodeseek:0' } }
     );
     let pending: Promise<void> | undefined;
@@ -230,7 +317,7 @@ describe('Image preview controller', () => {
       });
       await waitFor(() => expect(mockImageDownload.download).toHaveBeenCalledTimes(1));
       const oldOptions = mockSaveImageUriToLibrary.mock.calls[0][1];
-      await act(() => setEpoch?.(1));
+      await advance();
       await hook.rerender({ scope: 'nodeseek:1' });
       expect(hook.result.current.imagePreview).toBeNull();
       expect(oldOptions.signal?.aborted).toBe(true);
@@ -267,13 +354,7 @@ describe('Image preview controller', () => {
     const notify = jest.fn();
     const view = await renderHook(
       ({ scope }: { scope: string }) =>
-        useImagePreviewController({
-          scope,
-          beforeSave,
-          contentWidth: 360,
-          contentSource: null,
-          notify
-        }),
+        useImagePreviewController({ scope, beforeSave, contentWidth: 360, contentSource: null, notify }),
       { initialProps: { scope: 'first' } }
     );
     let oldSave: Promise<void> | undefined;
@@ -303,15 +384,10 @@ describe('Image preview controller', () => {
     mockSaveImageUriToLibrary.mockResolvedValue();
     const imageUrl = 'https://www.nodeseek.com/uploads/private-topic.png';
     const displayUrl = 'https://www.nodeseek.com/uploads/private-topic-640.png';
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: 'nodeseek',
-        contentWidth: 360,
-        htmlParts: [`<p><a class="lightbox" href="${imageUrl}"><img src="${displayUrl}"></a></p>`],
-        nodeSeekMediaUserAgent: 'WZ-Controller-Test',
-        notify: jest.fn()
-      })
-    );
+    const hook = await renderPreview('nodeseek', {
+      html: `<p><a class="lightbox" href="${imageUrl}"><img src="${displayUrl}"></a></p>`,
+      nodeSeekMediaUserAgent: 'WZ-Controller-Test'
+    });
 
     await act(() => {
       hook.result.current.openImagePreview(displayUrl, { width: 640, height: 360 });
@@ -328,6 +404,7 @@ describe('Image preview controller', () => {
       {
         mediaContext: {
           contentSource: 'nodeseek',
+          readLane: 'authenticated' as const,
           sessionIdentity: expect.stringMatching(/^nodeseek:/)
         },
         nodeSeekUserAgent: 'WZ-Controller-Test',
@@ -343,15 +420,10 @@ describe('Image preview controller', () => {
     mockSaveImageUriToLibrary.mockResolvedValue();
     const imageUrl = 'https://i.imgur.com/v2ex-topic.png';
     const mediaReferrer = { documentUrl: 'https://www.v2ex.com/t/1233346' } as const;
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: 'v2ex',
-        contentWidth: 360,
-        htmlParts: [`<img src="${imageUrl}" referrerpolicy="no-referrer">`],
-        mediaReferrer,
-        notify: jest.fn()
-      })
-    );
+    const hook = await renderPreview('v2ex', {
+      html: `<img src="${imageUrl}" referrerpolicy="no-referrer">`,
+      mediaReferrer
+    });
 
     await act(() => {
       hook.result.current.openImagePreview(imageUrl, undefined, undefined, 'no-referrer');
@@ -371,6 +443,7 @@ describe('Image preview controller', () => {
       {
         mediaContext: {
           contentSource: 'v2ex',
+          readLane: 'public' as const,
           referrer: mediaReferrer,
           sessionIdentity: expect.stringMatching(/^public:0:/)
         },
@@ -387,14 +460,9 @@ describe('Image preview controller', () => {
     const originalUrl = 'https://images.example/original.svg';
     const displayUrl = 'https://images.example/display.svg';
     const renderedPoster = 'file:///cache/svg-posters/body-visible.png';
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: null,
-        contentWidth: 360,
-        htmlParts: [`<a class="lightbox" href="${originalUrl}"><img src="${displayUrl}"></a>`],
-        notify: jest.fn()
-      })
-    );
+    const hook = await renderPreview(null, {
+      html: `<a class="lightbox" href="${originalUrl}"><img src="${displayUrl}"></a>`
+    });
 
     await act(() => {
       hook.result.current.openImagePreview(displayUrl, { width: 640, height: 360 }, renderedPoster);
@@ -410,19 +478,13 @@ describe('Image preview controller', () => {
   it('prepares adjacent preview placeholders with the body width and DPR', async () => {
     const pixelRatioSpy = jest.spyOn(PixelRatio, 'get').mockReturnValue(2);
     const firstDisplayUrl = 'https://images.example/a-640.jpg';
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: null,
-        contentWidth: 300,
-        htmlParts: [
-          [
-            '<img src="https://images.example/a-fallback.jpg" data-original="https://images.example/a-original.jpg" srcset="https://images.example/a-320.jpg 320w, https://images.example/a-640.jpg 640w, https://images.example/a-1280.jpg 1280w">',
-            '<img src="https://images.example/b-fallback.jpg" data-original="https://images.example/b-original.jpg" srcset="https://images.example/b-360.jpg 360w, https://images.example/b-720.jpg 720w, https://images.example/b-1440.jpg 1440w">'
-          ].join('')
-        ],
-        notify: jest.fn()
-      })
-    );
+    const hook = await renderPreview(null, {
+      contentWidth: 300,
+      html: [
+        '<img src="https://images.example/a-fallback.jpg" data-original="https://images.example/a-original.jpg" srcset="https://images.example/a-320.jpg 320w, https://images.example/a-640.jpg 640w, https://images.example/a-1280.jpg 1280w">',
+        '<img src="https://images.example/b-fallback.jpg" data-original="https://images.example/b-original.jpg" srcset="https://images.example/b-360.jpg 360w, https://images.example/b-720.jpg 720w, https://images.example/b-1440.jpg 1440w">'
+      ].join('')
+    });
 
     await act(() => {
       hook.result.current.openImagePreview(firstDisplayUrl);
@@ -442,13 +504,7 @@ describe('Image preview controller', () => {
       role: 'opening',
       source: 'nodeseek'
     }).previewImages;
-    const hook = await renderHook(() =>
-      useImagePreviewController({
-        contentSource: 'nodeseek',
-        contentWidth: 360,
-        notify: jest.fn()
-      })
-    );
+    const hook = await renderPreview('nodeseek');
 
     await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
     await act(() => hook.result.current.openImagePreview(urls[1_380]));
@@ -477,7 +533,8 @@ describe('Image preview controller', () => {
       );
       const next = edge === 'prepend' ? [...added, ...previous] : [...previous, ...added];
       const hook = await renderHook(() =>
-        useRawImagePreviewController({
+        useImagePreviewController({
+          beforeSave: async () => undefined,
           contentSource: 'linuxdo',
           contentWidth: 360,
           notify: jest.fn(),
@@ -522,91 +579,39 @@ describe('Image preview controller', () => {
       role: 'opening',
       source: 'nodeseek'
     }).previewImages;
+    type Inputs = Pick<PreviewOptions, 'contentSource' | 'contentWidth' | 'mediaReferrer'>;
+    const initial: Inputs = { contentSource: 'nodeseek', contentWidth: 300 };
     const hook = await renderHook(
-      ({
-        contentSource,
-        mediaReferrer,
-        width
-      }: {
-        contentSource: 'nodeseek' | 'v2ex';
-        mediaReferrer?: { documentUrl: string };
-        width: number;
-      }) =>
-        useRawImagePreviewController({
-          contentSource,
-          contentWidth: width,
-          mediaReferrer,
-          notify: jest.fn(),
-          scope: 'fixture'
-        }),
-      {
-        initialProps: {
-          contentSource: 'nodeseek' as const,
-          mediaReferrer: undefined,
-          width: 300
-        }
-      }
+      (props: Inputs) =>
+        useImagePreviewController({ beforeSave: async () => undefined, ...props, notify: jest.fn(), scope: 'fixture' }),
+      { initialProps: initial }
     );
-
-    await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    const firstCatalogItem = hook.result.current.imagePreview!.items[0];
+    async function registerAndOpen(images = previewImages) {
+      await act(() => hook.result.current.registerImagePreviewDescriptors(images));
+      await act(() => hook.result.current.openImagePreview(secondUrl));
+      return hook.result.current.imagePreview!.items[0];
+    }
+    async function reopen(props: Inputs, images = previewImages) {
+      await act(() => hook.result.current.closeImagePreview());
+      await hook.rerender(props);
+      return registerAndOpen(images);
+    }
+    const firstCatalogItem = await registerAndOpen();
     expect(firstCatalogItem.displayUri).toBe(firstUrl);
-
-    await act(() => hook.result.current.closeImagePreview());
-    await hook.rerender({
-      contentSource: 'nodeseek',
-      mediaReferrer: undefined,
-      width: 300
-    });
-    await act(() => hook.result.current.registerImagePreviewDescriptors([...previewImages]));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0]).toBe(firstCatalogItem);
-
-    await act(() => hook.result.current.closeImagePreview());
-    await hook.rerender({
-      contentSource: 'nodeseek',
-      mediaReferrer: undefined,
-      width: 700
-    });
-    await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0].displayUri).toBe('https://images.example/first-1280.webp');
-    const widthCatalogItem = hook.result.current.imagePreview!.items[0];
-
+    expect(await reopen({ ...initial }, [...previewImages])).toBe(firstCatalogItem);
+    const wide = { ...initial, contentWidth: 700 };
+    const widthCatalogItem = await reopen(wide);
+    expect(widthCatalogItem.displayUri).toBe('https://images.example/first-1280.webp');
     pixelRatio = 3;
-    await act(() => hook.result.current.closeImagePreview());
-    await hook.rerender({
-      contentSource: 'nodeseek',
-      mediaReferrer: undefined,
-      width: 700
-    });
-    await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0]).not.toBe(widthCatalogItem);
-    const pixelRatioCatalogItem = hook.result.current.imagePreview!.items[0];
-
-    await act(() => hook.result.current.closeImagePreview());
-    await hook.rerender({
-      contentSource: 'nodeseek',
-      mediaReferrer: { documentUrl: 'https://www.nodeseek.com/post-1-1' },
-      width: 700
-    });
-    await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0]).not.toBe(pixelRatioCatalogItem);
-    expect(hook.result.current.imagePreview?.referrer?.documentUrl).toBe('https://www.nodeseek.com/post-1-1');
-    const referrerCatalogItem = hook.result.current.imagePreview!.items[0];
-
-    await act(() => hook.result.current.closeImagePreview());
-    await hook.rerender({
-      contentSource: 'v2ex',
-      mediaReferrer: { documentUrl: 'https://www.nodeseek.com/post-1-1' },
-      width: 700
-    });
-    await act(() => hook.result.current.registerImagePreviewDescriptors(previewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0]).not.toBe(referrerCatalogItem);
+    const pixelRatioCatalogItem = await reopen({ ...wide });
+    expect(pixelRatioCatalogItem).not.toBe(widthCatalogItem);
+    const documentUrl = 'https://www.nodeseek.com/post-1-1';
+    const referrerCatalogItem = await reopen({ ...wide, mediaReferrer: { documentUrl } });
+    expect(referrerCatalogItem).not.toBe(pixelRatioCatalogItem);
+    expect(hook.result.current.imagePreview?.referrer?.documentUrl).toBe(documentUrl);
+    expect(await reopen({ ...wide, contentSource: 'v2ex', mediaReferrer: { documentUrl } })).not.toBe(
+      referrerCatalogItem
+    );
 
     const changedPreviewImages = [
       ...previewImages,
@@ -617,52 +622,25 @@ describe('Image preview controller', () => {
       }).previewImages
     ];
     await act(() => hook.result.current.closeImagePreview());
-    await act(() => hook.result.current.registerImagePreviewDescriptors(changedPreviewImages));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
+    const changedCatalogItem = await registerAndOpen(changedPreviewImages);
     expect(hook.result.current.imagePreview?.items).toHaveLength(3);
-    const changedCatalogItem = hook.result.current.imagePreview!.items[0];
 
     await act(() => hook.result.current.closeImagePreview());
-    await act(() => hook.result.current.registerImagePreviewDescriptors([...changedPreviewImages]));
-    await act(() => hook.result.current.openImagePreview(secondUrl));
-    expect(hook.result.current.imagePreview!.items[0]).toBe(changedCatalogItem);
+    expect(await registerAndOpen([...changedPreviewImages])).toBe(changedCatalogItem);
 
     pixelRatioSpy.mockRestore();
   });
 
   it('rebuilds the ready catalog when the same source advances its media session', async () => {
     const imageUrl = 'https://www.nodeseek.com/uploads/session-scoped.webp';
-    let setSessionEpoch: ((epoch: number) => void) | undefined;
-    const SessionEpochHarness = ({ children }: { children: ReactNode }) => {
-      const [sessionEpoch, updateSessionEpoch] = useState(0);
-      useLayoutEffect(() => {
-        setSessionEpoch = updateSessionEpoch;
-        return () => {
-          setSessionEpoch = undefined;
-        };
-      }, []);
-      return (
-        <ForumSessionEpochProvider sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: sessionEpoch }}>
-          {children}
-        </ForumSessionEpochProvider>
-      );
-    };
-    const hook = await renderHook(
-      () =>
-        useImagePreviewController({
-          contentSource: 'nodeseek',
-          contentWidth: 360,
-          htmlParts: [`<img src="${imageUrl}">`],
-          notify: jest.fn()
-        }),
-      { wrapper: SessionEpochHarness }
-    );
+    const { SessionEpochHarness, advance } = sessionEpochHarness();
+    const hook = await renderPreview('nodeseek', { html: `<img src="${imageUrl}">` }, SessionEpochHarness);
 
     await act(() => hook.result.current.openImagePreview(imageUrl));
     const firstSessionItem = hook.result.current.imagePreview!.items[0];
     await act(() => hook.result.current.closeImagePreview());
 
-    await act(() => setSessionEpoch?.(1));
+    await advance();
     await act(() => hook.result.current.openImagePreview(imageUrl));
 
     expect(hook.result.current.imagePreview!.items[0]).not.toBe(firstSessionItem);

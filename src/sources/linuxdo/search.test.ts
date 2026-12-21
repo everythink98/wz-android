@@ -8,6 +8,20 @@ function searchResponse() {
   });
 }
 
+function searchPage(topics: object[], more: boolean) {
+  return { topics, posts: [], users: [], grouped_search_result: { more_full_page_results: more } };
+}
+
+function searchTopic(id: number, missingId = false) {
+  return {
+    ...(missingId ? {} : { id }),
+    slug: `topic-${id}`,
+    title: `Topic ${id}`,
+    created_at: '2026-08-15T00:00:00.000Z',
+    posts_count: 1
+  };
+}
+
 function pagedSearch(dropped: ReadonlySet<number> = new Set(), lengths = [50, 50, 50, 50]) {
   const requests: number[] = [];
   const fetcher = vi.fn(async (input: string) => {
@@ -19,21 +33,12 @@ function pagedSearch(dropped: ReadonlySet<number> = new Set(), lengths = [50, 50
     if (!Number.isSafeInteger(page) || page < 1 || page > lengths.length)
       throw new Error('Unexpected upstream search page');
     requests.push(page);
-    return Response.json({
-      topics: Array.from({ length: lengths[page - 1]! }, (_, index) => {
-        const id = lengths.slice(0, page - 1).reduce((sum, length) => sum + length, 0) + index + 1;
-        return {
-          ...(dropped.has(id) ? {} : { id }),
-          slug: `topic-${id}`,
-          title: `Topic ${id}`,
-          created_at: '2026-08-15T00:00:00.000Z',
-          posts_count: 1
-        };
-      }),
-      posts: [],
-      users: [],
-      grouped_search_result: { more_full_page_results: page < lengths.length }
+    const offset = lengths.slice(0, page - 1).reduce((sum, length) => sum + length, 0);
+    const topics = Array.from({ length: lengths[page - 1]! }, (_, index) => {
+      const id = offset + index + 1;
+      return searchTopic(id, dropped.has(id));
     });
+    return Response.json(searchPage(topics, page < lengths.length));
   });
   const read = (
     page: number,
@@ -177,24 +182,12 @@ describe('linux.do search', () => {
   });
 
   it('trusts the search cursor instead of probing one extra result', async () => {
-    const topics = Array.from({ length: 30 }, (_, index) => ({
-      id: index + 1,
-      slug: `topic-${index + 1}`,
-      title: `Topic ${index + 1}`,
-      created_at: '2026-08-15T00:00:00.000Z',
-      posts_count: 1
-    }));
-    const fetcher = vi.fn(async (input: string) =>
-      input.endsWith('/session/csrf.json')
-        ? new Response(JSON.stringify({ csrf: 'token' }))
-        : new Response(
-            JSON.stringify({
-              topics,
-              posts: [],
-              users: [],
-              grouped_search_result: { more_full_page_results: true }
-            })
-          )
+    const topics = Array.from({ length: 30 }, (_, index) => searchTopic(index + 1));
+    const fetcher = vi.fn(
+      async (input: string) =>
+        new Response(
+          JSON.stringify(input.endsWith('/session/csrf.json') ? { csrf: 'token' } : searchPage(topics, true))
+        )
     );
 
     const result = await searchLinuxDo('performance', {
@@ -208,41 +201,32 @@ describe('linux.do search', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it.each([30, 50])('preserves raw search windows and their requests when all rows parse (limit %s)', async (limit) => {
-    const source = pagedSearch();
+  async function checkSearchWindows(limit: number, dropped = new Set<number>()) {
+    const source = pagedSearch(dropped);
+    const ids: number[] = [];
     let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
     for (const page of [1, 2, 3, 4]) {
       const result = await source.read(page, limit, continuation);
       continuation = result.continuation;
-      expect(result.items.map((topic) => Number(topic.id))).toEqual(
-        Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1)
+      const pageIds = result.items.map((topic) => Number(topic.id));
+      expect(pageIds).toEqual(
+        Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1).filter((id) => !dropped.has(id))
       );
+      ids.push(...pageIds);
       expect(result).toMatchObject({ hasMore: page * limit < 200, nextPage: page * limit < 200 ? page + 1 : null });
     }
+    expect(ids).toEqual(Array.from({ length: limit * 4 }, (_, index) => index + 1).filter((id) => !dropped.has(id)));
+    expect(new Set(ids).size).toBe(ids.length);
     expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
+  }
+
+  it.each([30, 50])('preserves raw search windows and their requests when all rows parse (limit %s)', async (limit) => {
+    await checkSearchWindows(limit);
   });
 
   it.each([30, 50])(
     'consumes malformed rows in their raw search window without overlapping later pages (limit %s)',
-    async (limit) => {
-      const dropped = new Set([1, 12, 25]);
-      const source = pagedSearch(dropped);
-      const ids: number[] = [];
-      let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
-      for (const page of [1, 2, 3, 4]) {
-        const result = await source.read(page, limit, continuation);
-        continuation = result.continuation;
-        const pageIds = result.items.map((topic) => Number(topic.id));
-        expect(pageIds).toEqual(
-          Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1).filter((id) => !dropped.has(id))
-        );
-        ids.push(...pageIds);
-        expect(result).toMatchObject({ hasMore: page * limit < 200, nextPage: page * limit < 200 ? page + 1 : null });
-      }
-      expect(ids).toEqual(Array.from({ length: limit * 4 }, (_, index) => index + 1).filter((id) => !dropped.has(id)));
-      expect(new Set(ids).size).toBe(ids.length);
-      expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
-    }
+    async (limit) => checkSearchWindows(limit, new Set([1, 12, 25]))
   );
 
   it.each([30, 50])(

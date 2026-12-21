@@ -1,4 +1,5 @@
 import {
+  renderWithQuery,
   notificationGateway,
   mockDetailNavigationProps,
   notification,
@@ -13,7 +14,6 @@ import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
-import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
 import { composerHostMessages } from '../composerHostMessages';
@@ -31,7 +31,7 @@ async function openConversationEditor() {
   };
   const detail = { notification: item, title: '会话', messages: [], reply: { format: 'markdown' as const } };
   const loadDetail = jest.fn(async () => detail);
-  const reply = jest.fn(async () => ({ confirmed: false, message: '等待确认' }));
+  const reply = jest.fn(async () => ({ kind: 'unconfirmed' as const, message: '等待确认' }));
   const runtime: NotificationRouteRuntimeValue = {
     ...routeRuntime(
       notificationGateway({
@@ -44,7 +44,7 @@ async function openConversationEditor() {
     identitySignature: 'linuxdo:7'
   };
   const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-  const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+  const view = await renderWithQuery(linuxDoDetailTree(runtime, item, navigation));
   await fireEvent.press(await view.findByLabelText('回复私信'));
   const webView = view.getByTestId('structured-composer-webview');
   await fireEvent(webView, 'loadEnd');

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { expectProofCauses, type ProofOutcome } from './proofErrors';
 
 beforeEach(() => {
   vi.stubEnv('ANDROID_SERIAL', undefined);
@@ -131,6 +132,11 @@ async function fixture(
     findApkSignerJar: () => 'fixture-signer',
     deviceApkSignerSha256: () => 'a'.repeat(64)
   }));
+  vi.doMock('../../scripts/android-artifact.mjs', () => ({
+    androidInputs: vi.fn(),
+    checkoutIdentity: vi.fn(),
+    finishAndroidBuild: vi.fn()
+  }));
   vi.doMock('../../scripts/device-proof-build.mjs', () => ({
     deviceProofFixture: () => {
       if (failures.prepare) throw failures.prepare.error;
@@ -144,7 +150,7 @@ async function fixture(
   }));
   const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   let outputLines: string[];
-  let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
+  let outcome: ProofOutcome = { kind: 'passed' };
   try {
     const subject = await import('../../scripts/run-diagnostic-device-proof.mjs');
     await subject.runDiagnosticDeviceProof();
@@ -158,6 +164,7 @@ async function fixture(
     vi.doUnmock('node:fs');
     vi.doUnmock('../../scripts/device-apk-signer.mjs');
     vi.doUnmock('../../scripts/device-proof-build.mjs');
+    vi.doUnmock('../../scripts/android-artifact.mjs');
     vi.doUnmock('../../scripts/diagnostic-symbols.mjs');
     vi.resetModules();
     clock.mockRestore();
@@ -183,14 +190,15 @@ it('keeps signing inputs out of diagnostic proof commands including aapt2, adb a
   }
 });
 
-it('restores the ordinary Android entry with a clean environment after a failed diagnostic build (RELEASE-01)', async () => {
+it('leaves the ordinary Android output intact after an isolated diagnostic build fails (RELEASE-01)', async () => {
   vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
   vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
   vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEYSTORE_PATH', 'fixture');
   vi.stubEnv('JAVA_TOOL_OPTIONS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
   const { spawn } = await fixture({ proofBuild: { error: new Error('failed build') } });
   const builds = spawn.mock.calls.filter(([cmd]) => cmd.includes('gradlew'));
-  expect(builds).toHaveLength(2);
+  expect(builds).toHaveLength(1);
+  expect(builds[0][1].some((arg) => arg.includes('-PwzProofBuildDir='))).toBe(true);
   expect(builds.at(-1)?.[1]).toContain(':app:assembleRelease');
   for (const [, , { env }] of spawn.mock.calls) {
     expect(env?.NODE_ENV).toBe('production');
@@ -207,11 +215,9 @@ it.each(['prepare', 'proofBuild'] as const)(
     const failure = new Error('Proof setup failed');
     const result = await fixture({ [stage]: { error: failure } });
     expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(
-      stage === 'prepare' ? 0 : 2
-    );
-    expect(result.spawn.mock.calls.filter(([command]) => command.includes('npm'))).toHaveLength(
       stage === 'prepare' ? 0 : 1
     );
+    expect(result.spawn.mock.calls.filter(([command]) => command.includes('npm'))).toHaveLength(0);
     expect(result.installs).toBe(0);
     expect(result.exec.mock.calls.some(([, args]) => /^(install |shell am )/u.test(args.slice(2).join(' ')))).toBe(
       false
@@ -244,11 +250,7 @@ it('restores the ordinary entry after a failure to stop the proof app during cle
   const result = await fixture({ stop: { error: stop } });
   expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(2);
   expect(result.installs).toBe(2);
-  if (result.outcome.kind !== 'failed') throw new Error('Expected failure');
-  if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected both causes');
-  expect(result.outcome.error.errors).toHaveLength(2);
-  expect(result.outcome.error.errors[0]).toBe(false);
-  expect(result.outcome.error.errors[1]).toBe(stop);
+  expectProofCauses(result.outcome, false, stop);
 });
 
 it('reads a multi-megabyte valid snapshot and reaches the native fault action', async () => {
@@ -290,11 +292,7 @@ it('retains the original failure when the ordinary entry cannot be rebuilt', asy
   const result = await fixture({ composer: { error: composer } });
   expect(result.installs).toBe(1);
   expect(result.remove).toHaveBeenCalledOnce();
-  if (result.outcome.kind !== 'failed') throw new Error('Expected failure');
-  if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected both causes');
-  expect(result.outcome.error.errors).toHaveLength(2);
-  expect(result.outcome.error.errors[0]).toBe(false);
-  expect(result.outcome.error.errors[1]).toBe(composer);
+  expectProofCauses(result.outcome, false, composer);
 });
 
 it('removes only its owned temporary directory when report persistence fails', async () => {
@@ -302,11 +300,7 @@ it('removes only its owned temporary directory when report persistence fails', a
   const result = await fixture({ report: { error: report } });
   expect(result.remove).toHaveBeenCalledWith(result.temporary, { recursive: true, force: true });
   expect(result.outputLines.some((line) => line.includes('"status":"FAILED"'))).toBe(true);
-  if (result.outcome.kind !== 'failed') throw new Error('Expected failure');
-  if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected both causes');
-  expect(result.outcome.error.errors).toHaveLength(2);
-  expect(result.outcome.error.errors[0]).toBe(false);
-  expect(result.outcome.error.errors[1]).toBe(report);
+  expectProofCauses(result.outcome, false, report);
 });
 
 it('preserves a falsy primary error after successful ordinary restoration', async () => {
@@ -323,7 +317,7 @@ it('keeps device mutations frozen after an installation identity anomaly', async
   expect(
     result.exec.mock.calls.some(([, args]) => args.slice(2).join(' ') === 'shell am force-stop com.wz.reader')
   ).toBe(false);
-  expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(2);
+  expect(result.spawn.mock.calls.filter(([command]) => command.includes('gradlew'))).toHaveLength(1);
   expect(result.report?.restorePassed).toBe(false);
   expect(result.remove).toHaveBeenCalledOnce();
   if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof Error))
@@ -353,10 +347,6 @@ it.each(['launch', 'cold-stop'] as const)(
     });
     expect(result.installs).toBe(1);
     expect(result.remove).toHaveBeenCalledOnce();
-    if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof AggregateError))
-      throw new Error('Expected all failures');
-    const causes = result.outcome.error.errors;
-    expect(causes).toHaveLength(4);
-    [false, undefined, composer, 0].forEach((error, index) => expect(causes[index]).toBe(error));
+    expectProofCauses(result.outcome, false, undefined, composer, 0);
   }
 );

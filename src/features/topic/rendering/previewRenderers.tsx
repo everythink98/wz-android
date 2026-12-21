@@ -1,7 +1,17 @@
 import { centered } from '@/ui/theme/layout';
 import { ActivityIndicator } from 'react-native-paper';
-import { RotateCw } from 'lucide-react-native';
-import { createContext, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CircleAlert, RotateCw } from 'lucide-react-native';
+import {
+  createContext,
+  useContext,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode
+} from 'react';
 import {
   DeviceEventEmitter,
   Image as NativeImage,
@@ -50,7 +60,7 @@ import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { LinuxDoPacketCover, LinuxDoPacketViewer, useLinuxDoPacketRevision } from '@/ui/content/LinuxDoPacketCover';
 import type { HtmlRenderers } from './types';
 import { createHtmlRendererStyles } from './htmlStyles';
-import { useContentImageSpacing, useContentImageMaxHeight } from './TopicContentPresentation';
+import { useContentImageSpacing, useContentImageSizing } from './TopicContentPresentation';
 import {
   cachedCompatibleSvgArtifactForIdentity,
   compatibleImageRequestIdentity,
@@ -246,9 +256,17 @@ function useBodyImageAttempt({
   };
 }
 
-type PreviewImageBlockProps = {
-  alignment: 'center' | 'flex-end' | 'flex-start';
+type PreviewImageRequest = {
   attributes: Record<string, string | undefined>;
+  mediaContext: ForumMediaRequestContext;
+  nodeSeekMediaUserAgent?: string;
+  onOpenImagePreview: OpenImagePreview;
+  originalUri: string;
+  src: string;
+};
+
+type PreviewImageBlockProps = PreviewImageRequest & {
+  alignment: 'center' | 'flex-end' | 'flex-start';
   boundarySpacing?: ViewStyle;
   contentWidth: number;
   displaySize?: ImageDisplaySize;
@@ -261,86 +279,66 @@ type PreviewImageBlockProps = {
   imageSource: ImageURISource;
   loadingColor: string;
   maxHeight?: number;
-  mediaContext: ForumMediaRequestContext;
-  nodeSeekMediaUserAgent?: string;
-  onOpenImagePreview: OpenImagePreview;
-  originalUri: string;
-  src: string;
+  mediaGroup?: boolean;
 };
 
-type FailedOriginalImage = { identity: string; revision: number };
-
-function originalImageAttempt(
-  progressiveIdentity: string,
-  displayRevision: number,
-  failedOriginal: FailedOriginalImage
-) {
-  const matchesFailure = Boolean(progressiveIdentity) && failedOriginal.identity === progressiveIdentity;
-  return {
-    failed: matchesFailure && displayRevision <= failedOriginal.revision,
-    identity:
-      matchesFailure && displayRevision > failedOriginal.revision
-        ? `${progressiveIdentity}\u0000recovery-after:${failedOriginal.revision}`
-        : progressiveIdentity
-  };
-}
-
 function ManagedOriginalImageLayer({
+  children,
   forced,
   imageRequestIdentity,
-  onDisplay,
-  onRequestError,
   onTerminalFailure,
-  requestIdentity,
+  originalRequestIdentity,
   source
 }: {
+  children: ReactNode;
   forced: boolean;
   imageRequestIdentity: string;
-  onDisplay: () => void;
-  onRequestError: () => boolean;
   onTerminalFailure: () => void;
-  requestIdentity: string;
+  originalRequestIdentity: string;
   source: ImageURISource;
 }) {
-  const lease = useTopicBodyMediaLease({
-    kind: 'original',
-    priority: forced ? 'user' : 'upgrade',
-    requestIdentity
-  });
-  const activeAttemptIdRef = useCommittedRef(lease.attemptId);
+  // Tapping an already displayed original must not replace its successful lease.
+  const [display, setDisplay] = useState<{ attemptId: string; priority: 'user' | 'upgrade' } | null>(null);
+  const priority = display?.priority ?? (forced ? 'user' : 'upgrade');
+  const lease = useTopicBodyMediaLease({ kind: 'original', priority, requestIdentity: imageRequestIdentity });
+  const displayed = display?.attemptId === lease.attemptId;
+  const activeAttempt = useActiveImageIdentity(lease.admitted && !displayed ? lease.attemptId : null);
   useEffect(() => {
     if (lease.failure) onTerminalFailure();
   }, [lease.failure, onTerminalFailure]);
   const attemptedSource = useImageSourceAttempt(source, lease.attemptId);
   const diagnostic = useImageLoadDiagnostics(attemptedSource, lease.attemptId, 'glide', lease.admitted);
-  if (!lease.admitted) return null;
+  if (!lease.admitted) return children;
   return (
-    <ExpoImage
-      testID="topic-image-original"
-      allowDownscaling
-      cacheSvgInHardwareLayer={Platform.OS === 'android' ? true : undefined}
-      cachePolicy="disk"
-      contentFit="contain"
-      priority={forced ? 'high' : 'low'}
-      recyclingKey={`${imageRequestIdentity}:body-original`}
-      source={diagnostic.source}
-      style={StyleSheet.absoluteFill}
-      transition={150}
-      onDisplay={() => {
-        if (activeAttemptIdRef.current !== lease.attemptId) return;
-        diagnostic.displayed();
-        lease.settle('displayed');
-        onDisplay();
-      }}
-      onError={(error) => {
-        if (activeAttemptIdRef.current !== lease.attemptId) return;
-        diagnostic.failed(error);
-        if (!onRequestError()) return;
-        lease.settle('error');
-        if (lease.attemptId === 'unmanaged') onTerminalFailure();
-      }}
-      onProgress={(event) => lease.progress(event.loaded)}
-    />
+    <>
+      <ExpoImage
+        testID="topic-image-original"
+        allowDownscaling
+        cacheSvgInHardwareLayer={Platform.OS === 'android' ? true : undefined}
+        cachePolicy="disk"
+        contentFit="contain"
+        priority={priority === 'user' ? 'high' : 'low'}
+        recyclingKey={`${imageRequestIdentity}:body-original`}
+        source={diagnostic.source}
+        style={StyleSheet.absoluteFill}
+        transition={150}
+        onDisplay={() => {
+          if (!activeAttempt.settle()) return;
+          diagnostic.displayed();
+          lease.settle('displayed');
+          setDisplay({ attemptId: lease.attemptId, priority });
+          markOriginalImageDisplayed(originalRequestIdentity);
+        }}
+        onError={(error) => {
+          if (!activeAttempt.settle()) return;
+          diagnostic.failed(error);
+          lease.settle('error');
+          if (lease.attemptId === 'unmanaged') onTerminalFailure();
+        }}
+        onProgress={(event) => lease.progress(event.loaded)}
+      />
+      {!displayed && children}
+    </>
   );
 }
 
@@ -352,20 +350,36 @@ function useActiveImageIdentity(identity: string | null) {
       ref.current = null;
     };
   }, [identity]);
-  return ref;
+  const isCurrent = () => identity !== null && ref.current === identity;
+  const settle = () => {
+    if (!isCurrent()) return false;
+    ref.current = null;
+    return true;
+  };
+  return { isCurrent, settle };
 }
 
 function useOriginalImageUpgrade(
+  { attributes, mediaContext, nodeSeekMediaUserAgent, onOpenImagePreview, originalUri, src }: PreviewImageRequest,
   requestIdentity: string,
-  originalSource: ImageURISource | null,
+  baseSource: unknown,
   imageDisplayed: boolean
 ) {
+  const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
+  const originalSource = useMemo(() => {
+    const uri = normalizeImagePreviewUrl(originalUri);
+    if (!uri || uri === normalizeImagePreviewUrl(src)) return null;
+    return imageSourceFromUrl(uri, {
+      baseSource,
+      mediaContext,
+      nodeSeekUserAgent: nodeSeekMediaUserAgent,
+      referrerPolicy
+    }) as ImageURISource;
+  }, [baseSource, mediaContext, nodeSeekMediaUserAgent, originalUri, referrerPolicy, src]);
   const originalRequestIdentity = useMemo(() => originalImageDisplayIdentity(originalSource), [originalSource]);
   const displayRevision = useOriginalImageDisplayRevision(originalRequestIdentity);
   const upgradeEnabled = useOriginalImageUpgradeEnabled();
-  const [forcedIdentity, setForcedIdentity] = useRecyclingState('', [requestIdentity]);
-  const [displayedIdentity, setDisplayedIdentity] = useRecyclingState('', [requestIdentity]);
-  const [failedOriginal, setFailedOriginal] = useRecyclingState({ identity: '', revision: -1 }, [requestIdentity]);
+  const [forced, setForced] = useRecyclingState(false, [requestIdentity, originalRequestIdentity]);
   const cachedArtifact =
     originalSource && displayRevision > 0 ? cachedCompatibleSvgArtifactForIdentity(originalRequestIdentity) : null;
   useEffect(() => {
@@ -377,35 +391,32 @@ function useOriginalImageUpgrade(
     () => (posterSource ? compatibleImageRequestIdentity(posterSource) : originalRequestIdentity),
     [originalRequestIdentity, posterSource]
   );
-  const attempt = originalImageAttempt(identity, displayRevision, failedOriginal);
-  const activeAttempt = useActiveImageIdentity(attempt.identity);
-  const forced = Boolean(originalRequestIdentity) && forcedIdentity === originalRequestIdentity;
-  const displayed = Boolean(identity) && displayedIdentity === identity;
-  const shouldLoad =
-    source && !attempt.failed && (forced || (upgradeEnabled && (displayRevision > 0 || imageDisplayed)));
-  const acceptsResult = () => activeAttempt.current === attempt.identity && displayedIdentity !== identity;
+  const [failedRevision, setFailedRevision] = useRecyclingState<number | null>(null, [requestIdentity, identity]);
+  const active =
+    source !== null &&
+    (failedRevision === null || displayRevision > failedRevision) &&
+    (forced || (upgradeEnabled && (displayRevision > 0 || imageDisplayed)));
   return {
-    displayed,
-    force: () => {
-      if (originalRequestIdentity) setForcedIdentity(originalRequestIdentity, true);
+    active,
+    open: (displaySize?: ImageDisplaySize, poster?: string) => {
+      if (originalRequestIdentity) setForced(true, true);
+      onOpenImagePreview(src, displaySize, poster, referrerPolicy, originalSource?.uri);
     },
-    layer: shouldLoad ? (
-      <ManagedOriginalImageLayer
-        forced={forced}
-        imageRequestIdentity={identity}
-        requestIdentity={attempt.identity}
-        source={source}
-        onRequestError={acceptsResult}
-        onDisplay={() => {
-          if (!acceptsResult()) return;
-          setDisplayedIdentity(identity, true);
-          markOriginalImageDisplayed(originalRequestIdentity);
-        }}
-        onTerminalFailure={() => {
-          if (acceptsResult()) setFailedOriginal({ identity, revision: displayRevision }, true);
-        }}
-      />
-    ) : null
+    layer: (placeholder: ReactNode) =>
+      active ? (
+        <ManagedOriginalImageLayer
+          key={identity}
+          forced={forced}
+          imageRequestIdentity={identity}
+          originalRequestIdentity={originalRequestIdentity}
+          source={source}
+          onTerminalFailure={() => setFailedRevision(displayRevision, true)}
+        >
+          {placeholder}
+        </ManagedOriginalImageLayer>
+      ) : (
+        placeholder
+      )
   };
 }
 
@@ -421,6 +432,11 @@ function imageFrameBox(backgroundColor: string, borderColor: string): ViewStyle 
 
 const IMAGE_CONTROL_HEIGHT = 48;
 
+function groupPhotoHeight(width: number) {
+  // Moving a sibling can otherwise resize a fractional-pixel target by one pixel and restart Glide.
+  return PixelRatio.roundToNearestPixel(width * 1.5);
+}
+
 function usePreviewImageLayout(
   {
     alignment,
@@ -430,12 +446,17 @@ function usePreviewImageLayout(
     frameBorderColor,
     imageProps,
     imageSource,
-    maxHeight
+    maxHeight,
+    mediaGroup
   }: PreviewImageBlockProps,
   dimensions: CachedImageDimensions | undefined
 ) {
   const contentWidth = Math.max(1, availableWidth);
-  const naturalDimensions = dimensions || { width: contentWidth, height: IMAGE_CONTROL_HEIGHT };
+  // Compact placeholders in a group can scroll out before even one image header arrives.
+  const naturalDimensions = dimensions || {
+    width: contentWidth,
+    height: mediaGroup ? groupPhotoHeight(contentWidth) : IMAGE_CONTROL_HEIGHT
+  };
   const { height: _height, width: _width, ...naturalImageStyle } = StyleSheet.flatten(imageProps.style) || {};
   const imageState = useIMGElementStateWithCache({
     ...imageProps,
@@ -464,40 +485,22 @@ function usePreviewImageLayout(
   return { imageState, sharedContainerStyle, imageStateFrameStyle, naturalDimensions };
 }
 
-function AdmittedPreviewImageBlock({
+function PreviewImageLayers({
   bodyMediaLease,
   ...props
 }: PreviewImageBlockProps & {
   bodyMediaLease: ImageLease;
 }) {
   const {
-    attributes,
     displaySize,
     errorTextStyle,
     hasDestinationLink,
     imageProps,
     imageRequestIdentity: requestIdentity,
     imageSource,
-    loadingColor,
-    mediaContext,
-    nodeSeekMediaUserAgent,
-    onOpenImagePreview,
-    originalUri,
-    src
+    loadingColor
   } = props;
-  const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
   const cacheKey = imageDisplayCacheIdentity(imageSource, requestIdentity);
-  const originalSource = useMemo(() => {
-    const cleanOriginalUri = normalizeImagePreviewUrl(originalUri);
-    return cleanOriginalUri && cleanOriginalUri !== normalizeImagePreviewUrl(src)
-      ? (imageSourceFromUrl(cleanOriginalUri, {
-          baseSource: imageProps.source,
-          mediaContext,
-          nodeSeekUserAgent: nodeSeekMediaUserAgent,
-          referrerPolicy
-        }) as ImageURISource)
-      : null;
-  }, [imageProps.source, mediaContext, nodeSeekMediaUserAgent, originalUri, referrerPolicy, src]);
   const [loadedImage, setLoadedImage] = useRecyclingState<{
     dimensions: CachedImageDimensions | null;
     imageLoadIdentity: string;
@@ -524,17 +527,23 @@ function AdmittedPreviewImageBlock({
   const activeLoadedImage = loadedImage?.imageLoadIdentity === imageLoadIdentity ? loadedImage : null;
   const measuredDimensions = activeLoadedImage?.dimensions || cachedImageDisplayDimensions(cacheKey);
   const knownSize = measuredDimensions || displaySize;
+  // A group can leave its own loading window if an early header shortens the row.
+  // Keep its reserved space until the decoder supplies a size we can reuse after recycling.
   const header = useImageHeaderDimensions(
-    knownSize || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
+    props.mediaGroup || knownSize || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
   );
   const { imageState, sharedContainerStyle, imageStateFrameStyle, naturalDimensions } = usePreviewImageLayout(
     props,
     knownSize || header
   );
-  // Changing the Android Glide target mid-transfer starts a second request. Only the
-  // clipping frame follows the header until the decoder has finished with this source.
-  const loadingTarget =
-    !knownSize && !activeLoadedImage ? { width: props.contentWidth, height: props.contentWidth } : undefined;
+  // Keep the decode target when it already fits the photo at full width. Align the top edges
+  // so an odd pixel of spare height cannot crop a line. Taller photos still get a taller target.
+  const keepGroupTarget = props.mediaGroup && !displaySize && props.maxHeight === undefined;
+  const decodeTarget = keepGroupTarget
+    ? { height: Math.max(imageState.dimensions.height, groupPhotoHeight(imageState.dimensions.width)) }
+    : !knownSize && !activeLoadedImage
+      ? { width: props.contentWidth, height: props.contentWidth }
+      : undefined;
   const handleImageLoad = useCallback(
     (event: ImageLoadEventData) => {
       if (!isCurrent(displayedIdentity.current === imageLoadIdentity)) return;
@@ -579,44 +588,53 @@ function AdmittedPreviewImageBlock({
   );
   const imageLoadingOverlayStyle = [StyleSheet.absoluteFill, imageStateFrameStyle];
   const imageDisplayed = Boolean(activeLoadedImage) && displayedImageLoadIdentity === imageLoadIdentity;
-  const original = useOriginalImageUpgrade(requestIdentity, originalSource, imageDisplayed);
+  const original = useOriginalImageUpgrade(props, requestIdentity, imageProps.source, imageDisplayed);
   useEffect(() => {
     if (!imageDisplayed || !settleImageAttempt()) return;
     bodyMediaLease.settle('displayed');
   }, [bodyMediaLease, imageDisplayed, settleImageAttempt]);
+  if (!bodyMediaLease.admitted && !original.active) {
+    return (
+      <View style={sharedContainerStyle}>
+        <PendingImageFrame errorTextStyle={errorTextStyle} lease={bodyMediaLease} style={imageStateFrameStyle} />
+      </View>
+    );
+  }
   const frame = (
     <View
       testID="topic-image-frame"
       style={[{ borderRadius: readerRadii.content, overflow: 'hidden' as const }, imageState.dimensions]}
     >
-      {!loadFailed ? (
+      {bodyMediaLease.admitted && !loadFailed ? (
         <ExpoImage
           allowDownscaling
           cacheSvgInHardwareLayer={Platform.OS === 'android' ? true : undefined}
           cachePolicy={activeArtifact?.noStore ? 'none' : 'disk'}
           contentFit="contain"
+          contentPosition={keepGroupTarget ? 'top' : undefined}
           priority="normal"
           recyclingKey={imageVisualIdentity}
           source={attemptedImageSource}
-          style={[imageState.dimensions, imageState.type === 'success' ? imageState.imageStyle : null, loadingTarget]}
+          style={[imageState.dimensions, imageState.type === 'success' ? imageState.imageStyle : null, decodeTarget]}
           onDisplay={handleImageDisplay}
           onError={handleImageError}
           onLoad={handleImageLoad}
           onProgress={handleImageProgress}
         />
       ) : null}
-      {original.layer}
-      {!imageDisplayed && !loadFailed && !original.displayed ? (
-        <View style={imageLoadingOverlayStyle}>
-          <ActivityIndicator color={loadingColor} size="small" />
-        </View>
-      ) : loadFailed && !original.displayed ? (
-        <View style={imageLoadingOverlayStyle}>
-          <Text numberOfLines={2} style={errorTextStyle}>
-            {imageState.alt || '图片加载失败'}
-          </Text>
-        </View>
-      ) : null}
+      {original.layer(
+        !imageDisplayed && (
+          <View style={imageLoadingOverlayStyle}>
+            {loadFailed && !original.active ? (
+              <Text numberOfLines={2} style={errorTextStyle}>
+                {imageState.alt || '图片加载失败'}
+              </Text>
+            ) : (
+              <ActivityIndicator color={loadingColor} size="small" />
+            )}
+          </View>
+        )
+      )}
     </View>
   );
   if (hasDestinationLink) {
@@ -629,14 +647,7 @@ function AdmittedPreviewImageBlock({
       style={sharedContainerStyle}
       onPress={(event) => {
         event.stopPropagation?.();
-        original.force();
-        onOpenImagePreview(
-          src,
-          measuredDimensions,
-          activeArtifact?.posterSource.uri,
-          referrerPolicy,
-          originalSource?.uri
-        );
+        original.open(measuredDimensions, activeArtifact?.posterSource.uri);
       }}
     >
       {frame}
@@ -644,27 +655,49 @@ function AdmittedPreviewImageBlock({
   );
 }
 
-function PendingImageFrame({
-  errorTextStyle,
-  lease,
-  style
-}: {
-  errorTextStyle: StyleProp<TextStyle>;
+type ImageFallbackProps = {
+  children?: ReactNode;
+  errorTextStyle?: StyleProp<TextStyle>;
   lease: ImageLease;
   style: StyleProp<ViewStyle>;
-}) {
-  if (!lease.failure) return <View testID="topic-image-idle" style={style} />;
+  testID?: string;
+};
+
+function ImageFailureFrame({ children, errorTextStyle, lease, style, testID }: ImageFallbackProps) {
+  const label = lease.canRetry ? '图片加载失败，点按重试' : '图片加载失败';
+  const content = children ?? (
+    <Text numberOfLines={2} style={errorTextStyle}>
+      {label}
+    </Text>
+  );
+  if (!lease.canRetry) {
+    return (
+      <View accessible accessibilityLabel={label} style={style} testID={testID}>
+        {content}
+      </View>
+    );
+  }
   return (
     <Pressable
-      accessibilityLabel="图片加载失败，点按重试"
+      accessibilityLabel={label}
       accessibilityRole="button"
       style={style}
-      onPress={lease.retry}
+      testID={testID}
+      onPress={(event) => {
+        event?.stopPropagation?.();
+        lease.retry();
+      }}
     >
-      <Text numberOfLines={2} style={errorTextStyle}>
-        图片加载失败，点按重试
-      </Text>
+      {content}
     </Pressable>
+  );
+}
+
+function PendingImageFrame(props: ImageFallbackProps) {
+  return props.lease.failure ? (
+    <ImageFailureFrame {...props} />
+  ) : (
+    <View testID="topic-image-idle" style={props.style} />
   );
 }
 
@@ -694,9 +727,16 @@ function PreviewImageBlock(props: PreviewImageBlockProps) {
 }
 
 function OrdinaryPreviewImageBlock(props: PreviewImageBlockProps) {
-  const bodyMediaLease = useTopicBodyMediaLease({ kind: 'base', requestIdentity: props.imageRequestIdentity });
-  return bodyMediaLease.admitted ? (
-    <AdmittedPreviewImageBlock {...props} bodyMediaLease={bodyMediaLease} />
+  const bodyMediaLease = useTopicBodyMediaLease({
+    kind: 'base',
+    groupPhotoKey: props.mediaGroup
+      ? imageDisplayCacheIdentity(props.imageSource, props.imageRequestIdentity)
+      : undefined,
+    requestIdentity: props.imageRequestIdentity
+  });
+  // The thumbnail can lose its permit or fail while a separate original is already visible.
+  return bodyMediaLease.admitted || props.originalUri !== props.src ? (
+    <PreviewImageLayers {...props} bodyMediaLease={bodyMediaLease} />
   ) : (
     <PendingPreviewImageBlock {...props} lease={bodyMediaLease} />
   );
@@ -855,7 +895,7 @@ function ManagedSemanticInlineForumImage({
     lease,
     diagnostic.source,
     requestGeneration,
-    () => currentRequest.current === eventIdentity,
+    currentRequest.isCurrent,
     (event) => {
       diagnostic.displayed();
       if (bounded) measure(event, header);
@@ -871,17 +911,13 @@ function ManagedSemanticInlineForumImage({
   return (
     <View style={attachmentStyle} testID="topic-inline-image-attachment">
       {lease.failure ? (
-        <Pressable
-          accessibilityLabel="图片加载失败，点按重试"
-          accessibilityRole="button"
-          style={[StyleSheet.absoluteFill, centered]}
-          onPress={(event) => {
-            event.stopPropagation?.();
-            lease.retry();
-          }}
-        >
-          <RotateCw color={retryColor} size={Math.min(20, attachmentSize.width, attachmentSize.height)} />
-        </Pressable>
+        <ImageFailureFrame lease={lease} style={[StyleSheet.absoluteFill, centered]}>
+          {lease.canRetry ? (
+            <RotateCw color={retryColor} size={Math.min(20, attachmentSize.width, attachmentSize.height)} />
+          ) : (
+            <CircleAlert color={retryColor} size={Math.min(20, attachmentSize.width, attachmentSize.height)} />
+          )}
+        </ImageFailureFrame>
       ) : (
         <NativeImage
           {...image}
@@ -896,35 +932,29 @@ function ManagedSemanticInlineForumImage({
   );
 }
 
-function ManagedMixedForumImage({
-  accessibilityLabel,
-  attributes,
-  contentWidth: availableContentWidth,
-  errorTextStyle,
-  frameBackgroundColor,
-  frameBorderColor,
-  loadingColor,
-  onOpenImagePreview,
-  originalSource,
-  referrerPolicy,
-  scale,
-  source,
-  src
-}: {
-  accessibilityLabel: string;
-  attributes: Record<string, string | undefined>;
-  contentWidth: number;
-  errorTextStyle: StyleProp<TextStyle>;
-  frameBackgroundColor: string;
-  frameBorderColor: string;
-  loadingColor: string;
-  onOpenImagePreview: OpenImagePreview;
-  originalSource: ImageURISource | null;
-  referrerPolicy?: MediaReferrerPolicy;
-  scale: number;
-  source: ImageURISource;
-  src: string;
-}) {
+function ManagedMixedForumImage(
+  props: PreviewImageRequest & {
+    accessibilityLabel: string;
+    contentWidth: number;
+    errorTextStyle: StyleProp<TextStyle>;
+    frameBackgroundColor: string;
+    frameBorderColor: string;
+    loadingColor: string;
+    scale: number;
+    source: ImageURISource;
+  }
+) {
+  const {
+    accessibilityLabel,
+    attributes,
+    contentWidth: availableContentWidth,
+    errorTextStyle,
+    frameBackgroundColor,
+    frameBorderColor,
+    loadingColor,
+    scale,
+    source
+  } = props;
   const { naturalDimensions, measure, lease, requestIdentity, cacheKey } = useInlineImage(source);
   const [displayedImageIdentity, setDisplayedImageIdentity] = useRecyclingState('', [requestIdentity]);
   const { activeArtifact, activeSource, diagnostic, handleError, isCurrent, settle, imageVisualIdentity, failed } =
@@ -945,34 +975,24 @@ function ManagedMixedForumImage({
   const header = useImageHeaderDimensions(
     naturalDimensions || (width && height) || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
   );
+  const original = useOriginalImageUpgrade(props, requestIdentity, source, imageDisplayed);
   const dimensions =
-    lease.failure && !naturalDimensions && !width && !height
+    lease.failure && !original.active && !naturalDimensions && !width && !height
       ? { width: Math.floor(contentWidth), height: IMAGE_CONTROL_HEIGHT * Math.max(1, scale) }
       : inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || header);
-  const original = useOriginalImageUpgrade(requestIdentity, originalSource, imageDisplayed);
   const frameStyle = [
     imageFrameBox(frameBackgroundColor, frameBorderColor),
     { position: 'relative' as const },
     dimensions
   ];
-  if (loadFailed) {
+  if (loadFailed && !original.active) {
     return (
-      <Pressable
-        accessibilityLabel="图片加载失败，点按重试"
-        accessibilityRole="button"
-        style={frameStyle}
+      <ImageFailureFrame
+        errorTextStyle={errorTextStyle}
+        lease={lease}
+        style={[frameStyle, centered]}
         testID="topic-inline-image-attachment"
-        onPress={(event) => {
-          event.stopPropagation?.();
-          lease.retry();
-        }}
-      >
-        <View style={[StyleSheet.absoluteFill, centered]}>
-          <Text numberOfLines={2} style={errorTextStyle}>
-            图片加载失败，点按重试
-          </Text>
-        </View>
-      </Pressable>
+      />
     );
   }
   return (
@@ -983,9 +1003,8 @@ function ManagedMixedForumImage({
       testID="topic-inline-image-attachment"
       onPress={(event) => {
         event.stopPropagation?.();
-        original.force();
         const displaySize = naturalDimensions || cachedImageDisplayDimensions(cacheKey) || undefined;
-        onOpenImagePreview(src, displaySize, activeArtifact?.posterSource.uri, referrerPolicy, originalSource?.uri);
+        original.open(displaySize, activeArtifact?.posterSource.uri);
       }}
     >
       <NativeImage
@@ -1005,17 +1024,13 @@ function ManagedMixedForumImage({
         key={`${lease.attachmentKey}:${activeArtifact?.posterRevision || 'native'}`}
         style={dimensions}
       />
-      {original.layer}
-      {lease.admitted && !imageDisplayed && !original.displayed ? (
-        <View
-          style={[
-            StyleSheet.absoluteFill,
-            { alignItems: 'center', backgroundColor: frameBackgroundColor, justifyContent: 'center' }
-          ]}
-        >
-          <ActivityIndicator color={loadingColor} size="small" />
-        </View>
-      ) : null}
+      {original.layer(
+        (lease.admitted || original.active) && !imageDisplayed ? (
+          <View style={[StyleSheet.absoluteFill, centered, { backgroundColor: frameBackgroundColor }]}>
+            <ActivityIndicator color={loadingColor} size="small" />
+          </View>
+        ) : null
+      )}
     </ImagePreviewPressable>
   );
 }
@@ -1081,7 +1096,7 @@ export function createPreviewRenderers({
   const PreviewImageRenderer: CustomBlockRenderer = (props) => {
     const hasDestinationLink = useContext(PictureDestinationContext);
     const boundarySpacing = useContentImageSpacing(props.tnode);
-    const maxHeight = useContentImageMaxHeight();
+    const { imageMaxHeight: maxHeight, mediaGroup } = useContentImageSizing();
     const contentWidth = useForumContentWidth();
     const imageProps = useIMGElementProps(props);
     const attributes = props.tnode.attributes;
@@ -1118,6 +1133,7 @@ export function createPreviewRenderers({
         imageSource={imageSource}
         loadingColor={theme.primary}
         maxHeight={maxHeight}
+        mediaGroup={mediaGroup}
         mediaContext={mediaContext}
         nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
         onOpenImagePreview={onOpenImagePreview}
@@ -1141,10 +1157,6 @@ export function createPreviewRenderers({
       originalUri
     } = image;
     const imageSource = buildImageSource(displayUri, referrerPolicy);
-    const originalSource =
-      normalizeImagePreviewUrl(originalUri) !== normalizeImagePreviewUrl(displayUri)
-        ? buildImageSource(originalUri, referrerPolicy, imageSource)
-        : null;
     return (
       <ManagedMixedForumImage
         accessibilityLabel={attributes.alt || attributes.title || '查看图片'}
@@ -1155,8 +1167,9 @@ export function createPreviewRenderers({
         frameBorderColor={theme.line}
         loadingColor={theme.primary}
         onOpenImagePreview={onOpenImagePreview}
-        originalSource={originalSource}
-        referrerPolicy={referrerPolicy}
+        mediaContext={mediaContext}
+        nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
+        originalUri={originalUri}
         scale={settings.fontScale}
         source={imageSource}
         src={displayUri}

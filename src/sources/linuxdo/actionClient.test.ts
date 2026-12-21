@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
 
 it.each([
   { method: 'POST', path: '/posts.json' },
@@ -35,6 +36,7 @@ import { browserFetchIntentFromInit } from '@/platform/network/browserFetchInten
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 
 describe('linux.do action client', () => {
+  const likeRequest = () => buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true });
   const reply = { id: 999, topic_id: 42, post_number: 2 };
   const replyRequest = buildDiscourseActionRequest({ type: 'reply', topicId: 42, content: '待核对的回复' });
 
@@ -98,7 +100,7 @@ describe('linux.do action client', () => {
         Boolean(discourseLikeReceipt(data, 101, true, httpStatus))
       );
       const options = {
-        request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
+        request: likeRequest(),
         csrfToken: 'fixture',
         fetcher: rejectUnauthorizedResponse('linuxdo', async () => Response.json(body, { status })),
         interactionAccepted
@@ -137,10 +139,7 @@ describe('linux.do action client', () => {
     ['login settings failed', 500]
   ])('does not request account rechecks for %s', async (message, status) => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ errors: [message] }), { status: Number(status) }));
-    const error = await runLinuxDoAction({
-      request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
-      fetcher
-    }).catch((error) => error);
+    const error = await runLinuxDoAction({ request: likeRequest(), fetcher }).catch((error) => error);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toHaveProperty('reason', 'account-recheck-required');
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -152,12 +151,7 @@ describe('linux.do action client', () => {
         ? new Response(JSON.stringify({ csrf: 'token' }))
         : new Response(JSON.stringify({ errors: ['您需要登录才能执行此操作。'] }), { status: 403 })
     );
-    await expect(
-      runLinuxDoAction({
-        request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
-        fetcher
-      })
-    ).rejects.toMatchObject({
+    await expect(runLinuxDoAction({ request: likeRequest(), fetcher })).rejects.toMatchObject({
       message: '您需要登录才能执行此操作。',
       source: 'linuxdo',
       status: 403,
@@ -184,7 +178,7 @@ describe('linux.do action client', () => {
 
     await runLinuxDoAction({
       userAgent: 'LinuxDo WebView UA',
-      request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
+      request: likeRequest(),
       fetcher
     });
 
@@ -224,12 +218,7 @@ describe('linux.do action client', () => {
   it('lets the server classify an unavailable managed linux.do session', async () => {
     const fetcher = vi.fn(async () => new Response('{}', { status: 401 }));
 
-    await expect(
-      runLinuxDoAction({
-        request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
-        fetcher
-      })
-    ).rejects.toMatchObject({
+    await expect(runLinuxDoAction({ request: likeRequest(), fetcher })).rejects.toMatchObject({
       source: 'linuxdo',
       loginRequired: true,
       serverRejected: true
@@ -245,12 +234,7 @@ describe('linux.do action client', () => {
       return new Response(JSON.stringify({ errors: ['没有权限执行该操作'] }), { status: 403 });
     });
 
-    await expect(
-      runLinuxDoAction({
-        request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
-        fetcher
-      })
-    ).rejects.toMatchObject({
+    await expect(runLinuxDoAction({ request: likeRequest(), fetcher })).rejects.toMatchObject({
       source: 'linuxdo',
       reason: 'permission'
     });
@@ -259,7 +243,7 @@ describe('linux.do action client', () => {
   it('preserves plaintext permission status without exposing the response body', async () => {
     const fetcher = vi.fn(async () => new Response('permission detail '.repeat(1000), { status: 403 }));
     const error = await runLinuxDoAction({
-      request: buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true }),
+      request: likeRequest(),
       csrfToken: 'test',
       fetcher
     }).catch((error) => error);
@@ -268,7 +252,7 @@ describe('linux.do action client', () => {
   });
 
   it('rejects malformed successful JSON and continues to identify Cloudflare before parsing', async () => {
-    const request = buildDiscourseActionRequest({ type: 'set-like', postId: 101, active: true });
+    const request = likeRequest();
     await expect(
       runLinuxDoAction({ request, csrfToken: 'test', fetcher: async () => new Response('invalid json') })
     ).rejects.toThrow('linux.do 返回内容格式不正确');
@@ -293,22 +277,29 @@ describe('linux.do action client', () => {
       body: new FormData()
     };
 
-    function uploadResponse(body: BodyInit | null, init: ResponseInit, url = 'https://linux.do/uploads.json') {
-      const response = new Response(body, init);
-      Object.defineProperty(response, 'url', { value: url, configurable: true });
-      return response;
-    }
-
-    it('marks same-origin 422 with a non-empty errors string array as uploadOutcome rejected', async () => {
-      const error = await runLinuxDoAction({
+    function uploadFailure(
+      payload: unknown,
+      headers: Record<string, string> = {},
+      url = 'https://linux.do/uploads.json'
+    ) {
+      return runLinuxDoAction({
         request: uploadRequest,
         csrfToken: 'fixture',
         fetcher: async () =>
-          uploadResponse(JSON.stringify({ errors: ['该文件类型不允许上传'] }), {
-            status: 422,
-            headers: { 'content-type': 'application/json' }
-          })
+          withResponseUrl(
+            new Response(JSON.stringify(payload), {
+              status: 422,
+              headers: { 'content-type': 'application/json', ...headers }
+            }),
+            url
+          )
       }).catch((caught) => caught);
+    }
+
+    const rejection = { errors: ['该文件类型不允许上传'] };
+
+    it('marks same-origin 422 with a non-empty errors string array as uploadOutcome rejected', async () => {
+      const error = await uploadFailure(rejection);
 
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({
@@ -326,15 +317,7 @@ describe('linux.do action client', () => {
       ['error field without errors array', { error: '文件过大' }],
       ['message field without errors array', { message: '文件过大' }]
     ])('keeps 422 with %s unknown without setting uploadOutcome rejected', async (_label, payload) => {
-      const error = await runLinuxDoAction({
-        request: uploadRequest,
-        csrfToken: 'fixture',
-        fetcher: async () =>
-          uploadResponse(JSON.stringify(payload), {
-            status: 422,
-            headers: { 'content-type': 'application/json' }
-          })
-      }).catch((caught) => caught);
+      const error = await uploadFailure(payload);
 
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ status: 422 });
@@ -343,15 +326,7 @@ describe('linux.do action client', () => {
     });
 
     it('keeps a Cloudflare-mitigated 422 with a JSON errors body unknown', async () => {
-      const error = await runLinuxDoAction({
-        request: uploadRequest,
-        csrfToken: 'fixture',
-        fetcher: async () =>
-          uploadResponse(JSON.stringify({ errors: ['该文件类型不允许上传'] }), {
-            status: 422,
-            headers: { 'content-type': 'application/json', 'cf-mitigated': 'challenge' }
-          })
-      }).catch((caught) => caught);
+      const error = await uploadFailure(rejection, { 'cf-mitigated': 'challenge' });
 
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ reason: 'cloudflare' });
@@ -360,19 +335,7 @@ describe('linux.do action client', () => {
     });
 
     it('keeps a cross-origin 422 with a JSON errors body unknown', async () => {
-      const error = await runLinuxDoAction({
-        request: uploadRequest,
-        csrfToken: 'fixture',
-        fetcher: async () =>
-          uploadResponse(
-            JSON.stringify({ errors: ['该文件类型不允许上传'] }),
-            {
-              status: 422,
-              headers: { 'content-type': 'application/json' }
-            },
-            'https://evil.example/uploads.json'
-          )
-      }).catch((caught) => caught);
+      const error = await uploadFailure(rejection, {}, 'https://evil.example/uploads.json');
 
       expect(error).toBeInstanceOf(Error);
       expect(error.message).toBe('无法确认上传回执来自目标站点');

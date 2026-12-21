@@ -1,3 +1,4 @@
+import { RequestCanceledError } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 
 export type BrowserFetchQueueRequest = {
@@ -170,7 +171,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       const starting: QueueSlot<T> = { phase: 'starting', entry };
       slot = starting;
       try {
-        if (request.abortSignal?.aborted || !canStart(request)) throw new Error('请求已取消');
+        if (request.abortSignal?.aborted || !canStart(request)) throw new RequestCanceledError();
         request.beforeSend?.();
       } catch (error) {
         if (slot === starting) {
@@ -184,7 +185,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       if (request.abortSignal?.aborted || !canStart(request)) {
         slot = { phase: 'idle' };
         cleanup(entry);
-        request.reject(new Error('请求已取消'));
+        request.reject(new RequestCanceledError());
         continue;
       }
       slot = { phase: 'active', deadline: 'navigation', entry };
@@ -243,11 +244,11 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
     },
     enqueue(request: T) {
       if (slot.phase === 'disposed' || request.abortSignal?.aborted) {
-        request.reject(new Error('请求已取消'));
+        request.reject(new RequestCanceledError());
         return;
       }
       const entry: QueueEntry<T> = { request };
-      entry.abortHandler = () => cancel(request.id, '请求已取消');
+      entry.abortHandler = () => cancel(request.id, new RequestCanceledError());
       request.abortSignal?.addEventListener('abort', entry.abortHandler, { once: true });
       const priority = request.browserFetchIntent?.priority;
       const queue = priority === 'write' ? writes : priority === 'foreground' ? foreground : background;
@@ -303,7 +304,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       } finally {
         for (const entry of entries) {
           cleanup(entry);
-          entry.request.reject(new Error('请求已取消'));
+          entry.request.reject(new RequestCanceledError());
         }
       }
     }

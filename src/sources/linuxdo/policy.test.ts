@@ -27,7 +27,15 @@ describe('linux.do policy acceptance', () => {
       const fetcher = vi.fn(async (url: string, _init?: RequestInit) =>
         Response.json(new URL(url).pathname === '/session/csrf' ? { csrf: 'fixture' } : { success: 'OK' })
       );
-      await expect(setLinuxDoPolicyAcceptance({ policy, accepted, fetcher })).resolves.toEqual({ confirmed: true });
+      await expect(
+        setLinuxDoPolicyAcceptance({
+          policy,
+          accepted,
+          fetcher,
+          assertCurrent: vi.fn(),
+          dispatchState: { mayHaveSent: false }
+        })
+      ).resolves.toEqual({ confirmed: true });
       expect(
         fetcher.mock.calls.map(([url, init]) => [new URL(url).pathname, init?.method || 'GET', init?.body])
       ).toEqual([
@@ -41,7 +49,15 @@ describe('linux.do policy acceptance', () => {
     async (body) => {
       const fetcher = async (url: string) =>
         Response.json(new URL(url).pathname === '/session/csrf' ? { csrf: 'fixture' } : body);
-      await expect(setLinuxDoPolicyAcceptance({ policy, accepted: true, fetcher })).resolves.toMatchObject({
+      await expect(
+        setLinuxDoPolicyAcceptance({
+          policy,
+          accepted: true,
+          fetcher,
+          assertCurrent: vi.fn(),
+          dispatchState: { mayHaveSent: false }
+        })
+      ).resolves.toMatchObject({
         confirmed: false
       });
     }
@@ -98,14 +114,20 @@ describe('linux.do policy acceptance', () => {
       observed.push(dispatchState.mayHaveSent);
       return Response.json(url.endsWith('/session/csrf') ? { csrf: 'fixture' } : {});
     };
-    await setLinuxDoPolicyAcceptance({ policy, accepted: true, dispatchState, fetcher });
+    await setLinuxDoPolicyAcceptance({ policy, accepted: true, dispatchState, assertCurrent: vi.fn(), fetcher });
     expect(observed).toEqual([false, true]);
   });
 
   it('sends nothing when the server did not grant the selected action', async () => {
     const fetcher = vi.fn();
     await expect(
-      setLinuxDoPolicyAcceptance({ policy: { ...policy, canAccept: false }, accepted: true, fetcher })
+      setLinuxDoPolicyAcceptance({
+        policy: { ...policy, canAccept: false },
+        accepted: true,
+        assertCurrent: vi.fn(),
+        dispatchState: { mayHaveSent: false },
+        fetcher
+      })
     ).rejects.toThrow('原站');
     expect(fetcher).not.toHaveBeenCalled();
   });

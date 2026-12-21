@@ -1,7 +1,8 @@
+import { discourseReactionPreview } from './discourseInteractions';
 import { describe, expect, it } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 
-import type { Reply, TopicDetail } from './models';
+import type { Reply, TopicDetail, TopicPoll } from './models';
 import {
   applyBookmarkToTopic,
   applyInteractionToReplies,
@@ -39,6 +40,31 @@ const reply: Reply = {
   liked: true
 };
 
+const addLike = { commentId: 101, type: 'like', mode: 'add' } as const;
+const likeReply = { ...addLike, commentId: 202 };
+const dislikeReply = { ...likeReply, type: 'dislike' } as const;
+
+function option(id: string, label: string, count?: number) {
+  return count === undefined ? { id, label } : { id, label, count };
+}
+
+function openingWithPoll(poll: TopicPoll) {
+  return prepareTopicContent({
+    ...topic,
+    polls: [poll],
+    contentHtml: '<forum-discourse-poll name="choice"></forum-discourse-poll>'
+  });
+}
+
+function pollRow(detail: TopicDetail) {
+  return requirePreparedForumContent(detail.preparedContent, detail.contentHtml, {
+    polls: detail.polls,
+    role: 'opening',
+    source: detail.source,
+    topicId: detail.id
+  }).rows.find((row) => row.type === 'poll');
+}
+
 describe('topic action state patches', () => {
   it('updates embedded replies before a new sort first seeds its cache', () => {
     const poll = {
@@ -64,55 +90,23 @@ describe('topic action state patches', () => {
     });
   });
   it('adds and removes a linux.do topic like locally without replacing the whole topic', () => {
-    const liked = applyInteractionToTopic(topic, {
-      commentId: 101,
-      type: 'like',
-      mode: 'add'
-    });
-    const unliked = applyInteractionToTopic(liked, {
-      commentId: 101,
-      type: 'like',
-      mode: 'remove'
-    });
-
+    const liked = applyInteractionToTopic(topic, addLike);
+    const unliked = applyInteractionToTopic(liked, { ...addLike, mode: 'remove' });
     expect(liked).toMatchObject({ liked: true, likeCount: 3 });
     expect(unliked).toMatchObject({ liked: false, likeCount: 2 });
   });
 
   it('updates linux.do visible heart reaction counts when likes change', () => {
-    const liked = applyInteractionToTopic(
-      {
-        ...topic,
-        likeCount: 173,
-        reactionSummary: [
-          { id: 'heart', count: 173 },
-          { id: '+1', count: 27 }
-        ]
-      },
-      {
-        commentId: 101,
-        type: 'like',
-        mode: 'add',
-        reactionId: 'heart'
-      }
+    const reactionSummary = [
+      { id: 'heart', count: 173 },
+      { id: '+1', count: 27 }
+    ];
+    const liked = discourseReactionPreview({ ...topic, likeCount: 173, reactionSummary }, 'heart', 'heart');
+    const unliked = discourseReactionPreview(
+      { ...reply, likeCount: 1, reactionSummary: [{ id: 'heart', count: 1 }] },
+      'heart',
+      'heart'
     );
-    const unliked = applyInteractionToReplies(
-      [
-        {
-          ...reply,
-          liked: true,
-          likeCount: 1,
-          reactionSummary: [{ id: 'heart', count: 1 }]
-        }
-      ],
-      {
-        commentId: 202,
-        type: 'like',
-        mode: 'remove',
-        reactionId: 'heart'
-      }
-    );
-
     expect(liked).toMatchObject({
       liked: true,
       likeCount: 174,
@@ -121,25 +115,11 @@ describe('topic action state patches', () => {
         { id: '+1', count: 27 }
       ]
     });
-    expect(unliked[0]).toMatchObject({ liked: false, likeCount: 0 });
-    expect(unliked[0]?.reactionSummary).toBeUndefined();
+    expect(unliked).toMatchObject({ liked: false, likeCount: 0, reactionSummary: [] });
   });
 
   it('creates the linux.do visible heart reaction when the first like is added', () => {
-    const liked = applyInteractionToTopic(
-      {
-        ...topic,
-        likeCount: 0,
-        reactionSummary: undefined
-      },
-      {
-        commentId: 101,
-        type: 'like',
-        mode: 'add',
-        reactionId: 'heart'
-      }
-    );
-
+    const liked = discourseReactionPreview({ ...topic, likeCount: 0, reactionSummary: undefined }, 'heart', 'heart');
     expect(liked).toMatchObject({
       liked: true,
       likeCount: 1,
@@ -147,94 +127,34 @@ describe('topic action state patches', () => {
     });
   });
 
-  it('adds NodeSeek reply interactions locally and does not double count repeated success', () => {
-    const next = applyInteractionToReplies([reply], {
-      commentId: 202,
-      type: 'like',
-      mode: 'add'
-    });
-    const repeated = applyInteractionToReplies(next, {
-      commentId: 202,
-      type: 'like',
-      mode: 'add'
-    });
-
-    expect(next[0]).toMatchObject({ liked: true, likeCount: 3 });
-    expect(repeated[0]).toMatchObject({ liked: true, likeCount: 3 });
+  it.each([
+    { mode: 'add', start: reply, expected: { liked: true, likeCount: 3 } },
+    { mode: 'remove', start: { ...reply, likeCount: 1 }, expected: { liked: false, likeCount: 0 } }
+  ] as const)('keeps a repeated NodeSeek $mode response idempotent', ({ mode, start, expected }) => {
+    const patch = { ...likeReply, mode };
+    const next = applyInteractionToReplies([start], patch);
+    const repeated = applyInteractionToReplies(next, patch);
+    expect(next[0]).toMatchObject(expected);
+    expect(repeated[0]).toMatchObject(expected);
   });
 
   it('adds and removes NodeSeek dislike state and count locally', () => {
-    const disliked = applyInteractionToReplies(
-      [
-        {
-          ...reply,
-          disliked: false,
-          dislikeCount: 1
-        }
-      ],
-      {
-        commentId: 202,
-        type: 'dislike',
-        mode: 'add'
-      }
-    );
-    const undisliked = applyInteractionToReplies(disliked, {
-      commentId: 202,
-      type: 'dislike',
-      mode: 'remove'
-    });
-
+    const start = { ...reply, disliked: false, dislikeCount: 1 };
+    const disliked = applyInteractionToReplies([start], dislikeReply);
+    const undisliked = applyInteractionToReplies(disliked, { ...dislikeReply, mode: 'remove' });
     expect(disliked[0]).toMatchObject({ disliked: true, dislikeCount: 2 });
     expect(undisliked[0]).toMatchObject({ disliked: false, dislikeCount: 1 });
   });
 
-  it('removes NodeSeek interactions locally without going below zero', () => {
-    const next = applyInteractionToReplies(
-      [
-        {
-          ...reply,
-          liked: true,
-          likeCount: 1
-        }
-      ],
-      {
-        commentId: 202,
-        type: 'like',
-        mode: 'remove'
-      }
-    );
-    const repeated = applyInteractionToReplies(next, {
-      commentId: 202,
-      type: 'like',
-      mode: 'remove'
-    });
-
-    expect(next[0]).toMatchObject({ liked: false, likeCount: 0 });
-    expect(repeated[0]).toMatchObject({ liked: false, likeCount: 0 });
-  });
-
   it('builds stable optimistic action keys for topic and reply actions', () => {
-    expect(
-      topicActionStateKey({
-        topicKey: 'nodeseek:123',
-        targetId: 202,
-        action: 'like'
-      })
-    ).toBe('nodeseek:123:202:like');
+    const key = topicActionStateKey({ topicKey: 'nodeseek:123', targetId: 202, action: 'like' });
+    expect(key).toBe('nodeseek:123:202:like');
   });
 
   it('patches NodeSeek original collection state locally', () => {
-    const collected = applyNodeSeekCollectionToTopic(
-      {
-        ...topic,
-        source: 'nodeseek',
-        collected: false,
-        collectionCount: 4
-      },
-      { collected: true }
-    );
+    const start: TopicDetail = { ...topic, source: 'nodeseek', collected: false, collectionCount: 4 };
+    const collected = applyNodeSeekCollectionToTopic(start, { collected: true });
     const removed = applyNodeSeekCollectionToTopic(collected, { collected: false });
-
     expect(collected).toMatchObject({ collected: true, collectionCount: 5 });
     expect(removed).toMatchObject({ collected: false, collectionCount: 4 });
   });
@@ -259,29 +179,17 @@ describe('topic action state patches', () => {
   });
 
   it('marks a submitted Yaohuo poll vote without inventing its previous vote count', () => {
+    const poll = {
+      id: 'yaohuo-1',
+      title: '投票',
+      multiple: false,
+      voted: false,
+      options: [option('7', 'A', 1), option('8', 'B')]
+    };
     const next = applyPollVoteToTopic(
-      {
-        ...topic,
-        source: 'yaohuo',
-        polls: [
-          {
-            id: 'yaohuo-1',
-            title: '投票',
-            multiple: false,
-            voted: false,
-            options: [
-              { id: '7', label: 'A', count: 1 },
-              { id: '8', label: 'B' }
-            ]
-          }
-        ]
-      },
-      {
-        pollId: 'yaohuo-1',
-        optionIds: ['8']
-      }
+      { ...topic, source: 'yaohuo', polls: [poll] },
+      { pollId: 'yaohuo-1', optionIds: ['8'] }
     );
-
     expect(next?.polls).toEqual([
       {
         id: 'yaohuo-1',
@@ -296,33 +204,20 @@ describe('topic action state patches', () => {
     ]);
   });
 
-  it('recompiles a prepared poll plan after a local vote', () => {
-    const prepared = prepareTopicContent({
-      ...topic,
-      polls: [
-        {
-          id: 'poll-1',
-          name: 'choice',
-          voted: false,
-          options: [
-            { id: 'a', label: 'A', selected: false },
-            { id: 'b', label: 'B', selected: false }
-          ]
-        }
-      ],
-      contentHtml: '<forum-discourse-poll name="choice"></forum-discourse-poll>'
+  it('binds fresh votes to the same prepared layout after a local vote', () => {
+    const prepared = openingWithPoll({
+      id: 'poll-1',
+      name: 'choice',
+      voted: false,
+      options: [
+        { id: 'a', label: 'A', selected: false },
+        { id: 'b', label: 'B', selected: false }
+      ]
     });
-
     const next = applyPollVoteToTopic(prepared, { pollId: 'poll-1', optionIds: ['b'] });
-    const pollRow = requirePreparedForumContent(next?.preparedContent, next?.contentHtml, {
-      polls: next?.polls,
-      role: 'opening',
-      source: 'linuxdo',
-      topicId: '1'
-    }).rows.find((row) => row.type === 'poll');
-
-    expect(next?.preparedContent).not.toBe(prepared.preparedContent);
-    expect(pollRow).toMatchObject({
+    expect(next?.preparedContent).toBe(prepared.preparedContent);
+    expect(prepared.polls?.[0].voted).toBe(false);
+    expect(pollRow(next)).toMatchObject({
       type: 'poll',
       poll: {
         voted: true,
@@ -337,58 +232,17 @@ describe('topic action state patches', () => {
   it('keeps the poll plan verifiable after Query structural sharing', () => {
     const client = new QueryClient();
     const queryKey = ['topic', 'linuxdo', '1'];
-    const prepared = prepareTopicContent({
-      ...topic,
-      polls: [{ name: 'choice', options: [{ id: 'a', label: 'A' }] }],
-      contentHtml: '<forum-discourse-poll name="choice"></forum-discourse-poll>'
-    });
+    const prepared = openingWithPoll({ name: 'choice', options: [option('a', 'A')] });
     client.setQueryData(queryKey, prepared);
     client.setQueryData(queryKey, applyPollVoteToTopic(prepared, { pollName: 'choice', optionIds: ['a'] }));
     const cached = client.getQueryData<TopicDetail>(queryKey)!;
 
-    expect(
-      requirePreparedForumContent(cached.preparedContent, cached.contentHtml, {
-        polls: cached.polls,
-        role: 'opening',
-        source: cached.source,
-        topicId: cached.id
-      }).rows.find((row) => row.type === 'poll')
-    ).toMatchObject({ type: 'poll', poll: { voted: true } });
+    expect(pollRow(cached)).toMatchObject({ type: 'poll', poll: { voted: true } });
   });
 
   it('applies the authoritative server poll snapshot after a NodeSeek vote', () => {
-    const next = applyPollVoteToTopic(
-      {
-        ...topic,
-        source: 'nodeseek',
-        polls: [
-          {
-            id: '2443',
-            title: '投票',
-            voted: false,
-            options: [
-              { id: '71', label: 'A' },
-              { id: '72', label: 'B' }
-            ]
-          }
-        ]
-      },
-      {
-        pollId: '2443',
-        optionIds: ['72'],
-        confirmedPoll: {
-          id: '2443',
-          title: '投票',
-          voted: true,
-          options: [
-            { id: '71', label: 'A', count: 2, selected: false },
-            { id: '72', label: 'B', count: 6, selected: true }
-          ]
-        }
-      }
-    );
-
-    expect(next?.polls?.[0]).toEqual({
+    const poll = { id: '2443', title: '投票', voted: false, options: [option('71', 'A'), option('72', 'B')] };
+    const confirmedPoll = {
       id: '2443',
       title: '投票',
       voted: true,
@@ -396,34 +250,35 @@ describe('topic action state patches', () => {
         { id: '71', label: 'A', count: 2, selected: false },
         { id: '72', label: 'B', count: 6, selected: true }
       ]
-    });
+    };
+    const expected = structuredClone(confirmedPoll);
+    const next = applyPollVoteToTopic(
+      { ...topic, source: 'nodeseek', polls: [poll] },
+      {
+        pollId: '2443',
+        optionIds: ['72'],
+        confirmedPoll
+      }
+    );
+    expect(next.polls?.[0]).toEqual(expected);
   });
 
   it('does not invent a count when NodeSeek result refresh fails', () => {
+    const poll = {
+      id: '2443',
+      title: '投票',
+      multiple: true,
+      voted: false,
+      options: [option('71', 'A', 2), option('72', 'B')]
+    };
     const next = applyPollVoteToTopic(
-      {
-        ...topic,
-        source: 'nodeseek',
-        polls: [
-          {
-            id: '2443',
-            title: '投票',
-            multiple: true,
-            voted: false,
-            options: [
-              { id: '71', label: 'A', count: 2 },
-              { id: '72', label: 'B' }
-            ]
-          }
-        ]
-      },
+      { ...topic, source: 'nodeseek', polls: [poll] },
       {
         pollId: '2443',
         optionIds: ['71', '72']
       }
     );
-
-    expect(next?.polls?.[0]).toEqual({
+    expect(next.polls?.[0]).toEqual({
       id: '2443',
       title: '投票',
       multiple: true,
@@ -435,107 +290,55 @@ describe('topic action state patches', () => {
     });
   });
 
-  it('increments poll participants once after the first submitted vote', () => {
-    const initial = {
-      ...topic,
-      polls: [
-        {
-          id: 'poll-1',
-          title: '投票',
-          participantCount: 4,
-          voted: false,
-          options: [
-            { id: 'a', label: 'A', count: 2 },
-            { id: 'b', label: 'B', count: 1 }
-          ]
-        }
-      ]
-    };
-    const patch = { pollId: 'poll-1', optionIds: ['a'] };
-
-    const afterFirstApply = applyPollVoteToTopic(initial, patch);
-    const afterRepeatedApply = applyPollVoteToTopic(afterFirstApply, patch);
-
-    expect(afterFirstApply?.polls?.[0]).toMatchObject({
+  it.each([
+    {
+      initial: {
+        id: 'poll-1',
+        title: '投票',
+        participantCount: 4,
+        options: [option('a', 'A', 2), option('b', 'B', 1)]
+      },
+      optionIds: ['a'],
       participantCount: 5,
-      voted: true,
       options: [
         { id: 'a', count: 3, selected: true },
         { id: 'b', count: 1, selected: false }
       ]
-    });
-    expect(afterRepeatedApply?.polls?.[0]?.participantCount).toBe(5);
-    expect(afterRepeatedApply?.polls?.[0]?.options[0]).toMatchObject({ id: 'a', count: 3 });
-  });
-
-  it('increments multi-select participants once while incrementing every selected option', () => {
-    const initial = {
-      ...topic,
-      polls: [
-        {
-          id: 'poll-multiple',
-          title: '多选投票',
-          participantCount: 8,
-          multiple: true,
-          voted: false,
-          options: [
-            { id: 'a', label: 'A', count: 3 },
-            { id: 'b', label: 'B', count: 5 },
-            { id: 'c', label: 'C', count: 2 }
-          ]
-        }
-      ]
-    };
-    const patch = { pollId: 'poll-multiple', optionIds: ['a', 'c'] };
-
-    const afterFirstApply = applyPollVoteToTopic(initial, patch);
-    const afterRepeatedApply = applyPollVoteToTopic(afterFirstApply, patch);
-
-    expect(afterFirstApply?.polls?.[0]).toMatchObject({
+    },
+    {
+      initial: {
+        id: 'poll-multiple',
+        title: '多选投票',
+        participantCount: 8,
+        multiple: true,
+        options: [option('a', 'A', 3), option('b', 'B', 5), option('c', 'C', 2)]
+      },
+      optionIds: ['a', 'c'],
       participantCount: 9,
-      voted: true,
       options: [
         { id: 'a', count: 4, selected: true },
         { id: 'b', count: 5, selected: false },
         { id: 'c', count: 3, selected: true }
       ]
-    });
-    expect(afterRepeatedApply?.polls?.[0]?.participantCount).toBe(9);
-    expect(afterRepeatedApply?.polls?.[0]?.options).toMatchObject([
-      { id: 'a', count: 4 },
-      { id: 'b', count: 5 },
-      { id: 'c', count: 3 }
-    ]);
-  });
+    }
+  ])(
+    'increments participants and selected options once for $initial.id',
+    ({ initial, optionIds, participantCount, options }) => {
+      const patch = { pollId: initial.id, optionIds };
+      const first = applyPollVoteToTopic({ ...topic, polls: [{ ...initial, voted: false }] }, patch);
+      const repeated = applyPollVoteToTopic(first, patch);
+      expect(first.polls?.[0]).toMatchObject({ participantCount, voted: true, options });
+      expect(repeated.polls?.[0]?.participantCount).toBe(participantCount);
+      expect(repeated.polls?.[0]).toMatchObject({ voted: true, options });
+    }
+  );
 
   it('does not mark every anonymous poll as voted on multi-poll topics', () => {
-    const next = applyPollVoteToTopic(
-      {
-        ...topic,
-        polls: [
-          {
-            title: '投票 A',
-            voted: false,
-            options: [
-              { id: '1', label: 'A1' },
-              { id: '2', label: 'A2' }
-            ]
-          },
-          {
-            title: '投票 B',
-            voted: false,
-            options: [
-              { id: '3', label: 'B1' },
-              { id: '4', label: 'B2' }
-            ]
-          }
-        ]
-      },
-      {
-        optionIds: ['2']
-      }
-    );
-
+    const polls = [
+      { title: '投票 A', voted: false, options: [option('1', 'A1'), option('2', 'A2')] },
+      { title: '投票 B', voted: false, options: [option('3', 'B1'), option('4', 'B2')] }
+    ];
+    const next = applyPollVoteToTopic({ ...topic, polls }, { optionIds: ['2'] });
     expect(next?.polls?.map((poll) => poll.voted)).toEqual([false, false]);
   });
 });

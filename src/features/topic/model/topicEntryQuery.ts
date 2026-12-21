@@ -7,79 +7,76 @@ import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnostic
 import { isCanceledRequest } from '@/platform/network/errors';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
-import { createTopicEntryVisit, type TopicEntryVisit } from './topicEntryVisit';
+import { createTopicEntryVisit, topicEntryVisibility, type TopicEntryVisit } from './topicEntryVisit';
 
-type PolicyAccount = Parameters<typeof captureDiscoursePolicyRead>[1];
-
-export function createTopicEntryRead({
-  entryVisit,
-  ordinaryLinuxDoTopic,
-  policyAccount,
-  queryClient,
-  readGateway,
-  topic,
-  topicReadPlan
-}: {
-  entryVisit: TopicEntryVisit;
-  ordinaryLinuxDoTopic: boolean;
-  policyAccount?: PolicyAccount;
-  queryClient: QueryClient;
-  readGateway: Pick<ReadGateway, 'getTopic'>;
-  topic: Topic;
-  topicReadPlan: ReturnType<ReadGateway['getReadPlan']>;
-}) {
-  return async ({ signal }: QueryFunctionContext) => {
-    const observePolicy =
-      topic.source === 'linuxdo' &&
-      policyAccount &&
-      topicReadPlan.cacheScope === `authenticated:${policyAccount.sessionEpoch}`
+export function topicEntryQuery(
+  queryClient: QueryClient,
+  readGateway: Pick<ReadGateway, 'getTopic'>,
+  topic: Topic,
+  topicReadPlan: ReturnType<ReadGateway['getReadPlan']>,
+  linuxDoIdentityKey?: string
+) {
+  const queryKey = forumQueryKeys.topic(topicReadPlan, topic.id, topic.isPrivateMessage);
+  const prior = queryClient.getQueryData<TopicDetail>(queryKey);
+  const ordinaryLinuxDoTopic = topic.source === 'linuxdo' && topicEntryVisibility(topic, prior).kind !== 'private';
+  const policyAccount =
+    topic.source === 'linuxdo' &&
+    linuxDoIdentityKey &&
+    topicReadPlan.state === 'ready' &&
+    topicReadPlan.lane === 'authenticated'
+      ? { identityKey: linuxDoIdentityKey, sessionEpoch: topicReadPlan.sessionEpoch }
+      : undefined;
+  const read =
+    (entryVisit: TopicEntryVisit) =>
+    async ({ signal }: QueryFunctionContext) => {
+      const observePolicy = policyAccount
         ? captureDiscoursePolicyRead(queryClient, policyAccount, topic.id)
         : undefined;
-    const trackVisit = ordinaryLinuxDoTopic && entryVisit.claimVisit(signal);
-    const trace = beginDiagnosticTrace('topic', 'open', {
-      source: topic.source,
-      topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`)
-    });
-    try {
-      const loaded = await readGateway.getTopic(
-        {
-          source: topic.source,
-          id: topic.id,
-          topic,
-          trackVisit,
-          deferTopicExtras: true,
-          signal,
-          timeoutMs: topic.source === 'nodeseek' || topic.source === 'linuxdo' ? 30000 : undefined
-        },
-        { plan: topicReadPlan, trace }
-      );
-      if (sourceDiagnosticSummary(loaded)?.isParseEmpty) {
-        throw new Error('主题内容解析为空，无法显示，请重试。');
-      }
-      const detail = topicWithAuthorFallback(loaded, topic) || loaded;
-      markDiagnosticStage(trace, 'apply', {
-        itemCount: detail.replies?.length || 0,
-        hasContent: Boolean(detail.contentHtml?.trim())
-      });
-      finishDiagnosticTrace(trace, 'success', {
-        itemCount: detail.replies?.length || 0,
-        hasContent: Boolean(detail.contentHtml?.trim())
-      });
-      entryVisit.settleRequest(signal);
-      return !signal.aborted && observePolicy
-        ? { ...observePolicy(detail), replies: detail.replies.map(observePolicy) }
-        : detail;
-    } catch (error) {
-      if (!isCanceledRequest(error)) entryVisit.settleRequest(signal);
-      finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
+      const trackVisit = ordinaryLinuxDoTopic && entryVisit.claimVisit(signal, 'detail');
+      const trace = beginDiagnosticTrace('topic', 'open', {
         source: topic.source,
-        reason: signal.aborted ? 'canceled' : normalizeDiagnosticReason(error)
+        topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`)
       });
-      throw error;
-    }
-  };
+      try {
+        const loaded = await readGateway.getTopic(
+          {
+            source: topic.source,
+            id: topic.id,
+            topic,
+            trackVisit,
+            deferTopicExtras: true,
+            signal,
+            timeoutMs: topic.source === 'nodeseek' || topic.source === 'linuxdo' ? 30000 : undefined
+          },
+          { plan: topicReadPlan, trace }
+        );
+        if (sourceDiagnosticSummary(loaded)?.isParseEmpty) {
+          throw new Error('主题内容解析为空，无法显示，请重试。');
+        }
+        const detail = topicWithAuthorFallback(loaded, topic) || loaded;
+        markDiagnosticStage(trace, 'apply', {
+          itemCount: detail.replies?.length || 0,
+          hasContent: Boolean(detail.contentHtml?.trim())
+        });
+        finishDiagnosticTrace(trace, 'success', {
+          itemCount: detail.replies?.length || 0,
+          hasContent: Boolean(detail.contentHtml?.trim())
+        });
+        entryVisit.settleRequest(signal);
+        return !signal.aborted && observePolicy
+          ? { ...observePolicy(detail), replies: detail.replies.map(observePolicy) }
+          : detail;
+      } catch (error) {
+        if (!isCanceledRequest(error)) entryVisit.settleRequest(signal);
+        finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
+          source: topic.source,
+          reason: signal.aborted ? 'canceled' : normalizeDiagnosticReason(error)
+        });
+        throw error;
+      }
+    };
+  return { queryKey, policyAccount, ordinaryLinuxDoTopic, read };
 }
 
 type Admission = {
@@ -101,41 +98,26 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
     start({
       routeKey,
       topic,
-      sessionEpochs,
       readGateway,
-      policyAccount
+      linuxDoIdentityKey
     }: {
       routeKey: string;
       topic: Topic;
-      sessionEpochs: ForumSessionEpochs;
       readGateway: Pick<ReadGateway, 'getReadPlan' | 'getTopic'>;
-      policyAccount?: PolicyAccount;
+      linuxDoIdentityKey?: string;
     }) {
       if (pending.has(routeKey)) return;
       const topicReadPlan = readGateway.getReadPlan(topic.source, 'topic');
       if (topicReadPlan.state === 'blocked') return;
-      const queryKey = forumQueryKeys.topic({
-        expectPrivateMessage: topic.isPrivateMessage,
-        source: topic.source,
-        topicId: topic.id,
-        scope: sessionEpochs,
-        readPlanScope: topicReadPlan.cacheScope
-      });
+      const definition = topicEntryQuery(queryClient, readGateway, topic, topicReadPlan, linuxDoIdentityKey);
+      const { queryKey } = definition;
       const cacheKey = queryClient.defaultQueryOptions({ queryKey }).queryHash;
       const before = cache.get<TopicDetail>(cacheKey);
       const state = before?.state;
       if (state?.data && !state.isInvalidated) return;
       const visit = createTopicEntryVisit(hashKey(queryKey), Boolean(state?.data));
       pending.set(routeKey, { cacheKey, visit });
-      const read = createTopicEntryRead({
-        entryVisit: visit,
-        ordinaryLinuxDoTopic: topic.source === 'linuxdo' && !topic.isPrivateMessage && !state?.data?.isPrivateMessage,
-        policyAccount,
-        queryClient,
-        readGateway,
-        topic,
-        topicReadPlan
-      });
+      const read = definition.read(visit);
       let admitting = true;
       const queryFn: typeof read = (context) => {
         if (admitting) {

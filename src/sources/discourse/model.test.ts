@@ -479,14 +479,14 @@ describe('portable Discourse fields', () => {
     ]);
   });
 
+  const body = { username: 'bob', cooked: '<p>body</p>', created_at: '2026-01-02T03:04:05Z' };
+  const exampleReply = { ...body, id: 23, post_number: 2 };
+  const portablePost = { ...exampleReply, cooked: '<p>portable body</p>' };
+
   it('maps shared post permissions and state while rejecting deleted posts', () => {
     expect(
       discoursePostFields({
-        id: 23,
-        post_number: 2,
-        username: 'bob',
-        cooked: '<p>portable body</p>',
-        created_at: '2026-01-02T03:04:05Z',
+        ...portablePost,
         like_count: 0,
         raw: 'portable Markdown',
         can_edit: true,
@@ -525,16 +525,9 @@ describe('portable Discourse fields', () => {
       folded: true,
       reactionSummary: [{ id: 'heart', count: 2 }]
     });
-    expect(
-      discoursePostFields({
-        id: 23,
-        post_number: 2,
-        username: 'bob',
-        cooked: '<p>portable body</p>',
-        created_at: '2026-01-02T03:04:05Z',
-        needs_category_expert_approval: true
-      })
-    ).not.toHaveProperty('needsApproval');
+    expect(discoursePostFields({ ...portablePost, needs_category_expert_approval: true })).not.toHaveProperty(
+      'needsApproval'
+    );
     expect(
       discoursePostFields({
         id: 24,
@@ -554,49 +547,14 @@ describe('portable Discourse fields', () => {
       })
     ).toMatchObject({ liked: true, canLike: false });
     expect(discoursePostFields({ id: 23, deleted_at: '2026-01-02T03:04:05Z' })).toBeNull();
-    expect(
-      discoursePostFields({
-        post_number: 2,
-        username: 'bob',
-        cooked: '<p>body</p>',
-        created_at: '2026-01-02T03:04:05Z'
-      })
-    ).toMatchObject({ author: 'bob', floor: 2 });
-    expect(
-      discoursePostFields({
-        id: 23,
-        post_number: 2,
-        username: '',
-        cooked: '<p>body</p>',
-        created_at: '2026-01-02T03:04:05Z'
-      })
-    ).toMatchObject({ author: '', commentId: 23 });
-    expect(
-      discoursePostFields({
-        id: 23,
-        post_number: 2,
-        username: 'bob',
-        cooked: '',
-        created_at: '2026-01-02T03:04:05Z'
-      })
-    ).toMatchObject({ commentId: 23, cookedHtml: '' });
-    expect(
-      discoursePostFields({
-        id: 23,
-        post_number: 2,
-        username: 'bob',
-        cooked: '<p>body</p>',
-        created_at: 'invalid'
-      })
-    ).toMatchObject({ commentId: 23, createdAt: '' });
-    expect(
-      discoursePostFields({
-        id: 23,
-        username: 'bob',
-        cooked: '<p>body</p>',
-        created_at: '2026-01-02T03:04:05Z'
-      })
-    ).toMatchObject({ commentId: 23, floor: undefined });
+    expect(discoursePostFields({ ...body, post_number: 2 })).toMatchObject({ author: 'bob', floor: 2 });
+    expect(discoursePostFields({ ...exampleReply, username: '' })).toMatchObject({ author: '', commentId: 23 });
+    expect(discoursePostFields({ ...exampleReply, cooked: '' })).toMatchObject({ commentId: 23, cookedHtml: '' });
+    expect(discoursePostFields({ ...exampleReply, created_at: 'invalid' })).toMatchObject({
+      commentId: 23,
+      createdAt: ''
+    });
+    expect(discoursePostFields({ ...body, id: 23 })).toMatchObject({ commentId: 23, floor: undefined });
     expect(discoursePostFields({})).toBeNull();
   });
 
@@ -625,29 +583,12 @@ describe('portable Discourse fields', () => {
   });
 
   it('keeps a reply target display name separate from its navigable username', () => {
-    const basePost = {
-      id: 23,
-      post_number: 2,
-      username: 'bob',
-      cooked: '<p>portable body</p>',
-      created_at: '2026-01-02T03:04:05Z'
-    };
-
+    const displayOnly = () => ({ ...portablePost, reply_to_user: { name: 'Alice Display' } });
+    expect(discoursePostFields(displayOnly())).toMatchObject({ replyTarget: { author: { name: 'Alice Display' } } });
+    expect(discoursePostFields(displayOnly())?.replyTarget?.author).not.toHaveProperty('username');
     expect(
       discoursePostFields({
-        ...basePost,
-        reply_to_user: { name: 'Alice Display' }
-      })
-    ).toMatchObject({ replyTarget: { author: { name: 'Alice Display' } } });
-    expect(
-      discoursePostFields({
-        ...basePost,
-        reply_to_user: { name: 'Alice Display' }
-      })?.replyTarget?.author
-    ).not.toHaveProperty('username');
-    expect(
-      discoursePostFields({
-        ...basePost,
+        ...portablePost,
         reply_to_post_number: 1,
         reply_to_user: { name: 'Alice Display', username: 'alice' }
       })

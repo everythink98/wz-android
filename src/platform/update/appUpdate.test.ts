@@ -104,97 +104,42 @@ describe('app update release parsing', () => {
   });
 
   it('rejects newer releases without the fixed APK asset', () => {
-    expect(() =>
-      getAppUpdateFromRelease(
-        '1.3.6',
-        release(newerTag, [{ name: UPDATE_MANIFEST_NAME, browser_download_url: releaseManifestUrl(newerTag) }]),
-        manifest()
-      )
-    ).toThrow('GitHub Release 未找到 app-arm64-v8a-release.apk。');
-  });
-
-  it('rejects APK assets outside the expected GitHub release URL', () => {
-    expect(() =>
-      getAppUpdateFromRelease(
-        '1.3.6',
-        release(newerTag, [
-          {
-            name: UPDATE_APK_NAME,
-            browser_download_url: `http://github.com/everythink98/wz-android/releases/download/${newerTag}/app-arm64-v8a-release.apk`
-          },
-          { name: UPDATE_MANIFEST_NAME, browser_download_url: releaseManifestUrl(newerTag) }
-        ]),
-        manifest()
-      )
-    ).toThrow('GitHub Release 下载地址不可信。');
-
-    expect(() =>
-      getReleaseManifestUrlFromRelease(
-        '1.3.6',
-        release(newerTag, [
-          { name: UPDATE_APK_NAME, browser_download_url: releaseApkUrl(newerTag) },
-          {
-            name: UPDATE_MANIFEST_NAME,
-            browser_download_url: `https://github.com/other/wz-android/releases/download/${newerTag}/release-manifest.json`
-          }
-        ])
-      )
-    ).toThrow('GitHub Release 下载地址不可信。');
-
-    expect(() =>
-      getAppUpdateFromRelease(
-        '1.3.6',
-        release(newerTag, [
-          {
-            name: UPDATE_APK_NAME,
-            browser_download_url: `https://github.com/everythink98/wz-android/releases/download/${newerTag}/app-release.apk`
-          },
-          { name: UPDATE_MANIFEST_NAME, browser_download_url: releaseManifestUrl(newerTag) }
-        ]),
-        manifest()
-      )
-    ).toThrow('GitHub Release 下载地址不可信。');
-  });
-
-  it('rejects release manifests with mismatched package, version, or signature fields', () => {
-    expect(() =>
-      getAppUpdateFromRelease('1.3.6', release(newerTag), {
-        ...manifest(),
-        packageName: 'evil.package'
-      })
-    ).toThrow('Release manifest 内容不可信。');
-
-    expect(() =>
-      getAppUpdateFromRelease('1.3.6', release(newerTag), {
-        ...manifest(),
-        versionName: '1.3.23'
-      })
-    ).toThrow('Release manifest 内容不可信。');
-
-    expect(() =>
-      getAppUpdateFromRelease('1.3.6', release(newerTag), {
-        ...manifest(),
-        signerSha256: 'not-a-sha'
-      })
-    ).toThrow('Release manifest 内容不可信。');
-  });
-
-  it('rejects a well-formed manifest signer that differs from the built-in release signer', () => {
-    expect(() =>
-      getAppUpdateFromRelease('1.3.6', release(newerTag), {
-        ...manifest(),
-        signerSha256: 'b'.repeat(64)
-      })
-    ).toThrow('Release manifest 内容不可信。');
-  });
-
-  it('rejects invalid release tags', () => {
-    expect(() => getAppUpdateFromRelease('1.3.6', release('latest'), manifest())).toThrow(
-      'GitHub Release 版本格式不正确。'
+    const onlyManifest = release(newerTag).assets.filter((asset) => asset.name === UPDATE_MANIFEST_NAME);
+    expect(() => getAppUpdateFromRelease('1.3.6', release(newerTag, onlyManifest), manifest())).toThrow(
+      'GitHub Release 未找到 app-arm64-v8a-release.apk。'
     );
-    expect(() => getAppUpdateFromRelease('1.3.6', release('1.3.7'), manifest())).toThrow(
-      'GitHub Release 版本格式不正确。'
+  });
+
+  it.each([
+    [
+      UPDATE_APK_NAME,
+      `http://github.com/everythink98/wz-android/releases/download/${newerTag}/app-arm64-v8a-release.apk`
+    ],
+    [UPDATE_MANIFEST_NAME, `https://github.com/other/wz-android/releases/download/${newerTag}/release-manifest.json`],
+    [UPDATE_APK_NAME, `https://github.com/everythink98/wz-android/releases/download/${newerTag}/app-release.apk`]
+  ] as const)('rejects an untrusted %s URL %s', (name, url) => {
+    const candidate = release(newerTag);
+    candidate.assets.find((asset) => asset.name === name)!.browser_download_url = url;
+    const check = () =>
+      name === UPDATE_MANIFEST_NAME
+        ? getReleaseManifestUrlFromRelease('1.3.6', candidate)
+        : getAppUpdateFromRelease('1.3.6', candidate, manifest());
+    expect(check).toThrow('GitHub Release 下载地址不可信。');
+  });
+
+  it.each([
+    { packageName: 'evil.package' },
+    { versionName: '1.3.23' },
+    { signerSha256: 'not-a-sha' },
+    { signerSha256: 'b'.repeat(64) }
+  ])('rejects an untrusted release manifest field %j', (fields) => {
+    expect(() => getAppUpdateFromRelease('1.3.6', release(newerTag), { ...manifest(), ...fields })).toThrow(
+      'Release manifest 内容不可信。'
     );
+  });
+
+  it.each(['latest', '1.3.7'])('rejects invalid release tag %s', (tag) => {
+    expect(() => getAppUpdateFromRelease('1.3.6', release(tag), manifest())).toThrow('GitHub Release 版本格式不正确。');
   });
 
   it.each(['v01.3.7', 'v9007199254740993.0.0'])(
@@ -209,29 +154,17 @@ describe('app update release parsing', () => {
     expect(compareAppVersions('2.0.0', '10.0.0')).toBeLessThan(0);
   });
 
-  it('formats app update download progress with percent and size', () => {
-    expect(formatAppUpdateDownloadProgress('1.3.26', 12.3 * 1024 * 1024, 29 * 1024 * 1024)).toMatchObject({
-      title: '正在下载 1.3.26',
-      percent: 42,
-      percentLabel: '42%',
-      sizeLabel: '12.3 MB / 29.0 MB'
-    });
-  });
-
-  it('formats app update download progress without percent when total size is unknown', () => {
-    expect(formatAppUpdateDownloadProgress('1.3.26', 12.3 * 1024 * 1024, -1)).toMatchObject({
-      title: '正在下载 1.3.26',
-      percent: null,
-      percentLabel: '',
-      sizeLabel: '已下载 12.3 MB'
-    });
-  });
-
-  it('does not show app update download progress above 100 percent', () => {
-    expect(formatAppUpdateDownloadProgress('1.3.26', 120, 100)).toMatchObject({
-      percent: 100,
-      percentLabel: '100%'
-    });
+  const mib = 1024 * 1024;
+  it.each([
+    [
+      12.3 * mib,
+      29 * mib,
+      { title: '正在下载 1.3.26', percent: 42, percentLabel: '42%', sizeLabel: '12.3 MB / 29.0 MB' }
+    ],
+    [12.3 * mib, -1, { title: '正在下载 1.3.26', percent: null, percentLabel: '', sizeLabel: '已下载 12.3 MB' }],
+    [120, 100, { percent: 100, percentLabel: '100%' }]
+  ] as const)('formats download progress for %i bytes and total %i', (downloaded, total, expected) => {
+    expect(formatAppUpdateDownloadProgress('1.3.26', downloaded, total)).toMatchObject(expected);
   });
 
   it('loads the latest GitHub release with the pinned API version', async () => {

@@ -72,6 +72,11 @@ function deepReceipt() {
   }));
 }
 
+const matrices = [
+  { create: receipt, validate: completeContentChainMetrics },
+  { create: deepReceipt, validate: completeDeepContentMetrics }
+];
+
 describe('body and poll chain device work receipts', () => {
   it.each([new Error('measured task failed'), undefined])(
     'restores the other descriptors and retains both causes when one restoration fails: %s',
@@ -83,7 +88,16 @@ describe('body and poll chain device work receipts', () => {
       for (const [target, keys] of [
         [
           HTMLElement.prototype,
-          ['querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute', 'rawText', 'innerHTML']
+          [
+            'appendChild',
+            'querySelector',
+            'querySelectorAll',
+            'closest',
+            'getAttribute',
+            'hasAttribute',
+            'rawText',
+            'innerHTML'
+          ]
         ],
         [TextNode.prototype, ['text']],
         [RegExp.prototype, ['exec', 'test']],
@@ -176,6 +190,21 @@ describe('body and poll chain device work receipts', () => {
       }
     }
   );
+  it('counts direct tree reads on nodes parsed inside the measured operation without a selector', () => {
+    const html = '<div><span>plain</span></div>';
+    const sample = createContentWorkSample('direct-walk', 2, html);
+    const { span, tag, reads } = measureContentWork(sample, () => {
+      const root = parseHtml(html);
+      const before = sample.domReads;
+      const span = root.childNodes[0].childNodes[0] as HTMLElement;
+      const tag = span.rawTagName;
+      return { span, tag, reads: sample.domReads - before };
+    });
+    expect(tag).toBe('span');
+    expect(reads).toBeGreaterThanOrEqual(5);
+    expect(Object.getOwnPropertyDescriptor(span, 'rawTagName')?.value).toBe('span');
+    expect(sample.descriptorsRestored).toBe(true);
+  });
   it.each(['<div hidden>drop</div>', '<script>drop</script>'])('counts DOM reads while filtering %s', (fragment) => {
     const html = `<section>${fragment.repeat(16)}<p>keep</p></section>`;
     const sample = createContentWorkSample('filter', 16, html);
@@ -311,50 +340,42 @@ describe('body and poll chain device work receipts', () => {
     'regexInputWork'
   ] as const)('rejects excessive or invalid %s work', (key) => {
     for (const value of [Number.MAX_SAFE_INTEGER, -1, NaN, Infinity, 0.5]) {
-      const results = receipt();
-      results[0].metrics.samples[0][key] = value;
-      expect(completeContentChainMetrics(results)).toBe(false);
-      const deep = deepReceipt();
-      deep[0].metrics.samples[0][key] = value;
-      expect(completeDeepContentMetrics(deep)).toBe(false);
+      for (const { create, validate } of matrices) {
+        const results = create();
+        results[0].metrics.samples[0][key] = value;
+        expect(validate(results)).toBe(false);
+      }
     }
   });
   it('rejects missing, duplicate, skipped and unverified samples', () => {
     expect(completeContentChainMetrics([{ name: 'content-hermes-body-poll-chain-audit', passed: true }])).toBe(false);
-    const missing = receipt();
-    missing[0].metrics.samples.pop();
-    const duplicate = receipt();
-    duplicate[0].metrics.samples[1] = duplicate[0].metrics.samples[0];
-    const failed = receipt();
-    failed[0].passed = false;
-    const unverified = receipt();
-    unverified[0].metrics.samples[0].outputVerified = false;
-    const unrestored = receipt();
-    unrestored[0].metrics.samples[0].descriptorsRestored = false;
+    expect(completeContentChainMetrics([...receipt(), ...receipt()])).toBe(false);
     const invalidCode = receipt();
     invalidCode[0].metrics.codeCopiesVerified = 3;
-    const unobserved = receipt();
-    unobserved[0].metrics.samples[0].domReads = 0;
-    for (const results of [
-      missing,
-      duplicate,
-      failed,
-      unverified,
-      unrestored,
-      invalidCode,
-      unobserved,
-      [...receipt(), ...receipt()]
-    ]) {
-      expect(completeContentChainMetrics(results)).toBe(false);
-    }
-    for (const { create, validate } of [
-      { create: receipt, validate: completeContentChainMetrics },
-      { create: deepReceipt, validate: completeDeepContentMetrics }
-    ]) {
-      for (const key of ['size', 'layout'] as const) {
+    expect(completeContentChainMetrics(invalidCode)).toBe(false);
+
+    for (const { create, validate } of matrices) {
+      const missing = create();
+      missing[0].metrics.samples.pop();
+      expect(validate(missing)).toBe(false);
+      const duplicate = create();
+      duplicate[0].metrics.samples[1] = duplicate[0].metrics.samples[0];
+      expect(validate(duplicate)).toBe(false);
+      const failed = create();
+      failed[0].passed = false;
+      expect(validate(failed)).toBe(false);
+
+      const [sample] = create()[0].metrics.samples;
+      for (const change of [
+        { size: String(sample.size) },
+        { layout: [sample.layout] },
+        { operationMs: NaN },
+        { domReads: 0 },
+        { descriptorsRestored: false },
+        { outputVerified: false }
+      ]) {
         const results = create();
-        const sample = results[0].metrics.samples[0];
-        Object.assign(sample, key === 'size' ? { size: String(sample.size) } : { layout: [sample.layout] });
+        Object.assign(results[0].metrics.samples[0], change);
         expect(validate(results)).toBe(false);
       }
     }
@@ -366,32 +387,19 @@ describe('body and poll chain device work receipts', () => {
     const auxIndexes = ['text-index-new-subtrees', 'nodeseek-duplicate-poll-placeholders'].map((name) =>
       valid.findIndex((check) => check.name === `content-hermes-${name}`)
     );
-    for (const index of [0, ...auxIndexes]) {
-      const missing = deepReceipt();
-      missing[index].metrics.samples.pop();
-      const duplicate = deepReceipt();
-      duplicate[index].metrics.samples[1] = duplicate[index].metrics.samples[0];
-      expect(completeDeepContentMetrics(missing)).toBe(false);
-      expect(completeDeepContentMetrics(duplicate)).toBe(false);
-    }
     for (const index of auxIndexes) {
-      const missing = deepReceipt();
-      missing[index].metrics.auxOutputs.pop();
-      const duplicate = deepReceipt();
-      duplicate[index].metrics.auxOutputs[1] = duplicate[index].metrics.auxOutputs[0];
+      for (const key of ['samples', 'auxOutputs'] as const) {
+        const missing = deepReceipt();
+        missing[index].metrics[key].pop();
+        expect(completeDeepContentMetrics(missing)).toBe(false);
+        const duplicate = deepReceipt();
+        const items = duplicate[index].metrics[key];
+        items[1] = items[0];
+        expect(completeDeepContentMetrics(duplicate)).toBe(false);
+      }
       const unverified = deepReceipt();
       unverified[index].metrics.auxOutputs[0].outputVerified = false;
-      for (const results of [missing, duplicate, unverified]) expect(completeDeepContentMetrics(results)).toBe(false);
-    }
-    for (const patch of [
-      { operationMs: NaN },
-      { domReads: 0 },
-      { descriptorsRestored: false },
-      { outputVerified: false }
-    ]) {
-      const results = deepReceipt();
-      Object.assign(results[0].metrics.samples[0], patch);
-      expect(completeDeepContentMetrics(results)).toBe(false);
+      expect(completeDeepContentMetrics(unverified)).toBe(false);
     }
     for (const name of ['deep-entity-boundaries', 'text-index-new-subtrees']) {
       for (const key of ['decodedInputChars', 'regexInputWork'] as const) {
@@ -406,8 +414,5 @@ describe('body and poll chain device work receipts', () => {
       (check) => check.name === 'content-hermes-nodeseek-restricted-fallback'
     )!.metrics.samples[0].replaceInputChars = 0;
     expect(completeDeepContentMetrics(unobservedFallback)).toBe(false);
-    const failed = deepReceipt();
-    failed[0].passed = false;
-    expect(completeDeepContentMetrics(failed)).toBe(false);
   });
 });

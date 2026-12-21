@@ -1,9 +1,12 @@
+import { inactiveReadingDependencies } from '../../helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import {
   firstTopic,
   firstReply,
   firstDetail,
   siteTopic,
   replyAt,
+  lastReplyPage,
   type TestGetTopic,
   type TestGetReplies,
   type ReplyRequest,
@@ -17,16 +20,17 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { describe, expect, it, jest } from '@jest/globals';
 import { type ComponentProps } from 'react';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
-import { waitForState, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
+import { waitForState, actResolveAndWait, actAndWait, actStart } from '../../helpers/actAndWait';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { removeDeletedYaohuoTopic } from '@/platform/query/topicWriteCache';
+import { removeDeletedYaohuoTopic } from '@/platform/query/topicViews';
 import { defaultScheduler, type InfiniteData } from '@tanstack/react-query';
 import type { ReplyPage } from '@/features/topic/model/replyPagination';
+import { commitReplyDeletion } from '@/features/topic/model/topicReplyViews';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
 import { createTopicEntryPrefetch } from '@/features/topic/model/topicEntryQuery';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
+import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
@@ -37,7 +41,7 @@ import { nodeSeekPendingPollToken, normalizePendingNodeSeekPoll } from '@/domain
 import { nonEmptyRichSnapshot } from './replySnapshot';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { parseForumTopicLink } from '@/domain/forum/links';
-import type { RepliesResponse, TopicLocationTarget, Source, Topic, TopicDetail } from '@/domain/forum/models';
+import type { RepliesResponse, Reply, TopicLocationTarget, Source, Topic, TopicDetail } from '@/domain/forum/models';
 import { createSessionReadPlan } from '../sessionReadPlan';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
@@ -54,8 +58,43 @@ import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
 
 type NodeSeekHandoff = 'closed' | 'open' | 'resuming';
 
-function confirmedPollSession(source: SessionSource, identityKey: string, sessionEpoch = 0): SessionRuntimeSnapshot {
-  return confirmedSessionSnapshot(source, identityKey, sessionEpoch);
+type GatewayInput = Parameters<typeof createReadGateway>[0];
+
+function pollGateway(
+  fetcher: GatewayInput['fetcher'],
+  readSessionRuntimeSnapshot: GatewayInput['readSessionRuntimeSnapshot'] = (source) =>
+    confirmedSessionSnapshot(source, 'alice', 0)
+) {
+  return createReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
+    fetcher,
+    anonymousFetcher: fetcher,
+    nodeSeekUserAgent: () => 'Fixture',
+    readSessionRuntimeSnapshot
+  });
+}
+
+function completeTopic(source: Source) {
+  const topic = { ...firstTopic, source };
+  const detail: TopicDetail = { ...firstDetail, ...topic, replyCompleteness: 'complete', replyHasMore: false };
+  return { topic, detail };
+}
+
+function completeReplies(items: RepliesResponse['items']): RepliesResponse {
+  return { ...lastReplyPage(items, 1), completeness: 'complete', totalCount: items.length };
+}
+
+function renderAccountSession(notify?: (message: string) => void) {
+  return renderNativeHook(
+    ({ accountScope }: { accountScope: string }) =>
+      useTopicSessionController({ accountScope, notify: notify ?? jest.fn(), topic: firstTopic }),
+    { initialProps: { accountScope: 'alice:1' } }
+  );
 }
 
 function nodeSeekHandoffPlan(handoff: () => NodeSeekHandoff): ReadGateway['getReadPlan'] {
@@ -63,7 +102,7 @@ function nodeSeekHandoffPlan(handoff: () => NodeSeekHandoff): ReadGateway['getRe
     resolveForumReadPlan(source, operation, true, {
       source: 'nodeseek',
       authenticated: true,
-      authSurfaceOpen: handoff() !== 'closed',
+      sessionTransitionPending: handoff() !== 'closed',
       identityKey: 'nodeseek:fixture',
       identityTrust: 'confirmed',
       sessionEpoch: 0,
@@ -104,12 +143,7 @@ function openingFixture(source: 'nodeseek' | 'yaohuo', waitForExtra: () => Promi
       { headers: { 'content-type': 'text/html' } }
     );
   });
-  const readGateway = createReadGateway({
-    fetcher,
-    anonymousFetcher: fetcher,
-    nodeSeekUserAgent: () => 'Fixture',
-    readSessionRuntimeSnapshot: (site) => confirmedPollSession(site, `${site}:alice`)
-  });
+  const readGateway = pollGateway(fetcher, (site) => confirmedSessionSnapshot(site, `${site}:alice`, 0));
   return { topic, readGateway, fetcher };
 }
 
@@ -193,11 +227,7 @@ describe('topic route sessions', () => {
     'keeps pending edit recovery with its original document (%s)',
     async (end) => {
       const notify = jest.fn();
-      const hook = await renderNativeHook(
-        ({ accountScope }: { accountScope: string }) =>
-          useTopicSessionController({ accountScope, notify, topic: firstTopic }),
-        { initialProps: { accountScope: 'alice:1' } }
-      );
+      const hook = await renderAccountSession(notify);
       const target = {
         commentId: 10,
         contentMarkdown: 'published',
@@ -206,17 +236,14 @@ describe('topic route sessions', () => {
       };
       await act(() => hook.result.current.commands.composer.editReply(target));
       const composer = hook.result.current.commands.composer;
-      let finish!: (text: string) => void;
-      let fail!: () => void;
-      composer.editRecoveryRef.current = () =>
-        new Promise<string>((resolve, reject) => {
-          finish = resolve;
-          fail = () => reject(new Error('timeout'));
-        });
+      const recovery = Promise.withResolvers<string>();
+      composer.editRecoveryRef.current = () => recovery.promise;
       await act(() => composer.detachEdit(target));
       if (end === 'new account') await hook.rerender({ accountScope: 'bob:2' });
       if (end === 'new edit') await act(() => composer.editReply({ ...target, commentId: 11 }));
-      await act(() => (end === 'timeout' ? fail() : finish('last keystrokes')));
+      await act(() =>
+        end === 'timeout' ? recovery.reject(new Error('timeout')) : recovery.resolve('last keystrokes')
+      );
       expect(hook.result.current.state.replyEditRecovery).toBe(end === 'same account' ? 'last keystrokes' : null);
       if (end === 'timeout') {
         expect(hook.result.current.state.replyComposerIntent).toEqual({ kind: 'edit', target });
@@ -227,11 +254,7 @@ describe('topic route sessions', () => {
 
   it('drops the previous account draft and ignores its late editor updates on the same route', async () => {
     const notify = jest.fn();
-    const hook = await renderNativeHook(
-      ({ accountScope }: { accountScope: string }) =>
-        useTopicSessionController({ accountScope, notify, topic: firstTopic }),
-      { initialProps: { accountScope: 'alice:1' } }
-    );
+    const hook = await renderAccountSession(notify);
     const oldEditor = hook.result.current.commands.composer;
     await act(() => oldEditor.changeContent('first account draft'));
     await hook.rerender({ accountScope: 'bob:2' });
@@ -258,11 +281,7 @@ describe('topic route sessions', () => {
   it.each(['floor', 'edit'] as const)(
     'ignores a late %s command from another account on the same topic',
     async (kind) => {
-      const hook = await renderNativeHook(
-        ({ accountScope }: { accountScope: string }) =>
-          useTopicSessionController({ accountScope, notify: jest.fn(), topic: firstTopic }),
-        { initialProps: { accountScope: 'alice:1' } }
-      );
+      const hook = await renderAccountSession();
       const original = hook.result.current.commands.composer;
       const open = () =>
         kind === 'floor'
@@ -380,6 +399,25 @@ describe('topic route sessions', () => {
     expect(hook.result.current.state.replyEditRecovery).toBe('confirmed draft');
   });
 
+  it('retires ordinary reply callbacks on submission, including before the next render (WRITE-01)', async () => {
+    const hook = await renderAccountSession();
+    const editor = () => hook.result.current.commands.composer;
+    await act(() => editor().toggle(true));
+    const original = editor();
+    await act(() => original.changeSnapshot(nonEmptyRichSnapshot(1, '第一条')));
+    await act(() => {
+      expect(original.completeSubmission(original.getDraftRevision())).toBe(true);
+      original.changeSnapshot(nonEmptyRichSnapshot(2, '迟到的快照'));
+    });
+    expect(hook.result.current.state.replyContent).toBe('');
+    await act(() => editor().toggle(true));
+    const next = editor();
+    await act(() => next.changeSnapshot(nonEmptyRichSnapshot(1, '第二条')));
+    await act(() => next.changeSnapshot(nonEmptyRichSnapshot(2, '第二条续写')));
+    await act(() => original.changeSnapshot(nonEmptyRichSnapshot(3, '上条回复')));
+    expect(hook.result.current.state.replyContent).toBe('第二条续写');
+  });
+
   it('distinguishes duplicate NodeSeek poll snapshots from edits even before the next render', async () => {
     const hook = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: firstTopic }));
     const editor = hook.result.current.commands.composer;
@@ -462,7 +500,7 @@ describe('topic query controller', () => {
     const input = openingFixture('yaohuo', async () => undefined);
     const entryPrefetch = createTopicEntryPrefetch(appQueryClient);
     const open = (routeKey: string) => {
-      entryPrefetch.start({ ...input, sessionEpochs: initialForumSessionEpochs, routeKey });
+      entryPrefetch.start({ ...input, routeKey });
       return renderTopicController({ ...input, entryPrefetch, routeKey });
     };
     const first = await open('before-delete');
@@ -470,7 +508,11 @@ describe('topic query controller', () => {
       expect(first.result.current.controller.topicDetail?.contentHtml).toContain('Opening');
       expect(first.result.current.controller.topicReplies[0]?.contentHtml).toContain('Reply');
     });
-    removeDeletedYaohuoTopic(appQueryClient, initialForumSessionEpochs, input.topic.id, '42');
+    removeDeletedYaohuoTopic(appQueryClient, {
+      sessionEpoch: initialForumSessionEpochs.yaohuo,
+      topicId: input.topic.id,
+      authorId: '42'
+    });
     await first.unmount();
     entryPrefetch.discardRemoved(() => false);
     input.fetcher.mockImplementation(async () => new Response('Deleted', { status: 404 }));
@@ -488,7 +530,7 @@ describe('topic query controller', () => {
       const input = openingFixture(source, extra);
       const entryPrefetch = createTopicEntryPrefetch(appQueryClient);
       const routeKey = 'opening';
-      entryPrefetch.start({ ...input, sessionEpochs: initialForumSessionEpochs, routeKey });
+      entryPrefetch.start({ ...input, routeKey });
       const hook = await renderTopicController({ ...input, entryPrefetch, routeKey });
       try {
         await waitForState(() => expect(extra).toHaveBeenCalledTimes(1));
@@ -578,9 +620,9 @@ describe('topic query controller', () => {
     const second = await renderTopicController({ ...input, readGateway });
     try {
       await waitForState(() => expect(second.result.current.controller.topicDetail?.bookmarked).toBe(false));
-      await act(async () => {
-        late.resolve({ source: 'yaohuo', favorite: { bookmarked: true, bookmarkId: 987 } });
-        await late.promise;
+      await actResolveAndWait(late, () => late.promise, {
+        source: 'yaohuo',
+        favorite: { bookmarked: true, bookmarkId: 987 }
       });
       const key = second.result.current.controller.topicQueryKey;
       expect(appQueryClient.getQueryData<TopicDetail>(key)?.bookmarked).toBe(false);
@@ -612,12 +654,7 @@ describe('topic query controller', () => {
               : '')
         );
       });
-      const gateway = createReadGateway({
-        anonymousFetcher: read,
-        fetcher: read,
-        nodeSeekUserAgent: () => 'Fixture',
-        readSessionRuntimeSnapshot: (source) => confirmedPollSession(source, 'alice')
-      });
+      const gateway = pollGateway(read);
       const hook = await renderTopicController({ readGateway: gateway });
       try {
         await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.polls?.[0]?.id).toBe('7'));
@@ -664,12 +701,7 @@ describe('topic query controller', () => {
       let focused = false;
       const order = entry === 'newest' ? 'newest' : 'oldest';
       const getReadPlan = nodeSeekHandoffPlan(() => 'closed');
-      const topicKey = forumQueryKeys.topic({
-        source: 'nodeseek',
-        topicId: '1',
-        scope: initialForumSessionEpochs,
-        readPlanScope: getReadPlan('nodeseek', 'topic').cacheScope
-      });
+      const topicKey = forumQueryKeys.topic(getReadPlan('nodeseek', 'topic'), '1');
       const replyKey = forumQueryKeys.replies(topicKey, order, getReadPlan('nodeseek', 'replies').cacheScope);
       const tail = replyAt(11);
       const detail = {
@@ -720,18 +752,8 @@ describe('topic query controller', () => {
       if (!url.endsWith('/info/8')) throw new Error('Unexpected page read');
       return Response.json({ id: '8', items: [{ id: 'a', text: 'Option' }] });
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: read,
-      fetcher: read,
-      nodeSeekUserAgent: () => 'Fixture',
-      readSessionRuntimeSnapshot: (source) => confirmedPollSession(source, 'alice')
-    });
-    const topicKey = forumQueryKeys.topic({
-      source: 'nodeseek',
-      topicId: '1',
-      scope: initialForumSessionEpochs,
-      readPlanScope: gateway.getReadPlan('nodeseek', 'topic').cacheScope
-    });
+    const gateway = pollGateway(read);
+    const topicKey = forumQueryKeys.topic(gateway.getReadPlan('nodeseek', 'topic'), '1');
     const replyKey = forumQueryKeys.replies(topicKey, 'oldest', gateway.getReadPlan('nodeseek', 'replies').cacheScope);
     const detail = { ...firstDetail, nodeSeekReplyPollIds: ['7'] };
     const tail = { ...firstReply, floor: 11, commentId: 111, contentHtml: 'Later nsapp://vote?id=8' };
@@ -796,19 +818,13 @@ describe('topic query controller', () => {
         Object.defineProperty(response, 'url', { value: url });
         return response;
       });
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        nodeSeekUserAgent: () => 'Fixture',
-        readSessionRuntimeSnapshot: (source) => confirmedPollSession(source, 'nodeseek:alice')
-      });
+      const gateway = pollGateway(fetcher, (source) => confirmedSessionSnapshot(source, 'nodeseek:alice', 0));
       const routeKey = 'node-poll';
       const entryPrefetch = createTopicEntryPrefetch(appQueryClient);
       if (entry === 'prefetched')
         entryPrefetch.start({
           routeKey,
           topic: firstTopic,
-          sessionEpochs: initialForumSessionEpochs,
           readGateway: gateway
         });
       const hook = await renderTopicController({ readGateway: gateway, entryPrefetch, routeKey });
@@ -818,7 +834,7 @@ describe('topic query controller', () => {
           expect(hook.result.current.controller.topicDetail?.contentHtml).toContain('Opening 0')
         );
         expect(hook.result.current.controller.topicBusy).toBe(false);
-        expect(hook.result.current.controller.readingEntry.positionReady).toBe(true);
+        expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
         expect(hook.result.current.controller.topicReplies[0]?.contentHtml).toContain('Floor 1');
         const opening = hook.result.current.controller.topicDetail;
         const replyKey = forumQueryKeys.replies(
@@ -920,12 +936,9 @@ describe('topic query controller', () => {
         <li id="1" class="content-item" data-comment-id="2"><a class="floor-link">#1</a><a href="/space/2">bob</a>
         <article class="post-content">${reply}</article></li>`);
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: read,
-      fetcher: read,
-      nodeSeekUserAgent: () => 'Fixture',
-      readSessionRuntimeSnapshot: (source) => confirmedPollSession(source, epoch === 0 ? 'alice' : 'bob', epoch)
-    });
+    const gateway = pollGateway(read, (source) =>
+      confirmedSessionSnapshot(source, epoch === 0 ? 'alice' : 'bob', epoch)
+    );
     const hook = await renderTopicController({
       readGateway: gateway,
       getSessionEpochs: () => ({ ...initialForumSessionEpochs, nodeseek: epoch })
@@ -1008,7 +1021,9 @@ describe('topic query controller', () => {
         await waitForReplies(hook, [firstReply]);
         if (entry === 'previous-page') {
           await actAndWait(() =>
-            expect(hook.result.current.controller.locateReply({ commentId: 135, floor: 35 })).resolves.toBe('completed')
+            expect(hook.result.current.controller.requestReplyLocation({ commentId: 135, floor: 35 })).resolves.toBe(
+              'window-ready'
+            )
           );
           await waitForReplies(hook, [anchorReply]);
           await actAndWait(() =>
@@ -1028,7 +1043,7 @@ describe('topic query controller', () => {
                   ? controller.loadMoreReplies()
                   : entry === 'previous-page'
                     ? controller.loadPreviousReplies()
-                    : controller.locateReply({ floor: 25, commentId: 125 });
+                    : controller.requestReplyLocation({ floor: 25, commentId: 125 });
           await expect(outcome).resolves.toBe('verification-required');
         });
       }
@@ -1091,7 +1106,7 @@ describe('topic query controller', () => {
     });
     await waitForReplies(hook, [firstReply]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.locateReply({ commentId: 125, floor: 25 })).resolves.toBe(
+      expect(hook.result.current.controller.requestReplyLocation({ commentId: 125, floor: 25 })).resolves.toBe(
         'verification-required'
       )
     );
@@ -1154,12 +1169,7 @@ describe('topic query controller', () => {
       const target = { floor: 80 };
       const reply = { ...firstReply, ...target, commentId: 80 };
       const getTopic = jest.fn<TestGetTopic>(async () => ({ ...firstDetail, ...topic, replyHasMore: true }));
-      const getReplies = jest.fn<TestGetReplies>(async () => ({
-        currentPage: 3,
-        items: [reply],
-        hasMore: false,
-        nextPage: null
-      }));
+      const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([reply], 3));
       const hook = await renderTopicController({
         getActive: () => focused,
         location: entry === 'target' ? { kind: 'reply', target } : undefined,
@@ -1226,7 +1236,7 @@ describe('topic query controller', () => {
         onInteract: jest.fn(),
         onDeleteReply: jest.fn(),
         onEditReply: jest.fn(),
-        onLocateReply: hook.result.current.controller.locateReply,
+        onLocateReply: hook.result.current.controller.requestReplyLocation,
         onOpenTopic: jest.fn(),
         onOpenUser: jest.fn(),
         onReplyToFloor: commands.composer.replyToFloor,
@@ -1250,7 +1260,7 @@ describe('topic query controller', () => {
       for (const draft of ['first draft', 'second draft', 'third draft']) {
         await act(async () => hook.result.current.session.commands.composer.changeContent(draft));
         const { controller, session } = hook.result.current;
-        expect(controller.locateReply).toBe(props.actions.onLocateReply);
+        expect(controller.requestReplyLocation).toBe(props.actions.onLocateReply);
         expect(controller.toggleReplyQuote).toBe(props.actions.onToggleReplyQuote);
         expect(session.commands.composer.replyToFloor).toBe(props.actions.onReplyToFloor);
         await control.rerender(<MemoizedReplyItem {...props} />);
@@ -1350,23 +1360,23 @@ describe('topic query controller', () => {
     'keeps the original %s detail request through background and foreground',
     async (source) => {
       let appActive = true;
-      let resolveDetail!: (detail: TopicDetail) => void;
+      const pending = Promise.withResolvers<TopicDetail>();
       let requestSignal: AbortSignal | undefined;
       const topic = { ...firstTopic, source };
       const detail = { ...firstDetail, ...topic };
       const getTopic = jest.fn<TestGetTopic>(async ({ signal }) => {
         requestSignal = signal;
-        return new Promise((resolve, reject) => {
-          resolveDetail = resolve;
-          signal?.addEventListener('abort', () => reject(Object.assign(new Error('canceled'), { name: 'AbortError' })));
-        });
+        signal?.addEventListener('abort', () =>
+          pending.reject(Object.assign(new Error('canceled'), { name: 'AbortError' }))
+        );
+        return pending.promise;
       });
       const hook = await renderTopicController({ topic, getAppActive: () => appActive, readGateway: { getTopic } });
       await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(1));
       appActive = false;
       await hook.rerender(undefined);
       expect(requestSignal?.aborted).toBe(false);
-      await act(async () => resolveDetail(detail));
+      await act(async () => pending.resolve(detail));
       appActive = true;
       await hook.rerender(undefined);
       await waitForTopicDetail(hook, detail);
@@ -1386,7 +1396,8 @@ describe('topic query controller', () => {
         getAppActive: () => appActive,
         readGateway: { getTopic },
         showLinuxDoVerification: showVerification,
-        showYaohuoLogin: showVerification
+        requestYaohuoVerification: showVerification,
+        showYaohuoLogin: jest.fn()
       });
       await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(1));
       appActive = false;
@@ -1616,34 +1627,23 @@ describe('topic query controller', () => {
   it.each<Source>(['linuxdo', 'nodeseek', 'v2ex', 'yaohuo'])(
     'does not restore older replies when reopening %s after refreshing the other order',
     async (source) => {
-      const topic = { ...firstTopic, source };
-      const detail: TopicDetail = {
-        ...firstDetail,
-        ...topic,
-        replyCompleteness: 'complete',
-        replyHasMore: false
-      };
+      const { topic, detail } = completeTopic(source);
       const updatedReply = { ...firstReply, contentHtml: '<p>updated reply</p>' };
       const getTopic = jest.fn<TestGetTopic>(async () => detail);
       const getReplies = jest.fn<TestGetReplies>(async () => ({
-        items: [updatedReply],
-        completeness: 'complete',
-        currentPage: 1,
-        currentOffset: 0,
-        hasMore: false,
-        nextPage: null,
-        totalCount: 1
+        ...completeReplies([updatedReply]),
+        currentOffset: 0
       }));
       const readGateway = { getTopic, getReplies };
       const first = await renderTopicController({ topic, readGateway });
-      await waitFor(() => expect(first.result.current.controller.topicReplies).toEqual([firstReply]));
+      await waitForReplies(first, [firstReply]);
       await act(async () => first.result.current.session.commands.view.changeReplyOrder('newest'));
       await actAndWait(() => expect(first.result.current.controller.refreshTopicReplies()).resolves.toBe('completed'));
-      await waitFor(() => expect(first.result.current.controller.topicReplies).toEqual([updatedReply]));
+      await waitForReplies(first, [updatedReply]);
       await act(async () => first.unmount());
 
       const second = await renderTopicController({ topic, readGateway });
-      await waitFor(() => expect(second.result.current.controller.topicReplies).toEqual([updatedReply]));
+      await waitForReplies(second, [updatedReply]);
       expect(getTopic).toHaveBeenCalledTimes(1);
       await act(async () => second.unmount());
     }
@@ -1688,14 +1688,14 @@ describe('topic query controller', () => {
       });
       let child: Awaited<ReturnType<typeof renderTopicController>> | undefined;
       try {
-        await waitFor(() => expect(parent.result.current.controller.topicReplies).toEqual([parentReply]));
+        await waitForReplies(parent, [parentReply]);
         focused = false;
         await parent.rerender(undefined);
         child = await renderTopicController({
           location: { kind: 'reply', target: { floor: 80, commentId: 80 } },
           readGateway
         });
-        await waitFor(() => expect(child?.result.current.controller.topicReplies).toEqual([childReply]));
+        await waitForReplies(child, [childReply]);
         expect(child.result.current.controller.topicQueryKey).toEqual(parent.result.current.controller.topicQueryKey);
         const returnFocus = async () => {
           focused = true;
@@ -1787,13 +1787,7 @@ describe('topic query controller', () => {
         getSessionEpochs: () => initialForumSessionEpochs,
         getSourceEnabled: () => true
       })('linuxdo', 'reply');
-      const quoteKey = forumQueryKeys.reply({
-        source: 'linuxdo',
-        topicId: topic.id,
-        postNumber: 21,
-        scope: initialForumSessionEpochs,
-        readPlanScope: quotePlan.cacheScope
-      });
+      const quoteKey = forumQueryKeys.reply(quotePlan, topic.id, 21);
       await act(async () => {
         appQueryClient.setQueryData(detailKey, appQueryClient.getQueryData(detailKey), {
           updatedAt: previousDetailReadAt
@@ -1867,25 +1861,20 @@ describe('topic query controller', () => {
     const latestReply = { ...firstReply, floor: 2, commentId: 11, contentHtml: '<p>latest reply</p>' };
     const getTopic = jest.fn<TestGetTopic>(async () => firstDetail);
     const getReplies = jest.fn<TestGetReplies>(async () => ({
-      items: [updatedReply, latestReply],
-      completeness: 'complete',
-      currentPage: 1,
-      currentOffset: 0,
-      hasMore: false,
-      nextPage: null,
-      totalCount: 2
+      ...completeReplies([updatedReply, latestReply]),
+      currentOffset: 0
     }));
     const readGateway = { getTopic, getReplies };
     const first = await renderTopicController({
       location: { kind: 'reply', target: { commentId: 11 } },
       readGateway
     });
-    await waitFor(() => expect(first.result.current.controller.topicReplies).toEqual([updatedReply, latestReply]));
+    await waitForReplies(first, [updatedReply, latestReply]);
     expect(first.result.current.controller.topicDetail?.replyCount).toBe(2);
     await act(async () => first.unmount());
 
     const second = await renderTopicController({ readGateway });
-    await waitFor(() => expect(second.result.current.controller.topicReplies).toEqual([updatedReply, latestReply]));
+    await waitForReplies(second, [updatedReply, latestReply]);
     expect(getTopic).toHaveBeenCalledTimes(1);
     expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target', 'start']);
     await act(async () => second.unmount());
@@ -1899,14 +1888,14 @@ describe('topic query controller', () => {
     });
     const readGateway = { getTopic, getReplies };
     const first = await renderTopicController({ readGateway });
-    await waitFor(() => expect(first.result.current.controller.topicReplies).toEqual([firstReply]));
+    await waitForReplies(first, [firstReply]);
     await act(async () => first.result.current.session.commands.view.changeReplyOrder('newest'));
     await actAndWait(() => expect(first.result.current.controller.refreshTopicReplies()).resolves.toBe('failed'));
     expect(first.result.current.controller.topicReplies).toEqual([firstReply]);
     await act(async () => first.unmount());
 
     const second = await renderTopicController({ readGateway });
-    await waitFor(() => expect(second.result.current.controller.topicReplies).toEqual([firstReply]));
+    await waitForReplies(second, [firstReply]);
     expectCalledOnce({ getTopic, getReplies });
     await act(async () => second.unmount());
   });
@@ -1921,14 +1910,7 @@ describe('topic query controller', () => {
       topic,
       readGateway: {
         getTopic: async () => ({ ...firstDetail, ...topic, replies: [first] }),
-        getReplies: async () => ({
-          items: [first, latest],
-          completeness: 'complete',
-          currentPage: 1,
-          hasMore: false,
-          nextPage: null,
-          totalCount: 2
-        })
+        getReplies: async () => completeReplies([first, latest])
       }
     });
     await waitForReplies(hook, [first]);
@@ -1964,6 +1946,303 @@ describe('topic query controller', () => {
       expect(hook.result.current.controller.topicDetail?.replyCount).toBe(
         totalCount === 0 || totalCount === 2 ? totalCount : 5
       );
+    }
+  );
+
+  const removed = replyAt(2, 101);
+  const survivor = replyAt(3, 102);
+  const third = replyAt(4, 103);
+  const arrival = replyAt(5, 104);
+  const deletedTarget = { kind: 'comment-id' as const, commentId: removed.commentId };
+  function deletionKeys(detailKey: readonly unknown[]) {
+    const repliesReadPlanScope = 'authenticated:0';
+    return {
+      detailKey,
+      repliesReadPlanScope,
+      repliesKey: forumQueryKeys.replies(detailKey, 'oldest', repliesReadPlanScope)
+    };
+  }
+
+  async function renderDeletion(replies: Reply[], getReplies: TestGetReplies, freshOpening = false) {
+    const topic = siteTopic('linuxdo');
+    const detail = {
+      ...firstDetail,
+      ...topic,
+      replies,
+      replyCount: replies.length,
+      replyHasMore: false,
+      replyCompleteness: 'complete' as const
+    };
+    const getTopic = jest
+      .fn<TestGetTopic>()
+      .mockResolvedValueOnce(detail)
+      .mockResolvedValue(
+        freshOpening ? { ...detail, replies: replies.slice(1), replyCount: replies.length - 1 } : detail
+      );
+    const hook = await renderTopicController({ topic, readGateway: { getTopic, getReplies } });
+    await waitForReplies(hook, replies);
+    const detailKey = hook.result.current.controller.topicQueryKey;
+    const confirm = () =>
+      actAndWait(() =>
+        commitReplyDeletion(appQueryClient, deletionKeys(detailKey), {
+          target: deletedTarget,
+          countAtSend: detail.replyCount
+        })
+      );
+    return { hook, detailKey, confirm };
+  }
+
+  const pagedTopic = siteTopic('linuxdo');
+  const allRows = Array.from({ length: 32 }, (_, i) => replyAt(i + 2, 101 + i));
+  const firstPage = allRows.slice(0, 30);
+  const pagedOpening = {
+    ...firstDetail,
+    ...pagedTopic,
+    replies: firstPage,
+    replyCount: allRows.length,
+    replyHasMore: true,
+    replyNextPage: 2,
+    replyNextOffset: 30,
+    replyCompleteness: 'complete' as const
+  };
+
+  it.each([31, 33])(
+    'counts a deletion after the topic refresh still shows the target among %i replies (WRITE-02, TOPIC-01)',
+    async (replyCount) => {
+      const getTopic = jest
+        .fn<TestGetTopic>()
+        .mockResolvedValueOnce(pagedOpening)
+        .mockResolvedValue({ ...pagedOpening, replyCount });
+      const hook = await renderTopicController({ topic: pagedTopic, readGateway: { getTopic } });
+      await waitForReplies(hook, firstPage);
+      const { topicQueryKey } = hook.result.current.controller;
+      await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe('completed'));
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(replyCount);
+      await actAndWait(() =>
+        commitReplyDeletion(appQueryClient, deletionKeys(topicQueryKey), {
+          target: deletedTarget,
+          countAtSend: pagedOpening.replyCount
+        })
+      );
+      await waitForReplies(hook, firstPage.slice(1));
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(replyCount - 1);
+    }
+  );
+
+  it('keeps a newer page total when only the stale opening still contains the deleted row (WRITE-02, TOPIC-01)', async () => {
+    const tail = allRows.slice(31);
+    const getReplies = jest.fn<TestGetReplies>().mockResolvedValue({
+      ...lastReplyPage(tail, 2),
+      currentOffset: 30,
+      previousPage: 1,
+      previousOffset: 0,
+      totalCount: 31,
+      completeness: 'complete'
+    });
+    const hook = await renderTopicController({
+      topic: pagedTopic,
+      readGateway: { getTopic: async () => pagedOpening, getReplies }
+    });
+    await waitForReplies(hook, firstPage);
+    await actAndWait(() => hook.result.current.controller.loadMoreReplies({ silent: true }));
+    const { topicQueryKey } = hook.result.current.controller;
+    await waitForReplies(hook, [...firstPage, ...tail]);
+    expect(hook.result.current.controller.topicDetail?.replyCount).toBe(31);
+    await actAndWait(() =>
+      commitReplyDeletion(appQueryClient, deletionKeys(topicQueryKey), {
+        target: deletedTarget,
+        countAtSend: pagedOpening.replyCount
+      })
+    );
+    await waitForReplies(hook, [...firstPage.slice(1), ...tail]);
+    expect(hook.result.current.controller.topicDetail?.replyCount).toBe(31);
+  });
+
+  it.each(['failed', 'omitted', 'echoed', 'old rows', 'fresh'] as const)(
+    'keeps the confirmed second-page deletion across a stale opening and %s page total (WRITE-02, TOPIC-01)',
+    async (mode) => {
+      const tail = allRows.slice(30);
+      const target = { kind: 'comment-id' as const, commentId: tail[0].commentId };
+      const page = {
+        ...lastReplyPage(tail, 2),
+        currentOffset: 30,
+        previousPage: 1,
+        previousOffset: 0,
+        totalCount: pagedOpening.replyCount,
+        completeness: 'complete' as const
+      };
+      const getReplies = jest
+        .fn<TestGetReplies>()
+        .mockResolvedValueOnce(page)
+        .mockImplementation(async () => {
+          if (mode === 'failed') throw new Error('offline');
+          return {
+            ...page,
+            items: mode === 'old rows' ? tail : tail.slice(1),
+            totalCount: mode === 'omitted' ? undefined : mode === 'fresh' ? 31 : 32
+          };
+        });
+      const hook = await renderTopicController({
+        topic: pagedTopic,
+        readGateway: { getTopic: async () => pagedOpening, getReplies }
+      });
+      await waitForReplies(hook, firstPage);
+      await actAndWait(() => hook.result.current.controller.loadMoreReplies({ silent: true }));
+      await waitForReplies(hook, allRows);
+      const { topicQueryKey } = hook.result.current.controller;
+      await actAndWait(() =>
+        commitReplyDeletion(appQueryClient, deletionKeys(topicQueryKey), {
+          target,
+          countAtSend: pagedOpening.replyCount
+        })
+      );
+      const remaining = [...firstPage, tail[1]];
+      await waitForReplies(hook, remaining);
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(31);
+      const outcome = await act(async () =>
+        hook.result.current.controller.refreshTopicReplies({
+          kind: 'deleted',
+          target,
+          countAtSend: pagedOpening.replyCount,
+          silent: true,
+          position: { kind: 'cursor', page: 2, offset: 30 }
+        })
+      );
+      expect(outcome).toBe(mode === 'failed' ? 'failed' : 'completed');
+      await waitForReplies(hook, remaining);
+      expect(appQueryClient.getQueryData<TopicDetail>(topicQueryKey)?.replyCount).toBe(31);
+    }
+  );
+
+  const deletionReads = [
+    {
+      name: 'same count, different replies',
+      page: completeReplies([{ ...survivor, likeCount: 10 }, third, arrival]),
+      count: 3
+    },
+    { name: 'concurrent arrival', page: completeReplies([removed, survivor, third, arrival]), count: 3 },
+    { name: 'another deletion', page: completeReplies([removed, survivor]), count: 1 },
+    { name: 'already removed', page: completeReplies([survivor, third]), count: 2 },
+    {
+      name: 'paged arrival',
+      page: { ...completeReplies([removed, survivor]), hasMore: true, nextPage: 2, totalCount: 4 },
+      count: 3
+    }
+  ];
+  it.each(deletionReads.flatMap((read) => [true, false].map((receiptFirst) => ({ ...read, receiptFirst }))))(
+    'reconciles $name with receipt first $receiptFirst (WRITE-02, TOPIC-01)',
+    async ({ page, count, receiptFirst }) => {
+      const pending = Promise.withResolvers<RepliesResponse>();
+      const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
+      const { hook, confirm } = await renderDeletion([removed, survivor, third], getReplies);
+      const { pending: refresh } = await actStart(() => hook.result.current.controller.refreshTopicReplies());
+      await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      if (receiptFirst) await confirm();
+      await actResolveAndWait(pending, () => refresh, page);
+      if (!receiptFirst) await confirm();
+      const expected = page.items.filter((row) => row.commentId !== removed.commentId);
+      await waitForReplies(hook, expected);
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(count);
+      expect(
+        hook.result.current.controller.topicDetail?.replies.find((row) => row.commentId === survivor.commentId)
+          ?.likeCount
+      ).toBe(survivor.likeCount);
+    }
+  );
+
+  it('uses the projected count when the first page overlaps a deletion (WRITE-02, TOPIC-01)', async () => {
+    const topic = siteTopic('linuxdo');
+    const detail = { ...firstDetail, ...topic, replies: [], replyCount: 2, replyHasMore: true };
+    const pending = Promise.withResolvers<RepliesResponse>();
+    const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
+    const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReplies } });
+    await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+    const detailKey = hook.result.current.controller.topicQueryKey;
+    await actAndWait(() =>
+      commitReplyDeletion(appQueryClient, deletionKeys(detailKey), {
+        target: deletedTarget,
+        countAtSend: detail.replyCount
+      })
+    );
+    await act(() => pending.resolve(completeReplies([removed, survivor, arrival])));
+    await waitForReplies(hook, [survivor, arrival]);
+    expect(hook.result.current.controller.topicDetail?.replyCount).toBe(2);
+  });
+
+  it.each(['fresh', 'old opening', 'old page', 'both old', 'no cursor', 'read failed'] as const)(
+    'keeps a confirmed deletion through readback with %s (WRITE-02, TOPIC-01)',
+    async (mode) => {
+      const replies = [removed, survivor];
+      const getReplies = jest.fn<TestGetReplies>(async () => {
+        if (mode === 'read failed') throw new Error('offline');
+        return completeReplies(mode === 'fresh' || mode === 'old opening' ? [survivor] : replies);
+      });
+      const { hook, detailKey, confirm } = await renderDeletion(
+        replies,
+        getReplies,
+        mode === 'fresh' || mode === 'old page'
+      );
+      await confirm();
+      await waitForReplies(hook, [survivor]);
+      const outcome = await act(async () =>
+        hook.result.current.controller.refreshTopicReplies({
+          kind: 'deleted',
+          target: deletedTarget,
+          countAtSend: replies.length,
+          silent: true,
+          position: mode === 'no cursor' ? undefined : { kind: 'cursor', page: 1, offset: 0 }
+        })
+      );
+      expect(getReplies).toHaveBeenCalled();
+      expect(outcome).toBe(mode === 'read failed' ? 'failed' : 'completed');
+      expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({ replies: [survivor], replyCount: 1 });
+      await waitForReplies(hook, [survivor]);
+    }
+  );
+
+  it.each(['refresh', 'next page'] as const)(
+    'keeps the confirmed deletion and total when an older %s publishes (WRITE-02, TOPIC-01)',
+    async (read) => {
+      const topic = siteTopic('linuxdo');
+      const removed = replyAt(2, 101);
+      const remaining = replyAt(3, 102);
+      const replies = [removed, remaining];
+      const extra = replyAt(4, 103);
+      const paging = read === 'next page';
+      const detail = {
+        ...firstDetail,
+        ...topic,
+        replies,
+        replyCount: paging ? 3 : 2,
+        replyHasMore: paging,
+        replyNextOffset: paging ? 2 : null
+      };
+      const pending = Promise.withResolvers<RepliesResponse>();
+      const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
+      const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReplies } });
+      await waitForReplies(hook, replies);
+      const { pending: refresh } = await actStart(() =>
+        paging
+          ? hook.result.current.controller.loadMoreReplies({ silent: true })
+          : hook.result.current.controller.refreshTopicReplies()
+      );
+      await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      const detailKey = hook.result.current.controller.topicQueryKey;
+      await actAndWait(() =>
+        commitReplyDeletion(appQueryClient, deletionKeys(detailKey), {
+          target: { kind: 'comment-id', commentId: removed.commentId },
+          countAtSend: detail.replyCount
+        })
+      );
+      await waitForReplies(hook, [remaining]);
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(detail.replyCount - 1);
+      await actResolveAndWait(
+        pending,
+        () => refresh,
+        paging ? { ...lastReplyPage([extra], 2), totalCount: 3 } : completeReplies(replies)
+      );
+      await waitForReplies(hook, paging ? [remaining, extra] : [remaining]);
+      expect(hook.result.current.controller.topicDetail?.replyCount).toBe(detail.replyCount - 1);
     }
   );
 
@@ -2046,14 +2325,14 @@ describe('topic query controller', () => {
 
   it('recovers the original Yaohuo Topic query after verification', async () => {
     const topic = siteTopic('yaohuo');
-    const showYaohuoLogin = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const requestYaohuoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const getTopic = jest
       .fn<TestGetTopic>()
       .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
       .mockResolvedValue({ ...firstDetail, ...topic });
-    await renderTopicController({ topic, showYaohuoLogin, readGateway: { getTopic } });
-    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
-    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    await renderTopicController({ topic, requestYaohuoVerification, readGateway: { getTopic } });
+    await waitFor(() => expect(requestYaohuoVerification).toHaveBeenCalledTimes(1));
+    const recovery = requestYaohuoVerification.mock.calls[0][1]!;
     expect(recovery).toBeDefined();
     await act(async () => expect(await recovery.resume()).toBe('completed'));
     expect(getTopic).toHaveBeenCalledTimes(2);
@@ -2154,7 +2433,7 @@ describe('topic query controller', () => {
   it('rearms Yaohuo reply login for explicit retry, reentrant refresh and changed topic keys', async () => {
     let topic: Topic = siteTopic('yaohuo');
     let reenter = false;
-    const reentries: Promise<LinuxDoReadResumeOutcome>[] = [];
+    const reentries: Promise<ReadResumeOutcome>[] = [];
     const showYaohuoLogin = jest.fn<(message?: string) => void>(() => {
       if (reenter) {
         reenter = false;
@@ -2266,24 +2545,11 @@ describe('topic query controller', () => {
   it.each(['v2ex', 'nodeseek', 'yaohuo'] as const)(
     'counts one local visit per %s entry while updating the history summary on refresh',
     async (source) => {
-      const topic = { ...firstTopic, source };
-      const detail: TopicDetail = {
-        ...firstDetail,
-        ...topic,
-        replyCompleteness: 'complete',
-        replyHasMore: false
-      };
+      const { topic, detail } = completeTopic(source);
       const latest = replyAt(2, 11);
       const commitReaderData = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>();
       const getTopic = jest.fn<TestGetTopic>(async () => detail);
-      const getReplies = jest.fn<TestGetReplies>(async () => ({
-        items: [firstReply, latest],
-        completeness: 'complete',
-        currentPage: 1,
-        hasMore: false,
-        nextPage: null,
-        totalCount: 2
-      }));
+      const getReplies = jest.fn<TestGetReplies>(async () => completeReplies([firstReply, latest]));
       const options = { readGateway: { getTopic, getReplies }, topic, commitReaderData };
       const recordedCommands = () => commitReaderData.mock.calls.map(([command]) => command);
       const hook = await renderTopicController(options);

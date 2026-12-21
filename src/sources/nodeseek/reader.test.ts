@@ -1,7 +1,32 @@
 import { nodeSeekComment, encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
 import { describe, expect, it, vi } from 'vitest';
-import { nextNodeSeekListPage, optionalInteger, parseNodeSeekPageDocument } from './protocol';
-import { parseHtmlTopics } from './feedParser';
+import { parseHtml } from '@/domain/forum/html';
+import type { NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
+import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import {
+  isNodeSeekChallengeResponse,
+  nextNodeSeekListPage,
+  nodeSeekAccessRequirementFromListRow,
+  optionalInteger,
+  parseNodeSeekPageDocument
+} from './protocol';
+import { embeddedTopics, nextSearchPath, parseNodeSeekList, parseNodeSeekSearchTopics } from './feedParser';
+import {
+  getNodeSeekFeed,
+  getNodeSeekLinkedPolls,
+  getNodeSeekReplies,
+  getNodeSeekTopic,
+  searchNodeSeek
+} from './reader';
+import {
+  fillNodeSeekOpeningPolls,
+  indexNodeSeekPolls,
+  mergeRenderedNodeSeekReply,
+  mergeRenderedNodeSeekTopic,
+  normalizePostData
+} from './topicParser';
+import { parseNodeSeekUserReplies, parseNodeSeekUserTopics } from './userParser';
 import type { Fetcher } from '@/platform/network/request';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
@@ -10,7 +35,6 @@ describe('NodeSeek reader', () => {
   it.each([false, true])(
     'bounds missing poll reads and discards unstarted work on cancellation (cancel=%s)',
     async (cancel) => {
-      const { getNodeSeekReplies } = await import('./reader');
       const controller = new AbortController();
       const ids = Array.from({ length: 18 }, (_, index) => String(index + 1));
       let active = 0;
@@ -43,7 +67,6 @@ describe('NodeSeek reader', () => {
   );
 
   it('keeps the first rendered body, author links and distinct next and last pages', async () => {
-    const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
     const html =
       '<h1>Topic</h1><link rel="canonical" href="/post-52-1">' +
       '<div class="content-item"><article class="post-content">Opening</article></div>' +
@@ -80,7 +103,6 @@ describe('NodeSeek reader', () => {
   ])(
     'uses the last reply without a page count only for a complete thread ($replyCount, pager $pager)',
     async ({ replyCount, pager, expected }) => {
-      const { getNodeSeekTopic } = await import('./reader');
       const comments = [
         {
           commentId: 1,
@@ -102,7 +124,6 @@ describe('NodeSeek reader', () => {
   );
 
   it('pauses before the ninth target page and continues the same comment without rereading prior pages', async () => {
-    const { getNodeSeekReplies } = await import('./reader');
     const read: number[] = [];
     const fetcher = async (input: string) => {
       const page = Number(new URL(input).pathname.split('-').at(-1));
@@ -118,18 +139,13 @@ describe('NodeSeek reader', () => {
       });
       return new Response('<script>' + payload + '</script>');
     };
-    const load = (
-      commentId: number,
-      nodeSeekScan?: import('@/domain/forum/replySearchContinuation').NodeSeekReplySearchCursor
-    ) =>
+    const load = (commentId: number, nodeSeekScan?: NodeSeekReplySearchCursor) =>
       getNodeSeekReplies('52', {
         fetcher,
         order: 'oldest',
         position: { kind: 'target', target: { commentId, pageHint: 12, ...(nodeSeekScan ? { nodeSeekScan } : {}) } }
       });
-    const first = await load(1010).catch(
-      (error: Error & { cursor?: import('@/domain/forum/replySearchContinuation').NodeSeekReplySearchCursor }) => error
-    );
+    const first = await load(1010).catch((error: Error & { cursor?: NodeSeekReplySearchCursor }) => error);
     expect(first).toMatchObject({
       cursor: { topicId: '52', commentId: 1010, nextPage: 8, lastPage: 19, seedPage: 12 }
     });
@@ -153,8 +169,7 @@ describe('NodeSeek reader', () => {
     await expect(load(1999, next.cursor)).rejects.toThrow('目标评论未找到');
     expect(read.slice(8)).toEqual([17, 18, 19]);
   });
-  it('preserves confirmed embedded fields when a rendered reply or topic omits them', async () => {
-    const { mergeRenderedNodeSeekReply, mergeRenderedNodeSeekTopic } = await import('./topicParser');
+  it('preserves confirmed embedded fields when a rendered reply or topic omits them', () => {
     const reply = {
       id: '5',
       author: 'alice',
@@ -206,7 +221,6 @@ describe('NodeSeek reader', () => {
       Object.defineProperty(response, 'url', { value: String(url) });
       return response;
     };
-    const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
     const detail = await getNodeSeekTopic('42', { fetcher });
     expect(detail.replies.find((reply) => reply.floor === 1)?.signatureHtml).toContain('<strong>signature</strong>');
     const result = await getNodeSeekReplies('42', { fetcher, order: 'oldest', position: { kind: 'start' } });
@@ -214,7 +228,6 @@ describe('NodeSeek reader', () => {
   });
 
   it('uses the embedded floor evidence under an opening shell and the origin page size for empty offsets', async () => {
-    const { getNodeSeekReplies, getNodeSeekTopic } = await import('./reader');
     const fetcher: Fetcher = async (input) => {
       const page = String(input).endsWith('-2') ? 2 : 1;
       const floor = page === 2 ? 11 : 3;
@@ -250,7 +263,6 @@ describe('NodeSeek reader', () => {
     expect(next.currentOffset).toBe(10);
   });
   it.each([30, 50])('retains every result from a %i-row native search page', async (count) => {
-    const { searchNodeSeek } = await import('./reader');
     const rows = Array.from(
       { length: count },
       (_, index) => `<li class="post-list-item"><a href="/post-${index + 1}-1">Topic ${index + 1}</a></li>`
@@ -265,9 +277,7 @@ describe('NodeSeek reader', () => {
     expect(result.nextPage).toBeNull();
   });
 
-  it('requires the expected page number when identifying a search continuation', async () => {
-    const { nextSearchPath } = await import('./feedParser');
-    const { parseNodeSeekPageDocument } = await import('./protocol');
+  it('requires the expected page number when identifying a search continuation', () => {
     const document = parseNodeSeekPageDocument(
       '<a href="/search?page=20">20</a><a rel="next" href="/search?page=1">Next</a>'
     );
@@ -277,32 +287,33 @@ describe('NodeSeek reader', () => {
     );
   });
 
-  it('preserves an undated topic and its visible source time across list shapes', async () => {
-    const { embeddedTopics, parseHtmlTopics } = await import('./feedParser');
-    const { parseNodeSeekPageDocument } = await import('./protocol');
-    const rendered = parseHtmlTopics(
+  it('preserves an undated topic and its visible source time across list shapes', () => {
+    const rendered = parseNodeSeekList(
       parseNodeSeekPageDocument(
         '<li class="post-list-item"><a href="/post-12-1">Topic</a><span class="info-last-comment-time"><time>2 天前</time></span></li>'
-      )
-    );
-    const link = parseHtmlTopics(parseNodeSeekPageDocument('<main><a href="/post-12-1">Topic</a></main>'));
+      ),
+      'feed'
+    ).items;
+    const link = parseNodeSeekList(
+      parseNodeSeekPageDocument('<main><a href="/post-12-1">Topic</a></main>'),
+      'feed'
+    ).items;
     const embedded = embeddedTopics({ posts: [{ postId: 12, title: 'Topic' }] });
     for (const [topic] of [rendered, link, embedded]) {
       expect(topic.createdAt).toBe('');
       expect(topic.lastReplyAt).toBeUndefined();
     }
     expect(rendered[0].displayTimeText).toBe('2 天前');
-    const dated = parseHtmlTopics(
+    const dated = parseNodeSeekList(
       parseNodeSeekPageDocument(
         '<li class="post-list-item"><a href="/post-13-1">Topic</a><span class="info-last-comment-time"><time>2025-02-01T00:00:00Z</time></span></li>'
-      )
-    );
+      ),
+      'feed'
+    ).items;
     expect(dated[0].lastReplyAt).toBe('2025-02-01T00:00:00.000Z');
   });
 
-  it('reads every distinct row in the current list when only some row classes change', async () => {
-    const { parseHtmlTopics, parseNodeSeekSearchTopics } = await import('./feedParser');
-    const { parseNodeSeekPageDocument } = await import('./protocol');
+  it('reads every distinct row in the current list when only some row classes change', () => {
     const rows = Array.from(
       { length: 250 },
       (_, index) =>
@@ -321,19 +332,16 @@ describe('NodeSeek reader', () => {
       carousel + outside + '<ul class="post-list">' + rows + '<li><a href="/post-1-2">same topic</a></li></ul>'
     );
     const ids = Array.from({ length: 250 }, (_, i) => String(i + 1));
-    expect(parseHtmlTopics(page).map((item) => item.id)).toEqual(ids);
+    expect(parseNodeSeekList(page, 'feed').items.map((item) => item.id)).toEqual(ids);
     expect(parseNodeSeekSearchTopics(page).items.map((item) => item.id)).toEqual(ids);
-    expect(parseHtmlTopics(parseNodeSeekPageDocument('<ul class="post-list"></ul>' + outside))).toEqual([]);
+    expect(parseNodeSeekList(parseNodeSeekPageDocument('<ul class="post-list"></ul>' + outside), 'feed').items).toEqual(
+      []
+    );
     const renamed = parseNodeSeekPageDocument(carousel + outside + '<main><ul>' + rows + '</ul></main>');
-    expect(parseHtmlTopics(renamed).map((item) => item.id)).toEqual(ids);
+    expect(parseNodeSeekList(renamed, 'feed').items.map((item) => item.id)).toEqual(ids);
   });
 
-  it('keeps an escaped permission example literal after reading a rendered feed row', async () => {
-    const [
-      { parseHtml },
-      { nodeSeekAccessRequirementFromListRow, parseNodeSeekPageDocument },
-      { parseNodeSeekSearchTopics }
-    ] = await Promise.all([import('@/domain/forum/html'), import('./protocol'), import('./feedParser')]);
+  it('keeps an escaped permission example literal after reading a rendered feed row', () => {
     const row = parseHtml('<div><a>sample</a><span>&amp;#30331;录后可查看</span></div>').querySelector('div')!;
     expect(nodeSeekAccessRequirementFromListRow(row, 'sample')).toBeUndefined();
     const restricted = parseHtml('<div><a>sample</a><span>登录后可查看</span></div>').querySelector('div')!;
@@ -343,11 +351,7 @@ describe('NodeSeek reader', () => {
     );
     expect(search.items[0].excerpt).toContain('&#32; <x>');
   });
-  it.each([128, 512])('reads deep rendered permissions without revisiting text (%i layers)', async (depth) => {
-    const [
-      { parseHtml },
-      { nodeSeekAccessRequirementFromListRow, parseNodeSeekPageDocument, isNodeSeekChallengeResponse }
-    ] = await Promise.all([import('@/domain/forum/html'), import('./protocol')]);
+  it.each([128, 512])('reads deep rendered permissions without revisiting text (%i layers)', (depth) => {
     const samples = [
       { body: `${'<span>'.repeat(depth)}${'&amp;'.repeat(depth)}&amp;#30331;录后可查看${'</span>'.repeat(depth)}` },
       {
@@ -430,7 +434,6 @@ describe('NodeSeek reader', () => {
         Object.defineProperty(response, 'url', { value: String(input) });
         return response;
       });
-      const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
       const detail = await getNodeSeekTopic('42', { fetcher });
       expect(detail.replyWatermark).toBe(hasNext ? undefined : 7);
       const replies = await getNodeSeekReplies('42', { fetcher, order: 'oldest', position: { kind: 'start' } });
@@ -440,7 +443,6 @@ describe('NodeSeek reader', () => {
   );
   it('refuses anonymous adapter search without a transport call', async () => {
     const fetcher = vi.fn<Fetcher>();
-    const { searchNodeSeek } = await import('./reader');
 
     await expect(searchNodeSeek('Search', { fetcher })).rejects.toMatchObject({
       kind: 'login-required',
@@ -466,10 +468,6 @@ describe('NodeSeek reader', () => {
       return response;
     });
 
-    const [{ getNodeSeekTopic }, { requirePreparedForumContent }] = await Promise.all([
-      import('./reader'),
-      import('@/domain/forum/topicContentSplit')
-    ]);
     const topic = await getNodeSeekTopic('879597', { fetcher });
     const plan = requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
       polls: topic.polls,
@@ -515,10 +513,6 @@ describe('NodeSeek reader', () => {
       return response;
     });
 
-    const [{ getNodeSeekTopic }, { requirePreparedForumContent }] = await Promise.all([
-      import('./reader'),
-      import('@/domain/forum/topicContentSplit')
-    ]);
     const topic = await getNodeSeekTopic('128', { fetcher });
     const reply = topic.replies[0];
     const openingRows = requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
@@ -562,7 +556,6 @@ describe('NodeSeek reader', () => {
       return response;
     });
 
-    const { getNodeSeekTopic } = await import('./reader');
     const topic = await getNodeSeekTopic('129', { fetcher });
 
     expect(fetcher.mock.calls.filter(([input]) => String(input).includes('/api/vote/info/'))).toHaveLength(0);
@@ -586,15 +579,6 @@ describe('NodeSeek reader', () => {
       // A response to vote 200 that identifies vote 201 cannot supply either floor.
       return Response.json({ id: id === '200' ? '201' : id, items: [{ id: 'a', text: 'Option' }] });
     });
-    const [
-      { getNodeSeekTopic, getNodeSeekReplies, getNodeSeekLinkedPolls },
-      { sourceDiagnosticSummary },
-      { fillNodeSeekOpeningPolls, indexNodeSeekPolls }
-    ] = await Promise.all([
-      import('./reader'),
-      import('@/platform/diagnostics/sourceDiagnosticSummary'),
-      import('./topicParser')
-    ]);
     const opening = await getNodeSeekTopic('1', { fetcher, deferPolls: true });
     expect(opening.pendingOpening).toEqual({ source: 'nodeseek', pollIds: ['100'] });
     expect(opening.nodeSeekReplyPollIds).toEqual(['200', '201']);
@@ -639,10 +623,7 @@ describe('NodeSeek reader', () => {
     expect(sourceDiagnosticSummary(recovered)).toMatchObject({ partialErrorCount: 0, hasDegradation: false });
   });
 
-  it('preserves verbatim entities and tags in plain text and Markdown NodeSeek summaries', async () => {
-    const [{ embeddedTopics }, { parseNodeSeekUserReplies, parseNodeSeekUserTopics }, { normalizePostData }] =
-      await Promise.all([import('./feedParser'), import('./userParser'), import('./topicParser')]);
-
+  it('preserves verbatim entities and tags in plain text and Markdown NodeSeek summaries', () => {
     const feed = embeddedTopics({
       posts: [
         {
@@ -671,8 +652,8 @@ describe('NodeSeek reader', () => {
       [{ post_id: 701, title: 'Topic', floor_id: 2, text: 'Reply &copy; &amp; &#128; <raw>' }],
       1
     );
-    expect(userTopics.topics[0]?.excerpt).toBe('Literal &copy; &amp; &#128; summary');
-    expect(userReplies.replies?.[0]?.excerpt).toBe('Reply &copy; &amp; &#128; <raw>');
+    expect(userTopics.items[0]?.excerpt).toBe('Literal &copy; &amp; &#128; summary');
+    expect(userReplies.items[0]?.excerpt).toBe('Reply &copy; &amp; &#128; <raw>');
 
     const embeddedDetail = normalizePostData(
       {
@@ -688,13 +669,16 @@ describe('NodeSeek reader', () => {
 });
 
 it('excludes sort links containing a topic id and respects abbreviated view counts', () => {
-  expect(parseHtmlTopics(parseNodeSeekPageDocument('<a href="/search?q=post-123&sort=time">按时间</a>'))).toEqual([]);
   expect(
-    parseHtmlTopics(
+    parseNodeSeekList(parseNodeSeekPageDocument('<a href="/search?q=post-123&sort=time">按时间</a>'), 'feed').items
+  ).toEqual([]);
+  expect(
+    parseNodeSeekList(
       parseNodeSeekPageDocument(
         '<li class="post-list-item"><div class="post-title"><a href="/post-56-1">主题</a></div><span class="info-views">1.2k</span></li>'
-      )
-    )[0]?.viewCount
+      ),
+      'feed'
+    ).items[0]?.viewCount
   ).toBe(1200);
 });
 
@@ -706,9 +690,7 @@ it('recognizes signed integers and ignores unrelated NodeSeek list page links', 
 });
 
 describe('NodeSeek contract fixes (pre-fix regressions)', () => {
-  it('does not treat topic access rank as reply floor in user list-comments (#10)', async () => {
-    const { parseNodeSeekUserReplies } = await import('./userParser');
-    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
+  it('does not treat topic access rank as reply floor in user list-comments (#10)', () => {
     const profile = { ...testForumUser('nodeseek', '42', 'alice'), displayName: 'alice' };
     const result = parseNodeSeekUserReplies(
       profile,
@@ -719,14 +701,13 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
       ],
       1
     );
-    expect(result.replies?.[0]?.floor).toBeUndefined();
-    expect(result.replies?.[1]?.floor).toBeUndefined();
-    expect(result.replies?.[2]?.floor).toBe(18);
+    expect(result.items[0]?.floor).toBeUndefined();
+    expect(result.items[1]?.floor).toBeUndefined();
+    expect(result.items[2]?.floor).toBe(18);
     expect(sourceDiagnosticSummary(result)?.missingFloorCount).toBe(2);
   });
 
   it('defaults category feeds to replyTime and preserves explicit sortBy across pagination (#22)', async () => {
-    const { getNodeSeekFeed } = await import('./reader');
     const urls: string[] = [];
     const fetcher = vi.fn(async (input: string) => {
       urls.push(input);
@@ -750,7 +731,6 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
   });
 
   it('gates own topic and reply canEdit on postData.locked unless current user is admin (#23)', async () => {
-    const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
     const makeHtml = (isAdmin: number) => {
       const payload = encodeNodeSeekPayload({
         user: { member_id: 42, member_name: 'alice', isAdmin },
@@ -786,7 +766,6 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
   });
 
   it('reads nested results in feed and search while ignoring a carousel inside the list', async () => {
-    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
     const html = `<div class="post-list">
       <div class="topic-carousel-wrapper"><a href="/post-99-1">轮播</a></div>
       <ul>
@@ -801,8 +780,11 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
     expect(search.items.map(({ id }) => id)).toEqual(['11', '12']);
   });
 
+  function unansweredTopic(id: string, createdAt: string, displayTimeText?: string) {
+    return { id, replyCount: 0, createdAt, lastReplyAt: undefined, displayTimeText };
+  }
+
   it('preserves ISO createdAt on 0-reply rows in both NodeSeek feed and search (#21)', async () => {
-    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
     const html = `
       <ul class="post-list">
         <li class="post-list-item">
@@ -827,52 +809,29 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
       </ul>
     `;
 
-    const feed = await getNodeSeekFeed({ fetcher: async () => new Response(html) });
-    expect(feed.items[0]).toMatchObject({
-      id: '1113218',
-      replyCount: 0,
-      createdAt: '2026-12-07T11:31:22.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
-    expect(feed.items[1]).toMatchObject({
+    const fresh = unansweredTopic('1113218', '2026-12-07T11:31:22.000Z');
+    const replied = {
       id: '1113217',
       replyCount: 3,
       createdAt: '',
       lastReplyAt: '2026-12-07T11:30:00.000Z',
       displayTimeText: undefined
-    });
-    expect(feed.items[2]).toMatchObject({
-      id: '1113216',
-      replyCount: 0,
-      createdAt: '',
-      lastReplyAt: undefined,
-      displayTimeText: '3 分钟前'
-    });
+    };
+    const feed = await getNodeSeekFeed({ fetcher: async () => new Response(html) });
+    expect(feed.items[0]).toMatchObject(fresh);
+    expect(feed.items[1]).toMatchObject(replied);
+    expect(feed.items[2]).toMatchObject(unansweredTopic('1113216', '', '3 分钟前'));
 
     const search = await searchNodeSeek('fresh', {
       authenticated: true,
       nodeSeekUserAgent: 'search-test',
       fetcher: async () => new Response(html)
     });
-    expect(search.items[0]).toMatchObject({
-      id: '1113218',
-      replyCount: 0,
-      createdAt: '2026-12-07T11:31:22.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
-    expect(search.items[1]).toMatchObject({
-      id: '1113217',
-      replyCount: 3,
-      createdAt: '',
-      lastReplyAt: '2026-12-07T11:30:00.000Z',
-      displayTimeText: undefined
-    });
+    expect(search.items[0]).toMatchObject(fresh);
+    expect(search.items[1]).toMatchObject(replied);
   });
 
   it('prefers explicit embedded createdAt over a 0-reply row activity timestamp in both feed and search (#21)', async () => {
-    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
     const embeddedPayload = encodeNodeSeekPayload({
       posts: [
         {
@@ -917,22 +876,12 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
       </ul>
     `;
 
+    const fallback = unansweredTopic('2002', '2026-12-07T11:31:22.000Z');
+    const explicit = unansweredTopic('2001', '2026-12-06T00:00:00.000Z');
     const feed = await getNodeSeekFeed({ fetcher: async () => new Response(html) });
     expect(feed.items.map((item) => item.id)).toEqual(['2002', '2001']);
-    expect(feed.items[0]).toMatchObject({
-      id: '2002',
-      replyCount: 0,
-      createdAt: '2026-12-07T11:31:22.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
-    expect(feed.items[1]).toMatchObject({
-      id: '2001',
-      replyCount: 0,
-      createdAt: '2026-12-06T00:00:00.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
+    expect(feed.items[0]).toMatchObject(fallback);
+    expect(feed.items[1]).toMatchObject(explicit);
 
     const search = await searchNodeSeek('explicit', {
       authenticated: true,
@@ -940,19 +889,7 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
       fetcher: async () => new Response(html)
     });
     expect(search.items.map((item) => item.id)).toEqual(['2002', '2001']);
-    expect(search.items[0]).toMatchObject({
-      id: '2002',
-      replyCount: 0,
-      createdAt: '2026-12-07T11:31:22.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
-    expect(search.items[1]).toMatchObject({
-      id: '2001',
-      replyCount: 0,
-      createdAt: '2026-12-06T00:00:00.000Z',
-      lastReplyAt: undefined,
-      displayTimeText: undefined
-    });
+    expect(search.items[0]).toMatchObject(fallback);
+    expect(search.items[1]).toMatchObject(explicit);
   });
 });

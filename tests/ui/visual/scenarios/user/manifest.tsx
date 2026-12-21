@@ -1,4 +1,5 @@
-import type { SourceErrorInfo, Topic, UserProfile, UserReference } from '@/domain/forum/models';
+import type { SourceErrorInfo, Topic, UserReference } from '@/domain/forum/models';
+import { userDisplay, type UserFixture as UserProfile } from '../../../user/userDisplay';
 import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { UserScreen } from '@/features/user/UserScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -44,8 +45,8 @@ function profile(empty: boolean, source: UserProfile['source']): UserProfile {
   return {
     bio: '固定简介用于检查长文本、统计信息和活动列表之间的视觉层级。',
     displayName: '示例用户 Alice',
-    hasMoreReplies: !empty,
-    hasMoreTopics: !empty,
+    nextRepliesCursor: empty ? null : '2',
+    nextTopicsCursor: empty ? null : '2',
     id: 'visual-user-7',
     joinedAt: FIXED_TIME,
     levelLabel: 'LV 3',
@@ -111,9 +112,9 @@ function UserScenario({ state, source }: { state: UserScenarioState; source: Use
         busy={state === 'loading' || state === 'refreshing' || state === 'empty-refreshing' || refreshing}
         error={error}
         followed={state === 'followed'}
-        loadingMoreReplies={false}
-        loadingMoreTopics={state === 'loading-more'}
-        profile={state === 'loading' || state === 'auth-error' ? null : loadedProfile}
+        {...userDisplay(state === 'loading' || state === 'auth-error' ? null : loadedProfile, {
+          topics: { loadingMore: state === 'loading-more' }
+        })}
         requestedUser={requestedUser}
         topicStateIndex={topicStateIndex}
         onBack={noop}

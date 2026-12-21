@@ -3,7 +3,7 @@ import type { Source } from '@/domain/forum/sourceCatalog';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
-import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
+import type { AccountVerificationRequest } from '@/platform/query/readRecovery';
 import type { Fetcher } from '@/platform/network/request';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -30,7 +30,7 @@ export type TopicComposerRouteRuntimeValue = {
   openAccount: (
     source: TopicCreationSource,
     message?: string,
-    request?: LinuxDoVerificationRequest
+    request?: AccountVerificationRequest
   ) => void | Promise<boolean>;
   notify: (message: string) => void;
 };

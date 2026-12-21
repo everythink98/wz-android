@@ -6,6 +6,7 @@ import { appQueryClient } from '@/platform/query/serverState';
 import type { StoreGateway } from '@/sources/storeGateway';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, pressLabels, render } from '../render';
+import { renderStorePage } from './renderStorePage';
 
 jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
 
@@ -40,8 +41,7 @@ describe('商品评价', () => {
     const sharedId = 'aaaaaaaa-1111-4111-8111-111111111111';
     product.mockResolvedValue({ id: '7', name: '计时器', productType: 'normal' });
     comments.mockResolvedValue({ commentEnabled: true, items: [{ id: '1', content: '计时准确', replyCount: 1 }] });
-    const view = await render(<ProductScreen productId={sharedId} />, options);
-    await view.findByText('计时准确');
+    await renderStorePage(<ProductScreen productId={sharedId} />, '计时准确', options);
     expect(product).toHaveBeenCalledWith(sharedId, expect.anything());
     expect(comments).toHaveBeenCalledWith('7', 1, expect.anything());
     expect(appQueryClient.getQueryData([...mockStore.queryKey, 'comments', '7'])).toBeDefined();
@@ -78,8 +78,7 @@ describe('商品评价', () => {
     replies
       .mockRejectedValueOnce(new Error())
       .mockResolvedValueOnce({ items: [preview, { id: '32', content: '第二条回复' }] });
-    const view = await render(screen(), options);
-    await view.findByText('第一条回复');
+    const view = await renderStorePage(screen(), '第一条回复', options);
     expect(view.getByText('完整预览')).toBeTruthy();
     expect(view.getByText('4.5 分')).toBeTruthy();
     expect(replies).not.toHaveBeenCalled();
@@ -103,8 +102,7 @@ describe('商品评价', () => {
       .mockResolvedValueOnce({ commentEnabled: true, items: [{ id: '2', content: '第二条' }] })
       .mockRejectedValueOnce(new Error())
       .mockResolvedValueOnce({ commentEnabled: true, items: [{ id: '3', content: '新评价' }], nextPage: 2 });
-    const view = await render(screen(), options);
-    await view.findByText('第一条');
+    const view = await renderStorePage(screen(), '第一条', options);
     await pressLabels(view, '查看更多评价');
     await view.findByText('第二条');
     await fireEvent(view.getByTestId('store-product-details'), 'refresh');
@@ -131,8 +129,7 @@ describe('商品评价', () => {
         { id: '4', content: '新回复' }
       ]
     });
-    const view = await render(screen(), options);
-    await view.findByText('已展开');
+    const view = await renderStorePage(screen(), '已展开', options);
     await fireEvent.press(view.getAllByLabelText('查看其余回复')[0]);
     await view.findByText('原回复');
     await fireEvent(view.getByTestId('store-product-details'), 'refresh');

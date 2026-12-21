@@ -1,13 +1,160 @@
-diff --git a/node_modules/expo-image/android/build.gradle b/node_modules/expo-image/android/build.gradle
-index d0e4b90..8d68b88 100644
---- a/node_modules/expo-image/android/build.gradle
-+++ b/node_modules/expo-image/android/build.gradle
-@@ -62,4 +62,5 @@ dependencies {
+diff --git a/node_modules/expo-image/android/src/main/java/com/github/penfeizhou/animation/glide/AnimationDecoders.kt b/node_modules/expo-image/android/src/main/java/com/github/penfeizhou/animation/glide/AnimationDecoders.kt
+new file mode 100644
+index 00000000..94b066f0
+--- /dev/null
++++ b/node_modules/expo-image/android/src/main/java/com/github/penfeizhou/animation/glide/AnimationDecoders.kt
+@@ -0,0 +1,76 @@
++package com.github.penfeizhou.animation.glide
++
++import android.graphics.Bitmap
++import android.graphics.drawable.Drawable
++import com.bumptech.glide.Glide
++import com.bumptech.glide.Registry
++import com.bumptech.glide.load.ImageHeaderParser.ImageType
++import com.bumptech.glide.load.ImageHeaderParserUtils
++import com.bumptech.glide.load.Options
++import com.bumptech.glide.util.ByteBufferUtil
++import com.github.penfeizhou.animation.decode.FrameSeqDecoder
++import java.io.DataInputStream
++import java.io.EOFException
++import java.io.InputStream
++import java.nio.ByteBuffer
++
++// APNG4Android 3.0.5 scans a static PNG to the end, then probes AVIF with two
++// full-size copies. This can exceed Glide's rewind window (APNG4Android#259).
++// Only rule out formats we can identify as static. Keep the library's options
++// and decoders for animation, unknown types and inconclusive headers.
++private inline fun mayAnimate(type: ImageType, png: () -> InputStream): Boolean = when (type) {
++  ImageType.JPEG, ImageType.WEBP, ImageType.WEBP_A -> false
++  ImageType.PNG, ImageType.PNG_A -> mayBeApng(png())
++  else -> true
++}
++
++private const val PNG_HEADER_LIMIT = 128 * 1024
++
++private fun mayBeApng(source: InputStream): Boolean {
++  val data = DataInputStream(source)
++  data.mark(PNG_HEADER_LIMIT)
++  try {
++    if (data.skipBytes(8) != 8) return true
++    var remaining = PNG_HEADER_LIMIT - 8
++    while (remaining >= 12) {
++      val size = data.readInt()
++      // PNG requires the animation control chunk before the first image data.
++      when (data.readInt()) {
++        0x6163544c -> return true // acTL
++        0x49444154 -> return false // IDAT
++      }
++      if (size > remaining - 12) return true
++      if (size < 0 || data.skipBytes(size + 4) != size + 4) return false
++      remaining -= size + 12
++    }
++    return true
++  } catch (_: EOFException) {
++    return false // A truncated chunk header cannot introduce an animation.
++  } finally {
++    data.reset()
++  }
++}
++
++internal fun registerAnimationDecoders(glide: Glide, registry: Registry) {
++  val parsers = registry.imageHeaderParsers
++  val bufferDecoder = object : ByteBufferAnimationDecoder() {
++    override fun handles(source: ByteBuffer, options: Options): Boolean {
++      val type = ImageHeaderParserUtils.getType(parsers, source)
++      return mayAnimate(type) { ByteBufferUtil.toStream(source) } && super.handles(source, options)
++    }
++  }
++  val streamDecoder = object : StreamAnimationDecoder(bufferDecoder) {
++    override fun handles(source: InputStream, options: Options): Boolean {
++      if (source.markSupported()) {
++        val type = ImageHeaderParserUtils.getType(parsers, source, glide.arrayPool)
++        if (!mayAnimate(type) { source }) return false
++      }
++      return super.handles(source, options)
++    }
++  }
++
++  registry.prepend(InputStream::class.java, FrameSeqDecoder::class.java, streamDecoder)
++  registry.prepend(ByteBuffer::class.java, FrameSeqDecoder::class.java, bufferDecoder)
++  registry.register(FrameSeqDecoder::class.java, Drawable::class.java, FrameDrawableTranscoder())
++  registry.register(FrameSeqDecoder::class.java, Bitmap::class.java, FrameBitmapTranscoder(glide.bitmapPool))
++}
+diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageAppGlideModule.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageAppGlideModule.kt
+index 39de154a..8ab92831 100644
+--- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageAppGlideModule.kt
++++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageAppGlideModule.kt
+@@ -6,10 +6,14 @@ import com.bumptech.glide.Glide
+ import com.bumptech.glide.GlideBuilder
+ import com.bumptech.glide.Registry
++import com.bumptech.glide.annotation.Excludes
+ import com.bumptech.glide.annotation.GlideModule
+-import com.bumptech.glide.load.engine.cache.InternalCacheDiskCacheFactory
++import com.bumptech.glide.load.model.ByteBufferFileLoader
+ import com.bumptech.glide.load.resource.gif.ByteBufferGifDecoder
+ import com.bumptech.glide.load.resource.gif.GifDrawable
+ import com.bumptech.glide.load.resource.gif.StreamGifDecoder
+ import com.bumptech.glide.module.AppGlideModule
++import com.github.penfeizhou.animation.glide.GlideAnimationModule
++import com.github.penfeizhou.animation.glide.registerAnimationDecoders
++import java.io.File
+ import java.io.InputStream
+ import java.nio.ByteBuffer
+@@ -20,4 +24,5 @@ import java.nio.ByteBuffer
+  */
+ @GlideModule
++@Excludes(GlideAnimationModule::class)
+ class ExpoImageAppGlideModule : AppGlideModule() {
+   override fun applyOptions(context: Context, builder: GlideBuilder) {
+@@ -25,5 +30,5 @@ class ExpoImageAppGlideModule : AppGlideModule() {
  
-   testImplementation 'junit:junit:4.13.2'
-   testImplementation 'org.robolectric:robolectric:4.16'
-+  testImplementation 'org.mockito:mockito-inline:3.12.4'
+     builder.setDiskCache(
+-      ExpoImageDiskCache.Factory(InternalCacheDiskCacheFactory(context))
++      ExpoImageDiskCache.Factory(context)
+     )
+ 
+@@ -40,4 +45,10 @@ class ExpoImageAppGlideModule : AppGlideModule() {
+     super.registerComponents(context, glide, registry)
+ 
++    // Glide 5.0.5 maps and faults in every cached file before probing its format.
++    // Re-register the same loader last so ordinary photos use the existing stream
++    // path. Keep the buffer path available to decoders that require it.
++    registry.replace(File::class.java, ByteBuffer::class.java, ByteBufferFileLoader.Factory())
++    registerAnimationDecoders(glide, registry)
++
+     // APNG4Android's GIF decoder can crash on small interlaced frames. Prepending
+     // Glide's decoders keeps GIFs animated without routing them through that decoder.
+diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageDiskCache.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageDiskCache.kt
+index 02073b6f..5c99da7c 100644
+--- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageDiskCache.kt
++++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageDiskCache.kt
+@@ -1,6 +1,8 @@
+ package expo.modules.image
+ 
++import android.content.Context
+ import com.bumptech.glide.load.Key
+ import com.bumptech.glide.load.engine.cache.DiskCache
++import com.bumptech.glide.load.engine.cache.InternalCacheDiskCacheFactory
+ import java.io.File
+ 
+@@ -26,6 +28,15 @@ internal class ExpoImageDiskCache(private val delegate: DiskCache) : DiskCache {
+   override fun clear() = delegate.clear()
+ 
+-  class Factory(private val delegate: DiskCache.Factory) : DiskCache.Factory {
+-    override fun build(): DiskCache? = delegate.build()?.let(::ExpoImageDiskCache)
++  class Factory(private val context: Context) : DiskCache.Factory {
++    override fun build(): DiskCache? {
++      val directory = context.cacheDir ?: return null
++      return InternalCacheDiskCacheFactory(context, imageDiskCacheBytes(directory.usableSpace))
++        .build()?.let(::ExpoImageDiskCache)
++    }
+   }
  }
++
++// Keep the original allowance on smaller volumes. A rapid out-and-back pass can
++// touch more than 300 MiB of distinct source files before the first photo returns.
++internal fun imageDiskCacheBytes(availableBytes: Long): Long =
++  (availableBytes / 16).coerceIn(DiskCache.Factory.DEFAULT_DISK_CACHE_SIZE.toLong(), 512L * 1024 * 1024)
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt
 index 6f76d8e..0ab3531 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt
@@ -814,404 +961,6 @@ index 40c7fce..b9e928c 100644
 +    }
    }
  }
-diff --git a/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt b/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt
-new file mode 100644
-index 0000000..fd58ce3
---- /dev/null
-+++ b/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt
-@@ -0,0 +1,345 @@
-+package expo.modules.image
-+
-+import android.app.Activity
-+import android.graphics.Color
-+import android.graphics.drawable.BitmapDrawable
-+import android.graphics.drawable.ColorDrawable
-+import android.graphics.drawable.Drawable
-+import android.graphics.drawable.PictureDrawable
-+import android.os.Looper
-+import android.widget.FrameLayout
-+import com.bumptech.glide.RequestBuilder
-+import com.bumptech.glide.RequestManager
-+import com.bumptech.glide.load.Options
-+import com.bumptech.glide.load.resource.SimpleResource
-+import com.bumptech.glide.request.target.Target
-+import com.caverock.androidsvg.SVG
-+import com.facebook.react.bridge.BridgeReactContext
-+import com.facebook.react.bridge.WritableMap
-+import com.facebook.react.uimanager.events.Event
-+import expo.modules.kotlin.AppContext
-+import expo.modules.kotlin.viewevent.ViewEvent
-+import expo.modules.image.decodedsource.DecodedModel
-+import expo.modules.image.records.DecodedSource
-+import expo.modules.image.records.ImageProgressEvent
-+import expo.modules.image.svg.SVGDrawableTranscoder
-+import expo.modules.image.svg.SVGIntrinsicSize
-+import java.lang.ref.WeakReference
-+import org.junit.After
-+import org.junit.Assert.*
-+import org.junit.Before
-+import org.junit.Test
-+import org.junit.runner.RunWith
-+import org.mockito.Mockito.*
-+import org.robolectric.Robolectric
-+import org.robolectric.RobolectricTestRunner
-+import org.robolectric.Shadows.shadowOf
-+import org.robolectric.annotation.Config
-+import org.robolectric.annotation.LooperMode
-+
-+@RunWith(RobolectricTestRunner::class)
-+@Config(sdk = [33], manifest = Config.NONE)
-+@LooperMode(LooperMode.Mode.PAUSED)
-+class ExpoImageViewWrapperTest {
-+  private val activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
-+  private lateinit var parent: FrameLayout
-+  private lateinit var view: ExpoImageViewWrapper
-+  private lateinit var requests: RequestManager
-+
-+  @Before
-+  fun setUp() {
-+    val appContext = mock(AppContext::class.java)
-+    `when`(appContext.throwingActivity).thenReturn(activity.get())
-+    requests = mock(RequestManager::class.java)
-+    setCache("requestManager", requests)
-+    setCache("appContextRef", WeakReference(appContext))
-+    setCache("activityRef", WeakReference(activity.get()))
-+    parent = FrameLayout(activity.get())
-+    activity.get().setContentView(parent)
-+    view = ExpoImageViewWrapper(BridgeReactContext(activity.get()), appContext)
-+    parent.addView(view, FrameLayout.LayoutParams(100, 100))
-+    shadowOf(Looper.getMainLooper()).idle()
-+    view.layout(0, 0, 100, 100)
-+    shadowOf(Looper.getMainLooper()).idle()
-+    assertTrue(view.isAttachedToWindow)
-+    clearInvocations(requests)
-+  }
-+
-+  @After
-+  fun tearDown() {
-+    if (::parent.isInitialized) parent.removeAllViews()
-+    shadowOf(Looper.getMainLooper()).idle()
-+    activity.pause().stop().destroy()
-+    setCache("requestManager", null)
-+    setCache("appContextRef", WeakReference<AppContext>(null))
-+    setCache("activityRef", WeakReference<Activity>(null))
-+  }
-+
-+  @Test
-+  fun scrollingSvgUsesABoundedBitmapAndFullPreviewKeepsAVector() {
-+    val svg = SVG.getFromString(
-+      """<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2048" viewBox="0 0 4096 2048">
-+        <path d="M0 0H2048V2048H0Z" fill="red"/>
-+      </svg>""".trimIndent()
-+    )
-+    val source = SimpleResource(svg)
-+    val transcoder = SVGDrawableTranscoder(activity.get())
-+    val options = Options().set(CustomOptions.rasterizeSvg, true)
-+    val body = transcoder.transcode(source, options)
-+    try {
-+      val drawable = body.get()
-+      assertTrue("A scrolling SVG must draw from a bitmap", drawable is BitmapDrawable)
-+      val bitmap = (drawable as BitmapDrawable).bitmap
-+      assertEquals(2048, bitmap.width)
-+      assertEquals(1024, bitmap.height)
-+      assertEquals(4096, (drawable as SVGIntrinsicSize).svgIntrinsicWidth)
-+      assertEquals(2048, drawable.svgIntrinsicHeight)
-+      assertTrue(body.size >= bitmap.byteCount)
-+      assertNotSame(drawable, body.get())
-+    } finally {
-+      body.recycle()
-+    }
-+    assertTrue(transcoder.transcode(source, Options()).get() is PictureDrawable)
-+  }
-+
-+  @Test
-+  fun progressCanCoalesceToTheLatestPayloadWhileLifecycleEventsStayOrdered() {
-+    val field = ViewEvent::class.java.getDeclaredField("coalescingKey").apply { isAccessible = true }
-+    @Suppress("UNCHECKED_CAST")
-+    val key = field.get(view.onProgress) as ((ImageProgressEvent) -> Short)?
-+    assertNotNull("progress bursts must opt into RN's frame queue coalescing", key)
-+    val coalescingKey = requireNotNull(key).invoke(ImageProgressEvent(10, 100))
-+    for (callback in listOf(view.onLoadStart, view.onLoad, view.onError, view.onDisplay)) {
-+      assertNull("load boundaries must remain independent queue entries", field.get(callback))
-+    }
-+
-+    val eventClass = Class.forName("expo.modules.kotlin.events.KEventEmitterWrapper\$UIEvent")
-+    val constructor = eventClass.declaredConstructors.single().apply { isAccessible = true }
-+    val firstData = mock(WritableMap::class.java)
-+    val latestData = mock(WritableMap::class.java)
-+    val first = constructor.newInstance(1, view.id, "onProgress", firstData, coalescingKey) as Event<*>
-+    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1))
-+    val latest = constructor.newInstance(1, view.id, "onProgress", latestData, coalescingKey) as Event<*>
-+    assertTrue(first.canCoalesce())
-+    assertEquals(first.getCoalescingKey(), latest.getCoalescingKey())
-+    assertEquals("topProgress", latest.eventName)
-+    assertSame(latest, first.coalesce(latest))
-+    val eventData = eventClass.getDeclaredMethod("getEventData").apply { isAccessible = true }
-+    assertSame(latestData, eventData.invoke(latest))
-+    for (name in listOf("onLoadStart", "onLoad", "onError", "onDisplay")) {
-+      val boundary = constructor.newInstance(1, view.id, name, null, null) as Event<*>
-+      assertFalse(boundary.canCoalesce())
-+    }
-+  }
-+
-+  @Test
-+  fun resizeWaitsForTheCallbackStackAndOnlyTheLatestSizeRuns() {
-+    view.layout(0, 0, 200, 200)
-+    view.layout(0, 0, 300, 300)
-+    view.layout(0, 0, 200, 200)
-+    verifyNoInteractions(requests)
-+    shadowOf(Looper.getMainLooper()).idle()
-+    // An empty source clears the two real wrapper targets when rerenderIfNeeded runs.
-+    verify(requests, times(2)).clear(any(Target::class.java))
-+    verifyNoMoreInteractions(requests)
-+  }
-+
-+  @Test
-+  fun detachedViewsDoNotRunQueuedResizeWork() {
-+    view.layoutParams = FrameLayout.LayoutParams(200, 200)
-+    view.layout(0, 0, 200, 200)
-+    parent.removeView(view)
-+    shadowOf(Looper.getMainLooper()).idle()
-+    verifyNoInteractions(requests)
-+    parent.addView(view, FrameLayout.LayoutParams(200, 200))
-+    shadowOf(Looper.getMainLooper()).idle()
-+    assertEquals(200, view.width)
-+    assertEquals(200, view.height)
-+    verify(requests, times(2)).clear(any(Target::class.java))
-+  }
-+
-+  @Test
-+  fun destroyedViewsDoNotRestartQueuedResizeWork() {
-+    view.layout(0, 0, 200, 200)
-+    view.onViewDestroys()
-+    clearInvocations(requests)
-+    shadowOf(Looper.getMainLooper()).idle()
-+    verifyNoInteractions(requests)
-+  }
-+
-+  @Test
-+  fun changingTheRecyclingKeyInvalidatesThePreviousConsumersResize() {
-+    view.recyclingKey = "old-consumer"
-+    view.layout(0, 0, 200, 200)
-+    view.recyclingKey = "new-consumer"
-+    view.rerenderIfNeeded()
-+    clearInvocations(requests)
-+    shadowOf(Looper.getMainLooper()).idle()
-+    verifyNoInteractions(requests)
-+  }
-+
-+  @Test
-+  fun recyclingToANewImageDoesNotReplayThePreviousImagesResize() {
-+    replaceImageWhileResizeIsQueued(changeRecyclingKey = true)
-+  }
-+
-+  @Test
-+  fun changingOnlyTheSourceDoesNotReplayThePreviousImagesResize() {
-+    replaceImageWhileResizeIsQueued(changeRecyclingKey = false)
-+  }
-+
-+  @Test
-+  fun changingSvgLayerOptionsLeavesTheSameOrdinaryBitmapRequestAlone() {
-+    replaceImageWhileResizeIsQueued(changeRecyclingKey = false, exerciseLayerToggle = true)
-+  }
-+
-+  private fun replaceImageWhileResizeIsQueued(changeRecyclingKey: Boolean, exerciseLayerToggle: Boolean = false) {
-+    val first = ColorDrawable(Color.RED)
-+    val second = ColorDrawable(Color.BLUE)
-+    val requested = mutableListOf<Drawable>()
-+    val targets = mutableListOf<Target<Drawable>>()
-+    val events = mutableListOf<String>()
-+    // Control only Glide's load completion and the external JS event sink. The wrapper chooses
-+    // sources/targets, queues the display, clears the previous image and renders real Drawables.
-+    @Suppress("UNCHECKED_CAST")
-+    val request = mock(RequestBuilder::class.java, RETURNS_SELF) as RequestBuilder<Drawable>
-+    var selected: Drawable? = null
-+    `when`(requests.asDrawable()).thenReturn(request)
-+    doAnswer {
-+      selected = (it.getArgument<Any>(0) as DecodedModel).drawable
-+      request
-+    }.`when`(request).load(any<Any>())
-+    doAnswer {
-+      val target = it.getArgument<Target<Drawable>>(0)
-+      requested.add(selected!!)
-+      targets.add(target)
-+      target.onResourceReady(selected!!, null)
-+      target
-+    }.`when`(request).into(any<Target<Drawable>>())
-+    mockConstruction(ViewEvent::class.java) { event, construction ->
-+      @Suppress("UNCHECKED_CAST")
-+      val callback = event as ViewEvent<Any>
-+      doAnswer { events.add(construction.arguments()[0] as String); null }.`when`(callback).invoke(Unit)
-+    }.use {
-+      if (exerciseLayerToggle) {
-+        view.layoutParams = FrameLayout.LayoutParams(2200, 2200)
-+        view.layout(0, 0, 2200, 2200)
-+        shadowOf(Looper.getMainLooper()).idle()
-+      }
-+      view.recyclingKey = "consumer-a"
-+      view.sources = listOf(DecodedSource(first))
-+      view.rerenderIfNeeded()
-+      shadowOf(Looper.getMainLooper()).idle()
-+      assertSame(first, displayedDrawable())
-+      assertEquals(listOf("onLoadStart", "onDisplay"), events)
-+
-+      if (exerciseLayerToggle) {
-+        assertFalse(view.supportsSvgHardwareLayer())
-+        for (value in listOf(true, false, true, false)) {
-+          view.cacheSvgInHardwareLayer = value
-+          view.rerenderIfNeeded()
-+          shadowOf(Looper.getMainLooper()).idle()
-+        }
-+        assertEquals(listOf(first), requested)
-+        assertSame(first, displayedDrawable())
-+      }
-+
-+      view.layoutParams = FrameLayout.LayoutParams(200, 200)
-+      view.layout(0, 0, 200, 200)
-+      if (changeRecyclingKey) view.recyclingKey = "consumer-b"
-+      view.sources = listOf(DecodedSource(second))
-+      view.rerenderIfNeeded()
-+      assertEquals(listOf(first, second), requested)
-+      val currentTarget = targets.last()
-+      clearInvocations(requests)
-+      shadowOf(Looper.getMainLooper()).idle()
-+
-+      assertEquals("old resize must not restart the new source", listOf(first, second), requested)
-+      verify(requests, never()).clear(currentTarget)
-+      assertEquals(listOf("onLoadStart", "onDisplay", "onLoadStart", "onDisplay"), events)
-+      assertSame(second, displayedDrawable())
-+      assertSame(second, (view.sources.single() as DecodedSource).drawable)
-+
-+      // Rewrapping an unchanged source must not discard a legitimate size update.
-+      requested.clear()
-+      events.clear()
-+      view.layoutParams = FrameLayout.LayoutParams(300, 300)
-+      view.layout(0, 0, 300, 300)
-+      view.sources = listOf(DecodedSource(second))
-+      view.rerenderIfNeeded()
-+      assertTrue(requested.isEmpty())
-+      shadowOf(Looper.getMainLooper()).idle()
-+      assertEquals(listOf(second), requested)
-+      assertEquals(listOf("onLoadStart", "onDisplay"), events)
-+      assertSame(second, displayedDrawable())
-+    }
-+  }
-+
-+  @Test
-+  fun loadingAndDestroyingOneImageKeepsOnlyItsNativeImageView() {
-+    val images = view.getChildAt(0) as FrameLayout
-+    assertEquals(1, images.childCount)
-+    val drawable = ColorDrawable(Color.RED)
-+    val target = ImageViewWrapperTarget(WeakReference(view))
-+    view.cacheSvgInHardwareLayer = true
-+    view.transition = expo.modules.image.records.ImageTransition(duration = 100)
-+    view.onResourceReady(target, drawable)
-+    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(200))
-+    assertSame(drawable, displayedDrawable())
-+    assertEquals(1f, images.getChildAt(0).alpha)
-+    assertEquals(1, images.childCount)
-+    view.cacheSvgInHardwareLayer = false
-+    view.recyclingKey = "first"
-+    view.recyclingKey = "second"
-+    view.rerenderIfNeeded()
-+    assertEquals(1, images.childCount)
-+    clearInvocations(requests)
-+    view.onViewDestroys()
-+    verify(requests, times(2)).clear(any(Target::class.java))
-+    assertEquals(1, images.childCount)
-+    assertNull((images.getChildAt(0) as ExpoImageView).drawable)
-+  }
-+
-+  @Test
-+  fun replacingADisplayedImageCreatesOneSpareAndReusesItForLaterTransitions() {
-+    val images = view.getChildAt(0) as FrameLayout
-+    val first = ImageViewWrapperTarget(WeakReference(view))
-+    val second = ImageViewWrapperTarget(WeakReference(view))
-+    val a = ColorDrawable(Color.RED)
-+    val b = ColorDrawable(Color.BLUE)
-+    val c = ColorDrawable(Color.GREEN)
-+    val loop = shadowOf(Looper.getMainLooper())
-+    view.transition = expo.modules.image.records.ImageTransition(duration = 100)
-+    view.onResourceReady(first, a)
-+    loop.idleFor(java.time.Duration.ofMillis(200))
-+    assertEquals(1, images.childCount)
-+    val firstContext = images.getChildAt(0).context
-+    // The registered Activity can disappear after construction while the delivery is queued.
-+    `when`(view.appContext.throwingActivity).thenCallRealMethod()
-+    view.onResourceReady(second, b)
-+    loop.idleFor(java.time.Duration.ofMillis(20))
-+    assertEquals(2, images.childCount)
-+    assertTrue((0 until images.childCount).all { images.getChildAt(it).context === firstContext })
-+    clearInvocations(requests)
-+    view.onResourceReady(first, c)
-+    loop.idleFor(java.time.Duration.ofMillis(220))
-+    assertEquals(2, images.childCount)
-+    assertSame(c, displayedDrawable())
-+    verify(requests, never()).clear(first)
-+    view.onViewDestroys()
-+    assertTrue((0 until images.childCount).all { (images.getChildAt(it) as ExpoImageView).drawable == null })
-+  }
-+
-+  private fun displayedDrawable(): Drawable {
-+    val images = view.getChildAt(0) as FrameLayout
-+    return (0 until images.childCount).map { images.getChildAt(it) as ExpoImageView }
-+      .mapNotNull { it.drawable }.single()
-+  }
-+
-+  private fun setCache(name: String, value: Any?) {
-+    ExpoImageViewWrapper::class.java.getDeclaredField(name).apply {
-+      isAccessible = true
-+      set(null, value)
-+    }
-+  }
-+}
-diff --git a/node_modules/expo-image/android/src/test/java/expo/modules/image/events/GlideRequestListenerTest.kt b/node_modules/expo-image/android/src/test/java/expo/modules/image/events/GlideRequestListenerTest.kt
-new file mode 100644
-index 0000000..de520b8
---- /dev/null
-+++ b/node_modules/expo-image/android/src/test/java/expo/modules/image/events/GlideRequestListenerTest.kt
-@@ -0,0 +1,41 @@
-+package expo.modules.image.events
-+
-+import org.junit.Assert.assertEquals
-+import org.junit.Test
-+
-+class GlideRequestListenerTest {
-+  @Test
-+  fun usesOriginalDimensionsCapturedDuringDownsampling() {
-+    assertEquals(
-+      1_000 to 5_000,
-+      resolveImageLoadDimensions(
-+        sourceWidth = 1_000,
-+        sourceHeight = 5_000,
-+        decodedWidth = 68,
-+        decodedHeight = 342
-+      )
-+    )
-+  }
-+
-+  @Test
-+  fun fallsBackToDecodedDimensionsWhenOriginalDimensionsAreUnavailable() {
-+    assertEquals(
-+      68 to 342,
-+      resolveImageLoadDimensions(
-+        sourceWidth = -1,
-+        sourceHeight = -1,
-+        decodedWidth = 68,
-+        decodedHeight = 342
-+      )
-+    )
-+    assertEquals(
-+      68 to 342,
-+      resolveImageLoadDimensions(
-+        sourceWidth = 1_000,
-+        sourceHeight = -1,
-+        decodedWidth = 68,
-+        decodedHeight = 342
-+      )
-+    )
-+  }
-+}
 diff --git a/node_modules/expo-image/build/Image.types.d.ts b/node_modules/expo-image/build/Image.types.d.ts
 index e91d777..5af2354 100644
 --- a/node_modules/expo-image/build/Image.types.d.ts

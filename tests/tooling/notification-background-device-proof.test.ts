@@ -8,6 +8,7 @@ import {
   nativeCompletion,
   verifyJobHistory
 } from '../../scripts/run-notification-background-device-proof.mjs';
+import { expectProofCauses, type ProofOutcome } from './proofErrors';
 
 async function runBackgroundFixture({
   body,
@@ -105,7 +106,7 @@ async function runBackgroundFixture({
       }
     }
   }));
-  let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
+  let outcome: ProofOutcome = { kind: 'passed' };
   try {
     const { runNotificationBackgroundProof } =
       await import('../../scripts/run-notification-background-device-proof.mjs');
@@ -138,10 +139,7 @@ describe('notification background runner cleanup', () => {
     const stop = new Error('Stop failed');
     const result = await runBackgroundFixture({ body: { error: 0 }, stop: { error: stop } });
     expect(result.grants).toBe(2);
-    if (result.outcome.kind === 'failed') expect(result.outcome.error).toBeInstanceOf(AggregateError);
-    if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof AggregateError))
-      throw new Error('Expected both causes');
-    expect(result.outcome.error.errors).toEqual([0, stop]);
+    expectProofCauses(result.outcome, 0, stop);
   });
 
   it('retains the primary when evidence collection also fails', async () => {
@@ -149,10 +147,7 @@ describe('notification background runner cleanup', () => {
     const observation = new Error('Job snapshot failed');
     const result = await runBackgroundFixture({ body: { error: body }, observation: { error: observation } });
     expect(result.grants).toBe(2);
-    if (result.outcome.kind === 'failed') expect(result.outcome.error).toBeInstanceOf(AggregateError);
-    if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof AggregateError))
-      throw new Error('Expected body and evidence failure');
-    expect(result.outcome.error.errors).toEqual([body, observation]);
+    expectProofCauses(result.outcome, body, observation);
   });
 
   it('attempts task cleanup, stop and permission restoration and retains every unknown cause', async () => {
@@ -165,18 +160,13 @@ describe('notification background runner cleanup', () => {
     });
     expect(result.grants).toBe(2);
     expect(result.operations.filter((operation) => operation.startsWith('shell am start '))).toHaveLength(3);
-    if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof AggregateError))
-      throw new Error('Expected all causes');
-    expect(result.outcome.error.errors).toEqual([false, null, undefined, 0]);
+    expectProofCauses(result.outcome, false, null, undefined, 0);
   });
 
   it('retains the original checkpoint failure when failure-report writing fails', async () => {
     const body = new Error('Body failed');
     const result = await runBackgroundFixture({ body: { error: body }, report: { error: false } });
-    if (result.outcome.kind === 'failed') expect(result.outcome.error).toBeInstanceOf(AggregateError);
-    if (result.outcome.kind !== 'failed' || !(result.outcome.error instanceof AggregateError))
-      throw new Error('Expected original and report failure');
-    expect(result.outcome.error.errors).toEqual([body, false]);
+    expectProofCauses(result.outcome, body, false);
   });
 });
 

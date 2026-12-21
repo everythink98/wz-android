@@ -1,10 +1,13 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
+  focusedDetailTree,
+  renderWithQuery,
+  authorizedNotificationGateway,
+  renderNotificationDetail,
   notificationGateway,
   mockDetailNavigationProps,
   notification,
-  notificationDetailTree,
   type FocusTestStackParamList,
   FocusTestStack,
   routeRuntime
@@ -29,10 +32,9 @@ import {
 } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
-import { createNotificationGateway } from '@/sources/notificationGateway';
+
 import { notificationAdapters } from '@/sources/notificationAdapters';
-import { QueryTestWrapper } from '../QueryTestWrapper';
-import { pressLabels, act, fireEvent, render, waitFor } from '../render';
+import { pressLabels, act, fireEvent, waitFor } from '../render';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { testForumUser } from '../../helpers/topicFixtures';
 
@@ -47,24 +49,9 @@ describe('notification read lifecycle', () => {
     const gateway = notificationGateway({ loadDetail, markRead });
     const runtime = routeRuntime(gateway);
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer ref={navigation}>
-          <FocusTestStack.Navigator initialRouteName="NotificationDetail">
-            <FocusTestStack.Screen
-              name="NotificationDetail"
-              initialParams={{ notification, identityKey: 'nodeseek:new-account' }}
-            >
-              {(props) => (
-                <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />
-              )}
-            </FocusTestStack.Screen>
-            <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
-          </FocusTestStack.Navigator>
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-    const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
+    const tree = (value: NotificationRouteRuntimeValue) =>
+      focusedDetailTree(value, notification, navigation, 'nodeseek:new-account');
+    const view = await renderWithQuery(tree(runtime));
     return {
       view,
       navigation,
@@ -80,7 +67,7 @@ describe('notification read lifecycle', () => {
       const markRead = jest
         .fn<NotificationGateway['markRead']>()
         .mockImplementationOnce(
-          (_item, _detail, _identity, signal) =>
+          (_item, _detail, { signal }) =>
             new Promise((_resolve, reject) => {
               signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
             })
@@ -92,10 +79,10 @@ describe('notification read lifecycle', () => {
         updateRuntime(
           change === 'identity-pending'
             ? { ...runtime, identityKeys: {}, activeSources: [] }
-            : { ...runtime, enabledNotificationSources: [], activeSources: [] }
+            : { ...runtime, visibleNotificationSources: [], activeSources: [] }
         )
       );
-      expect(markRead.mock.calls[0][3]!.aborted).toBe(true);
+      expect(markRead.mock.calls[0][2].signal.aborted).toBe(true);
       await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
       await actAndWait(() => updateRuntime(runtime));
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
@@ -107,7 +94,7 @@ describe('notification read lifecycle', () => {
     const markRead = jest
       .fn<NotificationGateway['markRead']>()
       .mockImplementationOnce(
-        (_item, _detail, _identity, signal) =>
+        (_item, _detail, { signal }) =>
           new Promise((_resolve, reject) => {
             signal!.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
           })
@@ -116,7 +103,7 @@ describe('notification read lifecycle', () => {
     const { navigation, runtime } = await renderReadLifecycle(markRead);
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
     await act(async () => navigation.navigate('Other'));
-    expect(markRead.mock.calls[0][3]!.aborted).toBe(true);
+    expect(markRead.mock.calls[0][2].signal.aborted).toBe(true);
     await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
     await act(async () => navigation.goBack());
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
@@ -150,7 +137,7 @@ describe('notification read lifecycle', () => {
         return jsonTextResponse({ success: true });
       };
       const adapter = notificationAdapters.nodeseek;
-      const gateway = createNotificationGateway({
+      const gateway = authorizedNotificationGateway({
         adapters: {
           ...notificationAdapters,
           nodeseek: {
@@ -158,9 +145,7 @@ describe('notification read lifecycle', () => {
             loadDetail: async (item) => ({ notification: item, title: item.id, contentText: 'detail ' + item.id })
           }
         },
-        readAccess: () => ({ identityKey, userId: '7', fetcher }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        readAccess: () => ({ identityKey, userId: '7', fetcher })
       });
       const runtime = {
         ...routeRuntime(gateway),
@@ -180,9 +165,7 @@ describe('notification read lifecycle', () => {
           userId: '7',
           fetcher: async () => jsonTextResponse({ replyList: [{ id: row, ...target, viewed: false }] })
         });
-        const view = await render(notificationDetailTree(runtime, { notification: page.items[0]!, identityKey }), {
-          wrapper: QueryTestWrapper
-        });
+        const view = await renderNotificationDetail(runtime, { notification: page.items[0]!, identityKey });
         await view.findByText('detail ' + page.items[0]!.id);
         return view;
       };
@@ -209,10 +192,7 @@ describe('notification read lifecycle', () => {
       .mockResolvedValueOnce(detail)
       .mockReturnValueOnce(reloaded.promise);
     const runtime = routeRuntime(notificationGateway({ loadDetail, markRead }));
-    const open = () =>
-      render(notificationDetailTree(runtime, { notification, identityKey: 'nodeseek:new-account' }), {
-        wrapper: QueryTestWrapper
-      });
+    const open = () => renderNotificationDetail(runtime, { notification, identityKey: 'nodeseek:new-account' });
     const first = await open();
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
     const second = await open();
@@ -220,7 +200,7 @@ describe('notification read lifecycle', () => {
     await actResolveAndWait(reloaded, () => reloaded.promise, { ...detail, contentText: 'new detail' });
     expect(await second.findByText('new detail')).toBeTruthy();
     await second.unmount();
-    expect(markRead.mock.calls[0][3]?.aborted).toBe(false);
+    expect(markRead.mock.calls[0][2].signal.aborted).toBe(false);
     await actResolveAndWait(pending, () => pending.promise, { confirmed: true });
     expect(markRead).toHaveBeenCalledTimes(1);
     await first.unmount();
@@ -259,11 +239,9 @@ describe('notification read lifecycle', () => {
         remoteGroup: 'at-me',
         remoteReadId: String(id)
       };
-      const gateway = createNotificationGateway({
+      const gateway = authorizedNotificationGateway({
         readAccess: () => ({ identityKey, userId, fetcher }),
-        requestSessionEpoch: () => sessionEpoch,
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        requestSessionEpoch: () => sessionEpoch
       });
       const runtime = {
         ...routeRuntime(gateway),
@@ -276,9 +254,7 @@ describe('notification read lifecycle', () => {
         identitySignature: identityKey
       };
       const nextTitle = 'Topic ' + (detailReads + 1);
-      const view = await render(notificationDetailTree(runtime, { notification: item, identityKey }), {
-        wrapper: QueryTestWrapper
-      });
+      const view = await renderNotificationDetail(runtime, { notification: item, identityKey });
       expect(await view.findByText(nextTitle)).toBeTruthy();
       return view;
     };
@@ -337,20 +313,16 @@ describe('notification read lifecycle', () => {
     };
     const loadDetail = jest.fn(async () => ({ notification: item, title: item.title, contentText: 'detail' }));
     const identityKey = 'nodeseek:7';
-    const gateway = createNotificationGateway({
+    const gateway = authorizedNotificationGateway({
       adapters: { ...notificationAdapters, nodeseek: { ...notificationAdapters.nodeseek, loadDetail } },
-      readAccess: () => ({ identityKey, userId: '7', fetcher }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      readAccess: () => ({ identityKey, userId: '7', fetcher })
     });
     const runtime = {
       ...routeRuntime(gateway),
       identityKeys: { nodeseek: identityKey },
       identitySignature: identityKey
     };
-    const view = await render(notificationDetailTree(runtime, { notification: item, identityKey }), {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderNotificationDetail(runtime, { notification: item, identityKey });
     try {
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
       await act(async () => focusManager.setFocused(false));
@@ -397,7 +369,7 @@ describe('notification read lifecycle', () => {
       await pressLabels(view, '重试已读状态', '重试已读状态');
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
       expect(loadDetail).toHaveBeenCalledTimes(before + 1);
-      const signal = markRead.mock.calls[1][3]!;
+      const signal = markRead.mock.calls[1][2].signal;
       await actAndWait(() =>
         appQueryClient.invalidateQueries({
           queryKey: forumQueryKeys.notificationDetail({
@@ -482,8 +454,9 @@ describe('notification read lifecycle', () => {
     function Harness() {
       const runtime = useNotificationsRuntime({
         appActive: true,
-        contentSourcesReady: true,
-        enabledNotificationSources: ['nodeseek', 'linuxdo'],
+        hasCommittedSourceSettings: true,
+        visibleNotificationSources: ['nodeseek', 'linuxdo'],
+        persistedNotificationAccess: { enabled: ['nodeseek', 'linuxdo'], disableCounts: {} },
         fetcher,
         getLinuxDoUserAgent: () => 'test',
         getNodeSeekUserAgent: () => 'test',
@@ -518,7 +491,7 @@ describe('notification read lifecycle', () => {
       identityKey: 'nodeseek:41',
       sessionEpoch: 0
     });
-    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(<Harness />);
     try {
       await waitFor(() => expect(linuxDoSignals).toHaveLength(1));
       await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(2));

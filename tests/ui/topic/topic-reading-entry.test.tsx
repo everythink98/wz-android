@@ -1,3 +1,4 @@
+import { queryPlan } from '../../helpers/readPlans';
 import {
   firstTopic,
   firstReply,
@@ -25,6 +26,24 @@ import { createDiscourseReadingRuntime } from '@/platform/query/discourseReading
 import { RequestCanceledError } from '@/platform/network/request';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
+function observedReadingWindow(reading: ReturnType<typeof createAliceReadingRuntime>, lastReadPostNumber = 180) {
+  const topic = { ...firstTopic, source: 'linuxdo' as const };
+  reading.observe([{ topicId: '1', lastReadPostNumber, highestPostNumber: 200 }], reading.startRequest());
+  return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
+}
+
+function pendingVisit(
+  reading: ReturnType<typeof createAliceReadingRuntime>,
+  registration: Promise<void>,
+  snapshot: { topicId: string; lastReadPostNumber: number; highestPostNumber: number }
+) {
+  return jest.fn<ReadGateway['getTopicReading']>(async () => {
+    const request = reading.startRequest();
+    await registration;
+    reading.observe([snapshot], request);
+    return snapshot;
+  });
+}
 describe('topic reading entry', () => {
   setupTopicReads();
 
@@ -42,6 +61,7 @@ describe('topic reading entry', () => {
       let epoch = 1;
       const getSessionEpochs = () => ({ ...initialForumSessionEpochs, linuxdo: epoch });
       const reading = createDiscourseReadingRuntime({
+        onVerificationRequired: () => undefined,
         queryClient: appQueryClient,
         scope: () => account,
         send: async () => undefined
@@ -68,7 +88,7 @@ describe('topic reading entry', () => {
       await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(2));
       expect(hook.result.current.controller.readingRuntime).toBeUndefined();
       expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
-      expect(hook.result.current.controller.readingEntry.positionReady).toBe(true);
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
       expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['start']);
       expectNoCalls({ getTopicReading, commit });
       await act(async () => hook.unmount());
@@ -108,7 +128,12 @@ describe('topic reading entry', () => {
         })
     );
     const send = jest.fn(async () => undefined);
-    const reading = createDiscourseReadingRuntime({ queryClient: appQueryClient, scope: () => 'alice', send });
+    const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
+      queryClient: appQueryClient,
+      scope: () => 'alice',
+      send
+    });
     const hook = await renderTopicController({
       topic,
       commitReaderData: commit,
@@ -143,6 +168,7 @@ describe('topic reading entry', () => {
     let linuxdo = 0;
     let appActive = true;
     const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
       queryClient: appQueryClient,
       scope: () => account,
       send: async () => undefined
@@ -204,7 +230,7 @@ describe('topic reading entry', () => {
             target: { floor: 181 }
           })
         );
-        expect(hook.result.current.controller.readingEntry.windowReady).toBe(false);
+        expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(false);
       }
       if (entry === 'backgrounds after detail') {
         appActive = false;
@@ -231,7 +257,7 @@ describe('topic reading entry', () => {
       );
       if (adoptsPrefetch || usesFallback) {
         await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(181));
-        expect(hook.result.current.controller.readingEntry.windowReady).toBe(true);
+        expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
         expect(hook.result.current.controller.readingEntry.location?.kind).toBe('reply');
         expect(getReplies).toHaveBeenCalledTimes(usesFallback ? 2 : 1);
         if (usesFallback) {
@@ -263,21 +289,11 @@ describe('topic reading entry', () => {
     try {
       const hook = await renderTopicController({
         topic,
-        readGateway: {
-          reading,
-          getTopic: async () => {
-            reading.observe(
-              [{ topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 }],
-              reading.startRequest()
-            );
-            return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
-          },
-          getReplies
-        }
+        readGateway: { reading, getTopic: async () => observedReadingWindow(reading), getReplies }
       });
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
-      await waitForState(() => expect(hook.result.current.controller.readingEntry.positionReady).toBe(true));
-      expect(hook.result.current.controller.readingEntry.windowReady).toBe(true);
+      await waitForState(() => expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true));
+      expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
       expect(getReplies).toHaveBeenCalledTimes(1);
       await hook.unmount();
     } finally {
@@ -290,10 +306,7 @@ describe('topic reading entry', () => {
     async (entry) => {
       const topic = { ...firstTopic, source: 'linuxdo' as const };
       const reading = createAliceReadingRuntime();
-      const getTopic = jest.fn<TestGetTopic>(async () => {
-        reading.observe([{ topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 }], reading.startRequest());
-        return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
-      });
+      const getTopic = jest.fn<TestGetTopic>(async () => observedReadingWindow(reading));
       const getTopicReading = jest.fn<ReadGateway['getTopicReading']>();
       const requests: { signal?: AbortSignal; finish: (page: RepliesResponse) => void }[] = [];
       const getReplies = jest.fn<TestGetReplies>(
@@ -310,13 +323,13 @@ describe('topic reading entry', () => {
       const page: RepliesResponse = lastReplyPage([{ ...firstReply, floor: 181 }], 10);
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
       expect(hook.result.current.controller.readingEntry.location).toEqual({ kind: 'reply', target });
-      expect(hook.result.current.controller.readingEntry.windowReady).toBe(entry === 'explicit');
+      expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(entry === 'explicit');
       active = false;
       await act(async () => hook.rerender(undefined));
       expect(requests[0].signal?.aborted).toBe(true);
       await act(async () => requests[0].finish(page));
       expect(hook.result.current.controller.readingEntry.location).toEqual({ kind: 'reply', target });
-      expect(hook.result.current.controller.readingEntry.positionReady).toBe(false);
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
       active = true;
       await act(async () => hook.rerender(undefined));
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
@@ -326,8 +339,8 @@ describe('topic reading entry', () => {
       ]);
       await act(async () => requests[1].finish(page));
       await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(181));
-      expect(hook.result.current.controller.readingEntry.windowReady).toBe(true);
-      expect(hook.result.current.controller.readingEntry.positionReady).toBe(false);
+      expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
       active = false;
       await act(async () => hook.rerender(undefined));
       active = true;
@@ -340,6 +353,36 @@ describe('topic reading entry', () => {
     }
   );
 
+  it('accepts viewport feedback only for the current jump, even to the same floor (TOPIC-03)', async () => {
+    const topic = { ...firstTopic, source: 'linuxdo' as const };
+    const reading = createAliceReadingRuntime();
+    const location = { kind: 'reply', target: { floor: 58 } } as const;
+    const getReplies = jest.fn<TestGetReplies>(async () => lastReplyPage([replyAt(58)], 3));
+    let request = 1;
+    const hook = await renderTopicController({
+      topic,
+      location,
+      getLocationRequestId: () => request,
+      readGateway: { reading, getTopic: async () => ({ ...firstDetail, ...topic }), getReplies }
+    });
+    try {
+      await waitForReplies(hook, [replyAt(58)]);
+      const previous = hook.result.current.controller.readingEntry;
+      request++;
+      await hook.rerender(undefined);
+      await act(() => previous.onViewportConfirmed());
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
+      await act(() => previous.failed());
+      expect(hook.result.current.controller.readingEntry.location).toEqual(location);
+      await act(() => hook.result.current.controller.readingEntry.onViewportConfirmed());
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
+      expect(getReplies).toHaveBeenCalledTimes(1);
+    } finally {
+      await hook.unmount();
+      reading.dispose();
+    }
+  });
+
   it('keeps a replacement reading target pending when the obsolete window finishes', async () => {
     const topic = { ...firstTopic, source: 'linuxdo' as const };
     const reading = createAliceReadingRuntime();
@@ -349,14 +392,7 @@ describe('topic reading entry', () => {
     const hook = await renderTopicController({
       topic,
       getLocation: () => location,
-      readGateway: {
-        reading,
-        getTopic: async () => {
-          reading.observe([{ topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 }], reading.startRequest());
-          return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
-        },
-        getReplies
-      }
+      readGateway: { reading, getTopic: async () => observedReadingWindow(reading), getReplies }
     });
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
     location = { kind: 'reply', target: { floor: 195 } };
@@ -365,12 +401,12 @@ describe('topic reading entry', () => {
     const page = (floor: number): RepliesResponse => lastReplyPage([{ ...firstReply, floor }], 10);
     await act(async () => requests[0](page(181)));
     expect(hook.result.current.controller.readingEntry.location).toEqual(location);
-    expect(hook.result.current.controller.readingEntry.positionReady).toBe(false);
-    expect(hook.result.current.controller.readingEntry.windowReady).toBe(false);
+    expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
+    expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(false);
     expect(hook.result.current.controller.topicReplies).toEqual([]);
     await act(async () => requests[1](page(195)));
     await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(195));
-    expect(hook.result.current.controller.readingEntry.windowReady).toBe(true);
+    expect(hook.result.current.controller.readingEntry.canResolveTarget).toBe(true);
     expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target', 'target']);
     await act(async () => hook.unmount());
     reading.dispose();
@@ -385,12 +421,9 @@ describe('topic reading entry', () => {
       const getReplies = jest.fn<TestGetReplies>(() => pending.promise);
       const getTopic: jest.Mock<TestGetTopic> = jest.fn<TestGetTopic>(async () => {
         if (outcome === 'failed' && getTopic.mock.calls.length === 2) throw new Error('offline');
-        reading.observe([{ topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 }], reading.startRequest());
         return {
-          ...firstDetail,
-          ...topic,
+          ...observedReadingWindow(reading),
           replies: getTopic.mock.calls.length === 1 ? [] : [{ ...firstReply, floor: 2 }],
-          replyCount: 199,
           replyCompleteness: 'complete'
         };
       });
@@ -399,7 +432,7 @@ describe('topic reading entry', () => {
       await actAndWait(() => expect(hook.result.current.controller.refreshWholeTopic()).resolves.toBe(outcome));
       await act(async () => pending.resolve(lastReplyPage([{ ...firstReply, floor: 181 }], 10)));
       expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(outcome === 'failed' ? undefined : 2);
-      expect(hook.result.current.controller.readingEntry.positionReady).toBe(true);
+      expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
       expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
       expect(hook.result.current.controller.topicDetail?.contentHtml).toBe(firstDetail.contentHtml);
       expect(getReplies).toHaveBeenCalledTimes(1);
@@ -429,16 +462,13 @@ describe('topic reading entry', () => {
         if (outcome === 'failed') throw new Error('offline');
         return page;
       });
-      const getTopic = jest.fn<TestGetTopic>(async () => {
-        reading.observe([{ topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 }], reading.startRequest());
-        return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
-      });
+      const getTopic = jest.fn<TestGetTopic>(async () => observedReadingWindow(reading));
       const hook = await renderTopicController({ topic, readGateway: { reading, getTopic, getReplies } });
       try {
         await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
-        expect(hook.result.current.controller.readingEntry.positionReady).toBe(false);
+        expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(false);
         await actAndWait(() => expect(hook.result.current.controller.refreshTopicReplies()).resolves.toBe(outcome));
-        expect(hook.result.current.controller.readingEntry.positionReady).toBe(true);
+        expect(hook.result.current.controller.readingEntry.canShowTopic).toBe(true);
         await act(async () => pending.resolve({ ...page, items: [{ ...firstReply, floor: 181 }] }));
         expect(hook.result.current.controller.readingEntry.location).toBeUndefined();
         expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(outcome === 'completed' ? 2 : undefined);
@@ -453,6 +483,7 @@ describe('topic reading entry', () => {
     const topic = { ...firstTopic, source: 'linuxdo' as const };
     let now = 0;
     const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
       queryClient: appQueryClient,
       scope: () => 'alice',
       send: async () => undefined,
@@ -465,12 +496,10 @@ describe('topic reading entry', () => {
       replies: [{ ...firstReply, floor: 12 }],
       replyCompleteness: 'complete'
     }));
-    const getTopicReading = jest.fn<ReadGateway['getTopicReading']>(async () => {
-      const request = reading.startRequest();
-      await registration.promise;
-      const snapshot = { topicId: topic.id, lastReadPostNumber: 30, highestPostNumber: 40 };
-      reading.observe([snapshot], request);
-      return snapshot;
+    const getTopicReading = pendingVisit(reading, registration.promise, {
+      topicId: topic.id,
+      lastReadPostNumber: 30,
+      highestPostNumber: 40
     });
     const getReplies = jest.fn<TestGetReplies>();
     const gateway = { reading, getTopic, getTopicReading, getReplies };
@@ -489,8 +518,8 @@ describe('topic reading entry', () => {
       expect(getTopicReading).toHaveBeenCalledTimes(1);
       expect(second.result.current.controller.readingEntry).toMatchObject({
         ready: true,
-        windowReady: true,
-        positionReady: false,
+        canResolveTarget: true,
+        canShowTopic: false,
         anchor
       });
       await act(async () => registration.resolve());
@@ -512,6 +541,7 @@ describe('topic reading entry', () => {
       const topic = { ...firstTopic, source: 'linuxdo' as const, replyCount: 100 };
       const openingReply = { ...firstReply, floor: 2 };
       const reading = createDiscourseReadingRuntime({
+        onVerificationRequired: () => undefined,
         queryClient: appQueryClient,
         scope: () => 'alice',
         send: async () => undefined,
@@ -546,7 +576,7 @@ describe('topic reading entry', () => {
       await waitFor(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(2));
       const key = forumQueryKeys.replies(first.result.current.controller.topicQueryKey, 'oldest', 'authenticated:0');
       await actAndWait(() =>
-        expect(first.result.current.controller.locateReply({ floor: 58 })).resolves.toBe('completed')
+        expect(first.result.current.controller.requestReplyLocation({ floor: 58 })).resolves.toBe('window-ready')
       );
       await waitForState(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(58));
       expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
@@ -559,6 +589,8 @@ describe('topic reading entry', () => {
       session.end();
       await act(async () => first.unmount());
       try {
+        // The shared opening or resume page is the only window that survives this route.
+        expect(appQueryClient.getQueriesData({ queryKey: key })).toHaveLength(1);
         expect(appQueryClient.getQueryData(key)).toMatchObject({
           pages: [{ items: [{ floor: sole ? 58 : 2 }] }]
         });
@@ -567,7 +599,7 @@ describe('topic reading entry', () => {
           try {
             expect(second.result.current.controller.readingEntry).toMatchObject({
               ready: true,
-              windowReady: true,
+              canResolveTarget: true,
               anchor: { floor: 58 }
             });
             expect(second.result.current.controller.topicReplies[0]?.floor).toBe(58);
@@ -586,6 +618,7 @@ describe('topic reading entry', () => {
   it('shows the cached opening immediately when there is no signed-in reading identity', async () => {
     const topic = { ...firstTopic, source: 'linuxdo' as const };
     const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
       queryClient: appQueryClient,
       scope: () => null,
       send: async () => undefined
@@ -601,7 +634,7 @@ describe('topic reading entry', () => {
     await act(async () => first.unmount());
     const second = await renderTopicController({ topic, readGateway: gateway });
     try {
-      expect(second.result.current.controller.readingEntry).toMatchObject({ ready: true, positionReady: true });
+      expect(second.result.current.controller.readingEntry).toMatchObject({ ready: true, canShowTopic: true });
       expectCalledOnce({ getTopicReading: gateway.getTopicReading, getTopic: gateway.getTopic });
     } finally {
       registration.resolve(undefined);
@@ -665,12 +698,10 @@ describe('topic reading entry', () => {
           await refreshed.promise;
           return detail;
         });
-      const getTopicReading = jest.fn<ReadGateway['getTopicReading']>(async () => {
-        const request = reading.startRequest();
-        await registration.promise;
-        const snapshot = { topicId: topic.id, lastReadPostNumber: 19, highestPostNumber: 25 };
-        reading.observe([snapshot], request);
-        return snapshot;
+      const getTopicReading = pendingVisit(reading, registration.promise, {
+        topicId: topic.id,
+        lastReadPostNumber: 19,
+        highestPostNumber: 25
       });
       const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
         if (position.kind !== 'target') await refreshed.promise;
@@ -710,10 +741,7 @@ describe('topic reading entry', () => {
   it('reuses a cached reading window and loads only a new cross-device target on re-entry', async () => {
     const topic = { ...firstTopic, source: 'linuxdo' as const };
     const reading = createAliceReadingRuntime();
-    const getTopic = jest.fn<TestGetTopic>(async () => {
-      reading.observe([{ topicId: '1', lastReadPostNumber: 20, highestPostNumber: 200 }], reading.startRequest());
-      return { ...firstDetail, ...topic, replies: [], replyCount: 199 };
-    });
+    const getTopic = jest.fn<TestGetTopic>(async () => observedReadingWindow(reading, 20));
     let lastReadPostNumber = 20;
     let registration = Promise.withResolvers<void>();
     const getTopicReading = jest.fn<ReadGateway['getTopicReading']>(async () => {
@@ -731,13 +759,13 @@ describe('topic reading entry', () => {
     const first = await renderTopicController({ topic, readGateway: gateway });
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
     await act(async () => replyRead.resolve());
-    await waitFor(() => expect(first.result.current.controller.readingEntry.windowReady).toBe(true));
+    await waitFor(() => expect(first.result.current.controller.readingEntry.canResolveTarget).toBe(true));
     await waitFor(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(21));
     await act(async () => first.unmount());
     const second = await renderTopicController({ topic, readGateway: gateway });
     await waitFor(() => expect(getTopicReading).toHaveBeenCalledTimes(1));
     await act(async () => registration.resolve());
-    await waitFor(() => expect(second.result.current.controller.readingEntry.windowReady).toBe(true));
+    await waitFor(() => expect(second.result.current.controller.readingEntry.canResolveTarget).toBe(true));
     expect(second.result.current.controller.topicReplies[0]?.floor).toBe(21);
     expectCalledOnce({ getReplies, getTopicReading });
     await act(async () => second.unmount());
@@ -751,7 +779,7 @@ describe('topic reading entry', () => {
     await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
     expect(third.result.current.controller.topicReplies.some((reply) => reply.floor === 181)).toBe(false);
     await act(async () => replyRead.resolve());
-    await waitFor(() => expect(third.result.current.controller.readingEntry.windowReady).toBe(true));
+    await waitFor(() => expect(third.result.current.controller.readingEntry.canResolveTarget).toBe(true));
     await waitFor(() => expect(third.result.current.controller.topicReplies[0]?.floor).toBe(181));
     expect(getTopic).toHaveBeenCalledTimes(1);
     expect(getTopic.mock.calls[0][0].trackVisit).toBe(true);
@@ -764,35 +792,19 @@ describe('topic reading entry', () => {
   it('registers an entry that joins an untracked in-flight topic query before choosing its reply window', async () => {
     const topic = { ...firstTopic, source: 'linuxdo' as const };
     const reading = createAliceReadingRuntime();
-    let finishDetail!: (detail: TopicDetail) => void;
-    let finishRegistration!: () => void;
-    const getTopic = jest.fn<TestGetTopic>(
-      () =>
-        new Promise((resolve) => {
-          finishDetail = resolve;
-        })
-    );
-    const getTopicReading = jest.fn<ReadGateway['getTopicReading']>(
-      () =>
-        new Promise((resolve) => {
-          const request = reading.startRequest();
-          finishRegistration = () => {
-            const snapshot = { topicId: '1', lastReadPostNumber: 180, highestPostNumber: 200 };
-            reading.observe([snapshot], request);
-            resolve(snapshot);
-          };
-        })
-    );
+    const { resolve: finishDetail, promise } = Promise.withResolvers<TopicDetail>();
+    const registration = Promise.withResolvers<void>();
+    const getTopic = jest.fn<TestGetTopic>(() => promise);
+    const getTopicReading = pendingVisit(reading, registration.promise, {
+      topicId: '1',
+      lastReadPostNumber: 180,
+      highestPostNumber: 200
+    });
     const getReplies = jest.fn<TestGetReplies>(async ({ position }) =>
       lastReplyPage([{ ...firstReply, floor: position.kind === 'target' ? position.target.floor : 2 }], 1)
     );
     const pendingDetail = appQueryClient.query({
-      queryKey: forumQueryKeys.topic({
-        source: topic.source,
-        topicId: topic.id,
-        readPlanScope: 'authenticated:0',
-        scope: initialForumSessionEpochs
-      }),
+      queryKey: forumQueryKeys.topic(queryPlan(topic.source, 'topic', 'authenticated:0'), topic.id),
       queryFn: ({ signal }) => getTopic({ source: topic.source, id: topic.id, signal })
     });
     const hook = await renderTopicController({
@@ -811,7 +823,7 @@ describe('topic reading entry', () => {
     expect(getTopicReading.mock.calls[0]).toEqual([topic.id, { signal: expect.any(AbortSignal), trackVisit: true }]);
     expect(hook.result.current.controller.readingEntry.ready).toBe(false);
     expect(getReplies).not.toHaveBeenCalled();
-    await act(async () => finishRegistration());
+    await act(async () => registration.resolve());
     await waitForState(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(181));
     expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
       { kind: 'target', target: { floor: 181, readingResume: true } }
@@ -887,7 +899,7 @@ describe('topic reading entry', () => {
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(2));
       await act(async () => replyRead.resolve());
       if (entry === 'failed-target') {
-        await waitFor(() => expect(second.result.current.controller.readingEntry.positionReady).toBe(true));
+        await waitFor(() => expect(second.result.current.controller.readingEntry.canShowTopic).toBe(true));
         expect(second.result.current.controller.topicReplies[0]?.contentHtml).toBe('<p>response 1</p>');
         expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target', 'target']);
         await act(async () => second.unmount());
@@ -975,24 +987,19 @@ describe('topic reading entry', () => {
       notify,
       readGateway: { getTopic: async () => ({ ...firstDetail, replies: [] }), getReplies }
     });
-    await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(notify).toHaveBeenCalled());
     await waitFor(() => expect(hook.result.current.controller.repliesLoading).toBe(false));
     expect(hook.result.current.controller.topicDetail).not.toBeNull();
     expect(hook.result.current.controller.topicReplies).toEqual([]);
+    expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['target']);
   });
 
   it.each<TopicLocationTarget>([{ kind: 'opening' }, { kind: 'reply', target: { commentId: 100 } }])(
     'keeps the opening authoritative when a previous reply location finishes late: %j',
     async (opening) => {
       let location: TopicLocationTarget = { kind: 'reply', target: { floor: 90 } };
-      let finish!: (value: RepliesResponse) => void;
-      const getReplies = jest.fn<TestGetReplies>(
-        () =>
-          new Promise((resolve) => {
-            finish = resolve;
-          })
-      );
+      const { resolve: finish, promise } = Promise.withResolvers<RepliesResponse>();
+      const getReplies = jest.fn<TestGetReplies>(() => promise);
       const hook = await renderTopicController({
         getLocation: () => location,
         readGateway: { getTopic: async () => ({ ...firstDetail, commentId: 100 }), getReplies }
@@ -1000,15 +1007,7 @@ describe('topic reading entry', () => {
       await waitForState(() => expect(getReplies).toHaveBeenCalledTimes(1));
       location = opening;
       await act(async () => hook.rerender(undefined));
-      await act(async () =>
-        finish({
-          items: [replyAt(90, 900)],
-          currentPage: 9,
-          hasMore: false,
-          nextPage: null,
-          completeness: 'complete'
-        })
-      );
+      await act(async () => finish({ ...lastReplyPage([replyAt(90, 900)], 9), completeness: 'complete' }));
       expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
     }
   );

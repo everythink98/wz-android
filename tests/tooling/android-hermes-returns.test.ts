@@ -1,6 +1,6 @@
-import { afterEach, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { androidAdbPath } from '../../scripts/android-sdk.mjs';
@@ -35,7 +35,6 @@ it('collects scheduling independently of per-draw graphics tracing', () => {
   }
 });
 
-let directory: string | undefined;
 const topic = { source: 'nodeseek', id: '42' };
 const completion = 'INSTRUMENTATION_RESULT: wzComplete=true\r\nINSTRUMENTATION_CODE: -1\r\n';
 
@@ -59,13 +58,9 @@ it('requires a successful terminal receipt and a verifiable topic for each archi
   expect(() => decodeHermesReports(packet + completion, 1, { ...topic, id: '41' })).toThrow(/topic/i);
   expect(decodeHermesReports(packet + completion, 1, topic)).toHaveLength(1);
 });
-afterEach(() => {
-  if (directory) rmSync(directory, { recursive: true, force: true });
-  directory = undefined;
-});
 
 it('uses the same APK, JS thread, clock window and function for sampled bytecode positions', () => {
-  directory = mkdtempSync(path.join(tmpdir(), 'wz-hermes-map-'));
+  const directory = temporaryDirectory('wz-hermes-map-');
   const file = path.join(directory, 'sample.map');
   writeFileSync(
     file,

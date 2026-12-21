@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
+const values = vi.hoisted(() => new Map<string, string>());
+vi.mock('expo-secure-store', async () =>
+  (await import('../../../tests/helpers/storageMocks')).memorySecureStore(values)
+);
 
 import * as SecureStore from 'expo-secure-store';
 import {
@@ -13,40 +16,31 @@ import {
   saveNodeImageApiKeyForGeneration
 } from './nodeImageCredentials';
 
-function pauseBeforeFirstWrite(values: Map<string, string>) {
-  const authSaveStarted = Promise.withResolvers<void>();
-  const allowAuthSave = Promise.withResolvers<void>();
-  let writeCount = 0;
-  vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-    writeCount += 1;
-    if (writeCount === 1) {
-      authSaveStarted.resolve();
-      await allowAuthSave.promise;
-    }
-    values.set(key, value);
-  });
-  vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
-  vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
-    values.delete(key);
-  });
-  return { authSaveStarted, allowAuthSave };
+function saveForAlice(
+  generation: number,
+  value: string,
+  isCurrent?: () => boolean,
+  onCommit?: (value: string) => boolean
+) {
+  return saveNodeImageApiKeyForGeneration(generation, value, 'nodeseek:alice', 'nodeseek:alice', isCurrent, onCommit);
 }
 
-function pauseAfterFirstWrite(values: Map<string, string>, recoveryError?: Error) {
-  const candidateWritten = Promise.withResolvers<void>();
-  const finishCandidateWrite = Promise.withResolvers<void>();
-  let writeCount = 0;
-  vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
-  vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-    writeCount += 1;
-    if (writeCount === 2 && recoveryError) throw recoveryError;
-    values.set(key, value);
-    if (writeCount === 1) {
-      candidateWritten.resolve();
-      await finishCandidateWrite.promise;
-    }
+function pauseFirstWrite(stage: 'before' | 'after', recoveryError?: Error) {
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const write = vi.mocked(SecureStore.setItemAsync);
+  write.mockImplementationOnce(async (key, value) => {
+    if (stage === 'after') values.set(key, value);
+    paused.resolve();
+    await resume.promise;
+    if (stage === 'before') values.set(key, value);
   });
-  return { candidateWritten, finishCandidateWrite };
+  if (recoveryError) write.mockRejectedValueOnce(recoveryError);
+  return { paused, resume };
+}
+
+function verifiedValue(apiKey: string, identityKey: string) {
+  return JSON.stringify({ apiKey, ownership: { kind: 'verified', identityKey }, version: 1 });
 }
 
 function priorCredentials() {
@@ -54,73 +48,53 @@ function priorCredentials() {
     { name: 'empty prior storage', priorValue: null },
     {
       name: 'existing prior key',
-      priorValue: JSON.stringify({
-        apiKey: 'previous-key',
-        ownership: { kind: 'verified', identityKey: 'nodeseek:alice' },
-        version: 1
-      })
+      priorValue: verifiedValue('previous-key', 'nodeseek:alice')
     }
   ];
 }
 
 describe('NodeImage credential persistence', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    values.clear();
+    vi.resetAllMocks();
   });
 
   it('keeps a later clear authoritative over an older pending save', async () => {
-    const values = new Map<string, string>();
-    const saveStarted = Promise.withResolvers<void>();
-    const allowSave = Promise.withResolvers<void>();
-    vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-      saveStarted.resolve();
-      await allowSave.promise;
-      values.set(key, value);
-    });
-    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
-    vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
-      values.delete(key);
-    });
-
+    const { paused, resume } = pauseFirstWrite('before');
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(generation, 'late-key', 'nodeseek:alice', 'nodeseek:alice');
-    await saveStarted.promise;
+    const saving = saveForAlice(generation, 'late-key');
+    await paused.promise;
     const clearing = clearNodeImageApiKey();
-    allowSave.resolve();
+    resume.resolve();
     await Promise.all([saving, clearing]);
 
     expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBeUndefined();
   });
 
   it('restores the prior key when an authorization is canceled during its save', async () => {
-    const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key']]);
-    const { authSaveStarted, allowAuthSave } = pauseBeforeFirstWrite(values);
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
+    const { paused, resume } = pauseFirstWrite('before');
 
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(
-      generation,
-      'late-authorized-key',
-      'nodeseek:alice',
-      'nodeseek:alice'
-    );
-    await authSaveStarted.promise;
+    const saving = saveForAlice(generation, 'late-authorized-key');
+    await paused.promise;
     invalidateNodeImageApiKeyAuthorization();
-    allowAuthSave.resolve();
+    resume.resolve();
     await saving;
 
     expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe('previous-key');
   });
 
   it('waits for cancellation compensation before returning a stored credential', async () => {
-    const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key']]);
-    const { candidateWritten, finishCandidateWrite } = pauseAfterFirstWrite(values);
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
+    const { paused, resume } = pauseFirstWrite('after');
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(generation, 'canceled-key', 'nodeseek:alice', 'nodeseek:alice');
-    await candidateWritten.promise;
+    const saving = saveForAlice(generation, 'canceled-key');
+    await paused.promise;
     invalidateNodeImageApiKeyAuthorization();
 
     const loading = loadNodeImageApiKeyCredential();
-    finishCandidateWrite.resolve();
+    resume.resolve();
     await expect(saving).resolves.toBeUndefined();
 
     await expect(loading).resolves.toMatchObject({ apiKey: 'previous-key' });
@@ -128,14 +102,14 @@ describe('NodeImage credential persistence', () => {
   });
 
   it('repairs a failed cancellation compensation before returning a stored credential', async () => {
-    const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key']]);
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
     const recoveryError = new Error('restore failed');
-    const { candidateWritten, finishCandidateWrite } = pauseAfterFirstWrite(values, recoveryError);
+    const { paused, resume } = pauseFirstWrite('after', recoveryError);
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(generation, 'canceled-key', 'nodeseek:alice', 'nodeseek:alice');
-    await candidateWritten.promise;
+    const saving = saveForAlice(generation, 'canceled-key');
+    await paused.promise;
     invalidateNodeImageApiKeyAuthorization();
-    finishCandidateWrite.resolve();
+    resume.resolve();
     await expect(saving).rejects.toBe(recoveryError);
 
     await expect(loadNodeImageApiKeyCredential()).resolves.toMatchObject({ apiKey: 'previous-key' });
@@ -143,26 +117,18 @@ describe('NodeImage credential persistence', () => {
   });
 
   it('rejects a failed repair and lets an explicit clear settle the credential', async () => {
-    const values = new Map<string, string>();
-    const candidateWritten = Promise.withResolvers<void>();
-    const finishCandidateWrite = Promise.withResolvers<void>();
+    const { paused, resume } = pauseFirstWrite('after');
     const recoveryError = new Error('delete failed');
     let deleteCount = 0;
-    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
-    vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-      values.set(key, value);
-      candidateWritten.resolve();
-      await finishCandidateWrite.promise;
-    });
     vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
       if (++deleteCount <= 2) throw recoveryError;
       values.delete(key);
     });
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(generation, 'canceled-key', 'nodeseek:alice', 'nodeseek:alice');
-    await candidateWritten.promise;
+    const saving = saveForAlice(generation, 'canceled-key');
+    await paused.promise;
     invalidateNodeImageApiKeyAuthorization();
-    finishCandidateWrite.resolve();
+    resume.resolve();
     await expect(saving).rejects.toBe(recoveryError);
 
     await expect(loadNodeImageApiKeyCredential()).rejects.toBe(recoveryError);
@@ -173,14 +139,13 @@ describe('NodeImage credential persistence', () => {
   });
 
   it('repairs the stable baseline before a later authorization can save and roll back', async () => {
-    const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key']]);
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'previous-key');
     const firstCandidateWritten = Promise.withResolvers<void>();
     const finishFirstCandidate = Promise.withResolvers<void>();
     const nextCandidateWritten = Promise.withResolvers<void>();
     const finishNextCandidate = Promise.withResolvers<void>();
     const recoveryError = new Error('restore failed');
     let writeCount = 0;
-    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
     vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
       writeCount += 1;
       if (writeCount === 2) throw recoveryError;
@@ -194,24 +159,14 @@ describe('NodeImage credential persistence', () => {
       }
     });
     const firstGeneration = beginNodeImageApiKeyAuthorization();
-    const firstSaving = saveNodeImageApiKeyForGeneration(
-      firstGeneration,
-      'first-canceled-key',
-      'nodeseek:alice',
-      'nodeseek:alice'
-    );
+    const firstSaving = saveForAlice(firstGeneration, 'first-canceled-key');
     await firstCandidateWritten.promise;
     invalidateNodeImageApiKeyAuthorization();
     finishFirstCandidate.resolve();
     await expect(firstSaving).rejects.toBe(recoveryError);
 
     const nextGeneration = beginNodeImageApiKeyAuthorization();
-    const nextSaving = saveNodeImageApiKeyForGeneration(
-      nextGeneration,
-      'next-canceled-key',
-      'nodeseek:alice',
-      'nodeseek:alice'
-    );
+    const nextSaving = saveForAlice(nextGeneration, 'next-canceled-key');
     await nextCandidateWritten.promise;
     invalidateNodeImageApiKeyAuthorization();
     finishNextCandidate.resolve();
@@ -222,26 +177,16 @@ describe('NodeImage credential persistence', () => {
   });
 
   it('restores the prior key when the NodeSeek epoch changes during persistence', async () => {
-    const previousCredential = JSON.stringify({
-      apiKey: 'previous-key',
-      ownership: { kind: 'verified', identityKey: 'nodeseek:bob' },
-      version: 1
-    });
-    const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, previousCredential]]);
+    const previousCredential = verifiedValue('previous-key', 'nodeseek:bob');
+    values.set(NODEIMAGE_API_KEY_STORAGE_KEY, previousCredential);
     let authorizationCurrent = true;
-    const { authSaveStarted, allowAuthSave } = pauseBeforeFirstWrite(values);
+    const { paused, resume } = pauseFirstWrite('before');
 
     const generation = beginNodeImageApiKeyAuthorization();
-    const saving = saveNodeImageApiKeyForGeneration(
-      generation,
-      'stale-authorized-key',
-      'nodeseek:alice',
-      'nodeseek:alice',
-      () => authorizationCurrent
-    );
-    await authSaveStarted.promise;
+    const saving = saveForAlice(generation, 'stale-authorized-key', () => authorizationCurrent);
+    await paused.promise;
     authorizationCurrent = false;
-    allowAuthSave.resolve();
+    resume.resolve();
 
     await expect(saving).resolves.toBeUndefined();
     expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe(previousCredential);
@@ -250,70 +195,32 @@ describe('NodeImage credential persistence', () => {
   it.each(priorCredentials())(
     'preserves a newer key written during a paused save instead of rolling back over it ($name)',
     async ({ priorValue }) => {
-      const values = new Map<string, string>(priorValue ? [[NODEIMAGE_API_KEY_STORAGE_KEY, priorValue]] : []);
-      const newerCredential = JSON.stringify({
-        apiKey: 'newer-authorized-key',
-        ownership: { kind: 'verified', identityKey: 'nodeseek:alice' },
-        version: 1
-      });
-      const candidateWritten = Promise.withResolvers<void>();
-      const finishCandidateWrite = Promise.withResolvers<void>();
+      if (priorValue) values.set(NODEIMAGE_API_KEY_STORAGE_KEY, priorValue);
+      const newerCredential = verifiedValue('newer-authorized-key', 'nodeseek:alice');
+      const { paused, resume } = pauseFirstWrite('after');
       let authorizationCurrent = true;
-      let writeCount = 0;
-      vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) ?? null);
-      vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-        values.set(key, value);
-        if (++writeCount === 1) {
-          candidateWritten.resolve();
-          await finishCandidateWrite.promise;
-        }
-      });
-      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
-        values.delete(key);
-      });
-
       const generation = beginNodeImageApiKeyAuthorization();
-      const saving = saveNodeImageApiKeyForGeneration(
-        generation,
-        'stale-authorized-key',
-        'nodeseek:alice',
-        'nodeseek:alice',
-        () => authorizationCurrent
-      );
-      await candidateWritten.promise;
+      const saving = saveForAlice(generation, 'stale-authorized-key', () => authorizationCurrent);
+      await paused.promise;
       authorizationCurrent = false;
       values.set(NODEIMAGE_API_KEY_STORAGE_KEY, newerCredential);
-      finishCandidateWrite.resolve();
+      resume.resolve();
 
       await expect(saving).resolves.toBeUndefined();
       expect(values.get(NODEIMAGE_API_KEY_STORAGE_KEY)).toBe(newerCredential);
       expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
-      expect(writeCount).toBe(1);
+      expect(SecureStore.setItemAsync).toHaveBeenCalledTimes(1);
     }
   );
 
   it.each(priorCredentials())(
     'rolls back the written key when the synchronous post-write commit callback rejects ($name)',
     async ({ priorValue }) => {
-      const values = new Map<string, string>(priorValue ? [[NODEIMAGE_API_KEY_STORAGE_KEY, priorValue]] : []);
-      vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) ?? null);
-      vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-        values.set(key, value);
-      });
-      vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
-        values.delete(key);
-      });
+      if (priorValue) values.set(NODEIMAGE_API_KEY_STORAGE_KEY, priorValue);
 
       const generation = beginNodeImageApiKeyAuthorization();
       const onCommit = vi.fn(() => false);
-      const saving = saveNodeImageApiKeyForGeneration(
-        generation,
-        'rejected-commit-key',
-        'nodeseek:alice',
-        'nodeseek:alice',
-        () => true,
-        onCommit
-      );
+      const saving = saveForAlice(generation, 'rejected-commit-key', () => true, onCommit);
 
       await expect(saving).resolves.toBeUndefined();
       expect(onCommit).toHaveBeenCalledWith('rejected-commit-key');
@@ -324,7 +231,7 @@ describe('NodeImage credential persistence', () => {
   it.each(['same authorization', 'new authorization'])(
     'retries an old read after a newer key is saved in the %s',
     async (authorization) => {
-      const values = new Map<string, string>([[NODEIMAGE_API_KEY_STORAGE_KEY, 'old-key']]);
+      values.set(NODEIMAGE_API_KEY_STORAGE_KEY, 'old-key');
       const firstReadStarted = Promise.withResolvers<void>();
       const allowFirstRead = Promise.withResolvers<void>();
       let readCount = 0;
@@ -337,16 +244,13 @@ describe('NodeImage credential persistence', () => {
         }
         return value;
       });
-      vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-        values.set(key, value);
-      });
 
       const initialGeneration = beginNodeImageApiKeyAuthorization();
       const loading = loadNodeImageApiKeyCredential();
       await firstReadStarted.promise;
       const generation =
         authorization === 'new authorization' ? beginNodeImageApiKeyAuthorization() : initialGeneration;
-      const saving = saveNodeImageApiKeyForGeneration(generation, 'new-key', 'nodeseek:alice', 'nodeseek:alice');
+      const saving = saveForAlice(generation, 'new-key');
       await saving;
       allowFirstRead.resolve();
 
@@ -369,14 +273,9 @@ describe('NodeImage credential persistence', () => {
   });
 
   it('binds an automatically authorized key to the confirmed NodeSeek identity', async () => {
-    const values = new Map<string, string>();
-    vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-      values.set(key, value);
-    });
-    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => values.get(key) || null);
     const generation = beginNodeImageApiKeyAuthorization();
 
-    await saveNodeImageApiKeyForGeneration(generation, 'owned-key', 'nodeseek:alice', 'nodeseek:alice');
+    await saveForAlice(generation, 'owned-key');
     const credential = await loadNodeImageApiKeyCredential();
 
     expect(nodeImageApiKeyUseStatus(credential, 'nodeseek:alice')).toBe('usable');

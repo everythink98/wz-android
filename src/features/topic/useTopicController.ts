@@ -1,5 +1,7 @@
+import { authenticatedReadAt, sameReadAccess } from '@/domain/forum/readPlan';
+import { useYaohuoLoginPrompt } from '@/ui/hooks/useYaohuoLoginPrompt';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NodeSeekReplySearchIncomplete, type NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import {
   hashKey,
@@ -9,7 +11,6 @@ import {
   useQueries,
   useQuery,
   useQueryClient,
-  type InfiniteData,
   type QueryClient,
   type QueryFunction,
   type QueryFunctionContext,
@@ -17,18 +18,19 @@ import {
   type UseQueryResult
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
-import type { ReadGateway } from '@/sources/readGateway';
+import type { TopicReadGateway } from '@/sources/readGateway';
 import { fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/replyContent';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
-import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
 import { replyKey as replyRenderKey } from '@/domain/forum/feed';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
-import { resolveTopicLocation, topicLocationForReply } from '@/domain/forum/topicLocation';
+import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError } from '@/platform/network/request';
 import {
   firstReplyData,
+  removeReplyFromDetail,
+  removeReplyFromPage,
   matchesReplyCursor,
   replyCursor,
   settleReplyPages,
@@ -45,10 +47,13 @@ import {
   type ReplyCursorPosition,
   type ReplyPage,
   type ReplyPageParam,
+  type ReplyDeletion,
+  type ReplyWindow,
   type ReplyWindowEdge
 } from './model/replyPagination';
-import { updateConfirmedReplyCaches } from './actions/actionHelpers';
+import { commitReplyEdit, commitReplySnapshot as publishReplyTotals, replyViewKeys } from './model/topicReplyViews';
 import {
+  type ReplyWrite,
   replyWriteCursor,
   replyWritePosition,
   readAfterReplyWrite,
@@ -62,12 +67,10 @@ import {
   yaohuoErrorRequiresLoginPanel
 } from '@/sources/sourceErrors';
 import type {
-  QuotedPostReference,
   Reply,
   ReplyLocationTarget,
   TopicLocationTarget,
   ReplyOrder,
-  ReplyWindowPosition,
   Source,
   SourceErrorInfo,
   Topic,
@@ -88,102 +91,96 @@ import {
   normalizeDiagnosticReason,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
-import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
+import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { isDiscourseSource, isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { getQueryEntry, markQueryStale } from '@/platform/query/queryEntry';
-import { forumQueryKeys, forumReplyWindowKeys } from '@/platform/query/serverState';
+import { getQueryEntry, markQueryStale, projectReadResult } from '@/platform/query/queryEntry';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { useTopicReadingEntry } from './useTopicReadingEntry';
 import { useTopicExtras } from './useTopicExtras';
-import { createTopicEntryVisit, readerTopicForEntry } from './model/topicEntryVisit';
-import { createTopicEntryRead, type TopicEntryPrefetch } from './model/topicEntryQuery';
+import { createTopicEntryVisit } from './model/topicEntryVisit';
+import { topicEntryQuery, type TopicEntryPrefetch } from './model/topicEntryQuery';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import {
   useTopicReplyWindow,
   useTopicReplyWindowPrefetch,
-  type RouteRequest,
   type ReplyWindowRun,
-  type ReplyRetryMode,
-  type ReplyFailure,
-  type ReplyWindowErrorSlot
+  type RefreshRequest,
+  type ReplyFailure
 } from './useTopicReplyWindow';
-import { findReadingResumeReply, readingResumeAnchor } from '@/domain/forum/discourseReading';
+import { resolveReplyTarget, useTopicLocationRequest, type LocationRecovery } from './useTopicLocationRequest';
+import { readingResumeAnchor } from '@/domain/forum/discourseReading';
 
-type QuoteQueryProjection = Pick<
-  UseQueryResult<Reply>,
-  'data' | 'error' | 'errorUpdatedAt' | 'isFetching' | 'isPending'
->;
+type QuoteQueryProjection = Pick<UseQueryResult<Reply>, 'data' | 'error' | 'errorUpdatedAt' | 'fetchStatus'>;
 
 type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
 type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
 type PrefetchedResumePage = {
-  page: ReplyPage;
-  readingRequest: ReturnType<NonNullable<ReadGateway['reading']>['startRequest']>;
+  pages: [ReplyPage];
+  readingRequest: ReturnType<NonNullable<TopicReadGateway['reading']>['startRequest']>;
 };
 const PARTIAL_NODESEEK_POLLS: ReplyFailure = {
   error: { kind: 'ordinary', message: '部分投票未能载入，可重试。', retryable: true },
-  position: { kind: 'start' },
-  retryMode: { kind: 'partial', silent: true }
+  retry: { kind: 'partial', silent: true }
 };
 const PARTIAL_INDEXED_REPLIES: ReplyFailure = {
   error: { kind: 'ordinary', message: '部分回复未能载入，可重试。', retryable: true },
-  position: { kind: 'start' },
-  retryMode: { kind: 'partial', silent: true }
+  retry: { kind: 'partial', silent: true }
 };
 type TopicReadIntent = {
-  resume: (read: ResumedTopicRead) => Promise<LinuxDoReadResumeOutcome>;
+  plans?: ReadRecovery['plans'];
+  resume: (read: ResumedTopicRead) => Promise<ReadResumeOutcome>;
   isCurrent?: () => boolean;
   ownsIntent?: () => boolean;
   cancel?: () => void;
-  routeRequest?: RouteRequest;
+  defer?: (present: () => void) => void;
 };
 
-async function resumeTopicQuery<T>(
-  client: QueryClient,
-  options: { queryKey: QueryKey; queryFn: QueryFunction<T> },
-  read: ResumedTopicRead
-) {
+type TopicQuery<T> = { queryKey: QueryKey; queryFn: QueryFunction<T> };
+
+async function loadTopicQuery<T>(client: QueryClient, options: TopicQuery<T>, read?: ResumedTopicRead) {
+  if (!read) {
+    await client.query(options);
+    return;
+  }
   const outcome = await resumeExactQuery(client, options, read.isCurrent, read.signal);
   if (outcome.kind === 'failed') throw outcome.error;
   if (outcome.kind === 'stale') throw new RequestCanceledError();
+}
+
+// Query promises resolve to the transport response. Only the published data includes
+// revisions confirmed during the read, including between resolution and handoff.
+function publishedTopicData<T>(client: QueryClient, options: TopicQuery<T>) {
   const data = client.getQueryData<T>(options.queryKey);
   if (data === undefined) throw new RequestCanceledError();
   return data;
 }
 
+function replyTotalChanges(detail: TopicDetail, page: ReplyPage) {
+  return {
+    totalCount: page.totalCount,
+    replyWatermark: page.replyWatermark === detail.replyWatermark ? undefined : page.replyWatermark
+  };
+}
+
 function combineQuoteQueryResults(results: QuoteQueryProjection[]): QuoteQueryProjection[] {
-  return results.map(({ data, error, errorUpdatedAt, isFetching, isPending }) => ({
+  return results.map(({ data, error, errorUpdatedAt, fetchStatus }) => ({
     data,
     error,
     errorUpdatedAt,
-    isFetching,
-    isPending
+    fetchStatus
   }));
 }
-
-function replyFailure(
-  source: Source,
-  error: unknown,
-  position: ReplyWindowPosition,
-  retryMode: ReplyRetryMode
-): ReplyFailure {
-  const sourceError = sourceErrorFromUnknown(source, error);
-  return { error: retryMode === 'none' ? { ...sourceError, retryable: false } : sourceError, position, retryMode };
-}
-
-const readOutcome = sourceReadRecoveryOutcome;
 
 export function useTopicController({
   focused,
   isSoleTopicRoute,
   appActive,
   commitReaderData,
-  sessionEpochs = initialForumSessionEpochs,
   linuxDoIdentityKey,
   notify,
   onRetryIdentityStatus,
@@ -192,6 +189,7 @@ export function useTopicController({
   onReplyLocationResolved,
   readerData,
   showLinuxDoVerification,
+  requestYaohuoVerification,
   showYaohuoLogin,
   readGateway,
   location,
@@ -202,20 +200,20 @@ export function useTopicController({
   routeKey
 }: {
   focused: boolean;
-  isSoleTopicRoute?: () => boolean;
+  isSoleTopicRoute: () => boolean;
   appActive: boolean;
   commitReaderData: (command: ReaderCommand) => void;
-  sessionEpochs?: ForumSessionEpochs;
   linuxDoIdentityKey?: string;
   notify: (message: string) => void;
-  onRetryIdentityStatus?: (source: SessionSource) => Promise<unknown> | unknown;
+  onRetryIdentityStatus: (source: SessionSource) => Promise<unknown> | unknown;
   onNodeSeekTopicVerificationRequired: (message: string, recovery: ReadRecovery) => void;
   onOpenTopic: (topic: Topic) => void;
-  onReplyLocationResolved?: (location: TopicLocationTarget) => void;
+  onReplyLocationResolved: (location: TopicLocationTarget) => void;
   readerData: ReaderView;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
-  readGateway: ReadGateway;
+  showYaohuoLogin: (message?: string) => void;
+  requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
+  readGateway: TopicReadGateway;
   location?: TopicLocationTarget;
   locationRequestId?: number;
   topic: Topic;
@@ -234,116 +232,58 @@ export function useTopicController({
     scope: '',
     requests: {}
   });
-  const [unreadBaseline, setUnreadBaseline] = useState<
-    ({ key: string } & Pick<Topic, 'replyCount' | 'replyWatermark'>) | null
-  >(null);
-  const baselineKey = topicKey(topic);
-  const recordedTopicUpdateRef = useRef<{ topicKey: string; updateKey: string } | null>(null);
   const handledTopicErrorRef = useRef(0);
   const handledRepliesErrorRef = useRef<{ queryIdentity: string; error: Error; count: number } | null>(null);
   const handledQuoteErrorsRef = useRef<Record<string, number>>({});
   const selectedSource = selectedTopic.source;
-  const selectedTopicId = selectedTopic.id;
   const selectedTopicKey = topicKey(selectedTopic);
-  const lastPromptedYaohuoTopicKeyRef = useRef<string | null>(null);
-  const topicReadPlan = readGateway.getReadPlan(selectedSource, 'topic');
-  const repliesReadPlan = readGateway.getReadPlan(selectedSource, 'replies');
-  const policyAccount = useMemo(
-    () => (linuxDoIdentityKey ? { identityKey: linuxDoIdentityKey, sessionEpoch: sessionEpochs.linuxdo } : undefined),
-    [linuxDoIdentityKey, sessionEpochs.linuxdo]
+  const { claimLoginPrompt, allowNextPrompt } = useYaohuoLoginPrompt(
+    selectedSource === 'yaohuo' ? selectedTopicKey : null
   );
+  const captured = readGateway.getReadPlans(selectedSource, 'topic', 'replies', 'reply');
+  const accessIdentity = hashKey([captured]);
+  const access = useMemo(() => captured, [accessIdentity]);
+  const { topic: topicReadPlan, replies: repliesReadPlan, reply: quoteReadPlan } = access;
+  const definition = topicEntryQuery(queryClient, readGateway, selectedTopic, topicReadPlan, linuxDoIdentityKey);
+  const { ordinaryLinuxDoTopic } = definition;
+  const policyAccount = useMemo(() => definition.policyAccount, [linuxDoIdentityKey, topicReadPlan]);
   const topicReadBlocked = topicReadPlan.state === 'blocked';
   const repliesReadBlocked = repliesReadPlan.state === 'blocked';
   const selectedReadBlocked = topicReadBlocked || repliesReadBlocked;
   const active = focused && appActive;
   const enabled = focused;
-  const topicQueryKey = useMemo(
-    () =>
-      forumQueryKeys.topic({
-        expectPrivateMessage: selectedTopic.isPrivateMessage,
-        source: selectedSource,
-        topicId: selectedTopicId,
-        readPlanScope: topicReadPlan.cacheScope,
-        scope: sessionEpochs
-      }),
-    [
-      sessionEpochs.linuxdo,
-      sessionEpochs.nodeseek,
-      sessionEpochs.yaohuo,
-      selectedSource,
-      selectedTopic.isPrivateMessage,
-      selectedTopicId,
-      topicReadPlan.cacheScope
-    ]
-  );
-  const replyWindowOwner = useId();
-  const [centeredWindowOrders, setCenteredWindowOrders] = useState<{
-    scope: string;
-    orders: readonly ReplyOrder[];
-  }>({ scope: '', orders: [] });
-  const sharedRepliesQueryKey = useMemo(
-    () => forumQueryKeys.replies(topicQueryKey, replyOrder, repliesReadPlan.cacheScope),
-    [repliesReadPlan.cacheScope, replyOrder, topicQueryKey]
-  );
-  const scopedRepliesQueryKey = useMemo(
-    () => forumQueryKeys.replies(topicQueryKey, replyOrder, repliesReadPlan.cacheScope, replyWindowOwner),
-    [repliesReadPlan.cacheScope, replyOrder, replyWindowOwner, topicQueryKey]
-  );
-  const replyWindowScope = JSON.stringify([topicQueryKey, repliesReadPlan.cacheScope]);
-  const replyOrderScope = JSON.stringify(sharedRepliesQueryKey);
-  const usesScopedWindow =
-    centeredWindowOrders.scope === replyWindowScope && centeredWindowOrders.orders.includes(replyOrder);
-  const repliesQueryKey = usesScopedWindow ? scopedRepliesQueryKey : sharedRepliesQueryKey;
-  const entryKey = hashKey(topicQueryKey);
-  const admittedVisit = routeKey ? entryPrefetch?.getVisit(routeKey, entryKey) : undefined;
-  const [wholeTopicRevision, setWholeTopicRevision] = useState(0);
-  const newEntryVisit = () =>
-    admittedVisit ?? createTopicEntryVisit(entryKey, Boolean(queryClient.getQueryData(topicQueryKey)));
-  const [entryVisit, setEntryVisit] = useState(newEntryVisit);
-  if (entryVisit.key !== entryKey) setEntryVisit(newEntryVisit());
-  const ordinaryLinuxDoTopic =
-    selectedSource === 'linuxdo' &&
-    !selectedTopic.isPrivateMessage &&
-    !queryClient.getQueryData<Topic>(topicQueryKey)?.isPrivateMessage;
-  const otherRepliesQueryKey = useMemo(() => {
-    const order = replyOrder === 'oldest' ? 'newest' : 'oldest';
-    const owner =
-      centeredWindowOrders.scope === replyWindowScope && centeredWindowOrders.orders.includes(order)
-        ? replyWindowOwner
-        : undefined;
-    return forumQueryKeys.replies(topicQueryKey, order, repliesReadPlan.cacheScope, owner);
-  }, [centeredWindowOrders, repliesReadPlan.cacheScope, replyOrder, replyWindowOwner, replyWindowScope, topicQueryKey]);
-  const repliesQueryIdentity = hashKey(repliesQueryKey);
-  const { isCurrent: ownsReplyVisit } = useScopedVisit(enabled && !selectedReadBlocked ? repliesQueryIdentity : null);
+  const entryKey = hashKey(definition.queryKey);
+  const topicQueryKey = useMemo(() => definition.queryKey, [entryKey]);
   const {
+    key: repliesQueryKey,
+    otherKey: otherRepliesQueryKey,
+    localKey: scopedRepliesQueryKey,
+    owner: replyWindowOwner,
+    publish: publishReplyWindow,
     lifecycle: replyWindows,
     searchChoice: replySearchChoice,
     entrySettled,
     setEntrySettled,
     failures: replyWindowFailures,
     recordFailure: recordReplyWindowFailure,
-    clearErrors: clearReplyWindowErrors,
-    clearAllErrors: clearAllReplyWindowErrors
-  } = useTopicReplyWindow(replyOrderScope, repliesQueryIdentity);
-  const activateCenteredReplyWindow = useCallback(
-    (openingMayBeStale: boolean) => {
-      if (openingMayBeStale) markQueryStale(queryClient, sharedRepliesQueryKey);
-      setCenteredWindowOrders((current) => {
-        if (current.scope !== replyWindowScope) return { scope: replyWindowScope, orders: [replyOrder] };
-        return current.orders.includes(replyOrder) ? current : { ...current, orders: [...current.orders, replyOrder] };
-      });
-    },
-    [queryClient, replyOrder, replyWindowScope, sharedRepliesQueryKey]
-  );
+    clearErrors: clearReplyWindowErrors
+  } = useTopicReplyWindow(queryClient, topicQueryKey, repliesReadPlan.cacheScope, replyOrder, focused);
+  const repliesQueryIdentity = hashKey(repliesQueryKey);
+  const { isCurrent: ownsReplyVisit } = useScopedVisit(enabled && !selectedReadBlocked ? repliesQueryIdentity : null);
+  const admittedVisit = routeKey ? entryPrefetch?.getVisit(routeKey, entryKey) : undefined;
+  const [wholeTopicRevision, setWholeTopicRevision] = useState(0);
+  const newEntryVisit = () =>
+    admittedVisit ?? createTopicEntryVisit(entryKey, Boolean(queryClient.getQueryData(topicQueryKey)));
+  const [entryVisit, setEntryVisit] = useState(newEntryVisit);
+  if (entryVisit.key !== entryKey) setEntryVisit(newEntryVisit());
   const interactionActiveRef = useCommittedRef(active);
   const isReadRecoveryCurrent = useCallback(
     () => interactionActiveRef.current && ownsReplyVisit(),
     [interactionActiveRef, ownsReplyVisit]
   );
-  const nodeSeekIntentKey =
-    selectedSource === 'nodeseek'
-      ? JSON.stringify([selectedTopicKey, sessionEpochs.nodeseek, replyOrder, locationRequestId, location])
-      : '';
+  const epoch = topicReadPlan.sessionEpoch;
+  const locationInput = hashKey([selectedTopicKey, epoch, locationRequestId, location]);
+  const nodeSeekIntentKey = selectedSource === 'nodeseek' ? locationInput + replyOrder : '';
   const { isCurrent: ownsNodeSeekVisit } = useScopedVisit(active && nodeSeekIntentKey ? nodeSeekIntentKey : null);
   const requestNodeSeekReadVerification = useCallback(
     (message: string, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent) => {
@@ -354,38 +294,32 @@ export function useTopicController({
       };
       onNodeSeekTopicVerificationRequired(message, {
         queryKey,
+        plans: intent.plans ?? [topicReadPlan, repliesReadPlan],
         isCurrent,
         cancel: intent.cancel,
         resume: async (signal) => {
           const ownsRead = () => {
             if (signal?.aborted || !isCurrent()) return false;
-            const topicPlan = readGateway.getReadPlan('nodeseek', 'topic');
-            const replyPlan = readGateway.getReadPlan('nodeseek', 'replies');
+            const { topic: topicPlan, replies: replyPlan } = readGateway.getReadPlans('nodeseek', 'topic', 'replies');
             return (
               topicPlan.state === 'ready' &&
               replyPlan.state === 'ready' &&
-              topicPlan.cacheScope === topicReadPlan.cacheScope &&
-              replyPlan.cacheScope === repliesReadPlan.cacheScope
+              sameReadAccess(topicReadPlan, topicPlan) &&
+              sameReadAccess(repliesReadPlan, replyPlan)
             );
           };
           return ownsRead() ? intent.resume({ isCurrent: ownsRead, signal }) : 'stale';
         }
       });
     },
-    [
-      ownsNodeSeekVisit,
-      onNodeSeekTopicVerificationRequired,
-      readGateway,
-      repliesReadPlan.cacheScope,
-      topicReadPlan.cacheScope
-    ]
+    [ownsNodeSeekVisit, onNodeSeekTopicVerificationRequired, readGateway, repliesReadPlan, topicReadPlan]
   );
   const targetReplyQueryRoot = useMemo(
-    () => [...scopedRepliesQueryKey, 'target-floor'] as const,
+    () => forumQueryKeys.replyPageRead(scopedRepliesQueryKey, 'target-floor'),
     [scopedRepliesQueryKey]
   );
   const rebuildRepliesQueryRoot = useMemo(
-    () => [...scopedRepliesQueryKey, 'rebuild-start'] as const,
+    () => forumQueryKeys.replyPageRead(scopedRepliesQueryKey, 'rebuild-start'),
     [scopedRepliesQueryKey]
   );
   const isReplyWindowFetching = useCallback(
@@ -395,49 +329,7 @@ export function useTopicController({
     [queryClient, rebuildRepliesQueryRoot, repliesQueryKey]
   );
   const loadingTargetReply = useIsFetching({ queryKey: targetReplyQueryRoot }) > 0;
-  const topicReadQueryKey = useCallback(
-    (candidate: Pick<Topic, 'id' | 'source'>) =>
-      forumQueryKeys.topic({
-        readPlanScope: readGateway.getReadPlan(candidate.source, 'topic').cacheScope,
-        scope: sessionEpochs,
-        source: candidate.source,
-        topicId: candidate.id
-      }),
-    [readGateway, sessionEpochs]
-  );
-  const quotedReplyQueryKey = useCallback(
-    (reference: QuotedPostReference, plan = readGateway.getReadPlan(reference.source, 'reply')) =>
-      forumQueryKeys.reply({
-        postNumber: reference.postNumber,
-        readPlanScope: plan.cacheScope,
-        scope: sessionEpochs,
-        source: reference.source,
-        topicId: reference.topicId
-      }),
-    [readGateway, sessionEpochs]
-  );
-
-  useEffect(
-    () => () => {
-      replyWindows.abandonPendingRoute();
-      replyWindows.releaseRouteQueries((queryKey) => queryClient.removeQueries({ queryKey }));
-    },
-    [queryClient, replyWindows]
-  );
-
-  const readTopic = useMemo(
-    () =>
-      createTopicEntryRead({
-        entryVisit,
-        ordinaryLinuxDoTopic,
-        policyAccount,
-        queryClient,
-        readGateway,
-        topic: selectedTopic,
-        topicReadPlan
-      }),
-    [entryVisit, ordinaryLinuxDoTopic, policyAccount, queryClient, readGateway, selectedTopic, topicReadPlan]
-  );
+  const readTopic = definition.read(entryVisit);
   const detailCacheStatus = queryClient.getQueryState(topicQueryKey)?.status ?? 'pending';
   const detailQuery = useQuery({
     queryKey: topicQueryKey,
@@ -447,9 +339,23 @@ export function useTopicController({
     queryFn: readTopic
   });
   const reloadTopic = useCallback(
-    async (windowRun: TopicReadRun) => {
-      if ('signal' in windowRun)
-        return resumeTopicQuery(queryClient, { queryKey: topicQueryKey, queryFn: readTopic }, windowRun);
+    async (windowRun: TopicReadRun, deleted?: ReplyDeletion) => {
+      if ('signal' in windowRun || deleted) {
+        const options = {
+          queryKey: topicQueryKey,
+          staleTime: 0,
+          queryFn: deleted
+            ? async (context: QueryFunctionContext) => {
+                const detail = await readTopic(context);
+                return removeReplyFromDetail(detail, deleted, {
+                  confirmedCount: queryClient.getQueryData<TopicDetail>(topicQueryKey)?.replyCount
+                });
+              }
+            : readTopic
+        };
+        await loadTopicQuery(queryClient, options, 'signal' in windowRun ? windowRun : undefined);
+        return publishedTopicData(queryClient, options);
+      }
       const result = await detailQuery.refetch();
       if (!windowRun.isCurrent()) throw new RequestCanceledError();
       if (result.error) {
@@ -470,24 +376,8 @@ export function useTopicController({
     return !detail || !isTopicAccessNotice(detail);
   }, [queryClient, repliesReadBlocked, topicQueryKey]);
   const commitReplySnapshot = useCallback(
-    (totalCount?: number, replyWatermark?: number, replaceEditedBody?: (replies: Reply[]) => Reply[]) => {
-      const count = Number.isSafeInteger(totalCount) && totalCount! >= 0 ? totalCount : undefined;
-      const watermark = Number.isSafeInteger(replyWatermark) && replyWatermark! >= 0 ? replyWatermark : undefined;
-      if (count !== undefined || watermark !== undefined || replaceEditedBody)
-        queryClient.setQueryData<TopicDetail>(
-          topicQueryKey,
-          (cached) => {
-            if (!cached) return undefined;
-            return {
-              ...cached,
-              replies: replaceEditedBody?.(cached.replies) ?? cached.replies,
-              ...(count !== undefined ? { replyCount: count } : {}),
-              ...(watermark !== undefined ? { replyWatermark: watermark } : {})
-            };
-          },
-          { updatedAt: queryClient.getQueryState(topicQueryKey)?.dataUpdatedAt }
-        );
-      markQueryStale(queryClient, topicQueryKey);
+    (detail: TopicDetail, page: ReplyPage) => {
+      publishReplyTotals(queryClient, topicQueryKey, replyTotalChanges(detail, page));
       markQueryStale(queryClient, otherRepliesQueryKey);
     },
     [otherRepliesQueryKey, queryClient, topicQueryKey]
@@ -509,21 +399,14 @@ export function useTopicController({
     () => (replySeed ? firstReplyData(replySeed, replyOrder) : undefined),
     [replyOrder, replySeed]
   );
-  const replyCache = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+  const replyCache = queryClient.getQueryState<ReplyWindow>(repliesQueryKey);
   const cachedReplyPages = replyCache?.data;
-  const targetSessionEpoch = selectedSource === 'v2ex' ? 0 : sessionEpochs[selectedSource];
-  const routeLocationKey =
-    location?.kind === 'reply'
-      ? JSON.stringify([selectedTopicKey, targetSessionEpoch, locationRequestId, location.target])
-      : '';
-  const routeLocationKeyRef = useCommittedRef(routeLocationKey);
-  const [consumedRouteLocation, setConsumedRouteLocation] = useState('');
-  const routeLocationConsumed = routeLocationKey !== '' && consumedRouteLocation === routeLocationKey;
-  const requestedReadingEntry = useTopicReadingEntry({
+  const { choose: chooseEntry, baseline: currentBaseline } = useTopicReadingEntry({
     active,
     focused,
     topic: selectedTopic,
     detail: topicDetail,
+    updatedAt: detailQuery.dataUpdatedAt,
     location: replyAccessDenied ? { kind: 'opening' } : location,
     hasCachedFloor: (floor) =>
       !selectedReadBlocked &&
@@ -533,31 +416,25 @@ export function useTopicController({
     gateway: readGateway,
     commit: commitReaderData
   });
-  const readingEntry = routeLocationConsumed
-    ? { ...requestedReadingEntry, location: undefined }
-    : requestedReadingEntry;
-  const resolvedLocation = resolveTopicLocation(topicDetail, requestedReadingEntry.location);
-  const targetReply = resolvedLocation?.kind === 'reply' ? resolvedLocation.target : undefined;
-  const routeTargetKey = targetReply
-    ? `${routeKey ?? ''}:${selectedTopicKey}:${targetSessionEpoch}:${targetReply.commentId ?? ''}:${targetReply.floor ?? ''}:${targetReply.pageHint ?? ''}:${targetReply.expectedAuthorUsername ?? ''}:request:${locationRequestId ?? ''}`
-    : '';
-  const targetBelongsToPreviousWindow = replyWindows.routeQueryChanged(routeTargetKey, replyOrderScope);
-  useEffect(() => {
-    if (ordinaryLinuxDoTopic || !topicDetail || topicDetail.isPrivateMessage || unreadBaseline?.key === baselineKey)
-      return;
-    let active = true;
-    void readHistoryReplyBaseline(baselineKey).then(
-      (baseline) => {
-        if (active) setUnreadBaseline({ key: baselineKey, ...baseline });
-      },
-      () => {
-        if (active) setUnreadBaseline({ key: baselineKey });
-      }
-    );
-    return () => {
-      active = false;
-    };
-  }, [baselineKey, ordinaryLinuxDoTopic, topicDetail, unreadBaseline]);
+  const {
+    entry: readingEntry,
+    target: targetReply,
+    requestReplyLocation,
+    cancel: cancelPosition,
+    forgetWindow
+  } = useTopicLocationRequest({
+    input: replyAccessDenied ? 'denied:' + locationInput : locationInput,
+    order: replyOrder,
+    filters: JSON.stringify([topicSession.state.replyFilter, topicSession.state.commentQuery]),
+    active,
+    focused,
+    detail: repliesReadBlocked ? null : topicDetail,
+    choose: chooseEntry,
+    load: loadTarget,
+    clearFilters: topicSession.commands.view.clearReplyFilters
+  });
+  const { command } = readingEntry;
+  const currentCommand = useCommittedRef(command);
 
   const loadReplyPage = useCallback(
     async (
@@ -571,9 +448,7 @@ export function useTopicController({
     ): Promise<ReplyPage> => {
       if (!canReadReplyWindow() || isTopicAccessNotice(detail)) throw new RequestCanceledError();
       const observePolicy =
-        detail.source === 'linuxdo' &&
-        policyAccount &&
-        repliesReadPlan.cacheScope === `authenticated:${policyAccount.sessionEpoch}`
+        detail.source === 'linuxdo' && policyAccount && authenticatedReadAt(repliesReadPlan, policyAccount.sessionEpoch)
           ? captureDiscoursePolicyRead(queryClient, policyAccount, detail.id)
           : undefined;
       const nodeSeekTopicPage = topicPage?.nodeSeekPendingPollIds?.length
@@ -678,18 +553,10 @@ export function useTopicController({
       }
       return !signal?.aborted && observePolicy ? { ...page, items: page.items.map(observePolicy) } : page;
     },
-    [
-      canReadReplyWindow,
-      policyAccount,
-      queryClient,
-      readGateway,
-      repliesQueryKey,
-      repliesReadPlan.cacheScope,
-      topicQueryKey
-    ]
+    [canReadReplyWindow, policyAccount, queryClient, readGateway, repliesQueryKey, repliesReadPlan, topicQueryKey]
   );
   const reading = readGateway.reading;
-  const readingScope = reading?.scope();
+  const readingScope = reading.scope();
   const authenticatedEntry =
     topicReadPlan.state === 'ready' &&
     topicReadPlan.lane === 'authenticated' &&
@@ -705,7 +572,7 @@ export function useTopicController({
       !authenticatedEntry
     )
       return;
-    const floor = readingResumeAnchor(reading?.state()[selectedTopic.id])?.floor;
+    const floor = readingResumeAnchor(reading.state()[selectedTopic.id])?.floor;
     return floor && floor > REPLY_PAGE_SIZE + 1 ? floor : undefined;
   }, [
     authenticatedEntry,
@@ -750,7 +617,7 @@ export function useTopicController({
             true
           );
           finishDiagnosticTrace(trace, 'success', { itemCount: page.items.length });
-          return { page, readingRequest };
+          return { pages: [page], readingRequest };
         } catch (error) {
           finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
             reason: normalizeDiagnosticReason(error)
@@ -760,21 +627,20 @@ export function useTopicController({
       };
     }
   );
+  // Finishing a jump (including a miss) never requests a second entry from the start.
+  const openingPending = readingEntry.ready && !entrySettled && !targetReply;
   const needsOpeningWindow = Boolean(
     enabled &&
     !replyAccessDenied &&
     ordinaryLinuxDoTopic &&
-    readingEntry.ready &&
-    !entrySettled &&
-    !usesScopedWindow &&
-    !targetReply &&
+    openingPending &&
     cachedReplyPages?.pages[0] &&
     previousReplyPage(cachedReplyPages.pages[0], cachedReplyPages.pages)
   );
   useEffect(() => {
     if (!needsOpeningWindow) return;
     // Resetting the Query would revive its obsolete initialData from the topic response.
-    queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey, { pages: [], pageParams: [] });
+    queryClient.setQueryData<ReplyWindow>(repliesQueryKey, { pages: [], pageParams: [] });
     markQueryStale(queryClient, repliesQueryKey);
   }, [needsOpeningWindow, queryClient, repliesQueryKey]);
   const readReplyForQuery = useCallback(
@@ -788,7 +654,7 @@ export function useTopicController({
         ...(pageParam.kind === 'cursor' ? { page: pageParam.page } : {})
       });
       try {
-        const state = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+        const state = queryClient.getQueryState<ReplyWindow>(repliesQueryKey);
         const window =
           detail.source === 'nodeseek' && !state?.isInvalidated ? (state?.data ?? openingReplies) : undefined;
         const cached = cachedReplyPageAt(window, pageParam);
@@ -804,8 +670,12 @@ export function useTopicController({
         }
         const topicPage = cached?.nodeSeekPendingPollIds?.length ? cached : undefined;
         const page = await loadReplyPage(detail, replyOrder, pageParam, signal, trace, topicPage);
-        if (!topicPage && !signal.aborted && (!ownsRead || ownsRead()))
-          commitReplySnapshot(page.totalCount, page.replyWatermark);
+        if (!topicPage && !signal.aborted && (!ownsRead || ownsRead())) {
+          // Infinite queries publish the window after this function returns. Use the same
+          // confirmed changes when publishing the page total to the separate topic query.
+          const projected = projectReadResult(queryClient, repliesQueryKey, { pages: [page], pageParams: [pageParam] });
+          commitReplySnapshot(detail, projected.pages[0]);
+        }
         finishDiagnosticTrace(trace, 'success', {
           itemCount: page.items.length,
           hasMore: Boolean(nextReplyPage(page)),
@@ -833,30 +703,35 @@ export function useTopicController({
       topicDetail
     ]
   );
+  const observeExistingWindow = !ordinaryLinuxDoTopic && Boolean(openingReplies || (!targetReply && cachedReplyPages));
+  // Ordinary paging and a verification retry must agree on cursor direction and page identity.
+  const pageOptions = useMemo(
+    () => ({
+      queryKey: repliesQueryKey,
+      initialPageParam: { kind: 'start' } as const,
+      getNextPageParam: nextReplyPage,
+      getPreviousPageParam: previousReplyPage,
+      retry: false as const
+    }),
+    [repliesQueryKey]
+  );
   const repliesQuery = useInfiniteQuery({
-    queryKey: repliesQueryKey,
+    ...pageOptions,
     subscribed: focused,
-    // InfiniteQuery retains old pages; index-based deep sharing clones them when a page is prepended.
-    structuralSharing: false,
     enabled:
       enabled &&
       !replyAccessDenied &&
       readingEntry.ready &&
       !needsOpeningWindow &&
       Boolean(topicDetail) &&
-      (!ordinaryLinuxDoTopic || !entrySettled) &&
-      (!targetReply || (!ordinaryLinuxDoTopic && Boolean(openingReplies)) || targetBelongsToPreviousWindow),
-    initialPageParam: { kind: 'start' } satisfies ReplyPageParam,
+      (openingPending || observeExistingWindow),
     initialData: openingReplies,
     initialDataUpdatedAt: openingReplies ? detailQuery.dataUpdatedAt || undefined : undefined,
     ...((cachedReplyPages ?? openingReplies)?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
       ? { staleTime: 0 }
       : {}),
     refetchOnMount: true,
-    queryFn: readReplyForQuery,
-    getNextPageParam: nextReplyPage,
-    getPreviousPageParam: previousReplyPage,
-    retry: false
+    queryFn: readReplyForQuery
   });
   useEffect(() => {
     if (replyAccessDenied) return;
@@ -887,9 +762,7 @@ export function useTopicController({
     queryClient.setQueryData(repliesQueryKey, openingReplies, { updatedAt: detailQuery.dataUpdatedAt });
   }, [detailQuery.dataUpdatedAt, openingReplies, queryClient, repliesQueryKey]);
 
-  const replyData = replyAccessDenied
-    ? undefined
-    : (repliesQuery.data as InfiniteData<ReplyPage, ReplyPageParam> | undefined);
+  const replyData = replyAccessDenied ? undefined : (repliesQuery.data as ReplyWindow | undefined);
   const [projectReplyPages] = useState(createReplyPageProjection);
   // Keep the last readable window on a failed order change. Its cursors
   // belong to the other order, so only its rows participate in display.
@@ -903,7 +776,7 @@ export function useTopicController({
       !isDiscourseSource(selectedSource)
     )
       return replyData;
-    const previous = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(otherRepliesQueryKey);
+    const previous = queryClient.getQueryState<ReplyWindow>(otherRepliesQueryKey);
     if (previous?.data?.pages.length && !previous.isInvalidated) return previous.data;
     return replySeed ? firstReplyData(replySeed, 'oldest') : undefined;
   }, [
@@ -935,7 +808,12 @@ export function useTopicController({
       (!replyData && topicDetail?.replies.length && topicDetail.replyCompleteness !== 'complete'))
   );
   const rebuildReplyWindow = useCallback(
-    async (detail: TopicDetail, windowRun: TopicReadRun, refresh: 'topic' | 'replies' | 'partial') => {
+    async (
+      detail: TopicDetail,
+      windowRun: TopicReadRun,
+      refresh: 'topic' | 'replies' | 'partial',
+      deleted?: ReplyDeletion
+    ) => {
       const ownsWindow = windowRun.isCurrent;
       if (isTopicAccessNotice(detail)) return ownsWindow();
       const wholeTopic = refresh === 'topic';
@@ -946,7 +824,7 @@ export function useTopicController({
       const fromTopic = wholeTopic && canUseTopicReplies ? firstReplyData(detail, replyOrder) : undefined;
       let rebuilt = fromTopic?.pages[0]?.nodeSeekPendingPollIds?.length ? undefined : fromTopic;
       if (!rebuilt) {
-        const cachedWindow = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+        const cachedWindow = queryClient.getQueryState<ReplyWindow>(repliesQueryKey);
         const retryWindow =
           refresh === 'partial' &&
           !cachedWindow?.isInvalidated &&
@@ -959,7 +837,6 @@ export function useTopicController({
         const queryKey = resumed
           ? [...rebuildRepliesQueryRoot, refresh, 'verification']
           : [...rebuildRepliesQueryRoot, refresh];
-        replyWindows.trackRouteQueries(scopedRepliesQueryKey);
         const trace = beginDiagnosticTrace('reply', 'refresh', {
           source: detail.source,
           topicRef: diagnosticRef('topic', `${detail.source}:${detail.id}`),
@@ -970,32 +847,41 @@ export function useTopicController({
           const queryOptions = {
             queryKey,
             staleTime: 0,
-            queryFn: ({ signal }: QueryFunctionContext) =>
-              Promise.allSettled(
-                pageParams.map((position, index) => {
+            queryFn: async ({ signal }: QueryFunctionContext) => {
+              const results = await Promise.allSettled(
+                pageParams.map(async (position, index) => {
                   const cached = retryWindow?.pages[index];
                   if (cached && !needsPartialReplyRead(detail.source, cached)) return cached;
                   if (cached && isDiscourseSource(detail.source)) position = completeWindowCursor(cached);
-                  return loadReplyPage(detail, replyOrder, position, signal, trace, cached ?? fromTopic?.pages[0]);
+                  const page = await loadReplyPage(
+                    detail,
+                    replyOrder,
+                    position,
+                    signal,
+                    trace,
+                    cached ?? fromTopic?.pages[0]
+                  );
+                  return deleted ? removeReplyFromPage(page, deleted) : page;
                 })
-              ),
+              );
+              return settleReplyPages(
+                results,
+                retryWindow,
+                (reason) =>
+                  !isCanceledRequest(reason) && sourceErrorFromUnknown(detail.source, reason).kind === 'ordinary'
+              );
+            },
             retry: false as const
           };
-          const results = resumed
-            ? await resumeTopicQuery(queryClient, queryOptions, windowRun)
-            : await queryClient.query(queryOptions);
+          await loadTopicQuery(queryClient, queryOptions, resumed ? windowRun : undefined);
           if (!ownsWindow()) {
             finishDiagnosticTrace(trace, 'stale', { reason: 'stale' });
             return false;
           }
-          const { pages, failure } = settleReplyPages(
-            results,
-            retryWindow,
-            (reason) => !isCanceledRequest(reason) && sourceErrorFromUnknown(detail.source, reason).kind === 'ordinary'
-          );
+          const { pages, failure } = publishedTopicData(queryClient, queryOptions);
           if (failure && retryWindow) {
             if (pages.some((page, i) => page !== retryWindow.pages[i])) {
-              queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey, (current) =>
+              queryClient.setQueryData<ReplyWindow>(repliesQueryKey, (current) =>
                 current === retryWindow ? { pages, pageParams } : undefined
               );
             }
@@ -1003,7 +889,7 @@ export function useTopicController({
           }
           rebuilt = { pages, pageParams };
           const first = pages[0];
-          if (!fromTopic && !retryWindow) commitReplySnapshot(first.totalCount, first.replyWatermark);
+          if (!fromTopic && !retryWindow) commitReplySnapshot(detail, first);
           finishDiagnosticTrace(trace, 'success', { resolvedPage: first.currentPage || first.requestedPage });
         } catch (error) {
           if (!ownsWindow()) return false;
@@ -1016,11 +902,9 @@ export function useTopicController({
         }
       }
       if (!ownsWindow()) return false;
-      queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey, rebuilt);
-      if (wholeTopic) {
-        queryClient.removeQueries({ queryKey: otherRepliesQueryKey, exact: true });
-        clearAllReplyWindowErrors();
-      } else clearReplyWindowErrors();
+      publishReplyWindow(rebuilt);
+      if (wholeTopic) queryClient.removeQueries({ queryKey: otherRepliesQueryKey, exact: true });
+      clearReplyWindowErrors(wholeTopic ? 'all' : 'current');
       return true;
     },
     [
@@ -1028,26 +912,18 @@ export function useTopicController({
       clearReplyWindowErrors,
       commitReplySnapshot,
       loadReplyPage,
-      queryClient,
       otherRepliesQueryKey,
+      publishReplyWindow,
+      queryClient,
       rebuildRepliesQueryRoot,
       repliesQueryKey,
-      replyOrder,
-      replyWindows,
-      scopedRepliesQueryKey,
-      clearAllReplyWindowErrors
+      replyOrder
     ]
   );
   const showYaohuoLoginForRead = useCallback(
     (reason?: SourceErrorInfo) => {
-      const lastPromptedTopicKey = lastPromptedYaohuoTopicKeyRef.current;
-      if (
-        !interactionActiveRef.current ||
-        topicCommands.getCurrentKey() !== selectedTopicKey ||
-        lastPromptedTopicKey === selectedTopicKey
-      )
+      if (!interactionActiveRef.current || topicCommands.getCurrentKey() !== selectedTopicKey || !claimLoginPrompt())
         return;
-      lastPromptedYaohuoTopicKeyRef.current = selectedTopicKey;
       showYaohuoLogin(
         !reason
           ? '请先登录妖火后再读取。'
@@ -1056,26 +932,24 @@ export function useTopicController({
             : reason.message
       );
     },
-    [interactionActiveRef, selectedTopicKey, showYaohuoLogin, topicCommands]
+    [claimLoginPrompt, interactionActiveRef, selectedTopicKey, showYaohuoLogin, topicCommands]
   );
   const handleReadError = useCallback(
     (source: Source, error: unknown, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent): SourceErrorInfo => {
       const sourceError = sourceErrorFromUnknown(source, error);
       if ((source === 'linuxdo' || source === 'yaohuo') && sourceError.kind === 'verification-required') {
-        const { routeRequest, cancel } = intent;
-        const isCurrent = () =>
-          interactionActiveRef.current &&
-          (!routeRequest || replyWindows.isPendingRoute(routeRequest)) &&
-          (intent.isCurrent ?? isReadRecoveryCurrent)();
+        const { defer, cancel } = intent;
+        const isCurrent = () => interactionActiveRef.current && (intent.isCurrent ?? isReadRecoveryCurrent)();
         const present = () => {
           if (!isCurrent()) {
             cancel?.();
             return;
           }
           try {
-            const verify = source === 'yaohuo' ? showYaohuoLogin : showLinuxDoVerification;
+            const verify = source === 'yaohuo' ? requestYaohuoVerification : showLinuxDoVerification;
             const accepted = verify(sourceError.message, {
               queryKey,
+              plans: intent.plans ?? [topicReadPlan, repliesReadPlan],
               isCurrent,
               cancel,
               resume: async (signal) => {
@@ -1093,7 +967,7 @@ export function useTopicController({
             cancel?.();
           }
         };
-        if (routeRequest && !interactionActiveRef.current) replyWindows.deferRouteVerification(routeRequest, present);
+        if (defer && !interactionActiveRef.current) defer(present);
         else present();
       } else if (source === 'nodeseek' && sourceError.kind === 'verification-required') {
         requestNodeSeekReadVerification(sourceError.message, queryKey, intent);
@@ -1108,10 +982,11 @@ export function useTopicController({
       interactionActiveRef,
       isReadRecoveryCurrent,
       notify,
-      replyWindows,
       requestNodeSeekReadVerification,
+      topicReadPlan,
+      repliesReadPlan,
       showLinuxDoVerification,
-      showYaohuoLogin,
+      requestYaohuoVerification,
       showYaohuoLoginForRead
     ]
   );
@@ -1128,43 +1003,18 @@ export function useTopicController({
   useEffect(() => {
     if (
       selectedSource === 'yaohuo' &&
-      replyRefreshFailure?.retryMode === 'query' &&
+      replyRefreshFailure?.retry.kind === 'manual' &&
       yaohuoErrorRequiresLoginPanel(replyRefreshFailure.error)
     )
       showYaohuoLoginForRead(replyRefreshFailure.error);
   }, [selectedSource, replyRefreshFailure, showYaohuoLoginForRead]);
 
   useEffect(() => {
-    if (!topicDetail || !detailQuery.dataUpdatedAt || !readerTopicForEntry(selectedTopic, topicDetail)) return;
-    const key = topicKey(topicDetail);
-    if (!ordinaryLinuxDoTopic && unreadBaseline?.key !== key) return;
-    const updateKey = `${detailQuery.dataUpdatedAt}:${topicDetail.replyCount}:${topicDetail.replyWatermark}`;
-    const previous = recordedTopicUpdateRef.current;
-    const sameEntry = previous?.topicKey === key;
-    if (sameEntry && previous.updateKey === updateKey) return;
-    const visitRecorded = sameEntry || ordinaryLinuxDoTopic || (entryVisit.started && topicDetail.source === 'linuxdo');
-    if (visitRecorded && topicDetail.isSummaryPlaceholder) return;
-    recordedTopicUpdateRef.current = { topicKey: key, updateKey };
-    commitReaderData(
-      visitRecorded
-        ? { type: 'topic-summary', topic: topicDetail }
-        : { type: 'visit', topic: topicDetail, at: new Date().toISOString() }
-    );
-  }, [
-    commitReaderData,
-    detailQuery.dataUpdatedAt,
-    entryVisit.started,
-    ordinaryLinuxDoTopic,
-    selectedTopic,
-    topicDetail,
-    unreadBaseline
-  ]);
-
-  useEffect(() => {
     if (!detailQuery.error || handledTopicErrorRef.current === detailQuery.errorUpdatedAt) return;
     handledTopicErrorRef.current = detailQuery.errorUpdatedAt;
     const topic = selectedTopic;
     handleReadError(topic.source, detailQuery.error, topicQueryKey, {
+      plans: [topicReadPlan],
       resume: async (read) => {
         try {
           await reloadTopic(read);
@@ -1172,13 +1022,14 @@ export function useTopicController({
         } catch (error) {
           if (!read.isCurrent()) return 'stale';
           handledTopicErrorRef.current = queryClient.getQueryState(topicQueryKey)?.errorUpdatedAt ?? 0;
-          return readOutcome(topic.source, error);
+          return sourceReadRecoveryOutcome(topic.source, error);
         }
       }
     });
   }, [
     detailQuery.error,
     detailQuery.errorUpdatedAt,
+    topicReadPlan,
     handleReadError,
     reloadTopic,
     selectedTopic,
@@ -1187,8 +1038,7 @@ export function useTopicController({
   ]);
 
   const showsQuoteAuthors = topicDetail?.source === 'linuxdo' && !replyAccessDenied;
-  const authorReadPlan =
-    showsQuoteAuthors && !topicReadBlocked ? readGateway.getReadPlan('linuxdo', 'reply') : undefined;
+  const authorReadPlan = showsQuoteAuthors && !topicReadBlocked ? quoteReadPlan : undefined;
   const authorScope =
     authorReadPlan && authorReadPlan.state !== 'blocked' ? JSON.stringify([entryKey, authorReadPlan.cacheScope]) : '';
   const visibleAuthorScope = useCommittedRef(active ? authorScope : '');
@@ -1213,10 +1063,11 @@ export function useTopicController({
   const quoteQueries = useQueries({
     subscribed: focused,
     queries: quoteReads.map(({ reference, requestedInstances, interactive }) => {
-      const readPlan = readGateway.getReadPlan(reference.source, 'reply');
+      const readPlan =
+        reference.source === selectedSource ? quoteReadPlan : readGateway.getReadPlan(reference.source, 'reply');
       return {
-        queryKey: quotedReplyQueryKey(reference, readPlan),
-        enabled: enabled && isDiscourseSource(reference.source) && requestedInstances.length > 0,
+        queryKey: forumQueryKeys.reply(readPlan, reference.topicId, reference.postNumber),
+        enabled: enabled && readPlan.state === 'ready' && readPlan.lane !== 'local' && requestedInstances.length > 0,
         queryFn: async ({ signal }: { signal: AbortSignal }) => {
           if (!canReadReplyWindow()) throw new RequestCanceledError();
           const trace = beginDiagnosticTrace('reply', interactive ? 'toggle-quote' : 'prefetch-post', {
@@ -1257,7 +1108,7 @@ export function useTopicController({
     quoteReads.forEach(({ key, requestedInstances }, index) => {
       const result = quoteQueries[index];
       if (result?.data) loaded[key] = result.data;
-      if (result?.isPending || result?.isFetching) {
+      if (result && result.fetchStatus !== 'idle') {
         for (const instance of requestedInstances) loading[instance] = true;
       }
     });
@@ -1271,8 +1122,10 @@ export function useTopicController({
       const result = quoteQueries[index];
       if (!result?.error || handledQuoteErrorsRef.current[referenceKey] === result.errorUpdatedAt) return;
       handledQuoteErrorsRef.current[referenceKey] = result.errorUpdatedAt;
-      const queryKey = quotedReplyQueryKey(reference);
+      const plan = readGateway.getReadPlan(reference.source, 'reply');
+      const queryKey = forumQueryKeys.reply(plan, reference.topicId, reference.postNumber);
       handleReadError(reference.source, result.error, queryKey, {
+        plans: [plan],
         isCurrent: () =>
           isReadRecoveryCurrent() &&
           currentQuoteReads.current.some((read) => read.key === referenceKey && read.interactive),
@@ -1296,20 +1149,15 @@ export function useTopicController({
     queryClient,
     quoteQueries,
     quoteReads,
-    quotedReplyQueryKey,
+    readGateway,
     selectedTopicKey,
     topicCommands
   ]);
 
   const openTopic = useCallback(
-    async (topic: Topic): Promise<LinuxDoReadResumeOutcome> => {
+    async (topic: Topic): Promise<ReadResumeOutcome> => {
       const currentKey = topicCommands.getCurrentKey();
-      const nextKey = topicKey(topic);
-      const opensDifferentTopic = Boolean(currentKey && currentKey !== nextKey);
-      if (opensDifferentTopic) {
-        onOpenTopic(topic);
-        return 'completed';
-      }
+      if (currentKey && currentKey !== topicKey(topic)) onOpenTopic(topic);
       return 'completed';
     },
     [onOpenTopic, topicCommands]
@@ -1317,187 +1165,43 @@ export function useTopicController({
 
   useEffect(() => {
     if (focused) return;
-    for (const order of ['oldest', 'newest'] as const) {
-      void queryClient.cancelQueries({
-        queryKey: forumQueryKeys.replies(topicQueryKey, order, repliesReadPlan.cacheScope, replyWindowOwner)
-      });
-    }
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type === 'removed' && event.query.queryHash === repliesQueryIdentity) {
         setEntrySettled(false);
-        replyWindows.forgetRouteWindow(replyOrderScope);
+        forgetWindow();
       }
     });
-  }, [
-    focused,
-    queryClient,
-    repliesQueryIdentity,
-    setEntrySettled,
-    repliesReadPlan.cacheScope,
-    replyOrderScope,
-    replyWindowOwner,
-    replyWindows,
-    topicQueryKey
-  ]);
+  }, [focused, queryClient, repliesQueryIdentity, setEntrySettled, forgetWindow]);
 
   const releaseEntryForManualRefresh = useCallback(() => {
-    if (readingEntry.positionReady) return;
     setEntrySettled(true);
-    readingEntry.failed();
-  }, [readingEntry.failed, readingEntry.positionReady, setEntrySettled]);
+    cancelPosition();
+  }, [cancelPosition, setEntrySettled]);
 
-  const runWholeTopicRefresh = useCallback(
-    async function refresh(notifySuccess: boolean, resumedRead?: ResumedTopicRead): Promise<LinuxDoReadResumeOutcome> {
-      const windowRun = resumedRead ?? replyWindows.beginRead(ownsReplyVisit);
-      const ownsWindow = windowRun.isCurrent;
-      try {
-        const detail = await reloadTopic(windowRun);
-        if (!ownsWindow() || !(await rebuildReplyWindow(detail, windowRun, 'topic'))) return 'stale';
-        setWholeTopicRevision((revision) => revision + 1);
-        if (notifySuccess) notify('主题已更新');
-        return 'completed';
-      } catch (error) {
-        if (!ownsWindow()) return 'stale';
-        const outcome = readOutcome(selectedTopic.source, error);
-        recordReplyWindowFailure('refresh', replyFailure(selectedTopic.source, error, { kind: 'start' }, 'whole'));
-        if ('ownsIntent' in windowRun) {
-          handleReadError(selectedTopic.source, error, [...repliesQueryKey, 'whole-refresh'], {
-            isCurrent: ownsWindow,
-            ownsIntent: windowRun.ownsIntent,
-            resume: (read) => refresh(false, read)
-          });
-        }
-        return outcome;
-      }
-    },
-    [
-      ownsReplyVisit,
-      handleReadError,
-      notify,
-      rebuildReplyWindow,
-      recordReplyWindowFailure,
-      reloadTopic,
-      repliesQueryKey,
-      replyWindows,
-      selectedTopic.source
-    ]
-  );
-  const refreshWholeTopic = useCallback(
-    async (signal?: AbortSignal): Promise<LinuxDoReadResumeOutcome> => {
-      if (signal?.aborted || !interactionActiveRef.current) return 'stale';
-      if (selectedTopic.source === 'yaohuo') lastPromptedYaohuoTopicKeyRef.current = null;
-      if (selectedReadBlocked) {
-        const blockedPlan = topicReadBlocked ? topicReadPlan : repliesReadPlan;
-        if (
-          blockedPlan.state === 'blocked' &&
-          (blockedPlan.reason === 'identity-pending' || blockedPlan.reason === 'identity-unavailable') &&
-          isSessionSource(selectedTopic.source)
-        ) {
-          await onRetryIdentityStatus?.(selectedTopic.source);
-        } else if (
-          blockedPlan.state === 'blocked' &&
-          blockedPlan.reason === 'login-required' &&
-          selectedTopic.source === 'yaohuo'
-        ) {
-          showYaohuoLoginForRead();
-        }
-        return 'stale';
-      }
-      releaseEntryForManualRefresh();
-      if (!signal) return runWholeTopicRefresh(true);
-      const window = replyWindows.beginRead(ownsReplyVisit);
-      return runWholeTopicRefresh(true, { isCurrent: () => !signal.aborted && window.isCurrent(), signal });
-    },
-    [
-      ownsReplyVisit,
-      interactionActiveRef,
-      onRetryIdentityStatus,
-      releaseEntryForManualRefresh,
-      repliesReadPlan,
-      replyWindows,
-      runWholeTopicRefresh,
-      selectedReadBlocked,
-      selectedTopic,
-      showYaohuoLoginForRead,
-      topicReadBlocked,
-      topicReadPlan
-    ]
-  );
-  const verifyNodeSeek = useCallback(() => {
-    if (selectedSource !== 'nodeseek' || !interactionActiveRef.current) return;
-    const run = replyWindows.beginRead(ownsReplyVisit);
-    const message = detailQuery.error
-      ? sourceErrorFromUnknown(selectedSource, detailQuery.error).message
-      : 'NodeSeek 需要完成 Cloudflare 验证';
-    requestNodeSeekReadVerification(message, topicQueryKey, {
-      ownsIntent: run.ownsIntent,
-      resume: (read) => runWholeTopicRefresh(false, read)
-    });
-  }, [
-    ownsReplyVisit,
-    detailQuery.error,
-    interactionActiveRef,
-    replyWindows,
-    requestNodeSeekReadVerification,
-    runWholeTopicRefresh,
-    selectedSource,
-    topicQueryKey
-  ]);
-
-  const runReplyRefresh = useCallback(
-    async function refreshReplies(
-      command: ReplyRefreshCommand = { kind: 'manual' },
+  const runRefresh = useCallback(
+    async function refresh(
+      request: RefreshRequest,
       diagnosticTrace?: DiagnosticTrace,
       resumedRead?: ResumedTopicRead
-    ): Promise<LinuxDoReadResumeOutcome> {
-      if (!topicDetail || !canReadReplyWindow() || (resumedRead ? !resumedRead.isCurrent() : !ownsReplyVisit()))
+    ): Promise<ReadResumeOutcome> {
+      if (
+        request.kind !== 'whole' &&
+        (!topicDetail || !canReadReplyWindow() || !(resumedRead?.isCurrent ?? ownsReplyVisit)())
+      )
         return 'stale';
-      if (selectedTopic.source === 'yaohuo' && command.kind === 'manual' && !command.silent) {
-        lastPromptedYaohuoTopicKeyRef.current = null;
-        handledRepliesErrorRef.current = null;
-      }
-
       const windowRun = resumedRead ?? replyWindows.beginRead(ownsReplyVisit);
       const ownsWindow = windowRun.isCurrent;
-      const offerRecovery = (error: unknown, queryKey: ReadRecovery['queryKey']) => {
-        if (!('ownsIntent' in windowRun)) return;
-        handleReadError(selectedTopic.source, error, queryKey, {
-          isCurrent: ownsWindow,
-          ownsIntent: windowRun.ownsIntent,
-          resume: (read) => refreshReplies(command, undefined, read)
-        });
-      };
-      if (command.kind === 'manual' || command.kind === 'partial') {
-        if (command.kind === 'manual') releaseEntryForManualRefresh();
-        try {
-          if (!(await rebuildReplyWindow(topicDetail, windowRun, command.kind === 'partial' ? 'partial' : 'replies')))
-            return 'stale';
-          if (command.kind === 'manual' && !command.silent) notify('评论已更新');
-          return 'completed';
-        } catch (error) {
-          if (!ownsWindow()) return 'stale';
-          recordReplyWindowFailure(
-            'refresh',
-            replyFailure(selectedTopic.source, error, { kind: 'start' }, command.kind === 'partial' ? command : 'query')
-          );
-          offerRecovery(error, [...rebuildRepliesQueryRoot, 'replies']);
-          return readOutcome(selectedTopic.source, error);
-        }
-      }
-
-      await queryClient.cancelQueries({ queryKey: repliesQueryKey, exact: true });
-      if (!ownsWindow()) return 'stale';
-      const targetedCreatedCommand = usesCreatedReplyTarget(command, selectedTopic.source);
-      const current = queryClient.getQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
-      const cursor = replyWriteCursor(command, current);
-      if (!cursor) {
-        markQueryStale(queryClient, otherRepliesQueryKey);
-        return refreshReplies({ kind: 'manual', silent: command.silent }, undefined, resumedRead);
-      }
-      let refreshedDetail = topicDetail;
-      try {
+      let recoveryKey: QueryKey = repliesQueryKey;
+      let command = request;
+      async function readBack(
+        command: ReplyWrite,
+        cursor: ReplyCursorPosition,
+        detail: TopicDetail
+      ): Promise<ReadResumeOutcome> {
+        const targetedCreatedCommand = usesCreatedReplyTarget(command, selectedSource);
+        let refreshedDetail = detail;
         if (command.kind !== 'edited' && !targetedCreatedCommand) {
-          refreshedDetail = await reloadTopic(windowRun);
+          refreshedDetail = await reloadTopic(windowRun, command.kind === 'deleted' ? command : undefined);
           if (!ownsWindow()) return 'stale';
           if (isTopicAccessNotice(refreshedDetail)) return 'stale';
           if (
@@ -1527,16 +1231,18 @@ export function useTopicController({
           });
         const ownsTrace = !diagnosticTrace;
         try {
-          replyWindows.trackRouteQueries(scopedRepliesQueryKey);
+          recoveryKey = refreshKey;
           const queryOptions = {
             queryKey: refreshKey,
             staleTime: 0,
             queryFn: ({ signal }: QueryFunctionContext) =>
               readAfterReplyWrite(command, refreshedDetail, replyOrder, position, signal, trace, loadReplyPage)
           };
-          const { page, createdTarget } = resumedRead
-            ? await resumeTopicQuery(queryClient, queryOptions, resumedRead)
-            : await queryClient.query(queryOptions);
+          await loadTopicQuery(queryClient, queryOptions, resumedRead);
+          const {
+            pages: [page],
+            createdTarget
+          } = publishedTopicData(queryClient, queryOptions);
           if (!ownsWindow()) {
             if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { reason: 'stale' });
             return 'stale';
@@ -1544,42 +1250,33 @@ export function useTopicController({
 
           if (targetedCreatedCommand) setEntrySettled(true);
           const centered = reanchor && replyOrder === 'oldest';
-          const { confirmedEdit, replaceEditedBody, updateWindow } = planReplyWriteUpdate(
-            command,
-            selectedTopic.source,
-            position,
-            page
-          );
-          if (!replaceEditedBody)
-            queryClient.setQueryData(centered ? scopedRepliesQueryKey : repliesQueryKey, updateWindow);
-          if (replaceEditedBody) {
-            const quotePlan = readGateway.getReadPlan(selectedTopic.source, 'reply');
-            const quoteKey =
-              confirmedEdit?.floor &&
-              isDiscourseSource(selectedTopic.source) &&
-              quotePlan.state === 'ready' &&
-              quotePlan.lane === 'authenticated'
-                ? quotedReplyQueryKey(
-                    { source: selectedTopic.source, topicId: selectedTopic.id, postNumber: confirmedEdit.floor },
-                    quotePlan
-                  )
-                : undefined;
-            updateConfirmedReplyCaches(
+          const { edit, updateWindow } = planReplyWriteUpdate(command, selectedTopic.source, position, page);
+          if (edit) {
+            const committed = commitReplyEdit(
               queryClient,
-              forumReplyWindowKeys(queryClient, topicQueryKey, repliesReadPlan.cacheScope),
-              replaceEditedBody,
-              quoteKey
+              replyViewKeys(
+                access,
+                selectedTopic.id,
+                selectedTopic.isPrivateMessage,
+                { order: replyOrder, owner: replyWindowOwner },
+                edit.reply.floor
+              ),
+              edit,
+              ownsWindow,
+              replyTotalChanges(refreshedDetail, page)
             );
+            if (!committed) {
+              if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { reason: 'stale' });
+              return 'stale';
+            }
+            markQueryStale(queryClient, otherRepliesQueryKey);
+          } else {
+            publishReplyWindow(updateWindow, centered ? { openingStale: true } : undefined);
+            commitReplySnapshot(refreshedDetail, page);
           }
-          if (centered) activateCenteredReplyWindow(true);
-          const replyCount =
-            selectedTopic.source === 'nodeseek' && targetedCreatedCommand
-              ? page.totalCount
-              : (page.totalCount ?? refreshedDetail.replyCount);
-          commitReplySnapshot(replyCount, page.replyWatermark, replaceEditedBody);
-          clearAllReplyWindowErrors();
+          clearReplyWindowErrors('all');
           if (command.kind === 'created' && createdTarget)
-            onReplyLocationResolved?.(topicLocationForReply(selectedTopic.source, createdTarget));
+            onReplyLocationResolved(topicLocationForReply(selectedTopic.source, createdTarget));
           if (ownsTrace) {
             finishDiagnosticTrace(trace, 'success', {
               itemCount: page.items.length,
@@ -1604,61 +1301,148 @@ export function useTopicController({
               state: 'refresh-unconfirmed',
               reason: normalizeDiagnosticReason(error)
             });
-          recordReplyWindowFailure('refresh', replyFailure(selectedTopic.source, error, position, command));
-          offerRecovery(error, refreshKey);
-          return readOutcome(selectedTopic.source, error);
+          throw error;
         } finally {
           queryClient.removeQueries({ queryKey: refreshKey, exact: true });
         }
+      }
+
+      try {
+        if (command.kind === 'whole') {
+          recoveryKey = [...repliesQueryKey, 'whole-refresh'];
+          const detail = await reloadTopic(windowRun);
+          if (!ownsWindow() || !(await rebuildReplyWindow(detail, windowRun, 'topic'))) return 'stale';
+          setWholeTopicRevision((revision) => revision + 1);
+          if (!command.silent) notify('主题已更新');
+          return 'completed';
+        }
+        if (!topicDetail) return 'stale';
+        if (command.kind !== 'manual' && command.kind !== 'partial') {
+          await queryClient.cancelQueries({ queryKey: repliesQueryKey, exact: true });
+          if (!ownsWindow()) return 'stale';
+          const current = queryClient.getQueryData<ReplyWindow>(repliesQueryKey);
+          const cursor = replyWriteCursor(command, current);
+          if (cursor) return await readBack(command, cursor, topicDetail);
+          // There is no page to patch. Rebuild once under this same read, without replaying the write.
+          markQueryStale(queryClient, otherRepliesQueryKey);
+          if (command.kind !== 'deleted') command = { kind: 'manual', silent: command.silent };
+        }
+        if (command.kind !== 'partial') releaseEntryForManualRefresh();
+        const mode = command.kind === 'partial' ? 'partial' : 'replies';
+        recoveryKey = [...rebuildRepliesQueryRoot, mode];
+        if (!(await rebuildReplyWindow(topicDetail, windowRun, mode, command.kind === 'deleted' ? command : undefined)))
+          return 'stale';
+        if (command.kind !== 'partial' && !command.silent) notify('评论已更新');
+        return 'completed';
       } catch (error) {
         if (!ownsWindow()) return 'stale';
-        recordReplyWindowFailure(
-          'refresh',
-          replyFailure(
-            selectedTopic.source,
-            error,
-            (command.kind !== 'created' && command.position) || { kind: 'start' },
-            command
-          )
-        );
-        offerRecovery(error, repliesQueryKey);
-        return readOutcome(selectedTopic.source, error);
+        const retry = command.kind === 'manual' ? { ...command, silent: true } : command;
+        recordReplyWindowFailure('refresh', { error: sourceErrorFromUnknown(selectedSource, error), retry });
+        if ('ownsIntent' in windowRun) {
+          const resume = command.kind === 'whole' ? { ...command, silent: true } : command;
+          handleReadError(selectedSource, error, recoveryKey, {
+            isCurrent: ownsWindow,
+            ownsIntent: windowRun.ownsIntent,
+            resume: (read) => refresh(resume, undefined, read)
+          });
+        }
+        return sourceReadRecoveryOutcome(selectedSource, error);
       }
     },
     [
-      ownsReplyVisit,
-      activateCenteredReplyWindow,
-      replyWindows,
-      handleReadError,
+      canReadReplyWindow,
+      clearReplyWindowErrors,
       commitReplySnapshot,
+      handleReadError,
       loadReplyPage,
       notify,
       onReplyLocationResolved,
       otherRepliesQueryKey,
+      ownsReplyVisit,
+      publishReplyWindow,
       queryClient,
-      quotedReplyQueryKey,
       readGateway,
       rebuildReplyWindow,
       rebuildRepliesQueryRoot,
-      refreshWholeTopic,
-      releaseEntryForManualRefresh,
-      repliesQueryKey,
-      replyOrder,
-      setEntrySettled,
-      scopedRepliesQueryKey,
-      canReadReplyWindow,
-      selectedTopic,
       recordReplyWindowFailure,
+      releaseEntryForManualRefresh,
       reloadTopic,
+      repliesQueryKey,
+      repliesReadPlan.cacheScope,
+      replyOrder,
+      replyWindows,
+      scopedRepliesQueryKey,
+      access,
+      replyWindowOwner,
+      selectedSource,
+      selectedTopic,
+      setEntrySettled,
       topicDetail,
-      topicQueryKey,
-      clearAllReplyWindowErrors
+      topicQueryKey
     ]
   );
-  const refreshTopicReplies = useCallback(
-    (command?: ReplyRefreshCommand, diagnosticTrace?: DiagnosticTrace) => runReplyRefresh(command, diagnosticTrace),
-    [runReplyRefresh]
+  const reloadWholeTopic = useCallback(
+    async (signal?: AbortSignal): Promise<ReadResumeOutcome> => {
+      if (selectedReadBlocked) {
+        const blockedPlan = topicReadBlocked ? topicReadPlan : repliesReadPlan;
+        if (
+          blockedPlan.state === 'blocked' &&
+          (blockedPlan.reason === 'identity-pending' || blockedPlan.reason === 'identity-unavailable') &&
+          isSessionSource(selectedTopic.source)
+        ) {
+          await onRetryIdentityStatus(selectedTopic.source);
+        } else if (
+          blockedPlan.state === 'blocked' &&
+          blockedPlan.reason === 'login-required' &&
+          selectedTopic.source === 'yaohuo'
+        ) {
+          showYaohuoLoginForRead();
+        }
+        return 'stale';
+      }
+      releaseEntryForManualRefresh();
+      if (!signal) return runRefresh({ kind: 'whole' });
+      const window = replyWindows.beginRead(ownsReplyVisit);
+      return runRefresh({ kind: 'whole' }, undefined, {
+        isCurrent: () => !signal.aborted && window.isCurrent(),
+        signal
+      });
+    },
+    [
+      ownsReplyVisit,
+      onRetryIdentityStatus,
+      releaseEntryForManualRefresh,
+      repliesReadPlan,
+      replyWindows,
+      runRefresh,
+      selectedReadBlocked,
+      selectedTopic,
+      showYaohuoLoginForRead,
+      topicReadBlocked,
+      topicReadPlan
+    ]
   );
+  const verifyNodeSeek = useCallback(() => {
+    if (selectedSource !== 'nodeseek' || !interactionActiveRef.current) return;
+    const run = replyWindows.beginRead(ownsReplyVisit);
+    const message = detailQuery.error
+      ? sourceErrorFromUnknown(selectedSource, detailQuery.error).message
+      : 'NodeSeek 需要完成 Cloudflare 验证';
+    requestNodeSeekReadVerification(message, topicQueryKey, {
+      ownsIntent: run.ownsIntent,
+      resume: (read) => runRefresh({ kind: 'whole', silent: true }, undefined, read)
+    });
+  }, [
+    ownsReplyVisit,
+    detailQuery.error,
+    interactionActiveRef,
+    replyWindows,
+    requestNodeSeekReadVerification,
+    runRefresh,
+    selectedSource,
+    topicQueryKey
+  ]);
+
   const loadReplyEdge = useCallback(
     async (
       edge: ReplyWindowEdge,
@@ -1667,10 +1451,10 @@ export function useTopicController({
         expectedCursor,
         resumedRead
       }: { silent?: boolean; expectedCursor?: ReplyCursorPosition; resumedRead?: ResumedTopicRead } = {}
-    ): Promise<LinuxDoReadResumeOutcome> => {
+    ): Promise<ReadResumeOutcome> => {
       if (!canReadReplyWindow() || !(resumedRead?.isCurrent ?? isReadRecoveryCurrent)()) return 'stale';
       if (isReplyWindowFetching()) return resumedRead ? 'stale' : 'completed';
-      const before = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+      const before = queryClient.getQueryState<ReplyWindow>(repliesQueryKey);
       const cursor = replyEdgePosition(before?.data, edge);
       if (expectedCursor && !matchesReplyCursor(cursor, expectedCursor)) return 'stale';
       if (cursor.kind !== 'cursor') return 'completed';
@@ -1681,27 +1465,23 @@ export function useTopicController({
         const outcome = await resumeInfiniteQueryPage<ReplyPage, ReplyPageParam>(
           queryClient,
           {
-            queryKey: repliesQueryKey,
+            ...pageOptions,
             enabled: false,
-            structuralSharing: false,
-            queryFn: (context) => readReplyForQuery(context, ownsRead),
-            initialPageParam: { kind: 'start' },
-            getNextPageParam: nextReplyPage,
-            getPreviousPageParam: previousReplyPage
+            queryFn: (context) => readReplyForQuery(context, ownsRead)
           },
           { kind: edge === 'start' ? 'previous' : 'next', pageParam: cursor },
           ownsRead,
           resumedRead.signal
         );
         if (outcome.kind === 'stale') return 'stale';
-        if (outcome.kind === 'failed') return readOutcome(selectedTopic.source, outcome.error);
+        if (outcome.kind === 'failed') return sourceReadRecoveryOutcome(selectedTopic.source, outcome.error);
       } else if (edge === 'start') await repliesQuery.fetchPreviousPage();
       else await repliesQuery.fetchNextPage();
       if (!ownsRead() || !canReadReplyWindow()) return 'stale';
 
-      const after = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+      const after = queryClient.getQueryState<ReplyWindow>(repliesQueryKey);
       if (after?.error && after.errorUpdateCount !== before?.errorUpdateCount) {
-        return readOutcome(selectedTopic.source, after.error);
+        return sourceReadRecoveryOutcome(selectedTopic.source, after.error);
       }
       if (!after?.data || after.data.pages.length <= (before?.data?.pages.length ?? 0)) return 'stale';
       const index = edge === 'start' ? 0 : -1;
@@ -1721,6 +1501,7 @@ export function useTopicController({
       isReadRecoveryCurrent,
       isReplyWindowFetching,
       notify,
+      pageOptions,
       queryClient,
       readReplyForQuery,
       recordReplyWindowFailure,
@@ -1732,45 +1513,67 @@ export function useTopicController({
       selectedTopic.source
     ]
   );
-  const retryReplyRead = useCallback(
+  // Only a new user action can reopen login within this topic visit. A silent
+  // readback or a resumed verification belongs to the existing action.
+  const startRefresh = useCallback(
     async (
-      slot: ReplyWindowErrorSlot,
-      failure: ReplyFailure | null,
-      resumedRead?: ResumedTopicRead
-    ): Promise<LinuxDoReadResumeOutcome> => {
-      if (!canReadReplyWindow() || !(resumedRead?.isCurrent ?? isReadRecoveryCurrent)() || isReplyWindowFetching())
+      request:
+        | ReplyRefreshCommand
+        | { kind: 'whole'; signal?: AbortSignal }
+        | { kind: 'retry'; failure: ReplyFailure | null; resumedRead?: ResumedTopicRead },
+      trace?: DiagnosticTrace
+    ): Promise<ReadResumeOutcome> => {
+      const resumedRead = request.kind === 'retry' ? request.resumedRead : undefined;
+      if (
+        request.kind === 'retry' &&
+        (!canReadReplyWindow() || !(resumedRead?.isCurrent ?? isReadRecoveryCurrent)() || isReplyWindowFetching())
+      )
         return 'stale';
-      if (!failure || failure.retryMode === 'none') return failure ? 'failed' : 'completed';
-      if (selectedTopic.source === 'yaohuo' && failure.retryMode !== 'whole') {
-        lastPromptedYaohuoTopicKeyRef.current = null;
-        handledRepliesErrorRef.current = null;
-      }
-      if (failure.retryMode === 'whole')
-        return resumedRead ? runWholeTopicRefresh(false, resumedRead) : refreshWholeTopic();
-      if (typeof failure.retryMode === 'object') return runReplyRefresh(failure.retryMode, undefined, resumedRead);
-      if (slot !== 'refresh') {
-        if (failure.position.kind !== 'cursor') return 'stale';
-        return loadReplyEdge(slot, { silent: true, expectedCursor: failure.position, resumedRead });
-      }
-      return runReplyRefresh({ kind: 'manual', silent: true }, undefined, resumedRead);
+      const command = request.kind === 'retry' ? request.failure?.retry : request;
+      if (!command) return 'completed';
+      const signal = request.kind === 'whole' ? request.signal : undefined;
+      if (command.kind === 'whole' && (signal?.aborted || !interactionActiveRef.current)) return 'stale';
+      if (request.kind === 'manual' && (!topicDetail || !canReadReplyWindow() || !ownsReplyVisit())) return 'stale';
+
+      if (
+        !resumedRead &&
+        (request.kind === 'whole' || request.kind === 'retry' || (request.kind === 'manual' && !request.silent))
+      )
+        allowNextPrompt();
+
+      if (command.kind === 'whole')
+        return resumedRead
+          ? runRefresh({ kind: 'whole', silent: true }, undefined, resumedRead)
+          : reloadWholeTopic(signal);
+      if (command.kind !== 'edge') return runRefresh(command, trace, resumedRead);
+      if (command.position.kind !== 'cursor') return 'stale';
+      return loadReplyEdge(command.edge, { silent: true, expectedCursor: command.position, resumedRead });
     },
     [
+      allowNextPrompt,
+      canReadReplyWindow,
+      interactionActiveRef,
       isReadRecoveryCurrent,
       isReplyWindowFetching,
       loadReplyEdge,
-      refreshWholeTopic,
-      runReplyRefresh,
-      runWholeTopicRefresh,
-      canReadReplyWindow,
-      selectedTopic.source
+      ownsReplyVisit,
+      reloadWholeTopic,
+      runRefresh,
+      topicDetail
     ]
   );
+  const refreshWholeTopic = useCallback(
+    (signal?: AbortSignal) => startRefresh({ kind: 'whole', signal }),
+    [startRefresh]
+  );
+  const refreshTopicReplies = useCallback(
+    (command: ReplyRefreshCommand = { kind: 'manual' }, trace?: DiagnosticTrace) => startRefresh(command, trace),
+    [startRefresh]
+  );
   const retryFailedReplies = useCallback(
-    (edge?: ReplyWindowEdge) => {
-      const slot = edge ?? 'refresh';
-      return retryReplyRead(slot, edge ? replyWindowFailures[edge] : replyRefreshFailure);
-    },
-    [replyWindowFailures, replyRefreshFailure, retryReplyRead]
+    (edge?: ReplyWindowEdge) =>
+      startRefresh({ kind: 'retry', failure: edge ? replyWindowFailures[edge] : replyRefreshFailure }),
+    [replyWindowFailures, replyRefreshFailure, startRefresh]
   );
 
   useEffect(() => {
@@ -1790,15 +1593,15 @@ export function useTopicController({
         ? ('end' as const)
         : undefined;
     const slot = failedEdge || 'refresh';
-    const failure = replyFailure(
-      selectedTopic.source,
-      error,
-      failedEdge ? replyEdgePosition(repliesQuery.data, failedEdge) : { kind: 'start' },
-      'query'
-    );
+    const failure: ReplyFailure = {
+      error: sourceErrorFromUnknown(selectedSource, error),
+      retry: failedEdge
+        ? { kind: 'edge', edge: failedEdge, position: replyEdgePosition(repliesQuery.data, failedEdge) }
+        : { kind: 'manual', silent: true }
+    };
     recordReplyWindowFailure(slot, failure);
-    handleReadError(selectedTopic.source, error, repliesQueryKey, {
-      resume: (read) => retryReplyRead(slot, failure, read)
+    handleReadError(selectedSource, error, repliesQueryKey, {
+      resume: (read) => startRefresh({ kind: 'retry', failure, resumedRead: read })
     });
   }, [
     active,
@@ -1811,325 +1614,229 @@ export function useTopicController({
     repliesQuery.isFetchPreviousPageError,
     repliesQueryIdentity,
     repliesQueryKey,
-    retryReplyRead,
-    selectedTopic,
+    startRefresh,
+    selectedSource,
     recordReplyWindowFailure
-  ]);
-
-  const failRouteLocation = useCallback(() => {
-    if (routeLocationKeyRef.current !== routeLocationKey) return;
-    if (routeLocationKey) setConsumedRouteLocation(routeLocationKey);
-    setEntrySettled(true);
-    readingEntry.failed();
-  }, [readingEntry.failed, routeLocationKey, routeLocationKeyRef, setEntrySettled]);
-
-  useLayoutEffect(() => {
-    if (!focused || routeLocationConsumed) replyWindows.abandonPendingRoute();
-    else if (selectedSource === 'linuxdo' && replyWindows.retireChangedRoute(routeTargetKey, replyOrderScope))
-      failRouteLocation();
-  }, [
-    failRouteLocation,
-    focused,
-    replyOrderScope,
-    replyWindows,
-    routeLocationConsumed,
-    routeTargetKey,
-    selectedSource
   ]);
 
   useLayoutEffect(
     () => replyWindows.dismissContinuation,
-    [active, repliesQueryIdentity, routeTargetKey, selectedReadBlocked, replyWindows]
+    [active, repliesQueryIdentity, locationInput, selectedReadBlocked, replyWindows]
   );
 
   const cancelReplyLocation = useCallback(() => {
-    if (routeLocationKeyRef.current !== routeLocationKey) return;
+    if (currentCommand.current !== command) return;
+    cancelPosition();
     const queryKey = replyWindows.cancelLocation();
-    if (!queryKey) return;
-    if (routeLocationKey && targetReply) failRouteLocation();
-    void queryClient.cancelQueries({ queryKey });
-  }, [failRouteLocation, queryClient, replyWindows, routeLocationKey, routeLocationKeyRef, targetReply]);
+    if (queryKey) void queryClient.cancelQueries({ queryKey });
+  }, [command, currentCommand, cancelPosition, queryClient, replyWindows]);
 
-  const locateReply = useCallback(
-    async (
-      target: ReplyLocationTarget,
-      {
-        silent = false,
-        onRecoverySettled,
-        routeRequest
-      }: {
-        silent?: boolean;
-        onRecoverySettled?: (outcome: LinuxDoReadResumeOutcome) => void;
-        routeRequest?: RouteRequest;
-      } = {}
-    ) => {
-      replyWindows.dismissContinuation();
-      if (!active || !topicDetail || !canReadReplyWindow()) return 'stale';
-      if (topicLocationForReply(selectedTopic.source, target, topicDetail).kind === 'opening') {
-        replyWindows.invalidate();
-        return 'completed';
-      }
-      const commentId =
-        target.commentId && Number.isSafeInteger(target.commentId) && target.commentId > 0
-          ? target.commentId
+  async function loadTarget(
+    target: ReplyLocationTarget,
+    silent: boolean,
+    { settle, defer }: LocationRecovery
+  ): Promise<ReadResumeOutcome> {
+    if (!active || !topicDetail || !canReadReplyWindow()) return 'stale';
+    setEntrySettled(true);
+    replyWindows.dismissContinuation();
+    if (topicLocationForReply(selectedTopic.source, target, topicDetail).kind === 'opening') {
+      replyWindows.invalidate();
+      return 'completed';
+    }
+    const commentId =
+      target.commentId && Number.isSafeInteger(target.commentId) && target.commentId > 0 ? target.commentId : undefined;
+    const floor = target.floor && Number.isSafeInteger(target.floor) && target.floor > 0 ? target.floor : undefined;
+    if ((target.commentId !== undefined && !commentId) || (!commentId && !floor)) {
+      if (!silent) notify('目标楼层未找到');
+      return 'failed';
+    }
+    const pageHint =
+      target.pageHint && Number.isSafeInteger(target.pageHint) && target.pageHint > 0 ? target.pageHint : undefined;
+    const expectedAuthorUsername = target.expectedAuthorUsername?.trim().toLowerCase();
+    if (target.expectedAuthorUsername !== undefined && !expectedAuthorUsername) {
+      if (!silent) notify('目标楼层未找到');
+      return 'failed';
+    }
+    const normalizedTarget: ReplyLocationTarget = {
+      ...(target.readingResume ? { readingResume: true } : {}),
+      ...(commentId ? { commentId } : {}),
+      ...(floor ? { floor } : {}),
+      ...(pageHint ? { pageHint } : {}),
+      ...(expectedAuthorUsername ? { expectedAuthorUsername } : {})
+    };
+    const loadedReply = findReplyLocation(topicReplies, normalizedTarget);
+    // Cancellation can restore another window. Recheck freshness even when the pages are unchanged.
+    const hasTarget = (pages: typeof replyData) =>
+      (pages === replyData ? loadedReply : findReplyLocation(mergedReplyPages(pages), normalizedTarget)) &&
+      (!target.readingResume || !queryClient.getQueryState(repliesQueryKey)?.isInvalidated);
+    if (hasTarget(replyData)) {
+      replyWindows.invalidate();
+      return 'completed';
+    }
+    const targetQueryKey = [
+      ...targetReplyQueryRoot,
+      floor ?? null,
+      commentId ?? null,
+      pageHint ?? null,
+      expectedAuthorUsername ?? null
+    ] as const;
+    const windowRun = replyWindows.beginLocation(ownsReplyVisit, targetReplyQueryRoot);
+    const ownsTargetWindow = windowRun.isCurrent;
+    const loadTargetWindow = async (resumedRead?: ResumedTopicRead, cursor?: NodeSeekReplySearchCursor) => {
+      const ownsWindow = resumedRead?.isCurrent ?? ownsTargetWindow;
+      const segmentKey = cursor ? [...targetQueryKey, 'continue', cursor.nextPage] : targetQueryKey;
+      const entryResume =
+        !resumedRead && normalizedTarget.readingResume && floor === prefetchedResumeFloor
+          ? getQueryEntry<PrefetchedResumePage>(queryClient, entryResumeQueryKey)
           : undefined;
-      const floor = target.floor && Number.isSafeInteger(target.floor) && target.floor > 0 ? target.floor : undefined;
-      if ((target.commentId !== undefined && !commentId) || (!commentId && !floor)) {
-        if (!silent) notify('目标楼层未找到');
-        return 'failed';
+      const queryKey = resumedRead ? [...segmentKey, 'verification'] : segmentKey;
+      if (!ownsWindow()) {
+        return 'stale' as const;
       }
-      const pageHint =
-        target.pageHint && Number.isSafeInteger(target.pageHint) && target.pageHint > 0 ? target.pageHint : undefined;
-      const expectedAuthorUsername = target.expectedAuthorUsername?.trim().toLowerCase();
-      if (target.expectedAuthorUsername !== undefined && !expectedAuthorUsername) {
-        if (!silent) notify('目标楼层未找到');
-        return 'failed';
+      await queryClient.cancelQueries({
+        queryKey: repliesQueryKey,
+        exact: true,
+        predicate: (query) => query.getObserversCount() <= 1
+      });
+      if (!ownsWindow()) {
+        return 'stale' as const;
       }
-      const normalizedTarget: ReplyLocationTarget = {
-        ...(target.readingResume ? { readingResume: true } : {}),
-        ...(commentId ? { commentId } : {}),
-        ...(floor ? { floor } : {}),
-        ...(pageHint ? { pageHint } : {}),
-        ...(expectedAuthorUsername ? { expectedAuthorUsername } : {})
-      };
-      const loadedReply = findReplyLocation(topicReplies, normalizedTarget);
-      // Cancellation can restore another window. Recheck freshness even when the pages are unchanged.
-      const hasTarget = (pages: typeof replyData) =>
-        (pages === replyData ? loadedReply : findReplyLocation(mergedReplyPages(pages), normalizedTarget)) &&
-        (!target.readingResume || !queryClient.getQueryState(repliesQueryKey)?.isInvalidated);
-      if (hasTarget(replyData)) {
-        replyWindows.invalidate();
-        return 'completed';
-      }
-      const targetQueryKey = [
-        ...targetReplyQueryRoot,
-        floor ?? null,
-        commentId ?? null,
-        pageHint ?? null,
-        expectedAuthorUsername ?? null
-      ] as const;
-      const windowRun = replyWindows.beginLocation(ownsReplyVisit, targetReplyQueryRoot);
-      const ownsTargetWindow = windowRun.isCurrent;
-      const loadTargetWindow = async (resumedRead?: ResumedTopicRead, cursor?: NodeSeekReplySearchCursor) => {
-        const ownsWindow = resumedRead?.isCurrent ?? ownsTargetWindow;
-        const segmentKey = cursor ? [...targetQueryKey, 'continue', cursor.nextPage] : targetQueryKey;
-        const entryResume =
-          !resumedRead && normalizedTarget.readingResume && floor === prefetchedResumeFloor
-            ? getQueryEntry<PrefetchedResumePage>(queryClient, entryResumeQueryKey)
-            : undefined;
-        const queryKey = resumedRead ? [...segmentKey, 'verification'] : segmentKey;
-        if (!ownsWindow()) {
-          return 'stale' as const;
-        }
-        await queryClient.cancelQueries({
-          queryKey: repliesQueryKey,
-          exact: true,
-          predicate: (query) => query.getObserversCount() <= 1
-        });
-        if (!ownsWindow()) {
-          return 'stale' as const;
-        }
-        if (hasTarget(queryClient.getQueryData(repliesQueryKey))) return 'completed' as const;
-        const currentDetail = queryClient.getQueryData<TopicDetail>(topicQueryKey) || topicDetail;
-        const trace = beginDiagnosticTrace('reply', 'load-more', {
+      if (hasTarget(queryClient.getQueryData(repliesQueryKey))) return 'completed' as const;
+      const currentDetail = queryClient.getQueryData<TopicDetail>(topicQueryKey) || topicDetail;
+      const trace = beginDiagnosticTrace('reply', 'load-more', {
+        source: selectedTopic.source,
+        topicRef: diagnosticRef('topic', `${selectedTopic.source}:${currentDetail.id}`),
+        replyOrder,
+        positionKind: 'target'
+      });
+      const discardStaleTarget = () => {
+        queryClient.removeQueries({ queryKey, exact: true });
+        finishDiagnosticTrace(trace, 'stale', {
           source: selectedTopic.source,
-          topicRef: diagnosticRef('topic', `${selectedTopic.source}:${currentDetail.id}`),
+          reason: 'stale',
           replyOrder,
           positionKind: 'target'
         });
-        const discardStaleTarget = () => {
-          queryClient.removeQueries({ queryKey, exact: true });
-          finishDiagnosticTrace(trace, 'stale', {
-            source: selectedTopic.source,
-            reason: 'stale',
-            replyOrder,
-            positionKind: 'target'
-          });
-          return 'stale' as const;
-        };
-        try {
-          const position = {
-            kind: 'target',
-            target: cursor ? { ...normalizedTarget, nodeSeekScan: cursor } : normalizedTarget
-          } satisfies ReplyPageParam;
-          replyWindows.trackRouteQueries(scopedRepliesQueryKey);
-          const queryOptions = {
-            queryKey,
-            queryFn: ({ signal }: QueryFunctionContext) =>
-              loadReplyPage(currentDetail, replyOrder, position, signal, trace)
-          };
-          let prefetched: PrefetchedResumePage | undefined;
-          if (entryResume) {
-            try {
-              if (entryResume.state.status === 'error') throw entryResume.state.error;
-              prefetched = entryResume.state.data ?? (await entryResume.promise);
-            } catch (error) {
-              if (!isCancelledError(error) || !ownsWindow()) throw error;
-            }
-            if (!ownsWindow()) return discardStaleTarget();
-          }
-          const page =
-            prefetched?.page ??
-            (resumedRead
-              ? await resumeTopicQuery<ReplyPage>(queryClient, queryOptions, resumedRead)
-              : await queryClient.query<ReplyPage>(queryOptions));
-          if (!ownsWindow()) return discardStaleTarget();
-          if (prefetched?.page.isPrivateMessage) throw new RequestCanceledError();
-          const resolvedPage = page.currentPage!;
-          const resolvedReply =
-            findReplyLocation(page.items, normalizedTarget) ||
-            (target.readingResume ? findReadingResumeReply(page.items, floor || 1) : undefined);
-          if (!resolvedReply) throw new Error('目标楼层未找到或引用不匹配');
-          if (prefetched && reading && page.reading?.readPostNumbers?.length)
-            reading.observe(
-              [{ topicId: currentDetail.id, readPostNumbers: page.reading.readPostNumbers }],
-              prefetched.readingRequest
-            );
-          const resolvedOffset = page.currentOffset ?? null;
-          const reusableReadingWindow =
-            ordinaryLinuxDoTopic &&
-            (target.readingResume || (!silent && readGateway.reading?.scope())) &&
-            (isSoleTopicRoute?.() ?? target.readingResume);
-          queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(
-            reusableReadingWindow ? repliesQueryKey : scopedRepliesQueryKey,
-            {
-              pages: [page],
-              pageParams: [replyCursor(resolvedPage, resolvedOffset)]
-            }
-          );
-          commitReplySnapshot(page.totalCount, page.replyWatermark);
-          clearReplyWindowErrors(true);
-          if (!reusableReadingWindow) {
-            const openingMayBeStale =
-              (page.totalCount !== undefined && page.totalCount !== currentDetail.replyCount) ||
-              (page.replyWatermark !== undefined && page.replyWatermark !== currentDetail.replyWatermark);
-            activateCenteredReplyWindow(openingMayBeStale);
-          }
-          if (prefetched) queryClient.removeQueries({ queryKey: entryResumeQueryKey, exact: true });
-          else queryClient.removeQueries({ queryKey, exact: true });
-          finishDiagnosticTrace(trace, 'success', {
-            itemCount: page.items.length,
-            hasMore: Boolean(nextReplyPage(page)),
-            replyOrder,
-            positionKind: 'target',
-            resolvedPage
-          });
-          return 'completed' as const;
-        } catch (error) {
-          if (!ownsWindow()) return discardStaleTarget();
-          finishDiagnosticTrace(trace, isCanceledRequest(error) ? 'canceled' : 'failure', {
-            source: selectedTopic.source,
-            reason: isCanceledRequest(error) ? 'canceled' : normalizeDiagnosticReason(error)
-          });
-          throw error;
-        } finally {
-          if (resumedRead) queryClient.removeQueries({ queryKey, exact: true });
-        }
+        return 'stale' as const;
       };
-      let cursor: NodeSeekReplySearchCursor | undefined;
       try {
-        for (;;) {
-          try {
-            return await loadTargetWindow(undefined, cursor);
-          } catch (error) {
-            if (!(error instanceof NodeSeekReplySearchIncomplete) || selectedTopic.source !== 'nodeseek') throw error;
-            if (!interactionActiveRef.current || !ownsTargetWindow()) return 'stale';
-            const proceed = await replyWindows.waitForContinuation(windowRun);
-            if (!proceed || !ownsTargetWindow()) return 'stale';
-            cursor = error.cursor;
-          }
-        }
-      } catch (error) {
-        const cancel = onRecoverySettled ? () => onRecoverySettled('failed') : undefined;
-        const resume = async (resumedRead: ResumedTopicRead) => {
-          queryClient.removeQueries({ queryKey: targetQueryKey, exact: true });
-          try {
-            const outcome = await loadTargetWindow(resumedRead, cursor);
-            if (!resumedRead.signal?.aborted) onRecoverySettled?.(outcome);
-            return outcome;
-          } catch (retryError) {
-            if (resumedRead.signal?.aborted) return 'stale';
-            const outcome = readOutcome(selectedTopic.source, retryError);
-            onRecoverySettled?.(outcome);
-            return outcome;
-          }
+        const position = {
+          kind: 'target',
+          target: cursor ? { ...normalizedTarget, nodeSeekScan: cursor } : normalizedTarget
+        } satisfies ReplyPageParam;
+        const queryOptions = {
+          queryKey,
+          queryFn: async ({ signal }: QueryFunctionContext) => ({
+            pages: [await loadReplyPage(currentDetail, replyOrder, position, signal, trace)]
+          })
         };
-        handleReadError(selectedTopic.source, error, targetQueryKey, {
-          isCurrent: ownsTargetWindow,
-          ownsIntent: windowRun.ownsIntent,
-          resume,
-          cancel,
-          routeRequest
+        let prefetched: PrefetchedResumePage | undefined;
+        if (entryResume) {
+          try {
+            if (entryResume.state.status === 'error') throw entryResume.state.error;
+            if (!entryResume.state.data) await entryResume.promise;
+            if (getQueryEntry(queryClient, entryResumeQueryKey) === entryResume) prefetched = entryResume.state.data;
+          } catch (error) {
+            if (!isCancelledError(error) || !ownsWindow()) throw error;
+          }
+          if (!ownsWindow()) return discardStaleTarget();
+        }
+        if (!prefetched) await loadTopicQuery(queryClient, queryOptions, resumedRead);
+        if (!ownsWindow()) return discardStaleTarget();
+        const [page] = (prefetched ?? publishedTopicData(queryClient, queryOptions)).pages;
+        if (prefetched && page.isPrivateMessage) throw new RequestCanceledError();
+        const resolvedPage = page.currentPage!;
+        const resolvedReply = resolveReplyTarget(page.items, normalizedTarget);
+        if (!resolvedReply) throw new Error('目标楼层未找到或引用不匹配');
+        if (prefetched && page.reading?.readPostNumbers?.length)
+          reading.observe(
+            [{ topicId: currentDetail.id, readPostNumbers: page.reading.readPostNumbers }],
+            prefetched.readingRequest
+          );
+        const resolvedOffset = page.currentOffset ?? null;
+        const reusableReadingWindow =
+          ordinaryLinuxDoTopic &&
+          (target.readingResume || (!silent && readGateway.reading.scope())) &&
+          isSoleTopicRoute();
+        const openingStale =
+          (page.totalCount !== undefined && page.totalCount !== currentDetail.replyCount) ||
+          (page.replyWatermark !== undefined && page.replyWatermark !== currentDetail.replyWatermark);
+        publishReplyWindow(
+          { pages: [page], pageParams: [replyCursor(resolvedPage, resolvedOffset)] },
+          reusableReadingWindow ? undefined : { openingStale }
+        );
+        commitReplySnapshot(currentDetail, page);
+        clearReplyWindowErrors('edges');
+        if (prefetched) queryClient.removeQueries({ queryKey: entryResumeQueryKey, exact: true });
+        else queryClient.removeQueries({ queryKey, exact: true });
+        finishDiagnosticTrace(trace, 'success', {
+          itemCount: page.items.length,
+          hasMore: Boolean(nextReplyPage(page)),
+          replyOrder,
+          positionKind: 'target',
+          resolvedPage
         });
-        return readOutcome(selectedTopic.source, error);
-      }
-    },
-    [
-      ownsReplyVisit,
-      active,
-      activateCenteredReplyWindow,
-      replyWindows,
-      clearReplyWindowErrors,
-      handleReadError,
-      commitReplySnapshot,
-      isSoleTopicRoute,
-      readGateway.reading,
-      loadReplyPage,
-      notify,
-      ordinaryLinuxDoTopic,
-      queryClient,
-      entryResumeQueryKey,
-      prefetchedResumeFloor,
-      reading,
-      repliesQueryKey,
-      replyData,
-      replyOrder,
-      scopedRepliesQueryKey,
-      canReadReplyWindow,
-      selectedTopic,
-      targetReplyQueryRoot,
-      topicDetail,
-      topicQueryKey,
-      topicReplies,
-      interactionActiveRef
-    ]
-  );
-
-  useEffect(() => {
-    if (resolvedLocation?.kind === 'opening') replyWindows.invalidate();
-  }, [resolvedLocation?.kind, locationRequestId, replyWindows]);
-
-  useEffect(() => {
-    if (routeLocationConsumed || !active || !targetReply || !topicDetail || !canReadReplyWindow()) return;
-    if (replyWindows.resumeDeferredRouteVerification(routeTargetKey, replyOrderScope)) return;
-    if (replyWindows.hasRoute(routeTargetKey)) return;
-    const request = replyWindows.beginRoute(routeTargetKey, replyOrderScope);
-    const settle = (outcome: LinuxDoReadResumeOutcome) => {
-      if (outcome === 'verification-required') return;
-      if (!replyWindows.settleRoute(request)) return;
-      if (outcome === 'completed') {
-        if (!readingEntry.windowReady) readingEntry.windowLoaded();
-      } else {
-        failRouteLocation();
+        return 'completed' as const;
+      } catch (error) {
+        if (!ownsWindow()) return discardStaleTarget();
+        finishDiagnosticTrace(trace, isCanceledRequest(error) ? 'canceled' : 'failure', {
+          source: selectedTopic.source,
+          reason: isCanceledRequest(error) ? 'canceled' : normalizeDiagnosticReason(error)
+        });
+        throw error;
+      } finally {
+        if (resumedRead) queryClient.removeQueries({ queryKey, exact: true });
       }
     };
-    void locateReply(targetReply, { silent: true, onRecoverySettled: settle, routeRequest: request }).then(settle);
-  }, [
-    locateReply,
-    canReadReplyWindow,
-    selectedTopic,
-    repliesQueryIdentity,
-    replyOrderScope,
-    routeTargetKey,
-    routeLocationConsumed,
-    failRouteLocation,
-    replyWindows,
-    targetReply,
-    locationRequestId,
-    active,
-    topicDetail,
-    topicReplies
-  ]);
+    let cursor: NodeSeekReplySearchCursor | undefined;
+    try {
+      for (;;) {
+        try {
+          return await loadTargetWindow(undefined, cursor);
+        } catch (error) {
+          if (!(error instanceof NodeSeekReplySearchIncomplete) || selectedTopic.source !== 'nodeseek') throw error;
+          if (!interactionActiveRef.current || !ownsTargetWindow()) return 'stale';
+          const proceed = await replyWindows.waitForContinuation(windowRun);
+          if (!proceed || !ownsTargetWindow()) return 'stale';
+          cursor = error.cursor;
+        }
+      }
+    } catch (error) {
+      const finish = (outcome: ReadResumeOutcome) => {
+        if (windowRun.ownsIntent()) replyWindows.cancelLocation();
+        settle(outcome);
+        return outcome;
+      };
+      const resume = async (resumedRead: ResumedTopicRead) => {
+        queryClient.removeQueries({ queryKey: targetQueryKey, exact: true });
+        try {
+          return finish(await loadTargetWindow(resumedRead, cursor));
+        } catch (retryError) {
+          return finish(
+            resumedRead.signal?.aborted ? 'stale' : sourceReadRecoveryOutcome(selectedTopic.source, retryError)
+          );
+        }
+      };
+      handleReadError(selectedTopic.source, error, targetQueryKey, {
+        isCurrent: ownsTargetWindow,
+        ownsIntent: windowRun.ownsIntent,
+        resume,
+        cancel: () => finish('failed'),
+        defer
+      });
+      return sourceReadRecoveryOutcome(selectedTopic.source, error);
+    }
+  }
+
+  useEffect(() => {
+    if (command && readingEntry.location?.kind === 'opening') replyWindows.invalidate();
+  }, [readingEntry.location?.kind, command, replyWindows]);
+
+  const targetReplyKey = useMemo(() => {
+    if (!command || !targetReply || !readingEntry.canResolveTarget) return;
+    const reply = resolveReplyTarget(topicReplies, targetReply);
+    return reply && replyRenderKey(reply);
+  }, [command, readingEntry.canResolveTarget, targetReply, topicReplies]);
 
   const loadPreviousReplies = useCallback(
     (options?: { silent?: boolean }) => loadReplyEdge('start', options),
@@ -2148,7 +1855,7 @@ export function useTopicController({
       prefetch,
       quotedPost,
       reference
-    }: ToggleTopicBodyQuoteOptions): Promise<LinuxDoReadResumeOutcome> => {
+    }: ToggleTopicBodyQuoteOptions): Promise<ReadResumeOutcome> => {
       if (!canReadReplyWindow()) return 'stale';
       const readPlan = readGateway.getReadPlan(reference.source, 'reply');
       if (readPlan.state === 'blocked') return 'stale';
@@ -2164,21 +1871,21 @@ export function useTopicController({
       const cachedTopic =
         reference.postNumber === 1
           ? queryClient.getQueryData<TopicDetail>(
-              topicReadQueryKey({ source: reference.source, id: reference.topicId })
+              forumQueryKeys.topic(readGateway.getReadPlan(reference.source, 'topic'), reference.topicId)
             )
           : undefined;
       const reusableCandidate = quotedPost || (cachedTopic ? topicOpeningPostAsReply(cachedTopic) : undefined);
       const reusableQuotedPost = reusableCandidate
         ? prepareReplyContent(reusableCandidate, reference.source, 'quoted-reply')
         : undefined;
-      if (!isDiscourseSource(reference.source) && !reusableQuotedPost) {
+      if (readPlan.lane === 'local' && !reusableQuotedPost) {
         if (!prefetch) {
           topicQuotes.changeExpanded(instanceKey, true);
           notify('引用楼层未加载');
         }
         return 'failed';
       }
-      const queryKey = quotedReplyQueryKey(reference, readPlan);
+      const queryKey = forumQueryKeys.reply(readPlan, reference.topicId, reference.postNumber);
       const queryState = queryClient.getQueryState(queryKey);
       if (!reusableQuotedPost && queryState?.status === 'error') {
         handledQuoteErrorsRef.current[quotedPostReferenceKey(reference)] = queryState.errorUpdatedAt;
@@ -2199,17 +1906,7 @@ export function useTopicController({
       }
       return 'completed';
     },
-    [
-      authorScope,
-      canReadReplyWindow,
-      visibleAuthorScope,
-      notify,
-      queryClient,
-      quotedReplyQueryKey,
-      readGateway,
-      topicQuotes,
-      topicReadQueryKey
-    ]
+    [authorScope, canReadReplyWindow, visibleAuthorScope, notify, queryClient, readGateway, topicQuotes]
   );
 
   const toggleReplyQuote = useCallback(
@@ -2231,7 +1928,6 @@ export function useTopicController({
   const topicError =
     !topicDetail && detailQuery.error ? sourceErrorFromUnknown(selectedTopic.source, detailQuery.error) : null;
   const topicFavorite = Boolean(readerData.favorites[currentTopicKey]);
-  const currentBaseline = unreadBaseline?.key === currentTopicKey ? unreadBaseline : undefined;
   const unreadReplyCount =
     !ordinaryLinuxDoTopic && typeof topicDetail?.replyCount === 'number'
       ? Math.max(0, topicDetail.replyCount - (currentBaseline?.replyCount ?? topicDetail.replyCount))
@@ -2239,7 +1935,7 @@ export function useTopicController({
   const lastReadFloor = ordinaryLinuxDoTopic ? readingEntry.baseline : currentBaseline?.replyWatermark;
   return {
     ...(lastReadFloor !== undefined ? { newReplyFloorStart: lastReadFloor + 1 } : {}),
-    readingEntry,
+    readingEntry: { ...readingEntry, targetReplyKey },
     readingRuntime: ordinaryLinuxDoTopic ? readGateway.reading : undefined,
     hasNewReplies:
       ordinaryLinuxDoTopic &&
@@ -2253,7 +1949,7 @@ export function useTopicController({
     loadMoreReplies,
     cancelReplyLocation,
     ...(active && replySearchChoice?.isCurrent() ? { continueReplySearch: replySearchChoice.proceed } : {}),
-    locateReply,
+    requestReplyLocation,
     loadedQuotedReplies,
     authorOnlyQuotedReferences,
     loadingMoreReplies: !replyAccessDenied && (loadingTargetReply || repliesQuery.isFetchingNextPage),
@@ -2264,7 +1960,15 @@ export function useTopicController({
     refreshWholeTopic,
     verifyNodeSeek,
     wholeTopicRevision,
-    isReadRecoveryCurrent,
+    verifyLinuxDo() {
+      if (selectedSource !== 'linuxdo') return;
+      return showLinuxDoVerification(topicError?.message, {
+        queryKey: [...topicQueryKey, 'manual-verification'],
+        plans: [topicReadPlan, repliesReadPlan],
+        isCurrent: isReadRecoveryCurrent,
+        resume: refreshWholeTopic
+      });
+    },
     repliesError: replyAccessDenied
       ? null
       : replyRefreshFailure?.error ||
@@ -2280,7 +1984,7 @@ export function useTopicController({
       Boolean(topicDetail) &&
       ((repliesQuery.isPending &&
         !repliesQuery.data &&
-        (!targetReply || loadingTargetReply || repliesQuery.isFetching)) ||
+        (openingPending || loadingTargetReply || repliesQuery.isFetching)) ||
         (Boolean(replyWindowFailures.refresh) && detailQuery.isFetching)),
     retryReplies: retryFailedReplies,
     replyRowsPartial,

@@ -1,7 +1,8 @@
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { encodeNodeSeekPayload } from '../../helpers/nodeSeekPayload';
 import { withResponseUrl } from '../../helpers/jsonResponse';
 import { vi } from 'vitest';
-import type { SessionSource } from '@/domain/forum/sourceCatalog';
+import type { SessionSource, Source } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { createReadGateway as createProductionReadGateway } from '@/sources/readGateway';
 import type { Fetcher } from '@/platform/network/request';
@@ -10,7 +11,7 @@ function publicSessionSnapshot(source: SessionSource): SessionRuntimeSnapshot {
   return {
     source,
     authenticated: false,
-    authSurfaceOpen: false,
+    sessionTransitionPending: false,
     identityKey: `${source}:anonymous`,
     identityTrust: 'none',
     sessionEpoch: 0,
@@ -19,11 +20,17 @@ function publicSessionSnapshot(source: SessionSource): SessionRuntimeSnapshot {
 }
 
 export function createReadGateway(
-  dependencies: Omit<Parameters<typeof createProductionReadGateway>[0], 'readSessionRuntimeSnapshot'> & {
+  dependencies: Omit<
+    Parameters<typeof createProductionReadGateway>[0],
+    'beforeRequest' | 'readSessionRuntimeSnapshot' | 'getVisibleContentSources'
+  > & {
+    getVisibleContentSources?: () => readonly Source[];
     readSessionRuntimeSnapshot?: (source: SessionSource) => SessionRuntimeSnapshot;
   }
 ) {
   return createProductionReadGateway({
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
     ...dependencies,
     readSessionRuntimeSnapshot: dependencies.readSessionRuntimeSnapshot || publicSessionSnapshot
   });

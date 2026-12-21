@@ -1,11 +1,47 @@
 import { jsonResponse, jsonTextResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 import { testForumUser } from '../../../tests/helpers/topicFixtures';
+import { parseHtml } from '@/domain/forum/html';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
+import * as compiler from '@/domain/forum/topicContentSplit';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { getV2exUserDetails, getV2exUserReplies, getV2exUserTopics } from './account';
+import { getV2exFeed, getV2exReplies, getV2exTopic, normalizeHtmlTopic } from './reader';
+import { searchV2ex } from './search';
+
+function topicWithReplies(html: string, replies: number, content_rendered: string) {
+  return vi.fn(async (input: RequestInfo | URL) =>
+    String(input).includes('/api/topics/show.json')
+      ? jsonTextResponse([
+          {
+            id: 555,
+            title: 'topic',
+            member: { username: 'alice' },
+            node: { name: 'qna' },
+            replies,
+            content_rendered
+          }
+        ])
+      : new Response(html)
+  );
+}
+
+function question(id: number, title: string, replies: number, content_rendered: string) {
+  return jsonResponse([
+    {
+      id,
+      title,
+      member: { username: 'alice' },
+      node: { name: 'qna', title: 'Questions' },
+      created: 1780558980,
+      replies,
+      content_rendered
+    }
+  ]);
+}
 
 describe('V2EX topic reader', () => {
   it('matches tag names case-insensitively when malformed attributes preserve their case', async () => {
-    const { getV2exReplies, normalizeHtmlTopic } = await import('./reader');
-    const { parseHtml } = await import('@/domain/forum/html');
     const { items } = await getV2exReplies('42', {
       fetcher: async () =>
         new Response('<div id="r_25"><IMG class="avatar" src="/A.jpg" 123><TIME datetime="2025-01-01" 123/></div>')
@@ -21,9 +57,7 @@ describe('V2EX topic reader', () => {
     expect(normalizeHtmlTopic(row)?.replyCount).toBe(7);
   });
 
-  it('keeps author and time precedence within the topic cell', async () => {
-    const { normalizeHtmlTopic } = await import('./reader');
-    const { parseHtml } = await import('@/domain/forum/html');
+  it('keeps author and time precedence within the topic cell', () => {
     const cell = parseHtml(
       '<td align="right" class="topic_info"><div class="cell">' +
         '<a class="123&#32;topic-link" href="/t/42#reply3">主题</a><strong><a href="/member/first">first</a></strong>' +
@@ -41,8 +75,6 @@ describe('V2EX topic reader', () => {
   it.each(['target', 'newest'] as const)(
     'prepares the seed and selected replies only when following intermediate links for %s',
     async (mode) => {
-      const { getV2exReplies } = await import('./reader');
-      const compiler = await import('@/domain/forum/topicContentSplit');
       const prepare = vi.spyOn(compiler, 'prepareSanitizedForumContent');
       const pages: number[] = [];
       const fetcher = async (input: string) => {
@@ -81,7 +113,6 @@ describe('V2EX topic reader', () => {
     ['https://example.invalid/t/505', 'https://www.v2ex.com/t/505'],
     ['/t/505?p=2', 'https://www.v2ex.com/t/505?p=2']
   ])('publishes only a valid forum address for the topic: %s', async (url, expected) => {
-    const { getV2exTopic } = await import('./reader');
     const fetcher = vi.fn(async (input: string) =>
       input.includes('/api/topics/show.json')
         ? Response.json([{ id: 505, title: 'Example', url, member: { username: 'reader' }, replies: 0 }])
@@ -93,7 +124,6 @@ describe('V2EX topic reader', () => {
   it.each(['oldest', 'newest'] as const)(
     'ignores paginated self-links in post and reply content for %s',
     async (order) => {
-      const { getV2exReplies } = await import('./reader');
       const fetcher = vi.fn(
         async () =>
           new Response(
@@ -123,7 +153,6 @@ describe('V2EX topic reader', () => {
             '<strong><a href="/member/alice">alice</a></strong><div class="reply_content">reply</div></div>'
         );
       });
-      const { getV2exReplies } = await import('./reader');
       if (mode === 'target') {
         await expect(
           getV2exReplies('555', {
@@ -153,21 +182,7 @@ describe('V2EX topic reader', () => {
               `<div id="r_${floor}"><span class="no">${floor}</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">reply</div></div>`
           )
           .join('');
-      const fetcher = vi.fn(async (input: RequestInfo | URL) =>
-        String(input).includes('/api/topics/show.json')
-          ? jsonTextResponse([
-              {
-                id: 555,
-                title: 'topic',
-                member: { username: 'alice' },
-                node: { name: 'qna' },
-                replies: 2,
-                content_rendered: '<p>body</p>'
-              }
-            ])
-          : new Response(html)
-      );
-      const { getV2exTopic } = await import('./reader');
+      const fetcher = topicWithReplies(html, 2, '<p>body</p>');
       const detail = await getV2exTopic('555', { fetcher });
       expect(detail.replyWatermark).toBe(conflict ? undefined : 2);
       expect(fetcher).toHaveBeenCalledTimes(2);
@@ -185,22 +200,7 @@ describe('V2EX topic reader', () => {
           `<div id="r_${id}"><span class="no">${floor}</span><strong><a href="/member/${author}">${author}</a></strong><div class="reply_content">${author} body</div></div>`
       )
       .join('');
-    const fetcher = vi.fn(async (input: RequestInfo | URL) =>
-      String(input).includes('/api/topics/show.json')
-        ? jsonTextResponse([
-            {
-              id: 555,
-              title: 'topic',
-              member: { username: 'alice' },
-              node: { name: 'qna' },
-              replies: 3,
-              content_rendered: '<p>opening</p>'
-            }
-          ])
-        : new Response(html)
-    );
-    const { getV2exReplies, getV2exTopic } = await import('./reader');
-    const { findReplyLocation } = await import('@/domain/forum/replyLocation');
+    const fetcher = topicWithReplies(html, 3, '<p>opening</p>');
     const replies =
       entry === 'initial'
         ? (await getV2exTopic('555', { fetcher })).replies
@@ -226,7 +226,6 @@ describe('V2EX topic reader', () => {
             ].join('')
           )
       );
-      const { getV2exReplies } = await import('./reader');
       await expect(
         getV2exReplies('555', {
           fetcher,
@@ -240,7 +239,6 @@ describe('V2EX topic reader', () => {
   it('still deduplicates identical reply identities for an exact location', async () => {
     const reply =
       '<div id="r_101"><span class="no">6</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">reply</div></div>';
-    const { getV2exReplies } = await import('./reader');
     const result = await getV2exReplies('555', {
       fetcher: async () => new Response(reply.repeat(2)),
       position: { kind: 'target', target: { floor: 6, expectedAuthorUsername: 'alice' } }
@@ -257,7 +255,6 @@ describe('V2EX topic reader', () => {
           `<strong><a href="/member/alice">alice</a></strong><div class="reply_content">reply</div></div>`
       );
     });
-    const { getV2exReplies } = await import('./reader');
     const result = await getV2exReplies('555', {
       fetcher,
       position: { kind: 'target', target: { floor: 205, expectedAuthorUsername: 'ALICE' } }
@@ -277,17 +274,7 @@ describe('V2EX topic reader', () => {
   it('prepares opening and HTML reply content for the shared renderer', async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
       String(input).includes('/api/topics/show.json')
-        ? jsonResponse([
-            {
-              id: 505,
-              title: 'Prepared topic',
-              member: { username: 'alice' },
-              node: { name: 'qna', title: 'Questions' },
-              created: 1780558980,
-              replies: 1,
-              content_rendered: '<p>正文</p>'
-            }
-          ])
+        ? question(505, 'Prepared topic', 1, '<p>正文</p>')
         : new Response(
             '<html><body><div id="r_2"><span class="no">1</span><strong><a href="/member/bob">bob</a></strong>' +
               '<span class="pro&#32;badge">Pro</span><span class="small&#32;fade">感谢 7</span>' +
@@ -296,10 +283,6 @@ describe('V2EX topic reader', () => {
             { headers: { 'content-type': 'text/html' } }
           )
     );
-    const [{ getV2exTopic }, { requirePreparedForumContent }] = await Promise.all([
-      import('./reader'),
-      import('@/domain/forum/topicContentSplit')
-    ]);
 
     const topic = await getV2exTopic('505', { fetcher });
     const reply = topic.replies[0];
@@ -312,14 +295,14 @@ describe('V2EX topic reader', () => {
     });
 
     expect(
-      requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
+      compiler.requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
         role: 'opening',
         source: 'v2ex',
         topicId: topic.id
       }).rows
     ).not.toHaveLength(0);
     expect(
-      requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
+      compiler.requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
         role: 'reply',
         source: 'v2ex'
       }).rows
@@ -329,22 +312,11 @@ describe('V2EX topic reader', () => {
   it('projects a private topic page as an access notice', async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
       String(input).includes('/api/topics/show.json')
-        ? jsonResponse([
-            {
-              id: 404,
-              title: 'Private topic',
-              member: { username: 'alice' },
-              node: { name: 'qna', title: 'Questions' },
-              created: 1780558980,
-              replies: 0,
-              content_rendered: ''
-            }
-          ])
+        ? question(404, 'Private topic', 0, '')
         : new Response('<html><body><div id="Main">This topic is private.</div></body></html>', {
             headers: { 'content-type': 'text/html' }
           })
     );
-    const { getV2exTopic } = await import('./reader');
 
     await expect(getV2exTopic('404', { fetcher })).resolves.toMatchObject({
       accessRequirement: { type: 'permission' }
@@ -364,9 +336,12 @@ describe('V2EX feed continuation', () => {
     recentPages.push(page);
     return new Response(rows + (page < 20 ? `<a href="/recent?p=${page + 1}">next</a>` : ''));
   };
+  function recentPage(head: number, size: number, page: number) {
+    const rows = Array.from({ length: size }, (_, i) => row(head - (page - 1) * size - i)).join('');
+    return new Response(rows + `<a href="/recent?p=${page + 1}">next</a>`);
+  }
+
   it('keeps new arrivals out of a resumed latest page and treats an all-seen page as empty', async () => {
-    const { getV2exFeed } = await import('./reader');
-    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
     for (const returned of [
       [6, 5, 4, 2],
       [5, 4]
@@ -386,12 +361,10 @@ describe('V2EX feed continuation', () => {
   it.each([20, 30, 40])(
     'continues the latest snapshot after an entire upstream page of %i new topics arrives',
     async (size) => {
-      const { getV2exFeed } = await import('./reader');
       let head = 140;
       const fetcher = async (input: string) => {
         const page = Number(new URL(input).searchParams.get('p') || 1);
-        const ids = Array.from({ length: size }, (_, index) => head - (page - 1) * size - index);
-        return new Response(ids.map(row).join('') + `<a href="/recent?p=${page + 1}">next</a>`);
+        return recentPage(head, size, page);
       };
       const options = { fetcher, feedFilter: 'latest' as const, limit: 30 };
       const first = await getV2exFeed(options);
@@ -405,16 +378,12 @@ describe('V2EX feed continuation', () => {
     }
   );
   it('keeps the same boundary when the all tab continues through recent pages', async () => {
-    const { getV2exFeed } = await import('./reader');
     let head = 140;
     const fetcher = async (input: string) => {
       const url = new URL(input);
       if (url.searchParams.get('tab') === 'all') return new Response(row(55) + '<a href="/recent">more</a>');
       const page = Number(url.searchParams.get('p') || 1);
-      return new Response(
-        Array.from({ length: 30 }, (_, i) => row(head - (page - 1) * 30 - i)).join('') +
-          `<a href="/recent?p=${page + 1}">next</a>`
-      );
+      return recentPage(head, 30, page);
     };
     const first = await getV2exFeed({ fetcher, limit: 30 });
     const second = await getV2exFeed({ fetcher, limit: 30, page: 2, cursor: first.nextCursor });
@@ -425,7 +394,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('reads Atom title text and CDATA with attributes', async () => {
-    const { getV2exUserTopics } = await import('./account');
     const profile = { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' };
     const fetcher = async (input: string) =>
       new Response(
@@ -434,10 +402,9 @@ describe('V2EX feed continuation', () => {
           : ''
       );
     const result = await getV2exUserTopics(profile, { fetcher });
-    expect(result.topics?.map((item) => item.title)).toEqual(['Text', 'Another title']);
+    expect(result.items.map((item) => item.title)).toEqual(['Text', 'Another title']);
   });
   it('pairs member replies within each parent and counts repeated anonymous entries separately from stable IDs', async () => {
-    const { getV2exUserReplies } = await import('./account');
     const header = '<div class="dock_area">回复了 <a href="/t/345">Topic</a></div>';
     const reply = '<div class="reply_content">same</div>';
     const html =
@@ -458,7 +425,7 @@ describe('V2EX feed continuation', () => {
       '</section><section>' +
       reply +
       '</section>';
-    const { replies = [] } = await getV2exUserReplies(
+    const { items: replies } = await getV2exUserReplies(
       { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' },
       { fetcher: async () => new Response(html) }
     );
@@ -469,8 +436,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('reports malformed member replies and a null member payload as parsing failures', async () => {
-    const { getV2exUserDetails, getV2exUserReplies } = await import('./account');
-    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
     await expect(
       getV2exUserDetails('alice', 'alice', { fetcher: async () => Response.json(null) })
     ).rejects.toMatchObject({ reason: 'parse_empty' });
@@ -483,7 +448,6 @@ describe('V2EX feed continuation', () => {
     expect(sourceDiagnosticSummary(result)).toMatchObject({ candidateCount: 1, validCount: 0, isParseEmpty: true });
   });
   it('keeps overflow on a latest feed page when the site supplies more rows than the app requests', async () => {
-    const { getV2exFeed } = await import('./reader');
     const fetcher = vi.fn(async (input: string) => {
       const page = new URL(input).searchParams.get('p');
       if (page === '1') return new Response(row(1) + row(2) + row(3) + '<a href="/recent?p=2">next</a>');
@@ -502,7 +466,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('continues beyond the seen window to the last topic without rescanning earlier pages', async () => {
-    const { getV2exFeed } = await import('./reader');
     const recentPages: number[] = [];
     const fetcher = recentFeed(recentPages);
     const ids: string[] = [];
@@ -518,7 +481,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('resumes an older full cursor after its last returned topic', async () => {
-    const { getV2exFeed } = await import('./reader');
     const result = await getV2exFeed({
       page: 9,
       cursor: encodeURIComponent(JSON.stringify({ seenIds: Array.from({ length: 200 }, (_, i) => String(i + 31)) })),
@@ -528,7 +490,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('accepts a legacy cursor and retains at most 200 distinct seen identities', async () => {
-    const { getV2exFeed } = await import('./reader');
     const fetcher = vi.fn(
       async () =>
         new Response(Array.from({ length: 205 }, (_, index) => row(index + 1)).join('') + '<a href="/recent">more</a>')
@@ -546,7 +507,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('fills a continuation page with distinct unseen topic identities across overlapping upstream pages', async () => {
-    const { getV2exFeed } = await import('./reader');
     const fetcher = vi.fn(async (input: string) => {
       const page = new URL(input).searchParams.get('p');
       if (page === '1') return new Response(row(1) + row(2) + '<a href="/recent?p=2">next</a>');
@@ -565,7 +525,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('rejects repeated recent pages without exhausting the cursor, then retries it', async () => {
-    const { getV2exFeed } = await import('./reader');
     let repeated = true;
     const recentPages: number[] = [];
     const fetcher = vi.fn(async (input: string) => {
@@ -592,7 +551,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('shares one deadline across recent pages even when each request completes within it', async () => {
-    const { getV2exFeed } = await import('./reader');
     vi.useFakeTimers();
     try {
       const fetcher = vi.fn(async (input: string) => {
@@ -622,7 +580,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('lets the caller cancel non-progressing seen pages without dispatching another page', async () => {
-    const { getV2exFeed } = await import('./reader');
     const controller = new AbortController();
     const fetcher = vi.fn(async (input: string) => {
       const page = Number(new URL(input).searchParams.get('p'));
@@ -642,7 +599,6 @@ describe('V2EX feed continuation', () => {
   });
 
   it('keeps the first topic payload and stronger access evidence from overlapping continuation rows', async () => {
-    const { getV2exFeed } = await import('./reader');
     const fetcher = vi.fn(async (input: string) => {
       if (new URL(input).searchParams.get('p') === '1') {
         return new Response(row(1) + row(2) + '<a href="/recent?p=2">next</a>');
@@ -667,8 +623,7 @@ describe('V2EX feed continuation', () => {
   });
 
   it('preserves verbatim plain text and Markdown summaries in V2EX API and search while extracting HTML content_rendered once', async () => {
-    const [{ getV2exTopic }, { searchV2ex }] = await Promise.all([import('./reader'), import('./search')]);
-
+    const defaults = { node: { name: 'qna', title: '问与答' }, created: 1780000000, replies: 0 };
     const topicFetcher = vi.fn(async (input: string) => {
       if (input.includes('/api/topics/show.json?id=801')) {
         return jsonTextResponse([
@@ -676,9 +631,7 @@ describe('V2EX feed continuation', () => {
             id: 801,
             title: 'Plain V2EX topic',
             member: { username: 'alice' },
-            node: { name: 'qna', title: '问与答' },
-            created: 1780000000,
-            replies: 0,
+            ...defaults,
             content: 'How to type &copy; &amp; &#128; in Markdown',
             content_rendered: '<p>How to type &amp;copy; &amp;amp; &amp;#128; in Markdown</p>'
           }
@@ -690,9 +643,7 @@ describe('V2EX feed continuation', () => {
             id: 802,
             title: 'Rendered-only V2EX topic',
             member: { username: 'bob' },
-            node: { name: 'qna', title: '问与答' },
-            created: 1780000000,
-            replies: 0,
+            ...defaults,
             content: '',
             content_rendered: '<p>&amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
           }

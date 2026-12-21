@@ -4,9 +4,9 @@ import type { UserIdentity } from '@/domain/forum/models';
 import { LinuxDoLoggedOutError } from './account';
 import { summarizeLinuxDoCookieHeader } from './session';
 import { isCanceledRequest } from '@/platform/network/errors';
-import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { managedCookieHeaderOrThrow, type ManagedCookieReadResult } from '@/platform/network/managedCookies';
-import { siteSessionStateFromEvents, type AccountStatusObservation } from '@/domain/session/siteSessionState';
+import { checkedSiteSession, type AccountStatusObservation } from '@/domain/session/siteSessionState';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
@@ -43,7 +43,7 @@ export async function readLinuxDoAccountStatus({
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'linuxdo' });
   const readHeader = async () => {
     const header = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.linuxdo));
-    if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (signal.aborted) throw new RequestCanceledError();
     return header;
   };
   try {
@@ -67,7 +67,7 @@ export async function readLinuxDoAccountStatus({
           discourseAuth: { userAgent },
           signal
         });
-        if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+        if (signal.aborted) throw new RequestCanceledError();
         if (currentUser && names && !names.includes('_t')) throw new Error(INITIALIZATION_INCOMPLETE);
         finishDiagnosticTrace(trace, 'success', {
           source: 'linuxdo',
@@ -94,16 +94,11 @@ export async function readLinuxDoAccountStatus({
     }
     const cookieSummary = summarizeLinuxDoCookieHeader(header);
     return {
-      session: siteSessionStateFromEvents('linuxdo', [
-        {
-          type: 'cookie-loaded',
-          cookieSummary: cookieSummary.names,
-          hasVerification: cookieSummary.hasClearance,
-          loggedIn: currentUser !== null,
-          currentUser,
-          at: new Date().toISOString()
-        }
-      ])
+      session: checkedSiteSession('linuxdo', {
+        cookieSummary: cookieSummary.names,
+        hasVerification: cookieSummary.hasClearance,
+        currentUser
+      })
     };
   } catch (error) {
     const canceled = signal.aborted || isCanceledRequest(error);

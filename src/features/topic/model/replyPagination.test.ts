@@ -21,47 +21,25 @@ describe('topic query pagination', () => {
     expect(mergedReplyPages({ pages: [page], pageParams: [{ kind: 'start' }] })).toEqual([first, second]);
   });
 
+  const next = (requestedPage: number, requestedOffset: number) =>
+    nextReplyPage({ hasMore: true, requestedPage, requestedOffset, nextPage: 2, nextOffset: 20 });
+
   it('accepts an advancing reply cursor', () => {
-    expect(
-      nextReplyPage({
-        hasMore: true,
-        requestedPage: 1,
-        requestedOffset: 0,
-        nextPage: 2,
-        nextOffset: 20
-      })
-    ).toEqual({ kind: 'cursor', page: 2, offset: 20 });
+    expect(next(1, 0)).toEqual({ kind: 'cursor', page: 2, offset: 20 });
   });
 
   it('rejects a repeated reply cursor', () => {
-    expect(
-      nextReplyPage({
-        hasMore: true,
-        requestedPage: 2,
-        requestedOffset: 20,
-        nextPage: 2,
-        nextOffset: 20
-      })
-    ).toBeUndefined();
+    expect(next(2, 20)).toBeUndefined();
   });
 
   it('accepts an advancing previous cursor and rejects a repeated one', () => {
-    expect(
-      previousReplyPage({
-        requestedPage: 16,
-        requestedOffset: 150,
-        previousPage: 15,
-        previousOffset: 140
-      })
-    ).toEqual({ kind: 'cursor', page: 15, offset: 140 });
-    expect(
-      previousReplyPage({
-        requestedPage: 16,
-        requestedOffset: 150,
-        previousPage: 16,
-        previousOffset: 150
-      })
-    ).toBeUndefined();
+    const current = { requestedPage: 16, requestedOffset: 150 };
+    expect(previousReplyPage({ ...current, previousPage: 15, previousOffset: 140 })).toEqual({
+      kind: 'cursor',
+      page: 15,
+      offset: 140
+    });
+    expect(previousReplyPage({ ...current, previousPage: 16, previousOffset: 150 })).toBeUndefined();
   });
 
   it('skips loaded cursors in either direction but accepts another offset on the same page', () => {

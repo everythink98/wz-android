@@ -1,6 +1,7 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
+  renderWithQuery,
   mockHistoricalHtmlRender,
   type FocusTestStackParamList,
   linuxDoDetailTree,
@@ -16,8 +17,7 @@ import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { type Fetcher } from '@/platform/network/request';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
-import { QueryTestWrapper } from '../QueryTestWrapper';
-import { act, fireEvent, render, waitFor } from '../render';
+import { act, fireEvent, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
 import { privateConversationMessage } from '../../helpers/notificationFixtures';
 
@@ -69,6 +69,13 @@ describe('notification private history', () => {
       });
     };
     const gateway = createNotificationGateway({
+      privateWriteAllowed: (source, identityKey) =>
+        source === 'linuxdo' &&
+        runtime.identityKeys.linuxdo === identityKey &&
+        runtime.activeSources.includes('linuxdo'),
+      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
       adapters: {
         ...notificationAdapters,
         linuxdo: {
@@ -100,7 +107,7 @@ describe('notification private history', () => {
     };
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const tree = () => linuxDoDetailTree(runtime, item, navigation);
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(tree());
     await waitFor(() => expect(view.getByText('历史消息 65')).toBeTruthy());
     return {
       view,

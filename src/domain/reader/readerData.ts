@@ -4,15 +4,7 @@ import { shouldUseFallbackAccessRequirement, yaohuoProfileName } from '@/domain/
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { isRecord } from '@/domain/forum/html';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type {
-  AccessRequirement,
-  Category,
-  Source,
-  Topic,
-  UserProfile,
-  UserDetails,
-  UserTopicsPage
-} from '@/domain/forum/models';
+import type { AccessRequirement, Category, Source, Topic, UserProfile, UserDetails } from '@/domain/forum/models';
 import {
   defaultContentSourcePreferences,
   normalizeContentSourcePreferences,
@@ -22,6 +14,11 @@ import { isReaderFontFamily, type ReaderFontFamily } from './readerFonts';
 
 export const readerDataVersion = 2;
 export const MAX_HISTORY_RECORDS = 5000;
+
+// Older installations can own a longer history. Replacing an entry never shrinks it.
+export function historyRetentionLimit(localCount: number, importedCount = 0) {
+  return Math.max(MAX_HISTORY_RECORDS, localCount, importedCount);
+}
 export const MAX_DELETED_RECORDS = 1000;
 export const MAX_READER_STRING_LENGTH = 4096;
 export const FONT_SCALE_MIN = 0.85;
@@ -424,7 +421,7 @@ function repairStoredTopicTitle(
 }
 
 export function userSummary(
-  user: UserDetails & Partial<UserTopicsPage>,
+  user: UserDetails & { topics?: Topic[] },
   privateKeys: ReadonlySet<string> = privateKeysFromTopics(Array.isArray(user.topics) ? user.topics : [])
 ): UserProfile {
   const id = cleanString(user.id || user.username).trim();
@@ -724,7 +721,8 @@ export function readReaderBackupContent(value: unknown): ReaderBackupContent {
   return {
     ...data,
     settings,
-    ...(privateKeys.size ? { privateTopicKeys: privateKeys } : {}),
+    // Empty means the original backup was scanned. A raw ReaderData input still needs that scan.
+    privateTopicKeys: privateKeys,
     ...(completeOldBackup && settings.fontScale !== undefined ? { legacyUiFontScale: settings.fontScale } : {})
   };
 }
@@ -782,11 +780,7 @@ export function mergeReaderData(
   for (const key of knownLocalKeys ?? []) privateKeys.add(key);
   // Sanitization creates fresh maps. Capture the retention limit before adding the imported records.
   const local = sanitizeReaderData(localValue, privateKeys);
-  const historyLimit = Math.max(
-    MAX_HISTORY_RECORDS,
-    Object.keys(local.history).length,
-    Object.keys(remote.history).length
-  );
+  const historyLimit = historyRetentionLimit(Object.keys(local.history).length, Object.keys(remote.history).length);
   const mergeTopic = (preferred: TopicRecord, fallback: TopicRecord) => ({
     ...preferred,
     visitCount: preferred.visitCount ?? fallback.visitCount,

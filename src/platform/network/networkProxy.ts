@@ -274,30 +274,29 @@ export function networkProxySummary(state: NetworkProxyState, applyError = '', c
   return `${active.protocol === 'socks5' ? 'SOCKS5' : 'HTTP'} · ${active.host}:${active.port}`;
 }
 
-export function networkProxyWebViewBlockMessage({
-  applyError,
-  applyStatus,
-  enabled,
-  loaded
-}: {
-  applyError: string;
-  applyStatus: NetworkProxyApplyStatus;
-  enabled: boolean;
-  loaded: boolean;
-}) {
-  if (!loaded) {
-    return '代理状态读取中。';
+type NetworkProxyAdmission =
+  { reason: null; message: '' } | { reason: 'network_error' | 'missing_credential' | 'not_ready'; message: string };
+
+export function networkProxyAdmission(
+  state: NetworkProxyState,
+  status: NetworkProxyApplyStatus,
+  error = ''
+): NetworkProxyAdmission {
+  switch (status) {
+    case 'loading':
+      return { reason: 'not_ready', message: '代理状态读取中。' };
+    case 'applying':
+      return { reason: 'not_ready', message: '代理状态切换中。' };
+    case 'failed':
+      return { reason: 'network_error', message: error || '代理状态不确定，请重新应用代理设置。' };
+    case 'disabled':
+    case 'applied':
+      if (state.enabled && !activeNetworkProxyProfile(state)) {
+        return { reason: 'missing_credential', message: '代理未选择。' };
+      }
+      if (state.enabled !== (status === 'applied')) return { reason: 'not_ready', message: '代理未生效。' };
+      return { reason: null, message: '' };
   }
-  if (applyStatus === 'failed') {
-    return applyError || '代理状态不确定，请重新应用代理设置。';
-  }
-  if (applyStatus === 'loading' || applyStatus === 'applying') {
-    return '代理状态切换中。';
-  }
-  if (enabled && applyStatus !== 'applied') {
-    return applyError || '代理未生效。';
-  }
-  return '';
 }
 
 function networkProxyNativeModule() {

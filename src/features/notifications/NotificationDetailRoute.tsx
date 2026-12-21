@@ -3,11 +3,10 @@ import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperat
 import { createNotificationRecoveryOwner, retryNotificationRead } from './notificationRecoveryOwner';
 import {
   createNotificationReadReceipt,
-  notificationReadMessageIds,
+  notificationReadTargets,
   notificationReadTarget,
   observePrivateProgress,
-  privateTopicReadTarget,
-  type NotificationReadState
+  privateTopicReadTarget
 } from './notificationReadReceipt';
 import { createNotificationConversationHistory } from './notificationConversationHistory';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
@@ -29,7 +28,8 @@ import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { getQueryEntry } from '@/platform/query/queryEntry';
-import { forumQueryKeys, forumWriteReceiptKeys, useWriteReceiptData } from '@/platform/query/serverState';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { forumWrites } from '@/platform/query/forumWrites';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
@@ -49,7 +49,7 @@ import { NotificationDetailScreen } from './NotificationDetailScreen';
 import {
   refreshAfterNotificationWrite,
   useNotificationRouteRuntime,
-  type NotificationRouteRuntimeValue
+  type NotificationInboxRuntime
 } from './NotificationRouteRuntime';
 import { useNotificationConversationReply } from './useNotificationConversationReply';
 
@@ -75,7 +75,7 @@ function notificationReplyLocation({ source, target }: ForumNotification) {
 export function NotificationDetailRoute({ navigation, route }: NotificationDetailRouteProps) {
   const runtime = useNotificationRouteRuntime();
   const source = route.params.notification.source;
-  const enabled = runtime.enabledNotificationSources.includes(source);
+  const enabled = runtime.visibleNotificationSources.includes(source);
   useLayoutEffect(() => {
     if (!enabled) navigation.setOptions?.({ title: '消息详情', headerTitle: undefined });
   }, [enabled, navigation]);
@@ -96,7 +96,7 @@ function EnabledNotificationDetailRoute({
   navigation,
   route,
   runtime
-}: NotificationDetailRouteProps & { runtime: NotificationRouteRuntimeValue }) {
+}: NotificationDetailRouteProps & { runtime: NotificationInboxRuntime }) {
   const queryClient = useQueryClient();
   const { notification: item, identityKey } = route.params;
   const target = item.target;
@@ -116,18 +116,10 @@ function EnabledNotificationDetailRoute({
   const refreshSnapshots = runtime.refreshSnapshots;
   const readTarget = notificationReadTarget(item);
   const privateTopicReceipt = readTarget === privateTarget;
-  const receiptKey = useMemo(
-    () =>
-      forumWriteReceiptKeys.notificationRead(item.source, {
-        identityKey,
-        sessionEpoch: replySessionEpoch,
-        targetKey: readTarget
-      }),
-    [identityKey, item.source, readTarget, replySessionEpoch]
-  );
-  const readReceipt = useMemo(() => createNotificationReadReceipt(queryClient, receiptKey), [queryClient, receiptKey]);
-  const mark = useWriteReceiptData<NotificationReadState>(receiptKey);
-  const markPhase = mark?.phase ?? 'idle';
+  const writes = forumWrites(queryClient, { source: item.source, identityKey, sessionEpoch: replySessionEpoch });
+  const readReceipt = useMemo(() => createNotificationReadReceipt(writes, readTarget), [writes, readTarget]);
+  const mark = useSyncExternalStore(readReceipt.subscribe, readReceipt.snapshot);
+  const markPhase = mark.phase;
   const routeFocused = useIsFocused();
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const nodeSeekConversation = item.source === 'nodeseek' && target.type === 'private-conversation';
@@ -172,16 +164,6 @@ function EnabledNotificationDetailRoute({
     publishHistory();
     return cancelHistory;
   }, [cancelHistory, historyFlow, publishHistory, replySessionEpoch]);
-  useEffect(() => {
-    if (!routeFocused || !canAccessSource) cancelHistory();
-  }, [canAccessSource, cancelHistory, routeFocused]);
-  useEffect(
-    () =>
-      focusManager.subscribe((focused) => {
-        if (!focused) cancelHistory();
-      }),
-    [cancelHistory]
-  );
   const detailQueryKey = useMemo(
     () =>
       forumQueryKeys.notificationDetail({
@@ -239,6 +221,7 @@ function EnabledNotificationDetailRoute({
     refetchIntervalInBackground: false
   });
   const { replyProps, removalGuard } = useNotificationConversationReply({
+    writes,
     navigation,
     route,
     runtime,
@@ -256,14 +239,6 @@ function EnabledNotificationDetailRoute({
       detailRecoveries.cancel();
     },
     [routeFocused, detailRecoveries, item.id, item.source, identityKey]
-  );
-  useEffect(
-    () =>
-      focusManager.subscribe((focused) => {
-        if (focused) return;
-        detailRecoveries.cancel();
-      }),
-    [detailRecoveries]
   );
   useEffect(() => {
     if (!currentIdentityKey || currentIdentityKey === identityKey) return;
@@ -297,7 +272,7 @@ function EnabledNotificationDetailRoute({
         latest.source === item.source &&
         latest.routeFocused &&
         focusManager.isFocused() &&
-        latest.runtime.enabledNotificationSources.includes(item.source) &&
+        latest.runtime.visibleNotificationSources.includes(item.source) &&
         (!latest.runtime.identityKeys[item.source] || latest.runtime.identityKeys[item.source] === identityKey)
       );
     };
@@ -548,15 +523,9 @@ function EnabledNotificationDetailRoute({
   }, [identityKey, item.id, policy?.postId, policy?.version, replySessionEpoch, policies]);
   useEffect(() => {
     if (routeFocused && canAccessSource) return;
+    cancelHistory();
     policies.cancel();
-  }, [canAccessSource, routeFocused, policies]);
-  useEffect(
-    () =>
-      focusManager.subscribe((focused) => {
-        if (!focused) policies.cancel();
-      }),
-    [policies]
-  );
+  }, [canAccessSource, cancelHistory, policies, routeFocused]);
   useEffect(() => {
     navigation.setOptions?.({
       title:
@@ -579,57 +548,55 @@ function EnabledNotificationDetailRoute({
     navigation,
     openActor
   ]);
-  useLayoutEffect(() => {
-    const cancelMark = () => readReceipt.cancel();
-    const unsubscribe = focusManager.subscribe((focused) => {
-      if (!focused) cancelMark();
-    });
-    return () => {
-      unsubscribe();
-      cancelMark();
-    };
-  }, [appFocused, canAccessSource, readReceipt, routeFocused]);
+  // Backgrounding can end before React commits. Cancel the four active requests on the event itself.
+  useLayoutEffect(
+    () =>
+      focusManager.subscribe((focused) => {
+        if (focused) return;
+        cancelHistory();
+        detailRecoveries.cancel();
+        policies.cancel();
+        readReceipt.cancel();
+      }),
+    [cancelHistory, detailRecoveries, policies, readReceipt]
+  );
+  useLayoutEffect(
+    () => () => {
+      readReceipt.cancel();
+    },
+    [appFocused, canAccessSource, readReceipt, routeFocused]
+  );
   const lastPrivateRead = detailQuery.data?.privateLastReadPostNumber;
   // A private notification PUT and the topic's timing POST have distinct receipts.
   // Both detail entry points observe the same topic progress.
   useEffect(() => {
     if (!privateTarget || !canAccessSource || detailQuery.isError || lastPrivateRead === undefined) return;
-    const key = forumWriteReceiptKeys.notificationRead('linuxdo', {
-      identityKey,
-      sessionEpoch: replySessionEpoch,
-      targetKey: privateTarget
-    });
-    observePrivateProgress(queryClient, key, lastPrivateRead);
-  }, [
-    canAccessSource,
-    detailQuery.isError,
-    identityKey,
-    lastPrivateRead,
-    privateTarget,
-    queryClient,
-    replySessionEpoch
-  ]);
-  const messageIds = useMemo(
-    () => detailQuery.data && notificationReadMessageIds(item, detailQuery.data),
+    observePrivateProgress(writes, privateTarget, lastPrivateRead);
+  }, [canAccessSource, detailQuery.isError, lastPrivateRead, privateTarget, writes]);
+  const messageTargets = useMemo(
+    () => detailQuery.data && notificationReadTargets(item, detailQuery.data),
     [detailQuery.data, item]
   );
-  const settled = mark?.phase === 'pending' ? mark.previous : mark;
+  const messageIds = messageTargets?.unread;
+  const settled = mark.phase === 'pending' ? mark.previous : mark;
+  const needsReadCheck = messageTargets?.unknown?.some((id) => settled.messages.get(id) !== 'confirmed');
   // A conversation opened from a profile can have unread messages without an unread list item.
   const canMarkRead =
     target.type !== 'chat-thread' &&
     Boolean(detailQuery.data) &&
     (nodeSeekConversation || item.unread || (privateTopicReceipt && lastPrivateRead !== undefined)) &&
     (messageIds
-      ? messageIds.some((id) => settled?.messages.get(id) !== 'confirmed')
-      : privateTopicReceipt || settled?.phase !== 'confirmed');
+      ? messageIds.some((id) => settled.messages.get(id) !== 'confirmed')
+      : privateTopicReceipt || settled.phase !== 'confirmed');
   const needsRetry =
-    canMarkRead &&
-    (messageIds ? messageIds.some((id) => settled?.messages.get(id) === 'attempted') : settled?.phase === 'retryable');
+    needsReadCheck ||
+    (canMarkRead &&
+      (messageIds ? messageIds.some((id) => settled.messages.get(id) === 'attempted') : settled.phase === 'retryable'));
   const markRead = useVisitCallback(
     detailVisit,
     async (refreshDetail: boolean, observed?: PrivateTopicTimings): Promise<void> => {
       if (
-        !canMarkRead ||
+        (!canMarkRead && !(refreshDetail && needsReadCheck)) ||
         navigation.isFocused?.() === false ||
         !routeFocused ||
         !focusManager.isFocused() ||
@@ -663,25 +630,23 @@ function EnabledNotificationDetailRoute({
           setMarkMessage('');
           return;
         }
-        const currentIds = notificationReadMessageIds(item, detail);
-        const unreadMessageIds = readReceipt.select(attempt, currentIds, refreshDetail);
-        if (currentIds && !unreadMessageIds.length) {
-          const phase = readReceipt.noMessages(attempt, currentIds);
-          if (phase === 'confirmed') setMarkMessage('');
+        const targets = notificationReadTargets(item, detail);
+        const unreadMessageIds = readReceipt.select(attempt, targets?.unread, refreshDetail);
+        if (targets && !unreadMessageIds.length) {
+          const phase = readReceipt.noMessages(attempt, targets.pending);
+          setMarkMessage(phase === 'confirmed' ? '' : '部分消息的已读状态未确认');
           return;
         }
         attemptedWrite = true;
-        const result = await gateway.markRead(
-          item,
-          nodeSeekConversation ? { ...detail, unreadMessageIds } : detail,
-          identityKey,
-          controller.signal,
-          privateRead,
-          replySessionEpoch,
-          attempt.dispatch
-        );
+        const result = await gateway.markRead(item, nodeSeekConversation ? { ...detail, unreadMessageIds } : detail, {
+          expectedIdentityKey: identityKey,
+          signal: controller.signal,
+          privateTopicTimings: privateRead,
+          expectedSessionEpoch: replySessionEpoch,
+          dispatchState: attempt.dispatch
+        });
         if (current()) {
-          const remainingUnread = readReceipt.completed(attempt, result, currentIds);
+          const remainingUnread = readReceipt.completed(attempt, result, targets?.pending);
           setMarkMessage(
             result.confirmed
               ? remainingUnread && !privateTopicReceipt
@@ -805,19 +770,16 @@ function EnabledNotificationDetailRoute({
           policy,
           accepted,
           (assertOwner, dispatchState) =>
-            gateway.setPolicyAcceptance(
-              item,
-              policy,
-              accepted,
-              identityKey,
-              controller.signal,
-              () => {
+            gateway.setPolicyAcceptance(item, policy, accepted, {
+              expectedIdentityKey: identityKey,
+              signal: controller.signal,
+              assertPolicyCurrent: () => {
                 assertOwner();
                 if (!current()) throw new Error('公告状态已变化，请刷新后重试');
               },
-              replySessionEpoch,
+              expectedSessionEpoch: replySessionEpoch,
               dispatchState
-            )
+            })
         ).catch((error: unknown) => {
           if (
             !current() ||

@@ -410,7 +410,11 @@ async function execute(mode: string, profile: string, token: string, status: (te
       );
       const historyKeys = Object.keys(final.history);
       const clearStarted = performance.now();
-      const clearedChange = await store.commitReaderCommand({ type: 'clear-history', at: '2026-09-12T00:00:00.000Z' });
+      const clearedChange = await store.commitReaderCommand({
+        type: 'clear-history',
+        confirmedHistory: final.history,
+        at: '2026-09-12T00:00:00.000Z'
+      });
       const clearMs = performance.now() - clearStarted;
       const cleared = await readReaderSnapshot(db);
       check(

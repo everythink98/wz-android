@@ -1,11 +1,13 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { WebView } from 'react-native-webview';
+import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import type {
   AuthSurfaceCloseReason,
   AuthSurfaceHandoff,
   AuthSurfaceTicket
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
+import { isConfirmedWritableSnapshot, isSameSessionScope } from '@/domain/session/writableSessionGate';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { RequestCanceledError } from '@/platform/network/request';
 import {
@@ -16,6 +18,7 @@ import {
 } from '@/sources/storeAuthorization';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { invalidateLinuxDoCreditQueries, type CreditQueryOwner } from './useLinuxDoCreditAuthController';
 
 type StoreAccessOptions = Omit<StoreAuthorizationOptions, 'present' | 'dismiss'> & {
   appActive: boolean;
@@ -32,6 +35,7 @@ type StoreAccessOptions = Omit<StoreAuthorizationOptions, 'present' | 'dismiss'>
 
 type StoreOpening = {
   ticket: AuthSurfaceTicket;
+  credit?: CreditQueryOwner;
   document: StoreDocument;
   signal: AbortSignal;
   cancel: () => void;
@@ -61,12 +65,7 @@ export function useStoreAccess(options: StoreAccessOptions) {
   );
   const sameOwner = useLatestCallback((ticket: AuthSurfaceTicket) => {
     const runtime = options.runtime();
-    return (
-      runtime.sourceEnabled !== false &&
-      runtime.authenticated &&
-      runtime.identityKey === ticket.identityKey &&
-      runtime.sessionEpoch === ticket.sessionEpoch
-    );
+    return runtime.sourceEnabled === true && runtime.authenticated && isSameSessionScope(runtime, ticket);
   });
   const close = useLatestCallback(
     (reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff, result?: string | StoreAccessError) => {
@@ -77,6 +76,7 @@ export function useStoreAccess(options: StoreAccessOptions) {
       signal.removeEventListener('abort', cancel);
       if (surface.phase === 'preparing') surface.controller.abort();
       else {
+        if (opening.credit) invalidateLinuxDoCreditQueries('none', opening.credit);
         try {
           surface.view?.stopLoading();
         } catch {
@@ -91,7 +91,7 @@ export function useStoreAccess(options: StoreAccessOptions) {
             throw new RequestCanceledError();
           }
           if (result instanceof StoreAccessError) throw result;
-          if (settled?.status !== 'same' || settled.partial || options.runtime().authSurfaceOpen) {
+          if (settled?.status !== 'same' || settled.partial || options.runtime().sessionTransitionPending) {
             throw new StoreAccessError('请先在账号中心核对 L 站登录状态');
           }
           completion.resolve(result ?? null);
@@ -102,22 +102,18 @@ export function useStoreAccess(options: StoreAccessOptions) {
   const present = useLatestCallback(async (document: StoreDocument, signal: AbortSignal, onMounted?: () => void) => {
     if (signal.aborted) throw new RequestCanceledError();
     const current = options.runtime();
-    if (
-      !options.appActive ||
-      active.current ||
-      current.authSurfaceOpen ||
-      !current.authenticated ||
-      current.sourceEnabled === false ||
-      current.identityTrust !== 'confirmed' ||
-      options.proxyBlocked()
-    ) {
+    if (!options.appActive || active.current || !isConfirmedWritableSnapshot(current) || options.proxyBlocked()) {
       throw new StoreAccessError('请先确认网络与 L 站登录状态');
     }
+    // The cashier may affect this ledger even if its page never returns a receipt.
+    const buyer = document.kind === 'pay' ? options.currentUser() : undefined;
+    const credit = buyer && { plan: resolveForumReadPlan('linuxdo', 'account-data', true, current), userId: buyer.id };
     const ticket = options.beginSurface();
     if (!ticket) throw new StoreAccessError('请先关闭其他登录或验证页面');
     const controller = new AbortController();
     const opening: StoreOpening = {
       ticket,
+      credit,
       document,
       signal,
       surface: { phase: 'preparing', controller, onMounted },
@@ -151,7 +147,7 @@ export function useStoreAccess(options: StoreAccessOptions) {
   useLayoutEffect(() => {
     const opening = active.current;
     if (!opening) return;
-    if (!sameOwner(opening.ticket)) close(options.runtime().sourceEnabled === false ? 'source-disabled' : 'cancel');
+    if (!sameOwner(opening.ticket)) close(options.runtime().sourceEnabled !== true ? 'source-disabled' : 'cancel');
     else if (!options.appActive && opening.surface.phase === 'preparing') close('cancel');
     else if (options.proxyBlocked()) close('cancel', undefined, new StoreAccessError('网络状态已变化，请重新打开'));
   });

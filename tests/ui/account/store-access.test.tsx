@@ -1,9 +1,11 @@
+import { loginRuntimeDefaults } from './loginRuntimeFixture';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NavigationContainer, StackActions } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { navigationRef, pushTopicRoute } from '@/app/appNavigation';
-import { parseInternalTopicOpenLink } from '@/domain/forum/links';
+import { parseTopicOpenLink } from '@/domain/forum/links';
+import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { parseStoreLink, type StoreDestination } from '@/domain/store/store';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import { StoreRoute } from '@/features/store/StoreRoute';
@@ -11,12 +13,13 @@ import { StoreRouteRuntimeProvider } from '@/features/store/StoreRouteRuntime';
 import { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
-import { appQueryClient } from '@/platform/query/serverState';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { loadAccountSessionSnapshot, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { StoreAccessError } from '@/sources/storeAuthorization';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { actStart } from '../../helpers/actAndWait';
+import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
@@ -120,19 +123,15 @@ async function mount(
     target?: StoreDestination;
   }) {
     runtime = useAccountRuntime({
+      ...loginRuntimeDefaults(),
       appActive: active,
-      beforeRequest,
-      readCurrentNetworkProxyStatus,
-      ready: true,
-      screen: 'more',
+      ...(beforeRequest && { beforeRequest }),
+      ...(readCurrentNetworkProxyStatus && { readCurrentNetworkProxyStatus }),
+      moreSectionActive: true,
       isAccountCenterFocused: () => false,
-      enabledSources: enabled ? ['linuxdo'] : [],
-      initialAuthDeepLinkSettled: true,
-      nodeSeekRecoveryThreshold: 1,
-      loginNavigation: { linuxdo: () => true, nodeimage: () => true, nodeseek: () => true, yaohuo: () => true },
+      visibleContentSources: enabled ? ['linuxdo'] : [],
       fetcher,
       notify,
-      openUser: async () => undefined,
       webViewBlockMessage: blocked ? '网络未就绪' : ''
     });
     return (
@@ -149,7 +148,7 @@ async function mount(
               access: runtime.center.store,
               fetcher,
               notify,
-              login: () => void runtime.center.handleAccountCenterCommand({ type: 'check-site', site: 'linuxdo' })
+              accountCommand: runtime.center.handleAccountCenterCommand
             }}
           >
             <NavigationContainer ref={navigationRef}>
@@ -193,7 +192,7 @@ async function openStoreConnect({ show, view }: Awaited<ReturnType<typeof mount>
 }
 
 async function openLinkedTopic() {
-  const target = parseInternalTopicOpenLink(
+  const target = parseTopicOpenLink(
     'exp+wz-android://open-topic?url=' + encodeURIComponent('https://linux.do/t/topic/456')
   );
   await act(async () => expect(pushTopicRoute(target!)).toBe(true));
@@ -374,7 +373,7 @@ describe('LD store windows', () => {
   it('offers a recheck if cookie release fails during the reading handoff', async () => {
     const { view, release, runtime, resume } = await startReadingHandoff('check');
     await act(async () => release.reject(new Error('release failed')));
-    await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(false));
+    await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false));
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
     await act(async () => runtime().hosts.closePanels());
     await fireEvent.press(await view.findByText('核对 L 站账号'));
@@ -400,7 +399,7 @@ describe('LD store windows', () => {
     await disable();
     jest.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(token);
     await show({ kind: 'personal' });
-    expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(false);
+    expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false);
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
     await fireEvent.press(await view.findByText('核对 L 站账号'));
     await view.findByText('@alice');
@@ -467,7 +466,7 @@ describe('LD store windows', () => {
         return;
       }
       await act(async () => handoff.reject(new Error('offline')));
-      await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(false));
+      await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false));
       if (background) await show(orders);
       expect(cachedOrders()).toHaveLength(0);
       expect(view.queryByText('刷新订单')).toBeNull();
@@ -476,12 +475,12 @@ describe('LD store windows', () => {
       currentUser.mockImplementationOnce(() => retry.promise);
       await fireEvent.press(await view.findByText('核对 L 站账号'));
       await waitFor(() => expect(runtime().read.accountSessionViewModels.linuxdo.isVerifying).toBe(true));
-      expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(false);
+      expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(false);
       expect(readOrder).toHaveBeenCalledTimes(readsBeforeClose);
       await act(async () => retry.resolve(forumUser()));
       await view.findByText('继续支付');
       expect(readOrder).toHaveBeenCalledTimes(readsBeforeClose + 1);
-      expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(true);
+      expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
       expect(view.queryByText('连接 LD 士多')).toBeNull();
       expect(view.queryByTestId('store-payment-webview')).toBeNull();
     }
@@ -497,7 +496,7 @@ describe('LD store windows', () => {
     await fireEvent.press(view.getByLabelText('关闭'));
     await fireEvent.press(await view.findByText('核对 L 站账号'));
     await view.findByText('使用 L 站账号连接');
-    expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(true);
+    expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
     expect(fetcher.mock.calls.filter(([url]) => url.includes('/auth/init?'))).toHaveLength(1);
     expect(fetcher.mock.calls.some(([url]) => url === shop + 'auth/exchange')).toBe(false);
   });
@@ -524,7 +523,7 @@ describe('LD store windows', () => {
       await view.findByText('正在核对士多账号');
       expect(view.queryByText('连接 LD 士多')).toBeNull();
       expect(notify).not.toHaveBeenCalledWith('请先确认当前 L 站登录状态');
-      expect(runtime().read.accountSessionViewModels.linuxdo.canWrite).toBe(true);
+      expect(runtime().read.accountSessionViewModels.linuxdo.hasConfirmedAccount).toBe(true);
       await act(async () => check.resolve(forumUser()));
       await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.startsWith(shop + 'products'))).toBe(true));
       expect(fetcher.mock.calls.filter(([url]) => url === shop + 'auth/verify')).toHaveLength(1);
@@ -630,11 +629,32 @@ describe('LD store windows', () => {
     await act(async () => {
       await access.restore(controller.signal);
     });
+    const { accountSessionViewModels, readGateway } = runtime().read;
+    const userId = accountSessionViewModels.linuxdo.currentUser!.id;
+    const plan = readGateway.getReadPlan('linuxdo', 'account-data');
+    const next = resolveForumReadPlan(
+      'linuxdo',
+      'account-data',
+      true,
+      confirmedSessionSnapshot('linuxdo', 'linuxdo:' + userId, plan.sessionEpoch + 1)
+    );
+    const keys = (['ldc-account', 'ldc-transactions'] as const).map((kind) => ({
+      original: forumQueryKeys.accountData({ plan, kind, userId }),
+      later: forumQueryKeys.accountData({ plan: next, kind, userId }),
+      other: forumQueryKeys.accountData({ plan, kind, userId: 'bob' })
+    }));
+    for (const group of keys) for (const key of Object.values(group)) appQueryClient.setQueryData(key, {});
     const { pending } = await actStart(() => access.pay(payment, controller.signal).catch((error: unknown) => error));
     const page = await view.findByTestId('store-payment-webview');
+    for (const { original } of keys) expect(appQueryClient.getQueryState(original)?.isInvalidated).toBe(false);
     await fireEvent(page, 'error', { nativeEvent: { url: payment, code: -11, description: 'SSL error' } });
     expect(await pending).toBeInstanceOf(StoreAccessError);
     expect(await pending).toMatchObject({ message: expect.stringContaining('收银台') });
+    for (const { original, later, other } of keys) {
+      expect(appQueryClient.getQueryState(original)?.isInvalidated).toBe(true);
+      expect(appQueryClient.getQueryState(later)?.isInvalidated).toBe(false);
+      expect(appQueryClient.getQueryState(other)?.isInvalidated).toBe(false);
+    }
     expect(view.queryByTestId('store-payment-webview')).toBeNull();
     expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('ready');
   });

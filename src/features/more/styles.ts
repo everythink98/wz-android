@@ -1,4 +1,4 @@
-import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
+import { PixelRatio, StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
 import {
   absoluteTop,
   actionTarget,
@@ -27,6 +27,13 @@ import { createLoginWebViewStyles } from '@/ui/navigation/loginWebViewStyles';
 export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
   const accent = theme.accent;
+  const pageInset = 20;
+  const scale = PixelRatio.get();
+  // Align the whole inset so the row cannot clip the last pixel of the drag target.
+  const sourceMargin = Math.round((pageInset + 4) * scale) / scale - pageInset;
+  const dragTargetSize = Math.ceil(48 * scale) / scale;
+  // SVG truncates numeric sizes to whole dp. Native layout preserves the pixel-aligned size.
+  const gripSize = Math.round(22 * scale) / scale;
   const hairlineTop = topDivider(theme);
   const hairlineBottom = bottomDivider(theme);
   const { actions, errorBox, errorText, loginWebViewHeader, loginWebViewTitle } = createLoginWebViewStyles(
@@ -61,11 +68,11 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     searchFilterBody: { flexGrow: 0 },
     searchFilterBodyInner: { gap: 14, paddingBottom: 4 },
     stack: { gap: 10, width: '100%' },
-    moreContentInner: { padding: 20, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4, paddingBottom: 124 },
+    moreContentInner: { padding: pageInset, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4, paddingBottom: 124 },
     moreFullWidthContent: { paddingHorizontal: 0 },
     moreGlassHeader: { ...hairlineBottom, ...absoluteTop, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4 },
     moreHeaderHost: { minHeight: 52 },
-    morePageInset: { paddingHorizontal: 20 },
+    morePageInset: { paddingHorizontal: pageInset },
     readingSettingsContent: { paddingTop: 12 },
     updatePanel: { gap: 6, paddingVertical: 6 },
     updateHeaderRow: { ...row(8, 'space-between'), marginRight: -8, minHeight: 48 },
@@ -148,17 +155,18 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     appearanceFontScaleHeader: { ...row(8, 'space-between'), minHeight: 26 },
     appearanceFontScaleValue: ui.numericText(accent, 13, 18, '600'),
     appearanceSliderRow: { ...centeredRow, marginHorizontal: -8 },
-    contentSourceRow: { ...row(10), marginHorizontal: 4, minHeight: 50, paddingVertical: 2 },
+    contentSourceRow: { ...row(10), marginHorizontal: sourceMargin, minHeight: 50, paddingVertical: 2 },
     contentSourceCopy: { paddingLeft: 28, ...flexBody },
     contentSourceActions: row(0),
     contentSourceDragHandle: {
       alignItems: 'flex-end',
       backgroundColor: 'transparent',
-      height: 48,
+      height: dragTargetSize,
       justifyContent: 'center',
       paddingRight: 3,
-      width: 48
+      width: dragTargetSize
     },
+    contentSourceGrip: { maxHeight: gripSize, maxWidth: gripSize },
     contentSourceRowDragging: {
       backgroundColor: theme.surface2,
       borderRadius: readerRadii.control,

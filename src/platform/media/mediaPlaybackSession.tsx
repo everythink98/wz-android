@@ -105,7 +105,6 @@ export class MediaPlaybackHandle {
   private remainingMs = NO_PROGRESS_TIMEOUT_MS;
   private lastBufferedPosition: number | null = null;
   private subscriptions: { remove: () => void }[];
-  private disposeCallbacks: (() => void)[] = [];
 
   constructor(
     private session: MediaPlaybackSession,
@@ -231,8 +230,6 @@ export class MediaPlaybackHandle {
     release(() => this.player.pause());
     for (const subscription of this.subscriptions) release(() => subscription.remove());
     if (releasePlayer) release(releasePlayer);
-    for (const callback of this.disposeCallbacks) callback();
-    this.disposeCallbacks = [];
   }
 
   detach(releasePlayer: () => void) {
@@ -242,11 +239,6 @@ export class MediaPlaybackHandle {
     }
     this.lifetime = { phase: 'detached', releasePlayer };
     if (this.presentation.phase === 'inline') this.dispose();
-  }
-
-  afterDispose(callback: () => void) {
-    if (this.lifetime.phase === 'disposed') callback();
-    else this.disposeCallbacks.push(callback);
   }
 
   private clearTimer(resetBudget = true) {

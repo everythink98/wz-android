@@ -38,7 +38,6 @@ export function SearchRoute() {
     active,
     categories: runtime.catalogCategories,
     enabledSearchSources,
-    sessionEpochs: runtime.account.sessionEpochs,
     linuxDoVerificationActive: runtime.account.linuxDoVerificationVisible,
     notify: runtime.notify,
     onOpenExternalSearch: openExternalSearch,
@@ -46,6 +45,7 @@ export function SearchRoute() {
     sessionViewModels: runtime.account.sessionViewModels,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
+    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway
   });
@@ -60,7 +60,7 @@ export function SearchRoute() {
   );
   const {
     searchFilters,
-    searchCandidateReadPlanScopes,
+    searchCandidatePlans,
     searchCandidateRequestsEnabled,
     searchDiscourseTags,
     searchDiscourseUsers
@@ -77,8 +77,7 @@ export function SearchRoute() {
             if (navigation.isFocused()) placement.onApply(source, filter);
           }}
           categories={runtime.catalogCategories}
-          sessionEpochs={runtime.account.sessionEpochs}
-          readPlanScopes={searchCandidateReadPlanScopes}
+          readPlans={searchCandidatePlans}
           requestsEnabled={searchCandidateRequestsEnabled}
           searchFilters={searchFilters}
           onLoadV2exNodes={loadV2exNodes}
@@ -91,9 +90,8 @@ export function SearchRoute() {
       active,
       loadV2exNodes,
       navigation,
-      runtime.account.sessionEpochs,
       runtime.catalogCategories,
-      searchCandidateReadPlanScopes,
+      searchCandidatePlans,
       searchCandidateRequestsEnabled,
       searchDiscourseTags,
       searchDiscourseUsers,

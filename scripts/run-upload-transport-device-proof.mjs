@@ -1,3 +1,4 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -502,6 +503,9 @@ async function runUploadTransportDeviceProof() {
       })
     : [...UPLOAD_TRANSPORT_PROOF_CASES];
 
+  let expectedBuildId =
+    values.apk &&
+    checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/upload-transport-proof/index.tsx' }).buildId;
   const scratchRoot = path.join(root, '.codex-tmp');
   mkdirSync(scratchRoot, { recursive: true });
   const outputPath = resolveNewScratchOutput(
@@ -527,7 +531,6 @@ async function runUploadTransportDeviceProof() {
 
   const initialInstallation = readIsolatedDeviceApk(adb, PACKAGE_NAME);
   let apkPath = values.apk ? path.resolve(values.apk) : '';
-  let expectedBuildId;
   if (values.build) {
     const built = buildDeviceProof(root, {
       name: 'upload-transport-proof',

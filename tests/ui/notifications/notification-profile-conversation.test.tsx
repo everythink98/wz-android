@@ -1,6 +1,7 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
+  renderWithQuery,
   notificationGateway,
   notification,
   type FocusTestStackParamList,
@@ -24,15 +25,15 @@ import {
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
-import { QueryTestWrapper } from '../QueryTestWrapper';
-import { act, fireEvent, render, waitFor } from '../render';
+import { act, fireEvent, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
 import { privateConversationMessage, completeNotificationPage } from '../../helpers/notificationFixtures';
 import { expectNoTexts } from '../checks';
 
 describe('notification profile conversation', () => {
+  type MessageRow = Omit<ReturnType<typeof privateMessageRow>, 'viewed'> & { viewed?: boolean | null };
   async function renderProfileConversation(
-    initialRows: ReturnType<typeof privateMessageRow>[],
+    initialRows: MessageRow[],
     firstMark: 'confirmed' | 'failure' | 'unconfirmed' = 'confirmed'
   ) {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -92,6 +93,12 @@ describe('notification profile conversation', () => {
       throw new Error(`Unexpected private-message request: ${path}`);
     });
     const gateway = createNotificationGateway({
+      privateWriteAllowed: (source, identityKey) =>
+        source === 'nodeseek' &&
+        runtime.identityKeys.nodeseek === identityKey &&
+        runtime.activeSources.includes('nodeseek'),
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
       adapters: {
         ...notificationAdapters,
         nodeseek: {
@@ -141,7 +148,7 @@ describe('notification profile conversation', () => {
         </NavigationContainer>
       </NotificationRouteRuntimeProvider>
     );
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(tree());
     return {
       view,
       navigation,
@@ -192,7 +199,7 @@ describe('notification profile conversation', () => {
             StackActions.push('NotificationDetail', { notification: item, identityKey: 'nodeseek:7' })
           );
         }),
-      setRows: (next: ReturnType<typeof privateMessageRow>[]) => {
+      setRows: (next: MessageRow[]) => {
         rows = next;
       },
       updateRuntime: (changes: Partial<NotificationRouteRuntimeValue>) => {
@@ -217,6 +224,48 @@ describe('notification profile conversation', () => {
       expect(conversation.snapshotReads()).toBe(0);
     } finally {
       await conversation.view.unmount();
+    }
+  });
+
+  it('keeps a message with unknown read status visible and checks it before any write (NOTIFY-02)', async () => {
+    const conversation = await renderProfileConversation([{ ...privateMessageRow(20), viewed: null }]);
+    const { view, markAttempts, setRows } = conversation;
+    try {
+      await conversation.open();
+      await waitFor(() => expect(view.getByText('私信 20')).toBeTruthy());
+      expect(markAttempts).toEqual([]);
+      setRows([privateMessageRow(20, true)]);
+      await fireEvent.press(view.getByLabelText('重试已读状态'));
+      await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
+      expect(conversation.reads()).toBe(2);
+      expect(markAttempts).toEqual([]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('does not confirm a lost read receipt from missing viewed data, and only marks known incoming IDs (NOTIFY-02)', async () => {
+    const conversation = await renderProfileConversation([privateMessageRow(20)], 'unconfirmed');
+    const { view, markAttempts, setRows } = conversation;
+    const retry = () => fireEvent.press(view.getByLabelText('重试已读状态'));
+    try {
+      await conversation.open();
+      await waitFor(() => expect(view.getByLabelText('重试已读状态')).toBeTruthy());
+      setRows([{ ...privateMessageRow(20), viewed: undefined }]);
+      await retry();
+      await waitFor(() => expect(conversation.reads()).toBe(2));
+      expect(markAttempts).toEqual([['20']]);
+      expect(view.getByLabelText('重试已读状态')).toBeTruthy();
+      setRows([{ ...privateMessageRow(20), viewed: null }, privateMessageRow(21)]);
+      await retry();
+      await waitFor(() => expect(conversation.marks()).toEqual([JSON.stringify({ messages: [21] })]));
+      expect(view.getByLabelText('重试已读状态')).toBeTruthy();
+      setRows([privateMessageRow(20, true), privateMessageRow(21, true)]);
+      await retry();
+      await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
+      expect(markAttempts).toEqual([['20'], ['21']]);
+    } finally {
+      await view.unmount();
     }
   });
 
@@ -579,7 +628,7 @@ describe('notification profile conversation', () => {
           </NavigationContainer>
         </NotificationRouteRuntimeProvider>
       );
-      const view = await render(tree(), { wrapper: QueryTestWrapper });
+      const view = await renderWithQuery(tree());
       await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
       if (source !== 'all') expect(view.getByText('仅提供近期消息')).toBeTruthy();
       page = { ...page, quality: 'partial', items: [{ ...notification, title: '部分有效消息' }] };

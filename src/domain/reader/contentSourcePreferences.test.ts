@@ -3,12 +3,36 @@ import { describe, expect, it } from 'vitest';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import {
   applyContentSourceEdit,
+  commitContentSources,
   defaultContentSourcePreferences,
   normalizeContentSourcePreferences,
-  projectContentSourcePreferences
+  projectContentSourcePreferences,
+  projectReaderSources
 } from './contentSourcePreferences';
 
 describe('content source preferences', () => {
+  it('keeps restored access independent of preview order and never authorizes missing sources', () => {
+    const preview = defaultContentSourcePreferences();
+    expect(projectReaderSources(preview, undefined)).toMatchObject({
+      hasCommittedSourceSettings: false,
+      visibleContentSources: [],
+      visibleSessionSources: [],
+      visibleNotificationSources: [],
+      persistedNotificationAccess: { enabled: [] }
+    });
+    const saved = commitContentSources([{ source: 'nodeseek', enabled: true }]);
+    const projected = projectReaderSources(preview, saved);
+    expect(projected.visibleNotificationSources).toContain('linuxdo');
+    expect(projected.persistedNotificationAccess.enabled).toEqual(['nodeseek']);
+    const initial = commitContentSources(preview);
+    const reversed = [...preview].reverse();
+    const reordered = commitContentSources(reversed, initial);
+    expect(reordered).toEqual(initial);
+    expect(projectReaderSources(reversed, reordered).visibleContentSources).toEqual(
+      reversed.map(({ source }) => source)
+    );
+  });
+
   it('preserves source membership, flags and relative order for every four-source edit', () => {
     const permutations = (sources: Source[]): Source[][] =>
       sources.length === 0
@@ -105,7 +129,6 @@ describe('content source preferences', () => {
     ).toEqual({
       orderedSources: ['linuxdo', 'v2ex', 'yaohuo', 'nodeseek'],
       enabledSources: ['linuxdo', 'v2ex', 'yaohuo', 'nodeseek'],
-      enabledSourcesKey: 'nodeseek,linuxdo,v2ex,yaohuo',
       sessionSources: ['linuxdo', 'yaohuo', 'nodeseek'],
       notificationSources: ['linuxdo', 'yaohuo', 'nodeseek']
     });
@@ -119,7 +142,6 @@ describe('content source preferences', () => {
     ).toEqual({
       orderedSources: ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'],
       enabledSources: [],
-      enabledSourcesKey: '',
       sessionSources: [],
       notificationSources: []
     });
@@ -129,13 +151,12 @@ describe('content source preferences', () => {
     expect(projectContentSourcePreferences(undefined, false)).toEqual({
       orderedSources: [],
       enabledSources: [],
-      enabledSourcesKey: '',
       sessionSources: [],
       notificationSources: []
     });
   });
 
-  it('keeps the enabled key when only preference order changes', () => {
+  it('preserves enabled membership when only preference order changes', () => {
     const sourceSet = [
       { source: 'v2ex', enabled: true },
       { source: 'linuxdo', enabled: false },
@@ -144,7 +165,11 @@ describe('content source preferences', () => {
       { source: 'linuxdo', enabled: false }
     ];
 
-    expect(projectContentSourcePreferences(sourceSet).enabledSourcesKey).toBe('nodeseek,v2ex,yaohuo');
-    expect(projectContentSourcePreferences([...sourceSet].reverse()).enabledSourcesKey).toBe('nodeseek,v2ex,yaohuo');
+    expect(new Set(projectContentSourcePreferences(sourceSet).enabledSources)).toEqual(
+      new Set(['nodeseek', 'v2ex', 'yaohuo'])
+    );
+    expect(new Set(projectContentSourcePreferences([...sourceSet].reverse()).enabledSources)).toEqual(
+      new Set(['nodeseek', 'v2ex', 'yaohuo'])
+    );
   });
 });

@@ -1,13 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, NativeModules } from 'react-native';
+import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
+import { createAppUpdateOperations, createAppUpdateProgress, type AppUpdateOperation } from './appUpdateOperation';
 import {
-  createAppUpdateOperations,
-  createAppUpdateProgress,
-  type AppUpdateOperation,
-  type AppUpdatePhase
-} from './appUpdateOperation';
-import {
-  type AppUpdateInfo,
   type ApkInstaller,
   checkGithubAppUpdate,
   CURRENT_APP_VERSION,
@@ -40,78 +35,37 @@ import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPoli
 
 type UseAppUpdateRuntimeOptions = {
   autoCheck?: boolean;
-  beforeRequest?: () => Promise<void>;
+  beforeRequest: () => Promise<void>;
   fetcher: Fetcher;
   notify: (message: string) => void;
 };
 type UpdateTrace = ReturnType<typeof beginDiagnosticTrace>;
 
 // One app-level writer. A rebuilt runtime must wait for the old writer and its metadata saves to settle.
-let settledUpdateOperation = Promise.resolve();
+const updateWriter = createKeyedSerialRunner<null>();
 
 export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher, notify }: UseAppUpdateRuntimeOptions) {
   const [operations] = useState(createAppUpdateOperations);
-  const [phase, setPhase] = useState<AppUpdatePhase>(operations.phase);
-  const publishPhase = useCallback(() => setPhase(operations.phase), [operations]);
-  const [appUpdateInfo, setAppUpdateInfo] = useState<AppUpdateInfo | null>(null);
-  const [artifact, setArtifact] = useState<AppUpdateArtifact | null>(null);
-  const [restoreFailed, setRestoreFailed] = useState(false);
-  const [appUpdateMessage, setAppUpdateMessage] = useState('');
+  const snapshot = useSyncExternalStore(operations.subscribe, operations.getSnapshot);
   const [downloadProgress] = useState(createAppUpdateProgress);
-  const artifactRef = useRef<AppUpdateArtifact | null>(null);
-  const availableRef = useRef<AppUpdateInfo | null>(null);
-  const autoCheckStartedRef = useRef(false);
   const notifyRef = useRef(notify);
   useEffect(() => {
     notifyRef.current = notify;
   }, [notify]);
 
-  const applyArtifact = useCallback((next: AppUpdateArtifact | null) => {
-    artifactRef.current = next;
-    setArtifact(next);
-  }, []);
-
-  const publishRestoredArtifact = useCallback(
-    (restored: AppUpdateArtifact | null) => {
-      applyArtifact(restored);
-      setRestoreFailed(false);
-      setAppUpdateMessage('');
-    },
-    [applyArtifact]
-  );
-
   useEffect(() => {
     const operation = operations.restore();
-    publishPhase();
-    const recovery = settledUpdateOperation.then(() => {
-      if (!operation.current()) return null;
-      return restoreAppUpdateArtifact();
-    });
-    settledUpdateOperation = recovery.then(
-      () => undefined,
-      () => undefined
-    );
-    void recovery
-      .then((restored) => {
-        if (!operation.current()) return;
-        publishRestoredArtifact(restored);
+    void updateWriter
+      .run(null, async () => {
+        if (operation.current()) operation.restored(await restoreAppUpdateArtifact());
       })
-      .catch((error) => {
-        if (!operation.current()) return;
-        setRestoreFailed(true);
-        setAppUpdateMessage(errorMessage(error));
-      })
-      .finally(() => {
-        if (operation.finished()) publishPhase();
-      });
+      .catch((error) => operation.update({ restoreFailed: true, appUpdateMessage: errorMessage(error) }))
+      .finally(operation.finished);
     return () => {
       const task = operations.retire();
-      if (task) {
-        const stopped = task.state === 'active' ? task.pauseAsync() : Promise.resolve();
-        void stopped.catch(() => undefined);
-      }
+      if (task?.state === 'active') void task.pauseAsync().catch(() => undefined);
     };
-  }, [operations, publishPhase, publishRestoredArtifact]);
+  }, [operations]);
 
   const runOperation = useCallback(
     async (
@@ -119,32 +73,26 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       action: (request: AppUpdateOperation, trace: UpdateTrace) => Promise<void>,
       silent = false
     ) => {
-      const request = operations.begin(operation);
+      const request = operations.begin(operation, silent);
       if (!request) return;
-      if (!silent) setAppUpdateMessage('');
-      publishPhase();
       const trace = beginDiagnosticTrace('update', operation);
-      const execution = settledUpdateOperation.then(async () => {
-        if (request.current()) await action(request, trace);
-      });
-      settledUpdateOperation = execution.catch(() => undefined);
       try {
-        await execution;
+        await updateWriter.run(null, async () => {
+          if (request.current()) await action(request, trace);
+        });
+        const { artifact } = operations.getSnapshot();
         finishDiagnosticTrace(trace, request.current() ? 'success' : 'canceled', {
           ...(operation === 'download'
             ? {
-                state: artifactRef.current?.kind === 'verified' ? 'verified' : 'paused',
-                downloadedBytes:
-                  artifactRef.current?.kind === 'verified'
-                    ? artifactRef.current.bytes
-                    : artifactRef.current?.downloadedBytes || 0
+                state: artifact?.kind === 'verified' ? 'verified' : 'paused',
+                downloadedBytes: artifact?.kind === 'verified' ? artifact.bytes : artifact?.downloadedBytes || 0
               }
             : {})
         });
       } catch (error) {
         finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
         if (request.current() && !silent) {
-          const saved = artifactRef.current;
+          const { artifact: saved } = operations.getSnapshot();
           const recovery =
             operation === 'check' || !saved
               ? ''
@@ -154,17 +102,14 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                   ? '，进度已保留，可继续下载'
                   : '，可重新下载';
           const message = `${errorMessage(error)}${recovery}`;
-          setAppUpdateMessage(message);
+          request.update({ appUpdateMessage: message });
           notifyRef.current(message);
         }
       } finally {
-        if (request.finished()) {
-          downloadProgress.set(null);
-          publishPhase();
-        }
+        if (request.finished()) downloadProgress.set(null);
       }
     },
-    [downloadProgress, operations, publishPhase]
+    [downloadProgress, operations]
   );
 
   const checkAppUpdate = useCallback(
@@ -172,12 +117,11 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       await runOperation(
         'check',
         async (request, trace) => {
-          await beforeRequest?.();
+          await beforeRequest();
           if (!request.current()) return;
           const update = await checkGithubAppUpdate(withDiagnosticFetcher(trace, fetcher));
           if (!request.current()) return;
-          availableRef.current = update;
-          setAppUpdateInfo(update);
+          request.update({ appUpdateInfo: update });
           if (!silent) notifyRef.current(update ? `发现新版 ${update.version}` : `已是最新版 ${CURRENT_APP_VERSION}`);
         },
         silent
@@ -186,18 +130,14 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
     [beforeRequest, fetcher, runOperation]
   );
 
-  const openVerifiedArtifact = useCallback(
-    async (uri: string, request: AppUpdateOperation, trace: UpdateTrace) => {
-      if (!request.current() || AppState.currentState !== 'active') return;
-      request.stage('installing');
-      publishPhase();
-      await openApkInstaller(NativeModules.ApkInstallerModule as ApkInstaller | undefined, uri);
-      if (!request.current()) return;
-      markDiagnosticStage(trace, 'apply', { state: 'installer-opened' });
-      notifyRef.current('已打开安装确认');
-    },
-    [publishPhase]
-  );
+  const openVerifiedArtifact = useCallback(async (uri: string, request: AppUpdateOperation, trace: UpdateTrace) => {
+    if (!request.current() || AppState.currentState !== 'active') return;
+    request.stage('installing');
+    await openApkInstaller(NativeModules.ApkInstallerModule as ApkInstaller | undefined, uri);
+    if (!request.current()) return;
+    markDiagnosticStage(trace, 'apply', { state: 'installer-opened' });
+    notifyRef.current('已打开安装确认');
+  }, []);
 
   const installArtifact = useCallback(
     async (
@@ -206,7 +146,6 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       trace: UpdateTrace
     ) => {
       request.stage('verifying');
-      publishPhase();
       const installer = NativeModules.ApkInstallerModule as ApkInstaller | undefined;
       const file = appUpdateFile(target.update, true);
       markDiagnosticStage(trace, 'parse', { state: 'package-verification', versionCode: target.update.versionCode });
@@ -220,13 +159,15 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
         });
         if (request.current() && isInvalidApk(error)) {
           if (file.exists) file.delete();
-          applyArtifact({ kind: 'partial', update: target.update, totalBytes: target.bytes, downloadedBytes: 0 });
+          request.update({
+            artifact: { kind: 'partial', update: target.update, totalBytes: target.bytes, downloadedBytes: 0 }
+          });
         }
         throw error;
       }
       await openVerifiedArtifact(file.uri, request, trace);
     },
-    [applyArtifact, openVerifiedArtifact, publishPhase]
+    [openVerifiedArtifact]
   );
 
   const transfer = useCallback(
@@ -235,7 +176,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       let pendingSave = Promise.resolve();
       try {
         if (target.kind === 'partial') {
-          if (!request.pauseRequested) await beforeRequest?.();
+          if (!request.pauseRequested) await beforeRequest();
           for (let attempt = 0; attempt < 2; attempt++) {
             let saveError: unknown;
             if (!request.current() || request.pauseRequested || latest.kind === 'verified') break;
@@ -248,10 +189,9 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                 retryCount: 1,
                 downloadedBytes: 0
               });
-              setAppUpdateMessage('断点已失效，正在重新下载');
+              request.update({ appUpdateMessage: '断点已失效，正在重新下载' });
             }
             request.stage('downloading');
-            publishPhase();
             const task = createAppUpdateDownload(latest, (data) => {
               if (!request.acceptsProgress(task) || latest.kind !== 'partial') return;
               const progress = formatAppUpdateDownloadProgress(
@@ -285,8 +225,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
               if (!result) break;
               await pendingSave;
               request.stage('verifying');
-              publishPhase();
-              setAppUpdateMessage('');
+              request.update({ appUpdateMessage: '' });
               latest = await finishAppUpdateDownload(latest, trace);
               if (saveError) throw saveError;
               break;
@@ -315,45 +254,42 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
         if (request.current()) {
           const partial = appUpdateFile(latest.update);
           if (latest.kind === 'partial') latest = { ...latest, downloadedBytes: partial.exists ? partial.size : 0 };
-          applyArtifact(latest);
+          request.update({ artifact: latest });
         }
       }
       if (!request.current()) return;
-      setAppUpdateMessage('');
+      request.update({ appUpdateMessage: '' });
       if (latest.kind === 'verified' && AppState.currentState === 'active' && !request.pauseRequested) {
         await installArtifact(latest, request, trace);
       }
     },
-    [applyArtifact, beforeRequest, downloadProgress, installArtifact, publishPhase]
+    [beforeRequest, downloadProgress, installArtifact]
   );
 
   const startAppUpdateDownload = useCallback(async () => {
-    const update = availableRef.current;
+    const { appUpdateInfo: update, restoreFailed, artifact: existing } = operations.getSnapshot();
     if (!update || restoreFailed) return;
     await runOperation('download', async (request, trace) => {
-      const existing = artifactRef.current;
-      if (!request.current()) return;
       const target =
         sameAppUpdate(existing?.update, update) && existing ? existing : await prepareAppUpdateArtifact(update, trace);
       if (!request.current()) return;
-      applyArtifact(target);
+      request.update({ artifact: target });
       await transfer(target, request, trace);
     });
-  }, [applyArtifact, restoreFailed, runOperation, transfer]);
+  }, [operations, runOperation, transfer]);
 
   const resumeAppUpdateDownload = useCallback(async () => {
-    const target = artifactRef.current;
+    const { artifact: target } = operations.getSnapshot();
     if (!target || target.kind === 'verified') return;
     await runOperation('download', async (request, trace) => {
       const restored = await inspectAppUpdateArtifact(target, trace);
       if (request.current()) await transfer(restored, request, trace);
     });
-  }, [runOperation, transfer]);
+  }, [operations, runOperation, transfer]);
 
   const pauseAppUpdateDownload = useCallback(async () => {
     const pause = operations.pause();
     if (!pause) return;
-    publishPhase();
     const trace = beginDiagnosticTrace('update', 'pause');
     const task = pause.task;
     if (task?.state === 'active') {
@@ -361,24 +297,21 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
         await task.pauseAsync();
       } catch (error) {
         finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
-        if (pause.failed()) {
-          publishPhase();
-          setAppUpdateMessage(errorMessage(error));
-        }
+        pause.failed(errorMessage(error));
         return;
       }
     }
     finishDiagnosticTrace(trace, 'success', { state: 'paused' });
-  }, [operations, publishPhase]);
+  }, [operations]);
 
   const installAppUpdate = useCallback(async () => {
-    const target = artifactRef.current;
+    const { artifact: target, restoreFailed } = operations.getSnapshot();
     if (target?.kind !== 'verified' && !restoreFailed) return;
     await runOperation('install', async (request, trace) => {
       if (restoreFailed) {
         const restored = await restoreAppUpdateArtifact();
         if (!request.current()) return;
-        publishRestoredArtifact(restored);
+        request.restored(restored);
         // The restore just checked this exact file in the same operation.
         if (restored?.kind === 'verified') {
           await openVerifiedArtifact(appUpdateFile(restored.update, true).uri, request, trace);
@@ -387,22 +320,17 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
         await installArtifact(target, request, trace);
       }
     });
-  }, [installArtifact, openVerifiedArtifact, publishRestoredArtifact, restoreFailed, runOperation]);
+  }, [installArtifact, openVerifiedArtifact, operations, runOperation]);
 
   useEffect(() => {
-    if (!autoCheck || phase !== 'idle' || autoCheckStartedRef.current) return;
-    autoCheckStartedRef.current = true;
-    void checkAppUpdate({ silent: true });
-  }, [autoCheck, checkAppUpdate, phase]);
+    if (autoCheck && snapshot.phase === 'idle' && operations.claimAutomaticCheck())
+      void checkAppUpdate({ silent: true });
+  }, [autoCheck, checkAppUpdate, operations, snapshot.phase]);
 
   return {
-    phase,
-    artifact,
-    restoreFailed,
-    appUpdateBusy: phase !== 'idle',
+    ...snapshot,
+    appUpdateBusy: snapshot.phase !== 'idle',
     downloadProgress,
-    appUpdateInfo,
-    appUpdateMessage,
     checkAppUpdate,
     startAppUpdateDownload,
     pauseAppUpdateDownload,

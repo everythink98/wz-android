@@ -7,30 +7,6 @@ import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import { act, render } from '../render';
 
-type ReplyScrollManager = Pick<
-  RecyclerViewManager<unknown>,
-  'getWindowSize' | 'getDataLength' | 'getMaxScrollOffset' | 'getAbsoluteLastScrollOffset'
->;
-
-// Drive the real controller with the layout and native callbacks under test.
-export async function mountReplyScroller(
-  manager: ReplyScrollManager,
-  scroller: { scrollTo: (options: { y: number; animated?: boolean }) => void; scrollToEnd?: () => void },
-  scrollBy?: (delta: number) => void
-) {
-  const nativeAnchor = createNativeScrollAnchor(scrollBy);
-  const hook = await renderHook(() =>
-    useRecyclerViewController(
-      manager as RecyclerViewManager<unknown>,
-      null,
-      { current: scroller } as unknown as Parameters<typeof useRecyclerViewController>[2],
-      nativeAnchor.ref
-    )
-  );
-  nativeAnchor.connect(hook.result.current);
-  return { hook, nativeAnchor };
-}
-
 export function prepareReplyRecycler<T>(
   manager: RecyclerViewManager<T>,
   rows: () => readonly T[],
@@ -103,49 +79,4 @@ export function prepareReplyRecycler<T>(
     return { hook, nativeAnchor, nativeScroll, settle, unmount };
   }
   return { scroll, measure, mount };
-}
-
-type MeasuredRow = { key: string; height: number };
-
-export function measuredReplyList(
-  readRows: () => MeasuredRow[],
-  shouldAnchorItem: (row: MeasuredRow) => boolean,
-  height: number,
-  firstItemOffset = 0
-) {
-  const props = () => ({
-    data: readRows(),
-    keyExtractor: (row: MeasuredRow) => row.key,
-    renderItem: () => null,
-    maintainVisibleContentPosition: { shouldAnchorItem }
-  });
-  const manager = new RecyclerViewManager(props());
-  manager.updateLayoutParams({ width: 320, height }, firstItemOffset);
-  manager.processDataUpdate();
-  const measure = () => {
-    const data = readRows();
-    return manager.modifyChildrenLayout(
-      data.map(({ height }, index) => ({ index, dimensions: { width: 320, height } })),
-      data.length
-    );
-  };
-  measure();
-  function updateRows() {
-    manager.updateProps(props());
-    manager.processDataUpdate();
-  }
-  async function mount(scrollBy: (delta: number) => void) {
-    const nativeAnchor = createNativeScrollAnchor(scrollBy);
-    const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager,
-        null,
-        { current: null } as unknown as Parameters<typeof useRecyclerViewController>[2],
-        nativeAnchor.ref
-      )
-    );
-    nativeAnchor.connect(hook.result.current);
-    return { hook, nativeAnchor };
-  }
-  return { manager, measure, updateRows, mount };
 }

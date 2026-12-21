@@ -1,21 +1,26 @@
+vi.mock('../../scripts/android-artifact.mjs', () => ({
+  checkAndroidArtifact: () => ({ buildId, sha256: digest })
+}));
 // @vitest-environment node
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { temporaryDirectory } from './temporaryDirectory';
+
+const buildId = 'a'.repeat(32);
+const digest = createHash('sha256').update('fixture').digest('hex');
 
 it.each(['stable', 'restarted-during-dump', 'reused-pid', 'wrong-process'] as const)(
   'separates natural image-cache residency from the final app dump (%s)',
   async (scenario) => {
     const scratch = path.resolve('.codex-tmp');
     mkdirSync(scratch, { recursive: true });
-    const directory = mkdtempSync(path.join(scratch, 'test-image-memory-'));
+    const directory = temporaryDirectory('test-image-memory-', scratch);
     const apk = path.join(directory, 'fixture.apk');
     const output = path.join(directory, 'results');
     writeFileSync(apk, 'fixture');
-    const digest = createHash('sha256').update('fixture').digest('hex');
     const argv = process.argv;
-    const buildId = 'a'.repeat(32);
     const memoryCommands: string[] = [];
     let clock = 1_000;
     let idleSince = clock;
@@ -173,7 +178,6 @@ it.each(['stable', 'restarted-during-dump', 'reused-pid', 'wrong-process'] as co
       vi.doUnmock('pngjs');
       vi.restoreAllMocks();
       vi.resetModules();
-      rmSync(directory, { recursive: true, force: true });
     }
   }
 );

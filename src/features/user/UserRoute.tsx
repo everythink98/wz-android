@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import type { Topic } from '@/domain/forum/models';
+import type { Topic, UserDetails } from '@/domain/forum/models';
 
 import { userKey } from '@/domain/reader/readerData';
 
@@ -30,13 +30,13 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
   const active = useIsFocused();
   const controller = useUserController({
     active,
-    sessionEpochs: runtime.account.sessionEpochs,
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     readerData: runtime.reader.data,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     openLogin: runtime.account.openLogin,
     showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
+    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     user: route.params.user
@@ -51,16 +51,16 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
     void controller.refreshUser();
   }, [controller]);
   const toggleUserFollow = useCallback(
-    (user: import('./userScreenItems').UserProfileView) => {
+    (user: UserDetails) => {
       if (!navigation.isFocused()) return;
       runtime.reader.commit({
         type: 'follow',
-        user,
+        user: { ...user, topics: controller.activity.topics.items },
         enabled: !runtime.reader.dataRef.current.followedUsers[userKey(user)],
         at: new Date().toISOString()
       });
     },
-    [navigation, runtime.reader]
+    [navigation, runtime.reader, controller.activity.topics.items]
   );
   const openTopic = useCallback(
     (topic: Topic) => {
@@ -106,19 +106,12 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
       initialTab={route.params.initialTab}
       busy={controller.userBusy}
       error={controller.userError || null}
-      topicsError={controller.userTopicsError}
-      repliesError={controller.userRepliesError}
-      topicsBusy={controller.userTopicsBusy}
-      repliesBusy={controller.userRepliesBusy}
-      onRetryTopics={controller.retryUserTopics}
-      onRetryReplies={controller.retryUserReplies}
+      activity={controller.activity}
       onRetryProfile={controller.retryUserProfile}
       followed={controller.currentUserFollowed}
       profile={controller.userProfile}
       requestedUser={controller.selectedUser}
       topicStateIndex={runtime.topicStateIndex}
-      loadingMoreReplies={controller.userLoadingMoreReplies}
-      loadingMoreTopics={controller.userLoadingMoreTopics}
       onBack={() => goBackFromFocusedRoute(navigation)}
       onLoadMoreActivity={controller.loadMoreActivity}
       onOpenOriginal={openExternalUrl}

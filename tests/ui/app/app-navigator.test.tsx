@@ -10,6 +10,7 @@ import {
   Animated,
   AppState,
   BackHandler,
+  Dimensions,
   Linking,
   NativeModules,
   Pressable,
@@ -19,6 +20,8 @@ import {
   View
 } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import NativeScreens from 'react-native-screens/src/fabric/NativeScreensModule';
+import { routeLoaders } from '@/app/AppRoutes';
 import { AppNavigator } from '@/app/AppNavigator';
 import { AppFrame } from '@/app/AppComposition';
 import { useAppBackHandler } from '@/app/useAppBackHandler';
@@ -48,6 +51,11 @@ import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
 import { createAppStyles } from '@/app/styles';
 import { expectLabels, expectTexts } from '../checks';
+
+jest.mock('react-native-screens/src/fabric/NativeScreensModule', () => ({
+  __esModule: true,
+  default: { startRetainedFeedReturn: jest.fn() }
+}));
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
@@ -123,7 +131,7 @@ function NotificationsRoute() {
 }
 
 function CreditsRoute({ route }: NativeStackScreenProps<RootStackParamList, 'NodeSeekCredits'>) {
-  return <Text>{`${route.params.currency === 'stardust' ? '星辰' : '鸡腿'}流水 ${route.params.identityKey}`}</Text>;
+  return <Text>{`${route.params.currency === 'stardust' ? '星辰' : '鸡腿'}流水 ${route.params.userId}`}</Text>;
 }
 
 function StoreTestRoute({ route }: NativeStackScreenProps<RootStackParamList, 'LinuxDoStore'>) {
@@ -131,7 +139,7 @@ function StoreTestRoute({ route }: NativeStackScreenProps<RootStackParamList, 'L
 }
 
 function LinuxDoCreditTestRoute({ route }: NativeStackScreenProps<RootStackParamList, 'LinuxDoCredit'>) {
-  return <Text>{`LDC 收支 ${route.params.identityKey}`}</Text>;
+  return <Text>{`LDC 收支 ${route.params.userId}`}</Text>;
 }
 
 function NotificationDetailRoute() {
@@ -255,20 +263,23 @@ function Navigator({
       moreBadgeState={moreBadgeState ?? (moreHasBadge ? 'update' : 'none')}
       navigationTheme={DefaultTheme}
       FeedRouteComponent={FeedTab}
-      getTopicComposerRoute={() => TopicComposerRoute}
-      getLibraryRoute={() => LibraryTab}
-      getMoreRoute={() => MoreTab}
-      getNotificationDetailRoute={() => NotificationDetailRoute}
-      getNotificationSettingsRoute={() => NotificationSettingsRoute}
-      getNotificationsRoute={() => NotificationsRoute}
-      getReadingSettingsRoute={() => ReadingSettingsRoute}
-      getNetworkSettingsRoute={() => ReadingSettingsRoute}
-      getNodeSeekCreditsRoute={() => CreditsRoute}
-      getLinuxDoStoreRoute={() => StoreTestRoute}
-      getLinuxDoCreditRoute={() => LinuxDoCreditTestRoute}
-      getSearchRoute={() => SearchTab}
-      getTopicRoute={() => StatefulTopicRoute}
-      getUserRoute={() => StatefulUserRoute}
+      loaders={{
+        ...routeLoaders,
+        TopicComposer: () => TopicComposerRoute,
+        Library: () => LibraryTab,
+        more: () => MoreTab,
+        NotificationDetail: () => NotificationDetailRoute,
+        NotificationSettings: () => NotificationSettingsRoute,
+        notifications: () => NotificationsRoute,
+        ReadingSettings: () => ReadingSettingsRoute,
+        NetworkSettings: () => ReadingSettingsRoute,
+        NodeSeekCredits: () => CreditsRoute,
+        LinuxDoStore: () => StoreTestRoute,
+        LinuxDoCredit: () => LinuxDoCreditTestRoute,
+        search: () => SearchTab,
+        Topic: () => StatefulTopicRoute,
+        User: () => StatefulUserRoute
+      }}
       styles={styles}
       theme={theme}
       onReady={onReady}
@@ -283,7 +294,10 @@ function DiagnosticNavigator() {
 }
 
 function DeepLinkNavigator({ linking }: { linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'> }) {
-  const onReady = useAppDeepLinkNavigation(linking);
+  const onReady = useAppDeepLinkNavigation(linking, undefined, {
+    onDiscourseAuthRedirect: () => undefined,
+    onInitialUrlRead: () => undefined
+  });
   return <Navigator onReady={onReady} />;
 }
 
@@ -295,6 +309,11 @@ async function renderNavigator(moreHasBadge = false) {
   });
   await waitFor(() => expect(view.getByText('首页页面')).toBeTruthy());
   return view;
+}
+
+async function goBackTo(view: Awaited<ReturnType<typeof render>>, ...texts: string[]) {
+  await act(async () => navigationRef.goBack());
+  await waitFor(() => expectTexts(view, ...texts));
 }
 
 describe('App navigator UI state', () => {
@@ -472,6 +491,28 @@ describe('App navigator UI state', () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
+  function bottomBar(view: Awaited<ReturnType<typeof render>>) {
+    let bar = view.getByTestId('main-tab-feed').parent;
+    while (bar && StyleSheet.flatten(bar.props.style)?.paddingBottom === undefined) {
+      bar = bar.parent;
+    }
+    return bar;
+  }
+
+  it('keeps the tab row aligned to physical pixels when Android display density changes', async () => {
+    const original = Dimensions.get('window');
+    try {
+      Dimensions.set({ window: { ...original, width: 320, scale: 440 / 160 } });
+      const view = await renderNavigator();
+      expect(bottomBar(view)).toHaveStyle({ paddingHorizontal: 28 / (440 / 160) });
+
+      await act(() => Dimensions.set({ window: { ...original, width: 320, scale: 420 / 160 } }));
+      expect(bottomBar(view)).toHaveStyle({ paddingHorizontal: 26 / (420 / 160) });
+    } finally {
+      await act(() => Dimensions.set({ window: original }));
+    }
+  });
+
   it.each([
     [0, 8],
     [24, 24],
@@ -483,11 +524,7 @@ describe('App navigator UI state', () => {
       </SafeAreaInsetsContext.Provider>
     );
 
-    let bar = view.getByTestId('main-tab-feed').parent;
-    while (bar && StyleSheet.flatten(bar.props.style)?.paddingBottom === undefined) {
-      bar = bar.parent;
-    }
-    expect(bar).toHaveStyle({ paddingBottom });
+    expect(bottomBar(view)).toHaveStyle({ paddingBottom });
   });
 
   it('defers hidden notification and account updates but keeps the feed and search live', async () => {
@@ -580,6 +617,32 @@ describe('App navigator UI state', () => {
     }
   );
 
+  it('confirms the exact home stack after Back clears the selection and the topic in order', async () => {
+    const view = await renderNavigator();
+    const root = navigationRef.getRootState()!.routes[0]!.key;
+    const home = jest.mocked(NativeScreens!.startRetainedFeedReturn!);
+    home.mockClear();
+    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
+    const leaving = navigationRef.getCurrentRoute()!.key;
+    await pressLabels(view, '选择正文');
+    await act(async () => navigationRef.goBack());
+    expectTexts(view, 'Topic A', '正文未选择');
+    expect(home.mock.calls).toEqual([]);
+
+    await act(async () => navigationRef.goBack());
+    expectTexts(view, '首页 focused');
+    expect(home.mock.calls).toEqual([[leaving, root]]);
+
+    home.mockClear();
+    await act(async () => expect(pushTopicRoute({ topic: topicB })).toBe(true));
+    await act(async () => navigateMainTab('search'));
+    expectTexts(view, '搜索 focused');
+    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
+    await act(async () => navigationRef.goBack());
+    expectTexts(view, '搜索 focused');
+    expect(home.mock.calls).toEqual([]);
+  });
+
   it('blurs each focused tab behind the same bottom bar and reuses its content when returning', async () => {
     const view = await renderNavigator();
     const targets = new Map<string, unknown>();
@@ -605,8 +668,6 @@ describe('App navigator UI state', () => {
       'main-tab-notifications',
       'main-tab-more'
     ]);
-    expect(view.queryByTestId('main-tab-library')).toBeNull();
-    expect(view.getByTestId('main-tab-notifications')).toBeTruthy();
     await fireEvent.press(view.getByTestId('main-tab-more'));
     await fireEvent.changeText(view.getByLabelText('我的状态'), '保留我的状态');
     const moreKey = navigationRef.getCurrentRoute()!.key;
@@ -631,34 +692,28 @@ describe('App navigator UI state', () => {
     await fireEvent.press(view.getByTestId('main-tab-more'));
     await waitFor(() => expect(view.getByLabelText('我的状态')).toBeTruthy());
     await fireEvent.changeText(view.getByLabelText('我的状态'), 'expanded-nodeseek');
+    const returnToMore = async () => {
+      await act(async () => navigationRef.goBack());
+      await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
+    };
+    const visitFromMore = async (open: () => void, text: string) => {
+      await act(async () => {
+        open();
+      });
+      await waitFor(() => expect(view.getByText(text)).toBeTruthy());
+      await returnToMore();
+    };
     await act(async () => {
       pushUserRoute(user, 'replies');
     });
     await waitFor(() => expect(view.getByLabelText('7用户筛选').props.value).toBe('replies'));
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
-    await act(async () => {
-      openNodeSeekCreditsRoute({ identityKey: 'nodeseek:42', userId: '42' });
-    });
-    await waitFor(() => expect(view.getByText('鸡腿流水 nodeseek:42')).toBeTruthy());
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
-    await act(async () => {
-      openNodeSeekCreditsRoute({ identityKey: 'nodeseek:42', userId: '42', currency: 'stardust' });
-    });
-    await waitFor(() => expect(view.getByText('星辰流水 nodeseek:42')).toBeTruthy());
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
-    await act(async () => {
-      openLinuxDoCreditRoute({ identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' });
-    });
-    await waitFor(() => expect(view.getByText('LDC 收支 linuxdo:alice')).toBeTruthy());
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
+    await returnToMore();
+    await visitFromMore(() => openNodeSeekCreditsRoute({ userId: '42' }), '鸡腿流水 42');
+    await visitFromMore(() => openNodeSeekCreditsRoute({ userId: '42', currency: 'stardust' }), '星辰流水 42');
+    await visitFromMore(() => openLinuxDoCreditRoute({ userId: 'alice' }), 'LDC 收支 alice');
     await act(async () => openLinuxDoStoreRoute());
     await waitFor(() => expect(view.getByText('士多 catalog')).toBeTruthy());
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
+    await returnToMore();
   });
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
 
@@ -791,31 +846,22 @@ describe('App navigator UI state', () => {
     const privateUserA = { ...user, id: 'PRIVATE_USER_ID_A', username: 'PRIVATE_USER_A' };
     const privateUserB = { ...userB, id: 'PRIVATE_USER_ID_B', username: 'PRIVATE_USER_B' };
     const routeKeys: string[] = [];
-    const captureRouteKey = () => routeKeys.push(navigationRef.getCurrentRoute()!.key);
-    await act(async () => {
-      pushTopicRoute({ topic: privateTopicA, location: { kind: 'reply', target: { floor: 7 } } });
-    });
-    await waitFor(() => expect(view.getByText('PRIVATE_TITLE_A')).toBeTruthy());
-    captureRouteKey();
-    await act(async () => {
-      pushTopicRoute({ topic: privateTopicB });
-    });
-    await waitFor(() => expect(view.getByText('PRIVATE_TITLE_B')).toBeTruthy());
-    captureRouteKey();
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByText('PRIVATE_TITLE_A')).toBeTruthy());
-    await act(async () => {
-      pushUserRoute(privateUserA);
-    });
-    await waitFor(() => expect(view.getByText('用户详情页面 PRIVATE_USER_A')).toBeTruthy());
-    captureRouteKey();
-    await act(async () => {
-      pushUserRoute(privateUserB);
-    });
-    await waitFor(() => expect(view.getByText('用户详情页面 PRIVATE_USER_B')).toBeTruthy());
-    captureRouteKey();
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => expect(view.getByText('用户详情页面 PRIVATE_USER_A')).toBeTruthy());
+    async function captureDestination(open: () => void, text: string) {
+      await act(async () => {
+        open();
+      });
+      await waitFor(() => expect(view.getByText(text)).toBeTruthy());
+      routeKeys.push(navigationRef.getCurrentRoute()!.key);
+    }
+    await captureDestination(
+      () => pushTopicRoute({ topic: privateTopicA, location: { kind: 'reply', target: { floor: 7 } } }),
+      'PRIVATE_TITLE_A'
+    );
+    await captureDestination(() => pushTopicRoute({ topic: privateTopicB }), 'PRIVATE_TITLE_B');
+    await goBackTo(view, 'PRIVATE_TITLE_A');
+    await captureDestination(() => pushUserRoute(privateUserA), '用户详情页面 PRIVATE_USER_A');
+    await captureDestination(() => pushUserRoute(privateUserB), '用户详情页面 PRIVATE_USER_B');
+    await goBackTo(view, '用户详情页面 PRIVATE_USER_A');
     const events = recordedEvents.filter((event) => event.operation === 'screen-change' && event.phase === 'finish');
     const topics = events.filter((event) => event.topicRef);
     expect(topics).toEqual([
@@ -853,8 +899,8 @@ describe('App navigator UI state', () => {
     async (moreBadgeState, moreLabel, messagesLabel) => {
       const view = await render(<Navigator moreBadgeState={moreBadgeState} />);
 
-      expect(view.getByLabelText(moreLabel)).toBeTruthy();
-      expect(view.getByLabelText(messagesLabel)).toBeTruthy();
+      expect(view.getByTestId('main-tab-more')).toHaveAccessibleName(moreLabel);
+      expect(view.getByTestId('main-tab-notifications')).toHaveAccessibleName(messagesLabel);
     }
   );
 
@@ -1094,18 +1140,9 @@ describe('App navigator UI state', () => {
     await waitFor(() => {
       expectTexts(view, 'A composer open', 'A image open');
     });
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => {
-      expectTexts(view, 'A image closed', 'A composer open', 'Topic A');
-    });
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => {
-      expectTexts(view, 'A composer closed', 'Topic A', '正文已选择');
-    });
-    await act(async () => navigationRef.goBack());
-    await waitFor(() => {
-      expectTexts(view, 'Topic A', '正文未选择');
-    });
+    await goBackTo(view, 'A image closed', 'A composer open', 'Topic A');
+    await goBackTo(view, 'A composer closed', 'Topic A', '正文已选择');
+    await goBackTo(view, 'Topic A', '正文未选择');
 
     await act(async () => expect(pushTopicRoute({ topic: topicB })).toBe(true));
 

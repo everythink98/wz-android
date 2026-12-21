@@ -4,16 +4,20 @@ import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
 import { parseForumContentHtml, textContentFromHtml } from '@/domain/forum/html';
 import { stripHtml } from '@/domain/forum/text';
 import { highlightHtml } from '@/ui/text/highlight';
-import type { Reply } from '@/domain/forum/models';
+import type { Reply, TopicDetail } from '@/domain/forum/models';
+import { applyPollVoteToTopic } from '@/domain/forum/topicActionState';
 import {
+  type ForumContentLayout,
+  type CompiledForumContentRow,
   compileForumContent,
   forumContentRowPlainText,
-  prepareForumContentHtml,
   prepareSanitizedForumContent,
   requirePreparedForumContent
 } from '@/domain/forum/topicContentSplit';
 import { imagePreviewDescriptorsForReplies } from '@/features/topic/model/replyListModel';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
+import { preparedReply } from '../helpers/preparedReply';
+import { createTestTopic } from '../helpers/topicFixtures';
 import {
   imagePreviewItemAt,
   imagePreviewListFromCatalog,
@@ -30,7 +34,74 @@ function previewCatalog(
   return projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, contentWidth, pixelRatio), mediaContext);
 }
 
+function rowsHtml(rows: readonly (ForumContentLayout['rows'][number] | CompiledForumContentRow)[]) {
+  return rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+}
+
+function renderLinuxDo(html: string, role: 'opening' | 'reply') {
+  const options = { role, topicId: '42' };
+  const { preparedContent } = prepareLinuxDoContent(html, [], options);
+  const { contentHtml } = preparedContent;
+  const plan = requirePreparedForumContent(preparedContent, contentHtml, { ...options, source: 'linuxdo' });
+  return { plan, contentHtml, renderedHtml: rowsHtml(plan.rows) };
+}
+
 describe('topic content rendering contracts', () => {
+  it.each(['opening', 'reply'] as const)(
+    'keeps the linux.do %s links, selection and quote stable across a poll vote (TOPIC-01/02/03, WRITE-03)',
+    (role) => {
+      const topicId = '42';
+      const polls = [
+        { name: 'choice', postId: '501', participantCount: 0, options: [{ id: 'a', label: 'A', count: 0 }] }
+      ];
+      const mention = '@<a class="mention" href="/u/alice">@alice</a>';
+      const { preparedContent, quotedPosts } = prepareLinuxDoContent(
+        `<p>问问${mention} 和 @<a href="https://example.com/u/alice">@alice</a></p>` +
+          '<div class="poll" data-poll-name="choice">A</div>' +
+          `<aside class="quote" data-topic="42" data-post="3"><blockquote>${mention}</blockquote></aside>` +
+          `<pre><code>${mention} &amp;lt;x&amp;gt;</code></pre>`,
+        polls,
+        { role, topicId }
+      );
+      const post = { contentHtml: preparedContent.contentHtml, polls, preparedContent };
+      const topic: TopicDetail = {
+        ...createTestTopic('linuxdo', topicId, {}),
+        ...(role === 'opening'
+          ? { ...post, replies: [] }
+          : { contentHtml: '', replies: [{ ...post, author: 'bob', createdAt: '', quotedPosts }] })
+      };
+      const voted = applyPollVoteToTopic(topic, { pollName: 'choice', pollPostId: '501', optionIds: ['a'] });
+      const updated = role === 'opening' ? voted : voted.replies[0];
+      const before = preparedContent.contentPlan.rows;
+      const after = requirePreparedForumContent(updated.preparedContent, updated.contentHtml, {
+        polls: updated.polls,
+        role,
+        source: 'linuxdo',
+        topicId
+      }).rows;
+
+      expect(before.map((row) => row.type)).toEqual(['richText', 'poll', 'quote', 'codeBlock']);
+      const [prose] = before;
+      if (prose.type !== 'richText') throw new Error('Expected the paragraph before the poll');
+      expect(forumContentRowPlainText(prose)).toBe('问问@alice 和 @@alice');
+      const paragraph = parseForumContentHtml(prose.html).querySelector('p')!;
+      expect(paragraph.textContent).toBe('问问@alice 和 @@alice');
+      expect(paragraph.querySelectorAll('a').map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+        ['@alice', 'https://linux.do/u/alice'],
+        ['@alice', 'https://example.com/u/alice']
+      ]);
+      expect(before[2]).toMatchObject({ quote: { preview: '@alice', reference: { topicId, postNumber: 3 } } });
+      expect(before[3]).toMatchObject({ copyText: '@@alice &lt;x&gt;' });
+      expect(after[1]).toMatchObject({
+        type: 'poll',
+        poll: { voted: true, participantCount: 1, options: [{ selected: true, count: 1 }] }
+      });
+      expect(updated.preparedContent).toBe(preparedContent);
+      expect(after.filter((row) => row.type !== 'poll')).toEqual(before.filter((row) => row.type !== 'poll'));
+      expect(after[2]).toBe(before[2]);
+    }
+  );
+
   it.each(['reply', 'opening'] as const)('keeps the five Discourse emoji in one %s paragraph (TOPIC-01/03)', (role) => {
     // linux.do /t/topic/3381279/4 has one trailing space and five adjacent copies of the same image.
     const text = '把这个chat和work合并了 ';
@@ -58,7 +129,6 @@ describe('topic content rendering contracts', () => {
     (role, position) => {
       const prefix = position === 'after text' ? '<p>before</p>' : '';
       const expectedParagraphs = position === 'after text' ? ['before'] : [];
-      const prepare = (html: string) => prepareLinuxDoContent(html, [], { role, topicId: '42' }).preparedContent;
       const paragraphs = (html: string) =>
         parseForumContentHtml(html)
           .querySelectorAll('p')
@@ -76,17 +146,11 @@ describe('topic content rendering contracts', () => {
         { lightbox: '<div class="lightbox-wrapper"></div>', previewImages: [] }
       ]) {
         for (const markup of [lightbox, `<p>${lightbox}</p>`, `<P \t\n> \t\n\f\r ${lightbox}</p>`]) {
-          const actual = prepare(`${prefix}${markup}`);
-          const plan = requirePreparedForumContent(actual, actual.contentHtml, {
-            role,
-            source: 'linuxdo',
-            topicId: '42'
-          });
-          const renderedHtml = plan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+          const { plan, contentHtml, renderedHtml } = renderLinuxDo(`${prefix}${markup}`, role);
 
           expect(plan.previewImages).toMatchObject(previewImages);
           expect(parseForumContentHtml(renderedHtml).querySelectorAll('img')).toHaveLength(previewImages.length);
-          expect(paragraphs(actual.contentHtml)).toEqual(expectedParagraphs);
+          expect(paragraphs(contentHtml)).toEqual(expectedParagraphs);
           expect(paragraphs(renderedHtml)).toEqual(expectedParagraphs);
         }
       }
@@ -113,10 +177,8 @@ describe('topic content rendering contracts', () => {
       expect(separated.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\n\nsecond');
       expect(singleBreak.contentPlan.rows.map(forumContentRowPlainText).join('\n')).toBe('first\nsecond');
       for (const separator of ['<br id="image-break">', '<p>配图说明</p><br>']) {
-        const rendered = prepare(markup(separator)).contentPlan.rows.flatMap((row) =>
-          'html' in row ? [row.html] : []
-        );
-        expect(rendered.join('')).toContain(separator);
+        const { rows } = prepare(markup(separator)).contentPlan;
+        expect(rowsHtml(rows)).toContain(separator);
       }
     }
   );
@@ -140,7 +202,7 @@ describe('topic content rendering contracts', () => {
       const rows = prepared.contentPlan.rows;
       return {
         source: parseForumContentHtml(prepared.contentHtml),
-        rendered: parseForumContentHtml(rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('')),
+        rendered: parseForumContentHtml(rowsHtml(rows)),
         copy: rows.map(forumContentRowPlainText).join('\n')
       };
     };
@@ -184,15 +246,9 @@ describe('topic content rendering contracts', () => {
         }));
 
     for (const paragraph of paragraphs) {
-      const prepared = prepareLinuxDoContent(`${paragraph}${lightbox}`, [], { role, topicId: '42' }).preparedContent;
-      const plan = requirePreparedForumContent(prepared, prepared.contentHtml, {
-        role,
-        source: 'linuxdo',
-        topicId: '42'
-      });
-      const renderedHtml = plan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+      const { plan, contentHtml, renderedHtml } = renderLinuxDo(`${paragraph}${lightbox}`, role);
 
-      expect(paragraphContent(prepared.contentHtml), paragraph).toEqual(paragraphContent(paragraph));
+      expect(paragraphContent(contentHtml), paragraph).toEqual(paragraphContent(paragraph));
       expect(paragraphContent(renderedHtml), paragraph).toEqual(paragraphContent(paragraph));
       expect(plan.previewImages.map((image) => image.source)).toEqual([
         ...(paragraph.includes('<img') ? ['https://img.example/paragraph.jpg'] : []),
@@ -259,7 +315,7 @@ describe('topic content rendering contracts', () => {
       role: 'reply',
       source: 'linuxdo'
     });
-    const html = compilation.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+    const html = rowsHtml(compilation.rows);
 
     expect(compilation.previewImages).toHaveLength(1);
     expect(compilation.rows.reduce((count, row) => count + row.networkMediaCount, 0)).toBe(1);
@@ -290,7 +346,7 @@ describe('topic content rendering contracts', () => {
       source: 'nodeseek'
     });
     const catalog = previewCatalog(compilation.previewImages, 360, 2);
-    const preview = imagePreviewListFromCatalog(catalog, urls[1_380], 'nodeseek');
+    const preview = imagePreviewListFromCatalog(catalog, 'nodeseek', urls[1_380]);
     const duplicateCatalog = previewCatalog([...compilation.previewImages, compilation.previewImages[0]!], 360, 2);
 
     expect(catalog.items).toHaveLength(2_000);
@@ -305,13 +361,11 @@ describe('topic content rendering contracts', () => {
       originalUri: 'https://img.example/original.webp',
       referrerPolicy: 'no-referrer'
     });
-    expect(
-      imagePreviewListFromCatalog(catalog, 'https://img.example/0-lazy.webp', 'nodeseek', undefined, 'no-referrer')
-        .index
-    ).toBe(0);
-    expect(
-      imagePreviewListFromCatalog(catalog, 'https://img.example/0-640.webp', 'nodeseek', undefined, 'no-referrer').index
-    ).toBe(0);
+    for (const alias of ['https://img.example/0-lazy.webp', 'https://img.example/0-640.webp']) {
+      expect(imagePreviewListFromCatalog(catalog, 'nodeseek', alias, undefined, undefined, 'no-referrer').index).toBe(
+        0
+      );
+    }
     expect(preview.index).toBe(1_380);
     expect(preview.items).toBe(catalog.items);
     expect(preview.items[preview.index]?.originalUri).toBe(urls[1_380]);
@@ -322,28 +376,16 @@ describe('topic content rendering contracts', () => {
     const replies: Reply[] = [
       {
         author: 'first',
-        contentHtml: '<img src="https://img.example/reply-1.webp">',
-        preparedContent: prepareForumContentHtml('<img src="https://img.example/reply-1.webp">', {
-          role: 'reply',
-          source: 'nodeseek'
-        }),
         createdAt: '2026-08-14T00:00:00.000Z',
-        signatureHtml: '<img src="https://img.example/signature-1.webp">',
-        preparedSignature: prepareForumContentHtml('<img src="https://img.example/signature-1.webp">', {
-          role: 'signature',
-          source: 'nodeseek'
-        })
+        contentHtml: '<img src="https://img.example/reply-1.webp">',
+        signatureHtml: '<img src="https://img.example/signature-1.webp">'
       },
       {
         author: 'second',
-        contentHtml: '<img src="https://img.example/reply-2.webp">',
-        preparedContent: prepareForumContentHtml('<img src="https://img.example/reply-2.webp">', {
-          role: 'reply',
-          source: 'nodeseek'
-        }),
-        createdAt: '2026-08-14T00:01:00.000Z'
+        createdAt: '2026-08-14T00:01:00.000Z',
+        contentHtml: '<img src="https://img.example/reply-2.webp">'
       }
-    ];
+    ].map((reply) => preparedReply(reply, 'nodeseek'));
 
     const catalog = previewCatalog(imagePreviewDescriptorsForReplies(replies, 'nodeseek'), 360, 2);
 
@@ -374,10 +416,7 @@ describe('topic content rendering contracts', () => {
       })
     ]);
 
-    const richHtml = prepared.contentPlan.rows
-      .filter((row): row is Extract<(typeof prepared.contentPlan.rows)[number], { html: string }> => 'html' in row)
-      .map((row) => row.html)
-      .join('');
+    const richHtml = rowsHtml(prepared.contentPlan.rows);
     const highlighted = highlightHtml(richHtml, 'boards');
     const highlightedRoot = parseForumContentHtml(highlighted);
 

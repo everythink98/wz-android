@@ -1,10 +1,8 @@
 import { hashKey } from '@tanstack/react-query';
-import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
-import { isRecord } from '@/domain/forum/html';
-import { forumReadOperationIsPublic, type ForumReadOperation } from '@/domain/forum/readPlan';
-import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
-import { sanitizeWebViewUserAgent, diagnosticUserAgentHash } from '@/platform/android/userAgent';
+import { linuxDoReadDecision, resumeVerifiedRead, sameRecoveryScope, type RecoveryScope } from './verificationRecovery';
+import { diagnosticUserAgentHash } from '@/platform/android/userAgent';
 import { errorMessage } from '@/platform/network/errors';
 import type { SiteSessionEvent } from '@/domain/session/siteSessionState';
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
@@ -18,6 +16,7 @@ import {
 import { initializeRef } from '@/ui/hooks/initializeRef';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { parseLinuxDoWebViewMessage, parseTrustedLinuxDoPathname } from '@/platform/network/loginWebViewScripts';
 import { startCloudflareEgressProbe } from '@/platform/network/cloudflareEgressDiagnostics';
 import {
   waitForLinuxDoLoginInitialization,
@@ -26,12 +25,11 @@ import {
 import type { Fetcher } from '@/platform/network/request';
 import { getQueryEntry } from '@/platform/query/queryEntry';
 import { appQueryClient } from '@/platform/query/serverState';
-import type { AccountReconcileResult, LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
+import type { AccountReconcileResult, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRecovery, LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
 
-const LINUXDO_PANEL_CLOSE_SETTLE_MS = 350;
-const LINUXDO_ORIGIN = 'https://linux.do';
+import { createLinuxDoCloseHandoff } from './linuxDoCloseHandoff';
 
 type Ref<T> = RefObject<T>;
 type AutoCheckReason = NonNullable<DiagnosticFields['autoCheckReason']>;
@@ -44,7 +42,7 @@ type PostChallengeCheck =
       phase: PostChallengePhase;
       webViewKey: number;
       generation: number;
-      scope: string;
+      scope: LinuxDoRecoveryScope;
       expectedPathname?: string;
       waitToken: number;
     };
@@ -84,39 +82,6 @@ function createRecoveryCancellations() {
   };
 }
 
-function parseTrustedLinuxDoPathname(url?: string) {
-  if (typeof url !== 'string' || !/^https:\/\/linux\.do(?:\/|$|\?|#)/.test(url)) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.origin !== LINUXDO_ORIGIN || parsed.username || parsed.password || parsed.port) return null;
-    return parsed.pathname;
-  } catch {
-    return null;
-  }
-}
-
-function parseLinuxDoDocumentKey(documentKey: unknown, nativeUrl: string) {
-  if (typeof documentKey !== 'string' || documentKey.length > 2048) return null;
-  const clockSeparator = documentKey.lastIndexOf(':');
-  if (clockSeparator <= 0) return null;
-  const documentUrl = documentKey.slice(0, clockSeparator);
-  const documentClock = documentKey.slice(clockSeparator + 1);
-  if (!/^https:\/\/linux\.do\//.test(documentUrl)) return null;
-  // Android's WebMessageListener reports the sender origin; the legacy bridge reports its full URL.
-  if (nativeUrl !== LINUXDO_ORIGIN && nativeUrl !== `${LINUXDO_ORIGIN}/` && nativeUrl !== documentUrl) return null;
-  if (!/^\d+(?:\.\d+)?$/.test(documentClock)) return null;
-  const clockNum = Number(documentClock);
-  if (!Number.isFinite(clockNum) || !(clockNum > 0)) return null;
-  const pathname = parseTrustedLinuxDoPathname(documentUrl);
-  if (!pathname) return null;
-  return {
-    documentKey,
-    documentClock: clockNum,
-    documentInstance: `${LINUXDO_ORIGIN}:${documentClock}`,
-    pathname
-  };
-}
-
 const CHECKPOINT_REVOCATION_REASONS: Record<NonNullable<DiagnosticFields['egressCheckpoint']>, AutoCheckReason> = {
   close: 'revoked-close',
   unmount: 'revoked-close',
@@ -140,12 +105,10 @@ function retireDocumentInstances(doc: LinuxDoDocumentState) {
   if (doc.probe.phase !== 'empty') doc.retiredDocumentInstances.add(doc.probe.documentInstance);
 }
 
-type LinuxDoVerificationPhase = 'idle' | 'preparing' | 'awaiting-clearance' | 'checking-clearance';
-
 type RecoveryTarget = {
   id: string;
   recovery: LinuxDoVerificationRecovery;
-  outcome: 'pending' | LinuxDoReadResumeOutcome;
+  outcome: 'pending' | ReadResumeOutcome;
   error?: string;
 };
 
@@ -162,7 +125,7 @@ export type LinuxDoVerificationPageEvent = Required<Pick<DiagnosticFields, 'veri
 export type LinuxDoForumDocumentEvent = 'navigation' | 'challenge-return';
 
 type RecoverySession = {
-  scope: string;
+  scope: LinuxDoRecoveryScope;
   phase: Exclude<LinuxDoRecoveryPanel['phase'], 'idle'>;
   dedicated: boolean;
   routeKey?: string;
@@ -177,126 +140,11 @@ function interruptedRecoveryClose(session: RecoverySession) {
 }
 
 type LinuxDoCheckOwner = {
-  requestId: number;
   generation: number;
   webViewSession: number;
 } & ({ kind: 'account' } | { kind: 'recovery'; session: RecoverySession; controller: AbortController });
 
-type QueuedLinuxDoVerification =
-  | { phase: 'empty' }
-  | { phase: 'login-pending'; trace: DiagnosticTrace; startAtChallenge: boolean }
-  | {
-      phase: 'verification-pending';
-      trace: DiagnosticTrace;
-      message: string;
-      promise: Promise<boolean>;
-      request?: LinuxDoVerificationRequest;
-      routeKey?: string;
-      resolve: (accepted: boolean) => void;
-    };
-
-function cancelQueuedVerification(
-  queued: QueuedLinuxDoVerification,
-  cancel: (target: Pick<RecoveryTarget, 'recovery'>) => void,
-  reason: 'canceled' | 'superseded',
-  closeReason?: AuthSurfaceCloseReason
-) {
-  if (queued.phase === 'empty') return;
-  finishDiagnosticTrace(queued.trace, 'canceled', { source: 'linuxdo', reason, ...(closeReason && { closeReason }) });
-  if (queued.phase !== 'verification-pending') return;
-  if (queued.request && 'resume' in queued.request) cancel({ recovery: queued.request });
-  queued.resolve(false);
-}
-
-type LinuxDoCloseHandoff = {
-  closing: { phase: 'idle' } | { phase: 'closing'; session: number };
-  request: QueuedLinuxDoVerification;
-  timer: ReturnType<typeof setTimeout> | null;
-};
-
-const LINUXDO_ANONYMOUS_QUERY_OPERATIONS: Readonly<Record<string, ForumReadOperation>> = {
-  categories: 'categories',
-  feed: 'feed',
-  topic: 'topic',
-  'topic-reply': 'reply',
-  user: 'user-profile'
-};
-
-export function linuxDoRecoveryScopeKey(
-  snapshot: Pick<SessionRuntimeSnapshot, 'identityKey' | 'identityTrust' | 'sessionEpoch' | 'sourceEnabled'>
-) {
-  return JSON.stringify([
-    snapshot.identityKey,
-    snapshot.identityTrust,
-    snapshot.sessionEpoch,
-    snapshot.sourceEnabled !== false
-  ]);
-}
-
-function parseLinuxDoRecoveryScope(scope: string) {
-  if (!scope) return null;
-  try {
-    const parsed: unknown = JSON.parse(scope);
-    if (
-      !Array.isArray(parsed) ||
-      parsed.length !== 4 ||
-      typeof parsed[0] !== 'string' ||
-      (parsed[1] !== 'confirmed' && parsed[1] !== 'none' && parsed[1] !== 'unknown') ||
-      typeof parsed[2] !== 'number' ||
-      !Number.isSafeInteger(parsed[2]) ||
-      typeof parsed[3] !== 'boolean'
-    )
-      return null;
-    return {
-      identityKey: parsed[0],
-      identityTrust: parsed[1] as SessionRuntimeSnapshot['identityTrust'],
-      sessionEpoch: parsed[2],
-      sourceEnabled: parsed[3]
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readPlanScopeAllowsLinuxDoAnonymous(source: 'linuxdo' | 'all', scope: unknown) {
-  if (typeof scope !== 'string') return false;
-  return source === 'linuxdo' ? scope === 'public:omit' : scope.split(',').includes('linuxdo:public:omit');
-}
-
-function linuxDoRecoveryAllowsAnonymousAccess(recovery: LinuxDoVerificationRecovery) {
-  if ('kind' in recovery) return false;
-  const { queryKey } = recovery;
-  if (!Array.isArray(queryKey) || queryKey[0] !== 'forum') return false;
-  const source = queryKey[1];
-  const kind = queryKey[2];
-  if ((source !== 'linuxdo' && source !== 'all') || typeof kind !== 'string') return false;
-  if (source === 'all' && kind !== 'feed' && kind !== 'categories') return false;
-  const operation = LINUXDO_ANONYMOUS_QUERY_OPERATIONS[kind];
-  if (!operation || !forumReadOperationIsPublic('linuxdo', operation)) return false;
-  const params = queryKey[3];
-  if (!isRecord(params) || !readPlanScopeAllowsLinuxDoAnonymous(source, params.readPlanScope)) return false;
-  if (source === 'linuxdo' && kind === 'topic' && queryKey[4] === 'replies') {
-    if (!forumReadOperationIsPublic('linuxdo', 'replies')) return false;
-    const replyParams = queryKey[5];
-    if (!isRecord(replyParams) || !readPlanScopeAllowsLinuxDoAnonymous(source, replyParams.readPlanScope)) return false;
-  }
-  for (let index = 4; index < queryKey.length; index += 1) {
-    const segment = queryKey[index];
-    if (
-      isRecord(segment) &&
-      'readPlanScope' in segment &&
-      !readPlanScopeAllowsLinuxDoAnonymous(source, segment.readPlanScope)
-    )
-      return false;
-  }
-  return true;
-}
-
-function isActiveRecoveryQuery(recovery: LinuxDoVerificationRecovery) {
-  if ('kind' in recovery) return recovery.isCurrent();
-  if (recovery.isCurrent) return recovery.isCurrent();
-  return getQueryEntry(appQueryClient, recovery.queryKey)?.isActive() === true;
-}
+export type LinuxDoRecoveryScope = RecoveryScope;
 
 function markReadingRecovery(
   trace: DiagnosticTrace | null,
@@ -310,16 +158,15 @@ function markReadingRecovery(
 
 export function useVerificationController({
   fetcher,
-  getLinuxDoSurfaceGeneration = () => undefined,
-  canOpenLinuxDoPanel = () => true,
+  getLinuxDoSurfaceGeneration,
+  canOpenLinuxDoPanel,
   canRecheckPreviousAccount,
-  awaitLinuxDoCookieHandoff = async () => undefined,
-  awaitLinuxDoWebViewUnmount = async () => undefined,
-  handoffLinuxDoCookies = awaitLinuxDoCookieHandoff,
-  getRecoveryScope = () => '',
-  onRecoveryStateChanged = () => undefined,
+  awaitLinuxDoCookieHandoff,
+  awaitLinuxDoWebViewUnmount,
+  handoffLinuxDoCookies,
+  getRecoveryScope,
+  onRecoveryStateChanged,
   changeNodeSeekLoginPanel,
-  checkingRequestIdRef,
   closeYaohuoLoginPanel,
   commitLinuxDoWebViewUserAgent,
   linuxDoWebViewMountTimerRef,
@@ -328,14 +175,13 @@ export function useVerificationController({
   isLinuxDoSurfaceVisible,
   isRecoveryRouteFocused,
   notify,
-  onQueuedLinuxDoLoginCanceled = () => undefined,
-  onBeforeLinuxDoSurfaceOpened = () => undefined,
+  onQueuedLinuxDoLoginCanceled,
+  onBeforeLinuxDoSurfaceOpened,
   onLoginWebViewFailure,
-  onLinuxDoSurfaceClosed = () => undefined,
-  onLinuxDoSurfaceOpened = () => undefined,
+  onLinuxDoSurfaceClosed,
+  onLinuxDoSurfaceOpened,
   prepareLinuxDoCookieResponseBarrier,
   reconcileAccountStatus,
-  setChecking,
   setLinuxDoWebViewError,
   setLinuxDoWebViewKey,
   setLoadingLinuxDoPage,
@@ -343,41 +189,39 @@ export function useVerificationController({
   updateLinuxDoSession,
   updateNodeSeekSession
 }: {
-  fetcher?: Fetcher;
-  getLinuxDoSurfaceGeneration?: () => number | undefined;
-  canOpenLinuxDoPanel?: () => boolean;
-  canRecheckPreviousAccount?: () => boolean;
-  awaitLinuxDoCookieHandoff?: () => Promise<void>;
-  awaitLinuxDoWebViewUnmount?: () => Promise<void>;
-  handoffLinuxDoCookies?: (parentTraceId?: string) => Promise<void>;
-  getRecoveryScope?: () => string;
-  onRecoveryStateChanged?: (panel: LinuxDoRecoveryPanel) => void;
+  fetcher: Fetcher;
+  getLinuxDoSurfaceGeneration: () => number | undefined;
+  canOpenLinuxDoPanel: () => boolean;
+  canRecheckPreviousAccount: () => boolean;
+  awaitLinuxDoCookieHandoff: () => Promise<void>;
+  awaitLinuxDoWebViewUnmount: () => Promise<void>;
+  handoffLinuxDoCookies: (parentTraceId?: string) => Promise<void>;
+  getRecoveryScope: () => LinuxDoRecoveryScope;
+  onRecoveryStateChanged: (panel: LinuxDoRecoveryPanel) => void;
   changeNodeSeekLoginPanel: (visible: boolean, closeReason?: AuthSurfaceCloseReason) => void;
-  checkingRequestIdRef: Ref<number>;
   closeYaohuoLoginPanel: (reason?: AuthSurfaceCloseReason) => void;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   linuxDoWebViewMountTimerRef: Ref<ReturnType<typeof setTimeout> | null>;
   linuxDoWebViewRef: Ref<WebView | null>;
   linuxDoWebViewSessionRef: Ref<number>;
   isLinuxDoSurfaceVisible: () => boolean;
-  isRecoveryRouteFocused?: (routeKey: string) => boolean;
+  isRecoveryRouteFocused: (routeKey: string) => boolean;
   notify: (message: string) => void;
-  onQueuedLinuxDoLoginCanceled?: () => void;
-  onBeforeLinuxDoSurfaceOpened?: () => void;
+  onQueuedLinuxDoLoginCanceled: () => void;
+  onBeforeLinuxDoSurfaceOpened: () => void;
   onLoginWebViewFailure: (site: 'linuxdo', attempt: number, reason: LoginWebViewFailureReason) => void;
-  onLinuxDoSurfaceClosed?: (options: {
+  onLinuxDoSurfaceClosed: (options: {
     handoff?: { keepTicket: boolean };
     recheckPrevious?: true;
     reason: AuthSurfaceCloseReason;
     parentTraceId?: string;
   }) => void;
-  onLinuxDoSurfaceOpened?: (options: { accountBarrier: boolean }) => void;
-  prepareLinuxDoCookieResponseBarrier?: () => Promise<void>;
+  onLinuxDoSurfaceOpened: (options: { accountBarrier: boolean }) => void;
+  prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
   reconcileAccountStatus: (
     source: 'linuxdo',
     options?: { publishAnonymous: boolean }
   ) => Promise<AccountReconcileResult>;
-  setChecking: Dispatch<SetStateAction<boolean>>;
   setLinuxDoWebViewError: Dispatch<SetStateAction<string>>;
   setLinuxDoWebViewKey: Dispatch<SetStateAction<number>>;
   setLoadingLinuxDoPage: Dispatch<SetStateAction<boolean>>;
@@ -387,7 +231,6 @@ export function useVerificationController({
 }) {
   const linuxDoVerificationTraceRef = useRef<DiagnosticTrace | null>(null);
   const getLinuxDoSurfaceGenerationRef = useCommittedRef(getLinuxDoSurfaceGeneration);
-  const linuxDoVerificationPhaseRef = useRef<LinuxDoVerificationPhase>('idle');
   const linuxDoVerificationGenerationRef = useRef(0);
   const standaloneVerification = useRef(false);
   const linuxDoEgressSequenceRef = useRef(0);
@@ -407,16 +250,13 @@ export function useVerificationController({
   initializeRef(cancellations, createRecoveryCancellations);
   const recoveryRouteFocused = useCallback(() => {
     const routeKey = recoverySessionRef.current?.routeKey;
-    return !routeKey || isRecoveryRouteFocused?.(routeKey) !== false;
+    return !routeKey || isRecoveryRouteFocused(routeKey);
   }, [isRecoveryRouteFocused]);
   const linuxDoActiveCheckRef = useRef<LinuxDoCheckOwner | null>(null);
+  const [checking, setChecking] = useState(false);
   const checkLinuxDoCookieRef = useRef<() => Promise<void>>(async () => undefined);
-  const linuxDoCloseRef = useRef<LinuxDoCloseHandoff>(null);
-  initializeRef<LinuxDoCloseHandoff>(linuxDoCloseRef, () => ({
-    closing: { phase: 'idle' },
-    request: { phase: 'empty' },
-    timer: null
-  }));
+  const linuxDoCloseRef = useRef<ReturnType<typeof createLinuxDoCloseHandoff>>(null);
+  initializeRef(linuxDoCloseRef, createLinuxDoCloseHandoff);
   const onQueuedLinuxDoLoginCanceledRef = useCommittedRef(onQueuedLinuxDoLoginCanceled);
   const changeLinuxDoPanelRef = useRef<(visible: boolean, startAtChallenge?: boolean) => boolean>(() => false);
   const showLinuxDoVerificationRef = useRef<
@@ -455,7 +295,7 @@ export function useVerificationController({
         (automatic.phase !== 'armed' && automatic.phase !== 'waiting') ||
         automatic.webViewKey !== webViewKey ||
         automatic.generation !== linuxDoVerificationGenerationRef.current ||
-        automatic.scope !== getRecoveryScope()
+        !sameRecoveryScope(automatic.scope, getRecoveryScope())
       )
         return false;
       const page = doc.page;
@@ -546,6 +386,41 @@ export function useVerificationController({
     [onRecoveryStateChanged]
   );
 
+  const publishLinuxDoCheck = useCallback(
+    (next: LinuxDoCheckOwner | null, reason?: 'unmount' | 'background') => {
+      const previous = linuxDoActiveCheckRef.current;
+      if (previous === next) return;
+      linuxDoActiveCheckRef.current = next;
+      if (reason !== 'unmount') {
+        setChecking(next !== null);
+        // Once the document is gone, ending its check must settle the panel as well.
+        // A closed or replaced session owns its own presentation.
+        if (
+          previous?.kind === 'recovery' &&
+          previous.session === recoverySessionRef.current &&
+          previous.session.phase === 'checking'
+        ) {
+          const { session } = previous;
+          recoverySessionRef.current = {
+            ...session,
+            phase: 'result',
+            targets:
+              reason === 'background'
+                ? session.targets.map((target) =>
+                    target.outcome === 'completed'
+                      ? target
+                      : { ...target, outcome: 'failed', error: '检测因切到后台而中断；未确认的阅读请求不会重发。' }
+                  )
+                : session.targets
+          };
+          publishRecovery();
+        }
+      }
+      if (previous?.kind === 'recovery') previous.controller.abort();
+    },
+    [publishRecovery]
+  );
+
   const cancelRecoveryTarget = useCallback((target: { recovery: LinuxDoVerificationRecovery }) => {
     if (cancellations.current.targets.has(target.recovery)) return;
     cancellations.current.targets.add(target.recovery);
@@ -555,17 +430,6 @@ export function useVerificationController({
       else void appQueryClient.cancelQueries({ queryKey: target.recovery.queryKey, exact: true });
     }
   }, []);
-
-  const invalidateLinuxDoCheck = useCallback(
-    (reason?: 'unmount') => {
-      const check = linuxDoActiveCheckRef.current;
-      linuxDoActiveCheckRef.current = null;
-      checkingRequestIdRef.current += 1;
-      if (check?.kind === 'recovery') check.controller.abort();
-      if (reason !== 'unmount') setChecking(false);
-    },
-    [checkingRequestIdRef, setChecking]
-  );
 
   const cancelPendingTargets = useCallback(
     (session: RecoverySession | null, cancel: (target: RecoveryTarget) => void = cancelRecoveryTarget) => {
@@ -585,11 +449,10 @@ export function useVerificationController({
     () => () => {
       cancelLinuxDoEgressProbe('unmount');
       ++linuxDoVerificationGenerationRef.current;
-      invalidateLinuxDoCheck('unmount');
+      publishLinuxDoCheck(null, 'unmount');
       cancelPendingTargets(recoverySessionRef.current);
       recoverySessionRef.current = null;
-      cancelQueuedVerification(linuxDoCloseRef.current.request, cancelRecoveryTarget, 'canceled');
-      linuxDoCloseRef.current.request = { phase: 'empty' };
+      linuxDoCloseRef.current.dispose(cancelRecoveryTarget);
       if (linuxDoVerificationTraceRef.current) {
         finishDiagnosticTrace(linuxDoVerificationTraceRef.current, 'canceled', {
           source: 'linuxdo',
@@ -598,13 +461,12 @@ export function useVerificationController({
         linuxDoVerificationTraceRef.current = null;
       }
       clearTimerRef(linuxDoWebViewMountTimerRef);
-      if (linuxDoCloseRef.current.timer) clearTimeout(linuxDoCloseRef.current.timer);
     },
     [
       cancelLinuxDoEgressProbe,
       cancelPendingTargets,
       cancelRecoveryTarget,
-      invalidateLinuxDoCheck,
+      publishLinuxDoCheck,
       linuxDoWebViewMountTimerRef
     ]
   );
@@ -614,19 +476,19 @@ export function useVerificationController({
       for (const target of session.targets) {
         if (!isPendingRecoveryTarget(target)) continue;
         const recovery = target.recovery;
-        const anonymousDisallowed = anonymousOnly && !linuxDoRecoveryAllowsAnonymousAccess(recovery);
-        if (
-          anonymousDisallowed ||
-          session.scope !== getRecoveryScope() ||
-          !isActiveRecoveryQuery(recovery) ||
-          ('kind' in recovery && recovery.isExpired?.())
-        ) {
+        const decision = linuxDoReadDecision(
+          recovery,
+          anonymousOnly,
+          sameRecoveryScope(session.scope, getRecoveryScope()),
+          (read) => read.isCurrent()
+        );
+        if (decision !== 'resume') {
           target.outcome = 'stale';
           markReadingRecovery(linuxDoVerificationTraceRef.current, recovery, 'stale');
           target.error =
             'kind' in recovery
               ? '待同步阅读记录已过期或失效，本次未补发。'
-              : anonymousDisallowed
+              : decision === 'login-required'
                 ? '当前为未登录状态，无法继续该账号读取。'
                 : '原页面已离开或账号已变化。';
           cancelRecoveryTarget(target);
@@ -685,7 +547,7 @@ export function useVerificationController({
     const page = linuxDoDocumentRef.current.page;
     const probe = linuxDoDocumentRef.current.probe;
     if (automatic.phase !== 'armed' || !page) return;
-    if (automatic.scope !== getRecoveryScope()) return revokeAutomatic('revoked-scope');
+    if (!sameRecoveryScope(automatic.scope, getRecoveryScope())) return revokeAutomatic('revoked-scope');
     const isEntryValid = (webViewKey: number, generation: number) =>
       webViewKey === linuxDoWebViewSessionRef.current &&
       generation === linuxDoVerificationGenerationRef.current &&
@@ -713,7 +575,7 @@ export function useVerificationController({
       if (currentDoc.automatic !== automatic || automatic.phase !== 'waiting' || automatic.waitToken !== waitToken) {
         return recordAutoCheckReason('skipped-stale-callback', expectedWebViewKey);
       }
-      if (expectedScope !== getRecoveryScope()) return revokeAutomatic('revoked-scope');
+      if (!sameRecoveryScope(expectedScope, getRecoveryScope())) return revokeAutomatic('revoked-scope');
       const probeValid =
         expectedProbe === null
           ? currentProbe.phase === 'empty'
@@ -875,8 +737,7 @@ export function useVerificationController({
       doc.page = null;
       linuxDoInitializationConfirmedRef.current = false;
       if (linuxDoActiveCheckRef.current !== null) {
-        invalidateLinuxDoCheck();
-        linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
+        publishLinuxDoCheck(null);
         finishActiveTrace('canceled', { reason: 'stale' });
       }
     },
@@ -886,7 +747,7 @@ export function useVerificationController({
       canOpenLinuxDoPanel,
       continueAfterChallenge,
       finishActiveTrace,
-      invalidateLinuxDoCheck,
+      publishLinuxDoCheck,
       isLinuxDoSurfaceVisible,
       linuxDoWebViewSessionRef
     ]
@@ -940,11 +801,11 @@ export function useVerificationController({
   const resetLinuxDoWebView = useCallback(() => {
     if (
       !canOpenLinuxDoPanel() ||
-      linuxDoCloseRef.current.closing.phase === 'closing' ||
+      linuxDoCloseRef.current.isClosing() ||
       (recoverySessionRef.current && recoverySessionRef.current.phase !== 'web')
     )
       return;
-    invalidateLinuxDoCheck();
+    publishLinuxDoCheck(null);
     const session = recoverySessionRef.current;
     if (session && !validateRecoveryTargets(session)) {
       session.phase = 'result';
@@ -983,12 +844,10 @@ export function useVerificationController({
         setMountLinuxDoWebView(true);
       }, 80);
     };
-    if (prepareLinuxDoCookieResponseBarrier) {
-      void prepareLinuxDoCookieResponseBarrier().then(mount, () => {
-        setLoadingLinuxDoPageForSession(false, nextSession);
-        setLinuxDoWebViewErrorForSession('登录会话交接未完成，请点击刷新页面重试。', nextSession);
-      });
-    } else mount();
+    void prepareLinuxDoCookieResponseBarrier().then(mount, () => {
+      setLoadingLinuxDoPageForSession(false, nextSession);
+      setLinuxDoWebViewErrorForSession('登录会话交接未完成，请点击刷新页面重试。', nextSession);
+    });
   }, [
     awaitLinuxDoWebViewUnmount,
     canOpenLinuxDoPanel,
@@ -996,7 +855,7 @@ export function useVerificationController({
     publishRecovery,
     validateRecoveryTargets,
     currentLinuxDoVerificationTrace,
-    invalidateLinuxDoCheck,
+    publishLinuxDoCheck,
     linuxDoWebViewMountTimerRef,
     linuxDoWebViewRef,
     linuxDoWebViewSessionRef,
@@ -1015,7 +874,7 @@ export function useVerificationController({
       handoff?: { keepTicket: boolean }
     ) => {
       const session = recoverySessionRef.current;
-      if (!isLinuxDoSurfaceVisible() && !session && linuxDoCloseRef.current.closing.phase === 'idle') return;
+      if (!isLinuxDoSurfaceVisible() && !session && !linuxDoCloseRef.current.isClosing()) return;
       const userDismissed = reason === 'close-button' || reason === 'hardware-back';
       const cancelOnClose = (target: { recovery: LinuxDoVerificationRecovery }) => {
         const { recovery } = target;
@@ -1035,7 +894,7 @@ export function useVerificationController({
         !linuxDoInitializationConfirmedRef.current &&
         !initializedDocument;
       const recheckPrevious =
-        needsInitialization && standaloneVerification.current && userDismissed && canRecheckPreviousAccount?.();
+        needsInitialization && standaloneVerification.current && userDismissed && canRecheckPreviousAccount();
       if (
         needsInitialization &&
         !recheckPrevious &&
@@ -1051,16 +910,13 @@ export function useVerificationController({
       }
       recoverySessionRef.current = null;
       standaloneVerification.current = false;
-      if (linuxDoCloseRef.current.closing.phase === 'idle') {
+      if (!linuxDoCloseRef.current.isClosing()) {
         publishRecovery();
         linuxDoVerificationGenerationRef.current += 1;
-        invalidateLinuxDoCheck();
+        publishLinuxDoCheck(null);
       }
-      if (cancelCurrentRecovery) {
-        const queuedRecovery = linuxDoCloseRef.current.request;
-        cancelQueuedVerification(queuedRecovery, cancelOnClose, 'canceled', reason);
-        if (queuedRecovery.phase === 'login-pending' && !handoff) onQueuedLinuxDoLoginCanceledRef.current();
-        linuxDoCloseRef.current.request = { phase: 'empty' };
+      if (cancelCurrentRecovery && linuxDoCloseRef.current.cancel(cancelOnClose, reason) && !handoff) {
+        onQueuedLinuxDoLoginCanceledRef.current();
       }
       const trace = linuxDoVerificationTraceRef.current;
       if (trace) {
@@ -1072,7 +928,7 @@ export function useVerificationController({
           finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled', closeReason: reason });
         }
       }
-      if (linuxDoCloseRef.current.closing.phase === 'closing') {
+      if (linuxDoCloseRef.current.isClosing()) {
         try {
           linuxDoWebViewRef.current?.stopLoading();
         } finally {
@@ -1084,71 +940,8 @@ export function useVerificationController({
       }
       const wasVisible = isLinuxDoSurfaceVisible();
       const nextSession = nextLinuxDoWebViewSession('close');
-      linuxDoCloseRef.current.closing = { phase: 'closing', session: nextSession };
+      const completeClose = linuxDoCloseRef.current.begin();
       clearTimerRef(linuxDoWebViewMountTimerRef);
-      if (linuxDoCloseRef.current.timer) {
-        clearTimeout(linuxDoCloseRef.current.timer);
-        linuxDoCloseRef.current.timer = null;
-      }
-      const settleClosingPanel = () => {
-        if (
-          linuxDoCloseRef.current.closing.phase !== 'closing' ||
-          linuxDoCloseRef.current.closing.session !== nextSession ||
-          isLinuxDoSurfaceVisible()
-        ) {
-          return;
-        }
-        linuxDoCloseRef.current.closing = { phase: 'idle' };
-        linuxDoVerificationPhaseRef.current = 'idle';
-        const queued = linuxDoCloseRef.current.request;
-        linuxDoCloseRef.current.request = { phase: 'empty' };
-        if (queued.phase === 'empty') {
-          return;
-        }
-        if (queued.phase === 'login-pending') {
-          const opened = changeLinuxDoPanelRef.current(true, queued.startAtChallenge);
-          finishDiagnosticTrace(queued.trace, opened ? 'success' : 'blocked', {
-            source: 'linuxdo',
-            state: opened ? 'open' : 'disabled',
-            isRecovery: false,
-            ...(opened ? {} : { reason: 'source_disabled' })
-          });
-          if (!opened) onQueuedLinuxDoLoginCanceledRef.current();
-          return;
-        }
-        const recovery = queued.request && 'resume' in queued.request ? queued.request : undefined;
-        if (recovery && (cancellations.current.targets.has(recovery) || !isActiveRecoveryQuery(recovery))) {
-          finishDiagnosticTrace(queued.trace, 'stale', { source: 'linuxdo', reason: 'stale' });
-          queued.resolve(false);
-          return;
-        }
-        const showQueued = showLinuxDoVerificationRef.current;
-        if (!showQueued) {
-          finishDiagnosticTrace(queued.trace, 'blocked', { source: 'linuxdo', reason: 'not_ready' });
-          queued.resolve(false);
-          return;
-        }
-        markDiagnosticStage(queued.trace, 'apply', { source: 'linuxdo', state: 'resuming' });
-        void showQueued(queued.message, queued.request, queued.routeKey).then(
-          (accepted) => {
-            finishDiagnosticTrace(queued.trace, accepted ? 'success' : 'blocked', {
-              source: 'linuxdo',
-              state: accepted ? 'open' : 'read-blocked',
-              isRecovery: Boolean(recovery),
-              ...(accepted ? {} : { reason: 'not_ready' })
-            });
-            queued.resolve(accepted);
-          },
-          (error) => {
-            finishDiagnosticTrace(queued.trace, 'failure', {
-              source: 'linuxdo',
-              reason: normalizeDiagnosticReason(error)
-            });
-            queued.resolve(false);
-          }
-        );
-      };
-
       try {
         linuxDoWebViewRef.current?.stopLoading();
       } finally {
@@ -1161,14 +954,13 @@ export function useVerificationController({
             ...(handoff && { handoff }),
             ...(recheckPrevious && { recheckPrevious: true })
           });
-        if (wasVisible && !session?.routeKey) {
-          linuxDoCloseRef.current.timer = setTimeout(() => {
-            linuxDoCloseRef.current.timer = null;
-            settleClosingPanel();
-          }, LINUXDO_PANEL_CLOSE_SETTLE_MS);
-        } else {
-          settleClosingPanel();
-        }
+        completeClose(wasVisible && !session?.routeKey, {
+          visible: isLinuxDoSurfaceVisible,
+          openLogin: (startAtChallenge) => changeLinuxDoPanelRef.current(true, startAtChallenge),
+          loginCanceled: () => onQueuedLinuxDoLoginCanceledRef.current(),
+          isCurrent: (recovery) => !cancellations.current.targets.has(recovery) && recovery.isCurrent(),
+          verification: () => showLinuxDoVerificationRef.current
+        });
       }
     },
     [
@@ -1178,7 +970,7 @@ export function useVerificationController({
       canRecheckPreviousAccount,
       publishRecovery,
       finishLinuxDoVerificationTrace,
-      invalidateLinuxDoCheck,
+      publishLinuxDoCheck,
       isLinuxDoSurfaceVisible,
       linuxDoWebViewMountTimerRef,
       linuxDoWebViewRef,
@@ -1192,6 +984,13 @@ export function useVerificationController({
       setMountLinuxDoWebView
     ]
   );
+  useEffect(() => {
+    const session = recoverySessionRef.current;
+    if (!session) return;
+    const scope = getRecoveryScope();
+    // The source lifecycle releases the entire group together when disabled.
+    if (scope.sourceEnabled && !sameRecoveryScope(session.scope, scope)) closeLinuxDoPanel(true, 'navigation-away');
+  });
 
   const showNodeSeekVerification = useCallback(
     (message = 'NodeSeek 需要完成 Cloudflare 验证') => {
@@ -1205,71 +1004,58 @@ export function useVerificationController({
     [changeNodeSeekLoginPanel, closeLinuxDoPanel, closeYaohuoLoginPanel, notify, updateNodeSeekSession]
   );
 
-  const changeLinuxDoPanel = useCallback(
-    (visible: boolean, startAtChallenge = false) => {
-      if (visible) {
-        const trace = currentLinuxDoVerificationTrace('open');
-        if (!canOpenLinuxDoPanel()) {
-          markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'disabled' });
-          finishLinuxDoVerificationTrace(trace, 'blocked', { reason: 'source_disabled' });
-          return false;
-        }
-        if (linuxDoCloseRef.current.closing.phase === 'closing') {
-          const queued = linuxDoCloseRef.current.request;
-          if (queued.phase === 'verification-pending')
-            cancelQueuedVerification(queued, cancelRecoveryTarget, 'superseded');
-          linuxDoCloseRef.current.request = {
-            phase: 'login-pending',
-            startAtChallenge,
-            trace:
-              queued.phase === 'login-pending'
-                ? queued.trace
-                : beginDiagnosticTrace('webview', 'open', {
-                    source: 'linuxdo',
-                    state: 'queued',
-                    isRecovery: false
-                  })
-          };
-          markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'queued' });
-          return true;
-        }
-        onBeforeLinuxDoSurfaceOpened();
-        markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'open' });
-        const takingOverDedicatedRecovery =
-          linuxDoVerificationPhaseRef.current !== 'preparing' && recoverySessionRef.current?.dedicated === true;
-        if (linuxDoVerificationPhaseRef.current !== 'preparing') {
-          cancelPendingTargets(recoverySessionRef.current);
-          recoverySessionRef.current = null;
-          standaloneVerification.current = startAtChallenge;
-          publishRecovery(startAtChallenge);
-          linuxDoVerificationGenerationRef.current += 1;
-          invalidateLinuxDoCheck();
-        }
-        const wasVisible = isLinuxDoSurfaceVisible();
-        if (!wasVisible || takingOverDedicatedRecovery) {
-          onLinuxDoSurfaceOpened({ accountBarrier: !recoverySessionRef.current });
-        }
-        linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-        resetLinuxDoWebView();
+  const openLinuxDoPanel = useCallback(
+    (purpose: 'login' | 'website' | 'recovery') => {
+      const startAtChallenge = purpose === 'website';
+      const trace = currentLinuxDoVerificationTrace('open');
+      if (!canOpenLinuxDoPanel()) {
+        markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'disabled' });
+        finishLinuxDoVerificationTrace(trace, 'blocked', { reason: 'source_disabled' });
+        return false;
+      }
+      if (purpose !== 'recovery' && linuxDoCloseRef.current.queueLogin(startAtChallenge, cancelRecoveryTarget)) {
+        markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'queued' });
         return true;
       }
-      closeLinuxDoPanel();
+      onBeforeLinuxDoSurfaceOpened();
+      markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'open' });
+      const takingOverDedicatedRecovery = purpose !== 'recovery' && recoverySessionRef.current?.dedicated === true;
+      if (purpose !== 'recovery') {
+        cancelPendingTargets(recoverySessionRef.current);
+        recoverySessionRef.current = null;
+        standaloneVerification.current = startAtChallenge;
+        publishRecovery(startAtChallenge);
+        linuxDoVerificationGenerationRef.current += 1;
+        publishLinuxDoCheck(null);
+      }
+      const wasVisible = isLinuxDoSurfaceVisible();
+      if (!wasVisible || takingOverDedicatedRecovery) {
+        onLinuxDoSurfaceOpened({ accountBarrier: !recoverySessionRef.current });
+      }
+      resetLinuxDoWebView();
       return true;
     },
     [
       cancelPendingTargets,
       cancelRecoveryTarget,
       publishRecovery,
-      closeLinuxDoPanel,
       canOpenLinuxDoPanel,
       currentLinuxDoVerificationTrace,
       finishLinuxDoVerificationTrace,
-      invalidateLinuxDoCheck,
+      publishLinuxDoCheck,
       isLinuxDoSurfaceVisible,
       onBeforeLinuxDoSurfaceOpened,
       onLinuxDoSurfaceOpened,
       resetLinuxDoWebView
     ]
+  );
+  const changeLinuxDoPanel = useCallback(
+    (visible: boolean, startAtChallenge = false) => {
+      if (visible) return openLinuxDoPanel(startAtChallenge ? 'website' : 'login');
+      closeLinuxDoPanel();
+      return true;
+    },
+    [closeLinuxDoPanel, openLinuxDoPanel]
   );
   useCommitRefValue(changeLinuxDoPanelRef, changeLinuxDoPanel);
 
@@ -1279,7 +1065,7 @@ export function useVerificationController({
       const recovery = request && 'resume' in request ? request : undefined;
       if (website && !website.isCurrent()) return false;
       if (!canOpenLinuxDoPanel()) {
-        if (website || (recovery && 'explicit' in recovery && recovery.explicit && isActiveRecoveryQuery(recovery)))
+        if (website || (recovery && 'explicit' in recovery && recovery.explicit && recovery.isCurrent()))
           notify('暂时无法打开网站验证，请稍后重试。');
         if (recovery?.cancel && !recoverySessionRef.current?.targets.some((target) => target.recovery === recovery))
           cancelRecoveryTarget({ recovery });
@@ -1293,7 +1079,7 @@ export function useVerificationController({
       )
         return true;
       if (recovery) {
-        if (cancellations.current.targets.has(recovery) || !isActiveRecoveryQuery(recovery)) return false;
+        if (cancellations.current.targets.has(recovery) || !recovery.isCurrent()) return false;
         if ('kind' in recovery && recovery.isExpired?.()) {
           recovery.cancel();
           cancellations.current.targets.add(recovery);
@@ -1317,7 +1103,7 @@ export function useVerificationController({
             session.targets.push({ id, recovery, outcome: 'pending' });
             markReadingRecovery(currentLinuxDoVerificationTrace('open'), recovery, 'paused');
             publishRecovery();
-          } else if (!('kind' in recovery) && !isActiveRecoveryQuery(session.targets[index].recovery)) {
+          } else if (!('kind' in recovery) && !session.targets[index].recovery.isCurrent()) {
             cancelRecoveryTarget(session.targets[index]);
             // Replace the target object so a late check cannot overwrite this attempt.
             session.targets[index] = { id, recovery, outcome: 'pending' };
@@ -1327,39 +1113,14 @@ export function useVerificationController({
         }
       }
       if (previous?.routeKey && previous.routeKey !== routeKey) closeLinuxDoPanel(true, 'navigation-away');
-      if (linuxDoCloseRef.current.closing.phase === 'closing') {
-        const previousQueued = linuxDoCloseRef.current.request;
-        if (
-          previousQueued.phase === 'verification-pending' &&
-          previousQueued.request === request &&
-          previousQueued.routeKey === routeKey
-        ) {
-          markDiagnosticStage(previousQueued.trace, 'guard', {
-            source: 'linuxdo',
-            reason: 'duplicate',
-            state: 'queued'
-          });
-          previousQueued.message = message;
-          return previousQueued.promise;
-        }
-        cancelQueuedVerification(previousQueued, cancelRecoveryTarget, 'superseded');
-        if (previousQueued.phase === 'login-pending') onQueuedLinuxDoLoginCanceledRef.current();
-        const { promise, resolve } = Promise.withResolvers<boolean>();
-        linuxDoCloseRef.current.request = {
-          phase: 'verification-pending',
-          trace: beginDiagnosticTrace('webview', 'recover', {
-            source: 'linuxdo',
-            state: 'queued',
-            isRecovery: Boolean(recovery)
-          }),
-          message,
-          promise,
-          request,
-          routeKey,
-          resolve
-        };
-        return promise;
-      }
+      const queued = linuxDoCloseRef.current.queueVerification(
+        message,
+        request,
+        routeKey,
+        cancelRecoveryTarget,
+        onQueuedLinuxDoLoginCanceledRef.current
+      );
+      if (queued) return queued;
       if (recovery) {
         recoverySessionRef.current = {
           scope: getRecoveryScope(),
@@ -1370,15 +1131,14 @@ export function useVerificationController({
         };
         publishRecovery();
         ++linuxDoVerificationGenerationRef.current;
-        invalidateLinuxDoCheck();
-        linuxDoVerificationPhaseRef.current = 'preparing';
+        publishLinuxDoCheck(null);
         markReadingRecovery(startLinuxDoVerificationTrace('open'), recovery, 'paused');
         // Attaching recovery to manual login must preserve its current document.
         if (isLinuxDoSurfaceVisible()) return true;
       }
       changeNodeSeekLoginPanel(false, 'switch-surface');
       closeYaohuoLoginPanel('switch-surface');
-      if (!changeLinuxDoPanel(true, Boolean(website))) {
+      if (!openLinuxDoPanel(recovery ? 'recovery' : website ? 'website' : 'login')) {
         return false;
       }
       if (!request) {
@@ -1388,7 +1148,7 @@ export function useVerificationController({
       return true;
     },
     [
-      changeLinuxDoPanel,
+      openLinuxDoPanel,
       closeLinuxDoPanel,
       cancelRecoveryTarget,
       getRecoveryScope,
@@ -1399,7 +1159,7 @@ export function useVerificationController({
       changeNodeSeekLoginPanel,
       closeYaohuoLoginPanel,
       finishLinuxDoVerificationTrace,
-      invalidateLinuxDoCheck,
+      publishLinuxDoCheck,
       notify,
       startLinuxDoVerificationTrace,
       updateLinuxDoSession
@@ -1427,14 +1187,7 @@ export function useVerificationController({
         return;
       }
       try {
-        const data = JSON.parse(event.nativeEvent.data) as {
-          type?: string;
-          userAgent?: string;
-          documentKey?: string;
-          status?: unknown;
-          hasChallengeMarker?: unknown;
-          hasSessionInitialization?: unknown;
-        };
+        const data = JSON.parse(event.nativeEvent.data) as Record<string, unknown>;
         const isEgressDocument =
           canOpenLinuxDoPanel() &&
           webViewKey !== undefined &&
@@ -1450,10 +1203,9 @@ export function useVerificationController({
             currentProbeState.probe.receive(data);
           return;
         }
-        const recognized = data.type === 'linuxdo-webview';
-        const parsedDocument =
-          recognized && isEgressDocument ? parseLinuxDoDocumentKey(data.documentKey, event.nativeEvent.url) : null;
-        if (recognized) {
+        const message = parseLinuxDoWebViewMessage(data, event.nativeEvent.url);
+        const parsedDocument = isEgressDocument ? message?.document : null;
+        if (message) {
           if (
             currentProbeState.phase === 'stopped' &&
             (data.documentKey === currentProbeState.documentKey ||
@@ -1468,27 +1220,29 @@ export function useVerificationController({
           )
             return;
         }
-        const userAgent =
-          recognized && typeof data.userAgent === 'string' ? sanitizeWebViewUserAgent(data.userAgent) : undefined;
-        const pageStatus = data.status === 'logged-in' || data.status === 'logged-out' ? data.status : 'unknown';
-        const hasChallengeMarker = typeof data.hasChallengeMarker === 'boolean' ? data.hasChallengeMarker : undefined;
-        const hasSessionInitialization = data.hasSessionInitialization === true;
+        const userAgent = message?.userAgent;
         const trace = linuxDoVerificationTraceRef.current;
         if (trace) {
           markDiagnosticStage(trace, 'parse', {
             source: 'linuxdo',
-            messageRecognized: recognized,
-            ...(recognized ? { pageStatus, hasChallengeMarker, hasSessionInitialization } : {}),
+            messageRecognized: Boolean(message),
+            ...(message
+              ? {
+                  pageStatus: message.state.pageStatus,
+                  hasChallengeMarker: message.state.hasChallengeMarker,
+                  hasSessionInitialization: message.state.hasSessionInitialization
+                }
+              : {}),
             userAgentSource: userAgent === undefined ? 'unknown' : 'webview',
             ...(userAgent === undefined ? {} : { userAgentHash: diagnosticUserAgentHash(userAgent) })
           });
         }
-        if (userAgent !== undefined) {
+        if (message && userAgent !== undefined) {
           if (userAgent) {
             commitLinuxDoWebViewUserAgent(userAgent);
           }
           const webView = linuxDoWebViewRef.current;
-          if (fetcher && webView && !parsedDocument && trace) {
+          if (webView && !parsedDocument && trace) {
             markDiagnosticStage(trace, 'guard', { source: 'linuxdo', channel: 'webview', reason: 'invalid_response' });
           }
           if (parsedDocument && webViewKey !== undefined) {
@@ -1519,7 +1273,7 @@ export function useVerificationController({
                 revokeAutomatic('revoked-document-change');
               }
             }
-            if (fetcher && webView && !sameActiveProbe) {
+            if (webView && !sameActiveProbe) {
               const parentTrace = currentLinuxDoVerificationTrace('open');
               linuxDoDocumentRef.current.probe = {
                 phase: 'active',
@@ -1539,9 +1293,7 @@ export function useVerificationController({
             linuxDoDocumentRef.current.mainSiteEntered = true;
             linuxDoDocumentRef.current.page = {
               ...parsedDocument,
-              pageStatus,
-              hasChallengeMarker,
-              hasSessionInitialization,
+              ...message.state,
               at: Date.now()
             };
             tryLinuxDoPostChallengeCheck();
@@ -1597,11 +1349,10 @@ export function useVerificationController({
   const ownsLinuxDoCheck = useCallback(
     (check: LinuxDoCheckOwner) =>
       linuxDoActiveCheckRef.current === check &&
-      checkingRequestIdRef.current === check.requestId &&
       linuxDoWebViewSessionRef.current === check.webViewSession &&
       linuxDoVerificationGenerationRef.current === check.generation &&
       (check.kind === 'account' || recoverySessionRef.current === check.session),
-    [checkingRequestIdRef, linuxDoWebViewSessionRef]
+    [linuxDoWebViewSessionRef]
   );
 
   const unmountDocumentForCheck = useCallback(
@@ -1639,7 +1390,7 @@ export function useVerificationController({
       const current = () =>
         ownsLinuxDoCheck(check) &&
         (session.phase === 'web' || session.phase === 'checking') &&
-        session.scope === getRecoveryScope() &&
+        sameRecoveryScope(session.scope, getRecoveryScope()) &&
         (session.phase === 'checking' || isLinuxDoSurfaceVisible()) &&
         canOpenLinuxDoPanel();
       session.lastCheckTraceId = trace.traceId;
@@ -1651,30 +1402,30 @@ export function useVerificationController({
           if (!current()) return;
           const result = await reconcileAccountStatus('linuxdo', { publishAnonymous: true });
           if (!ownsLinuxDoCheck(check)) return;
-          if (result.status === 'stale') return;
-          if (result.status === 'unknown') {
-            if (result.errorInfo?.reason !== 'account_handoff_storage') throw new Error(result.error);
+          if (result.status === 'stale' || result.status === 'unknown') {
+            if (result.status === 'unknown' && result.errorInfo?.reason !== 'account_handoff_storage')
+              throw new Error(result.error);
+            validateRecoveryTargets(session);
             for (const target of session.targets) {
               if (!isPendingRecoveryTarget(target)) continue;
               target.outcome = 'verification-required';
-              target.error = result.error;
+              target.error = result.status === 'stale' ? '账号核对已中断，请重新验证。' : result.error;
             }
-            session.phase = 'result';
-            publishRecovery();
-            finishLinuxDoVerificationTrace(trace, 'failure', { reason: 'storage_error' });
+            if (result.status === 'stale') finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled' });
+            else finishLinuxDoVerificationTrace(trace, 'failure', { reason: 'storage_error' });
             return;
           }
-          const sameScope = session.scope === getRecoveryScope();
-          const scope = sameScope ? parseLinuxDoRecoveryScope(session.scope) : null;
+          const sameScope = sameRecoveryScope(session.scope, getRecoveryScope());
+          const { scope } = session;
           const stablyAnonymous =
             result.status === 'anonymous' &&
-            scope?.identityKey === 'linuxdo:anonymous' &&
+            scope.identityKey === 'linuxdo:anonymous' &&
             scope.identityTrust === 'none' &&
-            scope.sourceEnabled;
+            scope.sourceEnabled === true;
           if (
             result.status === 'changed' ||
             !sameScope ||
-            scope?.identityTrust === 'unknown' ||
+            scope.identityTrust === 'unknown' ||
             (result.status === 'anonymous' && !stablyAnonymous)
           ) {
             closeLinuxDoPanel(true, 'authoritative-recovery');
@@ -1700,8 +1451,7 @@ export function useVerificationController({
           markReadingRecovery(trace, target.recovery, 'resuming');
           try {
             const recovery = target.recovery;
-            const outcome =
-              'kind' in recovery ? await recovery.resume() : await recovery.resume(check.controller.signal);
+            const outcome = await resumeVerifiedRead({ site: 'linuxdo', read: recovery }, check.controller.signal);
             if (!current()) return;
             target.outcome = outcome;
             if (outcome === 'failed') {
@@ -1737,8 +1487,6 @@ export function useVerificationController({
           );
           finishLinuxDoVerificationTrace(trace, 'success');
         } else {
-          session.phase = 'result';
-          publishRecovery();
           const blocked = session.targets.some((target) => target.outcome === 'verification-required');
           finishLinuxDoVerificationTrace(trace, blocked ? 'blocked' : 'failure', {
             reason: blocked ? 'verification_required' : 'refresh_failed'
@@ -1758,13 +1506,7 @@ export function useVerificationController({
           target.error = `会话交接失败：${errorMessage(error)}`;
           cancelRecoveryTarget(target);
         }
-        session.phase = 'result';
-        publishRecovery();
         finishLinuxDoVerificationTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
-      } finally {
-        if (linuxDoActiveCheckRef.current === check) {
-          invalidateLinuxDoCheck();
-        }
       }
     },
     [
@@ -1775,7 +1517,6 @@ export function useVerificationController({
       finishLinuxDoVerificationTrace,
       getRecoveryScope,
       handoffLinuxDoCookies,
-      invalidateLinuxDoCheck,
       isLinuxDoSurfaceVisible,
       notify,
       onLinuxDoSurfaceClosed,
@@ -1794,30 +1535,26 @@ export function useVerificationController({
     if (linuxDoActiveCheckRef.current || !canOpenLinuxDoPanel()) return;
     if (session ? session.phase !== 'web' || !recoveryRouteFocused() : !isLinuxDoSurfaceVisible()) return;
     const scope = {
-      requestId: ++checkingRequestIdRef.current,
       generation: linuxDoVerificationGenerationRef.current,
       webViewSession: linuxDoWebViewSessionRef.current
     };
     const check: LinuxDoCheckOwner = session
       ? { ...scope, kind: 'recovery', session, controller: new AbortController() }
       : { ...scope, kind: 'account' };
-    linuxDoActiveCheckRef.current = check;
+    publishLinuxDoCheck(check);
     const trace = currentLinuxDoVerificationTrace('manual');
-    setChecking(true);
     setLinuxDoWebViewError('');
-    if (check.kind === 'recovery') return checkRecovery(check, trace);
-    markDiagnosticStage(trace, 'credential', {
-      source: 'linuxdo',
-      state: 'started'
-    });
     const isCurrentLinuxDoCheck = () =>
       ownsLinuxDoCheck(check) &&
       canOpenLinuxDoPanel() &&
       isLinuxDoSurfaceVisible() &&
-      linuxDoCloseRef.current.closing.phase !== 'closing' &&
-      linuxDoVerificationPhaseRef.current !== 'idle';
-    linuxDoVerificationPhaseRef.current = 'checking-clearance';
+      !linuxDoCloseRef.current.isClosing();
     try {
+      if (check.kind === 'recovery') {
+        await checkRecovery(check, trace);
+        return;
+      }
+      markDiagnosticStage(trace, 'credential', { source: 'linuxdo', state: 'started' });
       const websiteOnly = standaloneVerification.current;
       if (!(await unmountDocumentForCheck(check, isCurrentLinuxDoCheck, websiteOnly)) || !isCurrentLinuxDoCheck())
         return;
@@ -1837,7 +1574,6 @@ export function useVerificationController({
       const blockCheck = (message: string, reason: 'identity_pending' | 'login_required') => {
         setLinuxDoWebViewError(message);
         notify(message);
-        linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
         finishLinuxDoVerificationTrace(trace, 'blocked', { reason });
       };
       if (result.status === 'unknown') {
@@ -1885,22 +1621,12 @@ export function useVerificationController({
         finishLinuxDoVerificationTrace(trace, 'stale', { reason: 'stale' });
       }
     } finally {
-      if (linuxDoActiveCheckRef.current === check) {
-        const remainsCurrent = isCurrentLinuxDoCheck();
-        linuxDoActiveCheckRef.current = null;
-        if (remainsCurrent && linuxDoVerificationPhaseRef.current === 'checking-clearance') {
-          linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-        }
-        if (remainsCurrent) {
-          setChecking(false);
-        }
-      }
+      if (linuxDoActiveCheckRef.current === check) publishLinuxDoCheck(null);
     }
   }, [
     canOpenLinuxDoPanel,
     checkRecovery,
     handoffLinuxDoCookies,
-    checkingRequestIdRef,
     closeLinuxDoPanel,
     currentLinuxDoVerificationTrace,
     finishLinuxDoVerificationTrace,
@@ -1911,20 +1637,14 @@ export function useVerificationController({
     reconcileAccountStatus,
     recoveryRouteFocused,
     revokeAutomatic,
-    setChecking,
+    publishLinuxDoCheck,
     setLinuxDoWebViewError,
     unmountDocumentForCheck
   ]);
   useCommitRefValue(checkLinuxDoCookieRef, checkLinuxDoCookie);
 
   const cancelLinuxDoCheckForInactiveApp = useCallback(() => {
-    if (linuxDoCloseRef.current.request.phase === 'login-pending') {
-      finishDiagnosticTrace(linuxDoCloseRef.current.request.trace, 'canceled', {
-        source: 'linuxdo',
-        reason: 'canceled',
-        state: 'background'
-      });
-      linuxDoCloseRef.current.request = { phase: 'empty' };
+    if (linuxDoCloseRef.current.cancelBackgroundLogin()) {
       finishActiveTrace('canceled', { reason: 'canceled' });
       onQueuedLinuxDoLoginCanceledRef.current();
     }
@@ -1932,36 +1652,25 @@ export function useVerificationController({
     const session = recoverySessionRef.current;
     if (session?.phase === 'checking') {
       ++linuxDoVerificationGenerationRef.current;
-      invalidateLinuxDoCheck();
-      recoverySessionRef.current = {
-        ...session,
-        phase: 'result',
-        targets: session.targets.map((target) =>
-          target.outcome === 'completed'
-            ? target
-            : { ...target, outcome: 'failed', error: '检测因切到后台而中断；未确认的阅读请求不会重发。' }
-        )
-      };
-      cancelPendingTargets(recoverySessionRef.current);
+      publishLinuxDoCheck(null, 'background');
+      cancelPendingTargets(session);
       if (isLinuxDoSurfaceVisible()) onLinuxDoSurfaceClosed(interruptedRecoveryClose(session));
-      publishRecovery();
       finishActiveTrace('canceled', { reason: 'canceled' });
     }
     if (!isLinuxDoSurfaceVisible() || linuxDoActiveCheckRef.current === null) return;
-    invalidateLinuxDoCheck();
-    linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
+    publishLinuxDoCheck(null);
     finishActiveTrace('canceled', { reason: 'canceled' });
   }, [
     cancelLinuxDoEgressProbe,
     cancelPendingTargets,
     finishActiveTrace,
-    invalidateLinuxDoCheck,
+    publishLinuxDoCheck,
     isLinuxDoSurfaceVisible,
-    onLinuxDoSurfaceClosed,
-    publishRecovery
+    onLinuxDoSurfaceClosed
   ]);
 
   return {
+    checking,
     observeLinuxDoForumDocument,
     beginLinuxDoDocumentNavigation,
     recordLinuxDoVerificationPageEvent,

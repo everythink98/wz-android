@@ -722,8 +722,8 @@ export const yaohuoNotificationAdapter = {
       timeoutMs: options.timeoutMs
     });
     return result.status === 'confirmed'
-      ? { confirmed: true, message: result.message }
-      : { confirmed: false, message: result.message };
+      ? { kind: 'confirmed', message: result.message }
+      : { kind: 'unconfirmed', message: result.message };
   },
 
   async markRead(

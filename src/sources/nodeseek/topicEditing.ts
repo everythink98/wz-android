@@ -9,7 +9,12 @@ import {
 } from '@/domain/forum/topicComposer';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { NODESEEK_ACTION_HEADERS, runNodeSeekAction, unconfirmedNodeSeekVerification } from './actionClient';
+import {
+  NodeSeekActionProtocolError,
+  NODESEEK_ACTION_HEADERS,
+  runNodeSeekAction,
+  unconfirmedNodeSeekVerification
+} from './actionClient';
 import { randomNodeSeekContentToken } from './actionRequest';
 import {
   parseNodeSeekPageDocument,
@@ -136,10 +141,7 @@ export async function editNodeSeekTopic(options: Options & { draft: TopicDraft }
     if (verification) return verification;
     if (isRecord(error) && error.serverRejected === true)
       return { status: 'rejected', message: error instanceof Error ? error.message : 'NodeSeek 拒绝了修改' };
-    if (
-      (isRecord(error) && error.serverRejected === false) ||
-      (error instanceof Error && error.message === 'NodeSeek 返回内容格式不正确')
-    )
+    if ((isRecord(error) && error.serverRejected === false) || error instanceof NodeSeekActionProtocolError)
       return { status: 'unknown', message: 'NodeSeek 未确认保存结果，请到原站核对' };
     throw error;
   }

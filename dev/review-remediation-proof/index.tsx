@@ -13,10 +13,12 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { FlashListRef } from '@shopify/flash-list';
 import WebView from 'react-native-webview';
 import { HTMLElement } from 'node-html-parser';
+import { holdNativeSplashUntilLayout } from '@/app/useAppStartupRuntime';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
 import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 import { useUserController } from '@/features/user/useUserController';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
+import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -362,19 +364,23 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           '<forum-discourse-poll name="choice"></forum-discourse-poll>' +
           '<img src="https://example.com/second.png" alt="second"><p>after</p>';
         markStage('before-sanitize');
-        const plan = prepareSanitizedForumContent(`${opening.repeat(256)}${body}${closing.repeat(256)}`, {
-          baseUrl: 'https://linux.do/t/1',
+        const contentOptions = {
           polls: [{ name: 'choice', options: [{ id: 'yes', label: 'Yes' }] }],
           role: 'opening',
           source: 'linuxdo',
-          topicId: '1',
+          topicId: '1'
+        } satisfies Parameters<typeof requirePreparedForumContent>[2];
+        const prepared = prepareSanitizedForumContent(`${opening.repeat(256)}${body}${closing.repeat(256)}`, {
+          ...contentOptions,
+          baseUrl: 'https://linux.do/t/1',
           transformRoot: () => {
             markStage('sanitizer-root-transform');
           },
           afterSanitizeRoot: () => {
             markStage('sanitizer-returned');
           }
-        }).contentPlan;
+        });
+        const plan = requirePreparedForumContent(prepared, prepared.contentHtml, contentOptions);
         markStage('content-plan-returned');
         check(
           plan.rows.every((row) => row.ancestorFrames.length <= 64),
@@ -1237,10 +1243,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           headers: { 'content-type': 'application/json' }
         });
       };
-      const cursor = await scopedAggregateFeedFixtureCursor('linuxdo', {
-        buffers: { linuxdo: buffered },
-        nextPages: { linuxdo: 2 }
-      });
+      const cursor = await scopedAggregateFeedFixtureCursor('linuxdo', buffered, 2);
       const first = await getFeed({ source: 'all', page: 2, cursor, limit: 30, includedSources: ['linuxdo'], fetcher });
       check(first.items.length === 30 && mergeTopics([], first.items).length === 30, 'Duplicate consumed page quota');
       check(
@@ -1325,7 +1328,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         ),
         'An undated source topic gained a timestamp'
       );
-      const cursor = await scopedAggregateFeedFixtureCursor('v2ex', { buffers: { v2ex: [undated] } });
+      const cursor = await scopedAggregateFeedFixtureCursor('v2ex', [undated]);
       const buffered = await getFeed({
         source: 'all',
         page: 2,
@@ -1350,7 +1353,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
             })
         }
       );
-      check(userPage.hasMoreTopics && userPage.nextTopicsCursor === '1', 'Stale profile total hid a linked topic page');
+      check(userPage.nextCursor === '1', 'Stale profile total hid a linked topic page');
     });
     for (const source of ['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const) {
       for (const failedLane of ['topics', 'replies'] as const) {
@@ -1367,25 +1370,25 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
             return useUserController(userOptions(source, gateway));
           });
           const other = failedLane === 'topics' ? 'replies' : 'topics';
-          const error = () => (failedLane === 'topics' ? get().userTopicsError : get().userRepliesError);
+          const error = () => get().activity[failedLane].error;
           await until(
-            () => get().userProfile?.[other]?.length === 1 && error(),
+            () => get().activity[other].items?.length === 1 && error(),
             'Failed lane or healthy lane not settled'
           );
-          check(get().userProfile?.[failedLane] === undefined, 'Failure seeded fake empty success');
+          check(get().activity[failedLane].items === undefined, 'Failure seeded fake empty success');
           const before = requests.length;
           failure = undefined;
-          await (failedLane === 'topics' ? get().retryUserTopics() : get().retryUserReplies());
+          await get().activity[failedLane].retry();
           await until(
-            () => get().userProfile?.[failedLane]?.length === 1 && !error(),
+            () => get().activity[failedLane].items?.length === 1 && !error(),
             'Independent retry did not recover'
           );
           check(!requests.slice(before).some((url) => laneFor(url) === other), 'Retry reread healthy lane');
-          const trusted = JSON.stringify(get().userProfile?.[failedLane]);
+          const trusted = JSON.stringify(get().activity[failedLane].items);
           failure = failedLane;
           await get().refreshUser();
           await until(error, 'Failed refresh not exposed');
-          check(JSON.stringify(get().userProfile?.[failedLane]) === trusted, 'Failed refresh replaced trusted data');
+          check(JSON.stringify(get().activity[failedLane].items) === trusted, 'Failed refresh replaced trusted data');
         });
       }
     }
@@ -1427,7 +1430,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         const get = await hook(function useValue() {
           return useUserController(userOptions('nodeseek', gateway));
         });
-        await until(() => get().userProfile?.topics?.length === 15, 'Initial page not loaded');
+        await until(() => get().activity.topics.items?.length === 15, 'Initial page not loaded');
         const paging = get().loadMoreActivity('topics');
         await until(() => pageStarted, 'Next page not started');
         refreshing = true;
@@ -1444,9 +1447,10 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           page.release();
           await paging;
         }
-        await until(() => get().userProfile?.topics?.[0]?.id === '100', 'Fresh first page was overwritten');
+        await until(() => get().activity.topics.items?.[0]?.id === '100', 'Fresh first page was overwritten');
         check(
-          get().userProfile?.topics?.length === 15 && !get().userProfile?.topics?.some((topic) => topic.id === '999'),
+          get().activity.topics.items?.length === 15 &&
+            !get().activity.topics.items?.some((topic) => topic.id === '999'),
           'Canceled old page leaked into refreshed list'
         );
       });
@@ -1568,7 +1572,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         const snapshot: SessionRuntimeSnapshot = {
           source: 'linuxdo',
           authenticated: true,
-          authSurfaceOpen: false,
+          sessionTransitionPending: false,
           identityKey: 'linuxdo:7',
           identityTrust: 'confirmed',
           sessionEpoch: 0,
@@ -1598,7 +1602,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         if (invalidation === 'identity') snapshot.identityKey = 'linuxdo:8';
         if (invalidation === 'epoch') snapshot.sessionEpoch += 1;
         if (invalidation === 'source') snapshot.sourceEnabled = false;
-        if (invalidation === 'surface') snapshot.authSurfaceOpen = true;
+        if (invalidation === 'surface') snapshot.sessionTransitionPending = true;
         csrf.release();
         check((await pending) && writes === 0, 'Stale action sent a side-effect request');
       });
@@ -1673,10 +1677,12 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       linuxdo: createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo')),
       yaohuo: createAccountSessionViewModel(createAccountSessionSnapshot('yaohuo'))
     };
+    const notificationSites = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
     const notificationOptions = {
       appActive: false,
-      contentSourcesReady: true,
-      enabledNotificationSources: ['nodeseek', 'linuxdo', 'yaohuo'] as const,
+      hasCommittedSourceSettings: true,
+      visibleNotificationSources: notificationSites,
+      persistedNotificationAccess: { enabled: notificationSites, disableCounts: {} },
       fetcher: async () => {
         throw new Error('Unexpected notification network');
       },
@@ -1830,7 +1836,13 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
             privateAccessAllowed: (_source, identity) => identity === activeIdentity,
             network: {
               restoreProxy: async () => undefined,
-              probeAccess: async () => ({ identityKey, userId: '7' }),
+              probeAccess: async () => ({
+                fetcher: async () => {
+                  throw new Error('Unexpected notification read');
+                },
+                identityKey,
+                userId: '7'
+              }),
               listPage: async () => {
                 pageRequests += 1;
                 return {
@@ -1936,14 +1948,29 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
 
 function userGateway(source: Source, fetcher: (url: string) => Promise<Response>) {
   return createReadGateway({
+    linuxDoUserAgent: () => 'isolated-proof',
+    reading: createDiscourseReadingRuntime({
+      queryClient: appQueryClient,
+      scope: () => null,
+      send: async () => {
+        throw new Error('Unexpected reading request');
+      },
+      onVerificationRequired: () => {
+        throw new Error('Unexpected reading verification');
+      }
+    }),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
     nodeSeekUserAgent: () => 'isolated-proof',
-    getEnabledSources: () => [source],
+    getVisibleContentSources: () => [source],
     readSessionRuntimeSnapshot: (site) => ({
       source: site,
       authenticated: true,
-      authSurfaceOpen: false,
+      sessionTransitionPending: false,
       identityKey: `${site}:7`,
       identityTrust: 'confirmed',
       sessionEpoch: 0,
@@ -1953,6 +1980,7 @@ function userGateway(source: Source, fetcher: (url: string) => Promise<Response>
 }
 function userOptions(source: Source, readGateway: ReturnType<typeof createReadGateway>) {
   return {
+    onRetryIdentityStatus: () => undefined,
     active: true,
     notify: () => undefined,
     readerData: createEmptyReaderData(),
@@ -1960,6 +1988,7 @@ function userOptions(source: Source, readGateway: ReturnType<typeof createReadGa
     openLogin: () => undefined,
     showLinuxDoVerification: () => undefined,
     showNodeSeekVerification: () => undefined,
+    requestYaohuoVerification: () => undefined,
     showYaohuoLogin: () => undefined,
     user: { source, id: '7', username: 'alice', url: 'https://example.invalid/isolated-user' }
   };
@@ -1987,15 +2016,15 @@ function FeedProbe({
 }) {
   const controller = useFeedController({
     enabledSources: ['linuxdo'],
-    enabledSourcesKey: 'linuxdo',
     active: true,
     catalogCategories: [],
-    linuxDoVerificationActive: false,
+    accountSurfaceActive: false,
     notify: () => undefined,
     readerData: feedReader,
     readerDataLoaded: true,
     showLinuxDoVerification: () => undefined,
     showNodeSeekVerification: () => undefined,
+    requestYaohuoVerification: () => undefined,
     showYaohuoLogin: () => undefined,
     readGateway: gateway
   });
@@ -2052,6 +2081,7 @@ function ProofApp() {
         url || ''
       );
       if (acceptance) {
+        if (acceptance[1] === 'recovery' || acceptance[1] === 'cold-recovery') holdNativeSplashUntilLayout();
         setContent(<AcceptanceProof mode={acceptance[1]} token={acceptance[2]} />);
         setStatus('Pro 修复专项设备验收');
         return;

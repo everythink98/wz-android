@@ -80,6 +80,20 @@ function createFakeCryptoAdapter(overrides: Partial<UserApiKeyCryptoAdapter> = {
   return { adapter, keys };
 }
 
+function startAttempt(crypto: UserApiKeyCryptoAdapter, attemptId: string, nonce: string) {
+  return startLinuxDoBrowserOtpAuth({
+    initialBaseline: { ...BASELINE_A },
+    attemptId,
+    now: () => 1_700_000_000_000,
+    crypto,
+    generateRandomHex: async () => nonce
+  });
+}
+
+function claimAt(crypto: UserApiKeyCryptoAdapter, url: string, timestamp: number) {
+  return claimDiscourseAuthRedirectCallback(url, { crypto, now: () => timestamp });
+}
+
 function makeCallbackUrl(
   payloadObj: unknown,
   otpText: string,
@@ -232,15 +246,9 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
     const { adapter, keys } = createFakeCryptoAdapter();
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('disk full'));
 
-    await expect(
-      startLinuxDoBrowserOtpAuth({
-        initialBaseline: BASELINE_A,
-        attemptId: 'attempt-save-fail',
-        now: () => 1_700_000_000_000,
-        crypto: adapter,
-        generateRandomHex: async () => 'nonce-save-fail-1234567890abcdef'
-      })
-    ).rejects.toThrow('disk full');
+    await expect(startAttempt(adapter, 'attempt-save-fail', 'nonce-save-fail-1234567890abcdef')).rejects.toThrow(
+      'disk full'
+    );
 
     expect(adapter.deleteKeyAlias).toHaveBeenCalledWith('wz_linuxdo_otp_rsa_attempt-save-fail');
     expect(keys.size).toBe(0);
@@ -319,23 +327,11 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
       return baseDecrypt(keyAlias, payloadB64, otpB64);
     });
 
-    const started = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-double-cb',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-double-cb-0123456789abcdef'
-    });
+    const started = await startAttempt(adapter, 'attempt-double-cb', 'nonce-double-cb-0123456789abcdef');
     const callbackUrl = makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, VALID_OTP);
 
-    const first = claimDiscourseAuthRedirectCallback(callbackUrl, {
-      now: () => 1_700_000_005_000,
-      crypto: adapter
-    });
-    const second = claimDiscourseAuthRedirectCallback(callbackUrl, {
-      now: () => 1_700_000_005_000,
-      crypto: adapter
-    });
+    const first = claimAt(adapter, callbackUrl, 1_700_000_005_000);
+    const second = claimAt(adapter, callbackUrl, 1_700_000_005_000);
 
     await vi.waitFor(() => expect(decryptCount).toBe(2));
     decryptGate.resolve();
@@ -377,20 +373,11 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
       return baseDecrypt(keyAlias, payloadB64, otpB64);
     });
 
-    const attemptA = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-alpha',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-alpha-0123456789abcdef0123'
-    });
+    const attemptA = await startAttempt(adapter, 'attempt-alpha', 'nonce-alpha-0123456789abcdef0123');
     const callbackAUrl = makeCallbackUrl({ key: VALID_API_KEY, nonce: attemptA.nonce }, VALID_OTP);
 
     // Callback A starts decrypting outside the serial queue.
-    const claimA = claimDiscourseAuthRedirectCallback(callbackAUrl, {
-      now: () => 1_700_000_002_000,
-      crypto: adapter
-    });
+    const claimA = claimAt(adapter, callbackAUrl, 1_700_000_002_000);
     await decryptEnteredA.promise;
 
     // User cancels A and immediately starts attempt B.
@@ -427,12 +414,7 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
     const otpB = 'abcdef0123456789abcdef0123456789';
     const keyB = '11223344556677889900aabbccddeeff';
     const callbackBUrl = makeCallbackUrl({ key: keyB, nonce: attemptB.nonce }, otpB);
-    await expect(
-      claimDiscourseAuthRedirectCallback(callbackBUrl, {
-        now: () => 1_700_000_005_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({
+    await expect(claimAt(adapter, callbackBUrl, 1_700_000_005_000)).resolves.toEqual({
       status: 'claimed',
       attemptId: 'attempt-bravo',
       otp: otpB,
@@ -445,31 +427,17 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
 
   it('rejects expired TTL both before load and when expiring during decryption', async () => {
     const { adapter, keys } = createFakeCryptoAdapter();
-    const started = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-expired-pre',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-expired-pre-0123456789abcd'
-    });
+    const started = await startAttempt(adapter, 'attempt-expired-pre', 'nonce-expired-pre-0123456789abcd');
     const url = makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, VALID_OTP);
 
-    await expect(
-      claimDiscourseAuthRedirectCallback(url, {
-        now: () => 1_700_000_000_000 + PENDING_LINUXDO_OTP_AUTH_TTL_MS,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'no-pending' });
+    await expect(claimAt(adapter, url, 1_700_000_000_000 + PENDING_LINUXDO_OTP_AUTH_TTL_MS)).resolves.toEqual({
+      status: 'ignored',
+      reason: 'no-pending'
+    });
     expect(adapter.decryptCallback).not.toHaveBeenCalled();
 
     // Now test expiring between snapshot load and CAS claim.
-    const started2 = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-expired-mid',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-expired-mid-0123456789abcd'
-    });
+    const started2 = await startAttempt(adapter, 'attempt-expired-mid', 'nonce-expired-mid-0123456789abcd');
     const url2 = makeCallbackUrl({ key: VALID_API_KEY, nonce: started2.nonce }, VALID_OTP);
     let clockCall = 0;
     const advancingClock = () => {
@@ -492,54 +460,22 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
 
   it('rejects invalid nonce, non-hex OTP, missing API key, or decrypt errors without destroying pending state', async () => {
     const { adapter, keys } = createFakeCryptoAdapter();
-    const started = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-validation',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-expected-0123456789abcdef0'
-    });
+    const started = await startAttempt(adapter, 'attempt-validation', 'nonce-expected-0123456789abcdef0');
 
-    // Wrong nonce.
-    await expect(
-      claimDiscourseAuthRedirectCallback(makeCallbackUrl({ key: VALID_API_KEY, nonce: 'wrong-nonce' }, VALID_OTP), {
-        now: () => 1_700_000_001_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'invalid-payload' });
-
-    // Non-hex OTP (path traversal / injection attempt).
-    await expect(
-      claimDiscourseAuthRedirectCallback(makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, '../evil?x=1'), {
-        now: () => 1_700_000_001_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'invalid-payload' });
-
-    // Too-short hex OTP.
-    await expect(
-      claimDiscourseAuthRedirectCallback(makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, 'abcd1234'), {
-        now: () => 1_700_000_001_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'invalid-payload' });
-
-    // Empty API key.
-    await expect(
-      claimDiscourseAuthRedirectCallback(makeCallbackUrl({ key: '', nonce: started.nonce }, VALID_OTP), {
-        now: () => 1_700_000_001_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'invalid-payload' });
-
-    // Decrypt failure (e.g., forged ciphertext).
+    const valid = { key: VALID_API_KEY, nonce: started.nonce };
+    const claim = (payload: typeof valid, otp: string) =>
+      claimAt(adapter, makeCallbackUrl(payload, otp), 1_700_000_001_000);
+    for (const [payload, otp] of [
+      [{ ...valid, nonce: 'wrong-nonce' }, VALID_OTP],
+      [valid, '../evil?x=1'],
+      [valid, 'abcd1234'],
+      [{ ...valid, key: '' }, VALID_OTP]
+    ] as const) {
+      await expect(claim(payload, otp)).resolves.toEqual({ status: 'ignored', reason: 'invalid-payload' });
+      expect(keys.has(started.keyAlias)).toBe(true);
+    }
     vi.mocked(adapter.decryptCallback).mockRejectedValueOnce(new Error('bad padding'));
-    await expect(
-      claimDiscourseAuthRedirectCallback(makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, VALID_OTP), {
-        now: () => 1_700_000_001_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'decrypt-failed' });
+    await expect(claim(valid, VALID_OTP)).resolves.toEqual({ status: 'ignored', reason: 'decrypt-failed' });
 
     // Pending record and keyAlias remain intact for the genuine callback.
     expect(adapter.deleteKeyAlias).not.toHaveBeenCalled();
@@ -549,19 +485,10 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
 
   it('fails closed after process kill between claim and redemption with zero plaintext OTP or API key on disk', async () => {
     const { adapter, keys } = createFakeCryptoAdapter();
-    const started = await startLinuxDoBrowserOtpAuth({
-      initialBaseline: BASELINE_A,
-      attemptId: 'attempt-kill-after-claim',
-      now: () => 1_700_000_000_000,
-      crypto: adapter,
-      generateRandomHex: async () => 'nonce-kill-0123456789abcdef01234'
-    });
+    const started = await startAttempt(adapter, 'attempt-kill-after-claim', 'nonce-kill-0123456789abcdef01234');
     const callbackUrl = makeCallbackUrl({ key: VALID_API_KEY, nonce: started.nonce }, VALID_OTP);
 
-    const claimed = await claimDiscourseAuthRedirectCallback(callbackUrl, {
-      now: () => 1_700_000_005_000,
-      crypto: adapter
-    });
+    const claimed = await claimAt(adapter, callbackUrl, 1_700_000_005_000);
     expect(claimed.status).toBe('claimed');
 
     // Simulate process death immediately after claim, before Stage 2 redemption.
@@ -573,12 +500,10 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
     expect(keys.has(started.keyAlias)).toBe(false);
 
     // Cold-start replay of the same deep link fails closed (read-only reconcile takes over at startup).
-    await expect(
-      claimDiscourseAuthRedirectCallback(callbackUrl, {
-        now: () => 1_700_000_010_000,
-        crypto: adapter
-      })
-    ).resolves.toEqual({ status: 'ignored', reason: 'no-pending' });
+    await expect(claimAt(adapter, callbackUrl, 1_700_000_010_000)).resolves.toEqual({
+      status: 'ignored',
+      reason: 'no-pending'
+    });
   });
 
   it('best-effort revokes User-Api-Key via POST /user-api-key/revoke without ever throwing', async () => {

@@ -4,6 +4,8 @@
 
 ## 1. 架构与抽象
 
+- 跨模块重构先从用户操作和正确结果推导谁作决定、谁接收结果、何时结束，再用旧实现、测试和历史故障找反例。用一次具体的需求变化检验职责划分。例如搜索结果改成分组展示时，删帖逻辑应当无需理解新的分组结构。
+- 涉及缓存、异步任务或资源复用时，沿创建、持有、使用、失效、释放和再次进入追踪同一对象。核对谁限制持有量、谁在取消或退出后释放资源，以及迟到的结果能否影响下一次操作。
 - 按职责/变化原因拆分，不按行数；越界从根因修，不加文件豁免或行数/props 门禁。
 - 纯重构保持用户可见行为和对外接口不变，兼容已有数据。跨模块时分阶段迁移调用方，每个阶段都要能独立验证。相关入口通过验证且没有剩余依赖后，再删除旧实现。
 - 仅语义、生命周期、权限与错误处理一致时共用实现；单一实现不预造注册表/工厂（第二 Discourse 站接入时再提升）。
@@ -54,6 +56,8 @@
 
 ## 4. 原站实测事实
 
+- 2026-12-21 在主模拟器只读核对 linux.do 公开主题。楼层的 `can_boost` 为布尔值，`boosts[]` 中的 `can_delete` 可为 `null`。保留加电内容，仅显式 `true` 开放删除。上游[加电控制器](https://github.com/discourse/discourse-boosts/blob/4b93fdb5748db05a633b234bb7ee69fc8a6f32e8/app/controllers/discourse_boosts/boosts_controller.rb#L7-L45)创建成功时直接返回[加电对象](https://github.com/discourse/discourse-boosts/blob/4b93fdb5748db05a633b234bb7ee69fc8a6f32e8/app/serializers/discourse_boosts/boost_serializer.rb)，删除成功时返回 HTTP 204。未在原站执行创建或删除，其他不明确的回执保留待核对状态。
+
 - 2026-12-16 核对 linux.do 的[新话题事件](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/app/models/topic_tracking_state.rb)与[横幅加载逻辑](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/frontend/discourse/app/models/topic-list.ts#L357-L388)。原站一次提交 34 个话题 ID 时只返回 30 条，随即清除该次提示。客户端「最新」保留 `order=created&ascending=false`，只统计 MessageBus 的 `/new` 频道中的 `new_topic`。[分类列表包含子分类](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/lib/topic_query.rb#L852-L867)，新帖提示按相同范围筛选。游客匿名长轮询，登录后只向已核对的 `https://ping.ldstatic.com` 发送站点提供的共享会话头。
 - 新帖订阅最多保留 60 个候选。消息只能证明发过帖。回到前台或在前台收到消息后，客户端按当前身份和分类用 `topic_ids` 查询实际可见的帖子，排除已在列表里的帖子。若成功返回不足 30 条且仍缺少 ID，分别等待 600 ms、1,500 ms 后只复查缺少的 ID，最多两次。站点的[网盘资源分类](https://linux.do/t/topic/870439)默认不进入首页信息流，游客也可能收到这类消息，不按分类编号硬编码例外。
 - 订阅受阻后，用户完成验证或当前列表成功重新读取首屏可恢复订阅。自动重读与手动刷新按同一规则判断。翻页、本地插入和验证前已经开始的旧请求都不能解除新出现的阻断。
@@ -84,14 +88,15 @@
 ## 5. 测试、真机与发布
 
 - **正式交付**。以 `npm run release:android` 成功输出的本次目录为准。Gradle 在独立目录构建 arm64 APK。冒烟设备使用 x86_64 时，同一次组装额外生成该架构的 APK。脚本按 `versionCode` 和诊断构建标识 `buildId` 在 `dist/android` 下创建目录，通过同一次目录更名交付已验证的 arm64 APK 和 `release-manifest.json`。清单、应用和本机符号归档使用同一 `buildId`。
-- **本机冒烟**。开发签名包单独保留在生成目录外，最后更新，更新失败时撤回本次交付和符号归档。`npm run smoke:android` 默认读取 `dist/android/smoke/app-x86_64-smoke-dev.apk`。使用 arm64 冒烟包或普通本地构建时，显式传入 `dist/android/smoke/app-arm64-v8a-smoke-dev.apk` 或本地 `app-release.apk` 的路径。
+- **本机冒烟**。开发签名包单独保留在生成目录外，最后更新，更新失败时撤回本次交付和符号归档。`npm run smoke:android` 默认读取 `dist/android/smoke/app-x86_64-smoke-dev.apk`。使用 arm64 冒烟包或普通本地构建时，显式传入 `dist/android/smoke/app-arm64-v8a-smoke-dev.apk` 或 `npm run build:android:test` 生成的包路径。普通、发布与专项包按构建用途、入口、源码、补丁和 APK 摘要区分。历史对照须显式注明，详见[当前验收范围](current-state.md#先核对输入和证据)。
 - **构建环境**。设备验证和发布流程共用环境过滤规则，移除继承的入口、Metro 覆盖项和发布签名变量，包括对应的 Gradle 项目属性环境变量。含有这些覆盖项的 JVM 参数变量整项移除，避免启动日志打印敏感值。正式组装时仅注入已核验的签名配置。
 
 - **存储验证隔离**。只有带私有验证标记的构建才能使用验证库。通过 Room 已有连接核对旧版 AsyncStorage 的实际路径，核对失败时停止写入。不要再用 `expo-sqlite` 打开同一个文件。两份 SQLite 无法共享文件锁记录，关闭一方可能删除另一方仍在使用的 WAL 和 SHM 文件。见 [SQLite 的说明](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application)和 [Expo 在 iOS 上的同类案例](https://github.com/beebeeb-io/mobile/pull/185)。
 
 - 代码评审聚焦用户指定的风险和受影响的调用链，区分已证实的缺陷和待验证的风险。修复已授权的问题后，按原触发条件逐项复查，并检查共用入口是否出现回归。
-- 同一行为的核心断言集中在能可靠发现回归的最低测试层，覆盖正常路径和相关边界。上层测试只补充该层才能验证的行为。
-- 使用隔离数据且不访问真站的本地测试可直接运行。先选能覆盖改动风险的最小测试集，修复本次改动引入的失败后重跑相关用例。单层通过不能替代其他层的验证、完整门禁或设备验收。
+- 用断言验证正常操作、异常路径和边界条件下用户可观察的正确结果。例如[连续两次跳到同一楼层](../tests/ui/topic/topic-reading-entry.test.tsx)时，第一次的定位反馈迟到，第二次定位仍须等列表确认本次目标可见才完成。同一行为的核心断言集中在能可靠发现回归的最低测试层。上层测试只补充该层才能验证的行为。
+- 使用隔离数据且不访问真站的本地测试可直接运行。在约定的验证阶段和执行顺序内，先选能覆盖改动风险的最小测试集，优先跑最可能推翻方案的高风险场景。出现严重异常时先保留现场，必要时用同条件旧版或受控反例区分本次回归、既有缺陷、验收误判和环境阻塞。
+- 修复本次改动引入的失败后重跑相关用例。对已通过的检查，只有相关改动、新失败或证据缺口才需要追加复验。单层通过不能替代其他层的验证、完整门禁或设备验收。
 - 删除或合并高风险测试前，先确认保留的用例能因原缺陷而失败。随机顺序下的失败用原 `seed` 复现并修复根因，禁止用固定顺序或延长超时掩盖问题。
 - 修改 `patches/*.patch` 后，在干净的依赖副本上验证补丁能正向应用。直接运行 Gradle 前先执行 `npm run build:composer`。Windows 编译 Hermes 需 VS x64 Native Tools。
 - 登出用独立 AVD（禁 App 内伪造/滤 Cookie）；`--approve-baseline` 须人工审；用户给主题链接用 `exp+wz-android://open-topic?url=<encoded>` 直达；Live 永排编删他人/既有帖、NodeSeek 反对、备份上云、发真图草稿、清登录与未批更新；可逆写操作须复原，结果分 `LIVE_PASS`/`NOT_VERIFIED`/`BLOCKED_BY_ENV`/失败报告。

@@ -1,9 +1,13 @@
+import { inactiveReading } from '../../helpers/reading';
+import { checkedAccountSnapshot } from '../../helpers/accountSessions';
+import { queryPlan, testReadAccess } from '../../helpers/readPlans';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { actStart, actAndWait } from '../../helpers/actAndWait';
 import { createRoot } from 'test-renderer';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { useAppRuntime } from '@/app/useAppRuntime';
+import { navigationRef } from '@/app/appNavigation';
 import { AppComposition } from '@/app/AppComposition';
 import { AppNavigator } from '@/app/AppNavigator';
 import * as appRoutesModule from '@/app/AppRoutes';
@@ -95,17 +99,24 @@ let mockSessionsReady = true;
 let mockInitialForegroundReady = false;
 let mockFeedContentReady = false;
 let mockScreen = 'feed';
-let mockDiscourseReading: ReadGateway['reading'];
+let mockDiscourseReading: ReadGateway['reading'] | undefined;
 const mockReadGateway = {
+  reading: inactiveReading(),
+  getReadingBatch: async () => [],
+  getTopic: jest.fn(),
+  getUserDetails: jest.fn(),
   getEmojiUrls: jest.fn(),
-  getReadPlan: (...[source, operation]: Parameters<ReadGateway['getReadPlan']>) => ({
+  ...testReadAccess((source, operation) => ({
     source,
     operation,
     state: 'ready',
+    lane: 'public',
+    transport: 'native-no-cookie',
+    sessionEpoch: source === 'v2ex' ? 0 : mockForumSessionEpochs[source],
     cacheScope: 'public:fixture'
-  }),
+  })),
   getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-  getCategories: jest.fn(async () => ({ items: [], errors: {} }))
+  getCategories: jest.fn<ReadGateway['getCategories']>(async () => ({ items: [], errors: {} }))
 };
 let mockForumSessionEpochs = { linuxdo: 7, nodeseek: 7, yaohuo: 7 };
 const mockOnFeedInitialContentReady = jest.fn(() => {
@@ -131,7 +142,6 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
       onReady: mockHandleNavigationReady,
       onScreenChange: jest.fn(),
       openUserRoute: jest.fn(),
-      sharedScreen: mockScreen,
       subscribeNavigation: () => () => undefined,
       width: 400
     };
@@ -149,9 +159,20 @@ jest.mock('@/app/useReaderRuntime', () => ({
     const { createEmptyReaderData } =
       jest.requireActual<typeof import('@/domain/reader/readerData')>('@/domain/reader/readerData');
     const readerData = (mockReaderData ||= createEmptyReaderData());
+    const { projectReaderSources, commitContentSources } = jest.requireActual<
+      typeof import('@/domain/reader/contentSourcePreferences')
+    >('@/domain/reader/contentSourcePreferences');
+    const ReactModule = require('react') as typeof React;
+    const preferences = readerData.settings.contentSources;
+    const trusted = mockReaderDataLoaded;
+    const contentSources = ReactModule.useMemo(
+      () => projectReaderSources(preferences, trusted ? commitContentSources(preferences) : undefined),
+      [preferences, trusted]
+    );
     return {
       commitReaderData: jest.fn(),
-      committedContentSources: { preferences: readerData.settings.contentSources, disableCounts: {} },
+      updateSettings: jest.fn(),
+      contentSources,
       readerData,
       readerDataLoaded: mockReaderDataLoaded,
       readerStatus: mockReaderDataLoaded ? 'ready' : 'loading',
@@ -184,6 +205,12 @@ jest.mock('@/platform/network/useNetworkProxyRuntime', () => ({
       applyStatus: 'loading',
       deleteProxyProfile: jest.fn(),
       ensureNetworkProxyReady: mockEnsureNetworkProxyReady,
+      readCurrentNetworkProxyStatus:
+        (): import('@/platform/network/useNetworkProxyRuntime').CurrentNetworkProxyStatus => ({
+          mode: 'system',
+          applyKind: mockNetworkReady ? 'applied' : 'loading',
+          blockMessage: mockNetworkReady ? '' : '代理状态读取中。'
+        }),
       loaded: mockNetworkReady,
       networkProxyFetcher: mockNetworkFetcher,
       proxyState: { enabled: false, activeId: null, profiles: [] },
@@ -210,7 +237,7 @@ jest.mock('@/features/account/useAccountRuntime', () => ({
     return {
       center: {
         linuxDoCredit: { open: jest.fn(), connectSilently: jest.fn(), busy: false },
-        account: {
+        linuxDoLevel: {
           linuxDoLevelBusy: false,
           linuxDoLevelError: '',
           linuxDoLevelProfile: null,
@@ -237,6 +264,7 @@ jest.mock('@/features/account/useAccountRuntime', () => ({
         linuxDoVerificationVisible: false,
         requestNodeSeekVerification: jest.fn(),
         showLinuxDoVerification: mockShowLinuxDoVerification,
+        requestYaohuoVerification: jest.fn(() => true),
         showYaohuoLogin: jest.fn(),
         surfaces: { linuxdo: false, linuxdoCredit: false, nodeseek: false, yaohuo: false }
       },
@@ -377,27 +405,27 @@ describe('app runtime startup', () => {
     try {
       card(createTestTopic('v2ex', '1', { title }));
       const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      const showCard = async (id: string, title: string, scene?: 'favorites' | 'history') => {
+        card(createTestTopic('linuxdo', id, { title }), scene);
+        await app.rerender(<AppComposition />);
+      };
       expect(app.getByText(/:bili_057:/)).toBeTruthy();
-      card(createTestTopic('linuxdo', '2', { title: '普通标题 😂' }));
-      await app.rerender(<AppComposition />);
+      await showCard('2', '普通标题 😂');
       expect(app.getByText('普通标题 😂')).toBeTruthy();
       const technical =
         '10:00:59 redis:key:value https://example.com:8080/a:top:b https://example.com/:top_arrow:/ ' +
         'https://[::1]/wiki/Foo_(bar)/:key:/ www.example.com/([([(/:key:/ ' +
         '配置:redis:key:问题 求助:redis:key: std::new::ok C++:new:中文 求助:如何解决:问题';
-      card(createTestTopic('linuxdo', '4', { title: technical }));
-      await app.rerender(<AppComposition />);
+      await showCard('4', technical);
       expect(app.getByText(technical)).toBeTruthy();
       expect(read).not.toHaveBeenCalled();
       for (const scene of ['favorites', 'history'] as const) {
-        card(createTestTopic('linuxdo', '3', { title }), scene);
-        await app.rerender(<AppComposition />);
+        await showCard('3', title, scene);
         expect(app.getByText(/:bili_057:/)).toBeTruthy();
       }
       expect(read).not.toHaveBeenCalled();
       expect(appQueryClient.getQueryState(forumQueryKeys.emojiUrls('linuxdo'))).toBeUndefined();
-      card(createTestTopic('linuxdo', '3371881', { title }));
-      await app.rerender(<AppComposition />);
+      await showCard('3371881', title);
       await waitFor(() =>
         expect(app.getByLabelText(':bili_057:')).toHaveProp(
           'source',
@@ -408,11 +436,9 @@ describe('app runtime startup', () => {
       expect(app.getByText('纪念')).toHaveStyle({ fontWeight: '700' });
       expect(app.getByText(/:unknown:/)).toBeTruthy();
       expect(app.getByRole('button', { name: /纪念一下 :bili_057:/ })).toBeTruthy();
-      card(createTestTopic('linuxdo', '3', { title: '再来一次 :bili_057::bili_057:' }));
-      await app.rerender(<AppComposition />);
+      await showCard('3', '再来一次 :bili_057::bili_057:');
       expect(app.getAllByLabelText(':bili_057:')).toHaveLength(2);
-      card(createTestTopic('linuxdo', '5', { title: technical + ' :+1:t3:' }));
-      await app.rerender(<AppComposition />);
+      await showCard('5', technical + ' :+1:t3:');
       expect(app.getByText(technical)).toBeTruthy();
       expect(app.getByLabelText(':+1:t3:')).toHaveProp(
         'source',
@@ -421,8 +447,7 @@ describe('app runtime startup', () => {
         ])
       );
       for (const scene of ['favorites', 'history'] as const) {
-        card(createTestTopic('linuxdo', '3', { title }), scene);
-        await app.rerender(<AppComposition />);
+        await showCard('3', title, scene);
         expect(app.getByLabelText(':bili_057:')).toBeTruthy();
       }
       expect(read).toHaveBeenCalledTimes(1);
@@ -432,23 +457,40 @@ describe('app runtime startup', () => {
     }
   });
 
-  it('renders list title emojis after punctuation, time, and unrecognized shortcodes', async () => {
-    const title = '求助:如何解决:bili_057: 10:00:bili_057: :unknown:bili_057:';
-    const topic = createTestTopic('linuxdo', '6', { title });
-    const key = forumQueryKeys.emojiUrls('linuxdo');
-    appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+  function enableOnly(source: Topic['source']) {
+    mockReaderData = createEmptyReaderData();
+    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((item) => ({
+      ...item,
+      enabled: item.source === source
+    }));
+  }
+
+  async function withTopicCard(topic: Topic, verify: (app: Awaited<ReturnType<typeof render>>) => Promise<void>) {
     const routes = jest
       .spyOn(appRoutesModule, 'AppRoutes')
       .mockImplementation(({ feedRouteRuntime }) => (
         <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
       ));
     try {
-      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
-      expect(app.getAllByLabelText(':bili_057:')).toHaveLength(3);
-      expect(app.getByText(/求助:如何解决 10:00 :unknown/)).toBeTruthy();
+      await verify(await render(<AppComposition />, { wrapper: QueryTestWrapper }));
     } finally {
       routes.mockRestore();
     }
+  }
+
+  function renderAppWithRevision() {
+    return renderHook((_props: { revision: number }) => useAppRuntime(), { initialProps: { revision: 0 } });
+  }
+
+  it('renders list title emojis after punctuation, time, and unrecognized shortcodes', async () => {
+    const title = '求助:如何解决:bili_057: 10:00:bili_057: :unknown:bili_057:';
+    const topic = createTestTopic('linuxdo', '6', { title });
+    const key = forumQueryKeys.emojiUrls('linuxdo');
+    appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+    await withTopicCard(topic, async (app) => {
+      expect(app.getAllByLabelText(':bili_057:')).toHaveLength(3);
+      expect(app.getByText(/求助:如何解决 10:00 :unknown/)).toBeTruthy();
+    });
   });
 
   it('keeps technical identifiers and URL paths intact alongside real title emojis', async () => {
@@ -466,13 +508,7 @@ describe('app runtime startup', () => {
       piñata: 'https://linux.do/images/emoji/twemoji/pi%C3%B1ata.png?v=16',
       bili_057: 'https://cdn3.ldstatic.com/bili.png'
     });
-    const routes = jest
-      .spyOn(appRoutesModule, 'AppRoutes')
-      .mockImplementation(({ feedRouteRuntime }) => (
-        <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
-      ));
-    try {
-      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+    await withTopicCard(topic, async (app) => {
       expect(app.queryByLabelText(':new_button:')).toBeNull();
       expect(
         app.getByText(technical + ' English 正常相邻 (https://example.com) [https://example.com] :unknown: :unknown:')
@@ -481,9 +517,7 @@ describe('app runtime startup', () => {
       expect(app.getByLabelText(':SMILEY:')).toBeTruthy();
       expect(app.getAllByLabelText(':key:')).toHaveLength(2);
       expect(app.getAllByLabelText(':bili_057:')).toHaveLength(4);
-    } finally {
-      routes.mockRestore();
-    }
+    });
   });
 
   it('keeps optional list emoji requests out of startup and local history and stops after a challenge', async () => {
@@ -492,39 +526,33 @@ describe('app runtime startup', () => {
     const read = mockReadGateway.getEmojiUrls.mockReset().mockImplementation(async () => {
       throw Object.assign(new Error('验证'), { reason: 'cloudflare', kind: 'verification-required' });
     });
-    const routes = jest
-      .spyOn(appRoutesModule, 'AppRoutes')
-      .mockImplementation(({ feedRouteRuntime }) => (
-        <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
-      ));
     try {
-      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
-      expect(app.getByText(topic.title)).toBeTruthy();
-      expect(read).not.toHaveBeenCalled();
-      mockFeedContentReady = true;
-      mockInitialForegroundReady = true;
-      mockScreen = 'library';
-      await app.rerender(<AppComposition />);
-      expect(read).not.toHaveBeenCalled();
-      mockScreen = 'feed';
-      await app.rerender(<AppComposition />);
-      expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo', background: true }));
-      await waitFor(() => expect(appQueryClient.getQueryState(key)?.status).toBe('error'));
-      mockScreen = 'library';
-      await app.rerender(<AppComposition />);
-      mockScreen = 'feed';
-      await app.rerender(<AppComposition />);
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(mockShowLinuxDoVerification).not.toHaveBeenCalled();
-      await act(async () => {
-        appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+      await withTopicCard(topic, async (app) => {
+        const showScreen = async (screen: 'library' | 'feed') => {
+          mockScreen = screen;
+          await app.rerender(<AppComposition />);
+        };
+        expect(app.getByText(topic.title)).toBeTruthy();
+        expect(read).not.toHaveBeenCalled();
+        mockFeedContentReady = true;
+        mockInitialForegroundReady = true;
+        await showScreen('library');
+        expect(read).not.toHaveBeenCalled();
+        await showScreen('feed');
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo', background: true }));
+        await waitFor(() => expect(appQueryClient.getQueryState(key)?.status).toBe('error'));
+        await showScreen('library');
+        await showScreen('feed');
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(mockShowLinuxDoVerification).not.toHaveBeenCalled();
+        await act(async () => {
+          appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+        });
+        await waitFor(() => expect(app.getByLabelText(':bili_057:')).toBeTruthy());
+        await showScreen('library');
+        expect(app.getByLabelText(':bili_057:')).toBeTruthy();
       });
-      await waitFor(() => expect(app.getByLabelText(':bili_057:')).toBeTruthy());
-      mockScreen = 'library';
-      await app.rerender(<AppComposition />);
-      expect(app.getByLabelText(':bili_057:')).toBeTruthy();
     } finally {
-      routes.mockRestore();
       read.mockReset();
     }
   });
@@ -532,41 +560,44 @@ describe('app runtime startup', () => {
   it('resolves the deferred tabs and More destinations to their production routes', async () => {
     const navigator = jest.mocked(AppNavigator).mockClear();
     await render(<AppComposition />, { wrapper: QueryTestWrapper });
-    const routes = navigator.mock.calls.at(-1)![0];
-    expect(routes.getMoreRoute()).toBe(MoreRoute);
-    expect(routes.getSearchRoute()).toBe(SearchRoute);
-    expect(routes.getNotificationsRoute()).toBe(NotificationsRoute);
-    expect(routes.getLibraryRoute()).toBe(LibraryRoute);
-    expect(routes.getReadingSettingsRoute()).toBe(ReadingSettingsRoute);
-    expect(routes.getNetworkSettingsRoute()).toBe(NetworkSettingsRoute);
-    expect(routes.getNodeSeekCreditsRoute()).toBe(NodeSeekCreditsRoute);
-    expect(routes.getLinuxDoCreditRoute()).toBe(LinuxDoCreditRoute);
-    expect(routes.getLinuxDoStoreRoute()).toBe(StoreRoute);
+    const { loaders } = navigator.mock.calls.at(-1)![0];
+    expect(loaders.more()).toBe(MoreRoute);
+    expect(loaders.search()).toBe(SearchRoute);
+    expect(loaders.notifications()).toBe(NotificationsRoute);
+    expect(loaders.Library()).toBe(LibraryRoute);
+    expect(loaders.ReadingSettings()).toBe(ReadingSettingsRoute);
+    expect(loaders.NetworkSettings()).toBe(NetworkSettingsRoute);
+    expect(loaders.NodeSeekCredits()).toBe(NodeSeekCreditsRoute);
+    expect(loaders.LinuxDoCredit()).toBe(LinuxDoCreditRoute);
+    expect(loaders.LinuxDoStore()).toBe(StoreRoute);
   });
 
-  it('keeps unchanged warm catalogs out of the root commit when a reader regains focus', async () => {
-    mockFeedContentReady = true;
-    mockReaderData = createEmptyReaderData();
-    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((item) => ({
-      ...item,
-      enabled: item.source === 'v2ex'
-    }));
-    const key = forumQueryKeys.categories('v2ex', mockForumSessionEpochs, undefined, 'public:fixture');
+  it('resumes the shared catalog on return and delivers changed categories to both lists in one update', async () => {
+    enableOnly('v2ex');
+    const key = forumQueryKeys.categories(queryPlan('v2ex', 'categories', 'public:fixture'));
     const category = { id: 'general', source: 'v2ex', name: '分类' };
     appQueryClient.setQueryData(key, { items: [category], errors: {} });
     const routes = jest.spyOn(appRoutesModule, 'AppRoutes').mockImplementation(() => <></>);
+    type Lifecycle = typeof import('@/app/useAppLifecycleRuntime');
+    const lifecycle = jest
+      .spyOn(jest.requireMock<Lifecycle>('@/app/useAppLifecycleRuntime'), 'useAppLifecycleRuntime')
+      .mockImplementation(jest.requireActual<Lifecycle>('@/app/useAppLifecycleRuntime').useAppLifecycleRuntime);
+    const route = jest.spyOn(navigationRef, 'getCurrentRoute').mockReturnValue(undefined);
     try {
-      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      await render(<AppComposition />, { wrapper: QueryTestWrapper });
       const current = () => routes.mock.calls.at(-1)?.[0];
       await waitFor(() => expect(current()?.feedRouteRuntime.catalogCategories).toEqual([category]));
-      mockScreen = 'topic';
-      await app.rerender(<AppComposition />);
+      const catalog = () => appQueryClient.getQueryCache().find({ queryKey: key })?.isActive();
+      await act(async () => current()!.feedRouteRuntime.onInitialContentReady());
+      expect(catalog()).toBe(true);
+      await act(async () => current()!.onScreenChange('topic', 'topic-1'));
+      expect(catalog()).toBe(false);
       const before = mockUseAccountRuntime.mock.calls.length;
       const beforeRoutes = routes.mock.calls.length;
-      mockScreen = 'feed';
-      await app.rerender(<AppComposition />);
-      expect(mockUseAccountRuntime.mock.calls.length - before).toBe(1);
-      expect(routes.mock.calls.length - beforeRoutes).toBe(1);
+      await act(async () => current()!.onScreenChange('feed', 'feed-1'));
+      expect(catalog()).toBe(true);
+      expect(mockUseAccountRuntime).toHaveBeenCalledTimes(before);
+      expect(routes).toHaveBeenCalledTimes(beforeRoutes);
       expect(current()?.searchRouteRuntime.catalogCategories).toEqual([category]);
       const updated = { ...category, name: '更新的分类' };
       await act(async () => {
@@ -574,9 +605,18 @@ describe('app runtime startup', () => {
       });
       await waitFor(() => expect(current()?.searchRouteRuntime.catalogCategories).toEqual([updated]));
       expect(current()?.feedRouteRuntime.catalogCategories).toEqual([updated]);
-      expect(mockUseAccountRuntime.mock.calls.length - before).toBe(1);
-      expect(routes.mock.calls.length - beforeRoutes).toBe(2);
+      expect(mockUseAccountRuntime).toHaveBeenCalledTimes(before);
+      expect(routes).toHaveBeenCalledTimes(beforeRoutes + 1);
+
+      await act(async () => current()!.onScreenChange('more', 'more-1'));
+      expect(catalog()).toBe(false);
+      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: true }));
+      await act(async () => current()!.onScreenChange('search', 'search-1'));
+      expect(catalog()).toBe(true);
+      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: false }));
     } finally {
+      route.mockRestore();
+      lifecycle.mockRestore();
       routes.mockRestore();
     }
   });
@@ -593,7 +633,14 @@ describe('app runtime startup', () => {
       [first, originalEpochs],
       [next, nextEpochs]
     ] as const) {
-      const key = forumQueryKeys.categories(category.source, epochs, undefined, 'public:fixture');
+      const key = forumQueryKeys.categories(
+        queryPlan(
+          category.source,
+          'categories',
+          'public:fixture',
+          category.source === 'v2ex' ? 0 : epochs[category.source]
+        )
+      );
       appQueryClient.setQueryData(key, { items: [category], errors: {} });
     }
     function choose(source: 'v2ex' | 'linuxdo') {
@@ -631,6 +678,31 @@ describe('app runtime startup', () => {
     }
   });
 
+  it('gives each reading route only its own data operations', async () => {
+    mockStableBoundaries = true;
+    mockActualAccount = true;
+    mockActualReader = true;
+    const state = createEmptyReaderState();
+    state.settings.contentSources = state.settings.contentSources.map((entry) => ({ ...entry, enabled: false }));
+    mockLoadReader.mockResolvedValue(state);
+    const { result } = await renderAppWithRevision();
+    await waitFor(() => expect(result.current.routes).not.toBeNull());
+    const { feedRouteRuntime, searchRouteRuntime, userRouteRuntime, libraryRouteRuntime } = result.current.routes!;
+    const feed = feedRouteRuntime.account.readGateway;
+    const search = searchRouteRuntime.account.readGateway;
+    const user = userRouteRuntime.account.readGateway;
+    expect(feed.getFeed).toEqual(expect.any(Function));
+    expect(search.searchTopics).toEqual(expect.any(Function));
+    expect(user.getUserDetails).toEqual(expect.any(Function));
+    expect(libraryRouteRuntime.readingGateway?.getReadingBatch).toEqual(expect.any(Function));
+    expect(feed).not.toHaveProperty('searchTopics');
+    expect(search).not.toHaveProperty('getUserDetails');
+    expect(user).not.toHaveProperty('getFeed');
+    expect(libraryRouteRuntime.readingGateway).not.toHaveProperty('getTopic');
+    for (const gateway of [feed, search, user, libraryRouteRuntime.readingGateway])
+      expect(gateway).not.toHaveProperty('getTopicEditContext');
+  });
+
   it('preserves More account and utility inputs through real account runtime progress renders', async () => {
     mockStableBoundaries = true;
     mockActualAccount = true;
@@ -638,19 +710,13 @@ describe('app runtime startup', () => {
     const state = createEmptyReaderState();
     state.settings.contentSources = state.settings.contentSources.map((entry) => ({ ...entry, enabled: false }));
     mockLoadReader.mockResolvedValue(state);
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
-    await waitFor(() => expect(hook.result.current.routes).not.toBeNull());
-    const original = hook.result.current.routes!.moreRouteRuntime;
+    const { result: app, rerender } = await renderAppWithRevision();
+    await waitFor(() => expect(app.current.routes).not.toBeNull());
+    const original = app.current.routes!.moreRouteRuntime;
     for (let percent = 10; percent <= 100; percent += 10) {
       mockUpdateProgress = formatAppUpdateDownloadProgress('2.0.0', percent, 100);
-      await act(async () => hook.rerender({ revision: percent }));
-      const current = hook.result.current.routes!.moreRouteRuntime;
+      await act(async () => rerender({ revision: percent }));
+      const current = app.current.routes!.moreRouteRuntime;
       expect(current.update.downloadProgress.getSnapshot()?.percent).toBe(percent);
       expect(current.account).toBe(original.account);
       expect(current.proxy).toBe(original.proxy);
@@ -662,8 +728,8 @@ describe('app runtime startup', () => {
         accountSessionSnapshotFromEvent(createAccountSessionSnapshot('linuxdo'), { type: 'login-expired' })
       );
     });
-    await waitFor(() => expect(hook.result.current.routes!.moreRouteRuntime.account).not.toBe(original.account));
-    expect(hook.result.current.routes!.moreRouteRuntime.account.read.sessions.linuxdo.status).toBe('expired');
+    await waitFor(() => expect(app.current.routes!.moreRouteRuntime.account).not.toBe(original.account));
+    expect(app.current.routes!.moreRouteRuntime.account.read.sessions.linuxdo.status).toBe('expired');
   });
 
   it.each([
@@ -678,11 +744,7 @@ describe('app runtime startup', () => {
     mockActualNotifications = entry === 'notifications';
     mockInitialForegroundReady = true;
     mockNetworkReady = true;
-    mockReaderData = createEmptyReaderData();
-    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((item) => ({
-      ...item,
-      enabled: item.source === site
-    }));
+    enableOnly(site);
     await AsyncStorage.setItem('account-session.migration.v1', '1');
     await saveAccountSessionSnapshot({ ...createAccountSessionSnapshot(site), identityTrust: 'none' });
     const storage = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
@@ -730,19 +792,9 @@ describe('app runtime startup', () => {
     mockActualNotifications = true;
     mockNetworkReady = true;
     mockInitialForegroundReady = true;
-    mockReaderData = createEmptyReaderData();
-    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((entry) => ({
-      ...entry,
-      enabled: entry.source === 'nodeseek'
-    }));
+    enableOnly('nodeseek');
     await AsyncStorage.setItem('account-session.migration.v1', '1');
-    await saveAccountSessionSnapshot(
-      accountSessionSnapshotFromEvent(createAccountSessionSnapshot('nodeseek'), {
-        type: 'session-updated',
-        loggedIn: true,
-        currentUser: testForumUser('nodeseek', '42', 'alice')
-      })
-    );
+    await saveAccountSessionSnapshot(checkedAccountSnapshot('nodeseek', testForumUser('nodeseek', '42', 'alice')));
     const userAgentRead = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
     const permissionChecks: ReturnType<typeof Promise.withResolvers<boolean>>[] = [];
     jest.mocked(notificationPermissionGranted).mockImplementation(() => {
@@ -802,8 +854,7 @@ describe('app runtime startup', () => {
         )
       );
       await completeDocument('/api/notification/unread-count', { atMe: 1, reply: 2, message: 0 });
-      await waitFor(() => expect(runtime.routes!.notificationRouteRuntime.unreadTotal).toBe(3));
-      expect(runtime.routes!.moreBadgeState).toBe('messages');
+      await waitFor(() => expect(runtime.routes!.moreBadgeState).toBe('messages'));
       const { pending: list } = await actStart(() =>
         runtime.routes!.notificationRouteRuntime.gateway.listPage('nodeseek', {
           categoryId: 'mentions',
@@ -826,8 +877,7 @@ describe('app runtime startup', () => {
       const { pending: refresh } = await actStart(() => runtime.routes!.notificationRouteRuntime.refreshSnapshots());
       await completeDocument('/api/notification/unread-count', { atMe: 0, reply: 0, message: 0 });
       await actAndWait(() => refresh);
-      await waitFor(() => expect(runtime.routes!.notificationRouteRuntime.unreadTotal).toBe(0));
-      expect(runtime.routes!.moreBadgeState).toBe('none');
+      await waitFor(() => expect(runtime.routes!.moreBadgeState).toBe('none'));
       const notificationFetcher = mockUseNotificationsRuntime.mock.calls.at(-1)![0].fetcher;
       for (const url of ['https://linux.do/notifications.json', 'https://yaohuo.me/bbs/receive.aspx']) {
         const original = new Response('original security response', {
@@ -877,10 +927,10 @@ describe('app runtime startup', () => {
       mockLoadReader.mockResolvedValue(state);
       const saved = Promise.withResolvers<ReaderChange>();
       mockCommitReader.mockReturnValueOnce(saved.promise);
-      const hook = await renderHook(() => useAppRuntime());
-      await waitFor(() => expect(hook.result.current.routes).not.toBeNull());
+      const { result: app } = await renderHook(() => useAppRuntime());
+      await waitFor(() => expect(app.current.routes).not.toBeNull());
       const views = () => {
-        const routes = hook.result.current.routes!;
+        const routes = app.current.routes!;
         return [
           routes.feedRouteRuntime.reader.data,
           routes.topicRouteRuntime.reader.data,
@@ -888,12 +938,12 @@ describe('app runtime startup', () => {
         ];
       };
       const before = views();
-      const libraryState = hook.result.current.routes!.libraryRouteRuntime.reader.data;
+      const libraryState = app.current.routes!.libraryRouteRuntime.reader.data;
       const historyCacheKey = ['reader-library', 'history', 'nodeseek', 'all', 'all'];
       appQueryClient.setQueryData(historyCacheKey, { pages: [], pageParams: [] });
       const topic = createTestTopic('nodeseek', '1', { title: 'Already read', createdAt: '2026-01-01T00:00:00Z' });
       const command: ReaderCommand = type === 'visit' ? { type, topic, at: '2026-09-30T00:00:00Z' } : { type, topic };
-      await act(async () => hook.result.current.routes!.topicRouteRuntime.reader.commit(command));
+      await act(async () => app.current.routes!.topicRouteRuntime.reader.commit(command));
       expect(mockCommitReader).toHaveBeenCalledWith(command);
       expect(views().map((view, index) => view === before[index])).toEqual([true, true, true]);
       await act(async () =>
@@ -903,10 +953,10 @@ describe('app runtime startup', () => {
           changed: ['history']
         })
       );
-      expect(hook.result.current.routes!.libraryRouteRuntime.reader.data).toBe(libraryState);
+      expect(app.current.routes!.libraryRouteRuntime.reader.data).toBe(libraryState);
       expect(appQueryClient.getQueryState(historyCacheKey)?.isInvalidated).toBe(true);
-      expect(hook.result.current.routes!.topicRouteRuntime.reader.dataRef.current).toBe(
-        hook.result.current.routes!.libraryRouteRuntime.reader.data
+      expect(app.current.routes!.topicRouteRuntime.reader.dataRef.current).toBe(
+        app.current.routes!.libraryRouteRuntime.reader.data
       );
       expect(views().map((view, index) => view === before[index])).toEqual([true, true, true]);
       mockCommitReader.mockResolvedValueOnce({
@@ -915,7 +965,7 @@ describe('app runtime startup', () => {
         changed: ['history']
       });
       await act(async () => {
-        hook.result.current.routes!.topicRouteRuntime.reader.commit({
+        app.current.routes!.topicRouteRuntime.reader.commit({
           type: 'visit',
           topic: { ...topic, id: '2', url: 'https://www.nodeseek.com/post-2-1' },
           at: '2026-09-30T00:01:00Z'
@@ -925,7 +975,7 @@ describe('app runtime startup', () => {
         expect(view.history).toEqual({ 'nodeseek:1': true, 'nodeseek:2': true });
         expect(view).not.toBe(before[0]);
       }
-      expect(hook.result.current.routes!.libraryRouteRuntime.reader.data.counts.history).toBe(2);
+      expect(app.current.routes!.libraryRouteRuntime.reader.data.counts.history).toBe(2);
     }
   );
 
@@ -938,7 +988,12 @@ describe('app runtime startup', () => {
     const scope = 'linuxdo:background-reading-oracle';
     const key = discourseReadingQueryKey(scope);
     const send = jest.fn(async () => undefined);
-    const reading = createDiscourseReadingRuntime({ queryClient: appQueryClient, scope: () => scope, send });
+    const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
+      queryClient: appQueryClient,
+      scope: () => scope,
+      send
+    });
     mockDiscourseReading = reading;
     const initial: DiscourseReadingState = {
       '482293': {
@@ -998,16 +1053,15 @@ describe('app runtime startup', () => {
       useFeedController({
         active: false,
         enabledSources: runtime.enabledSources,
-        enabledSourcesKey: runtime.enabledSourcesKey,
         catalogCategories,
-        sessionEpochs: runtime.account.sessionEpochs,
-        linuxDoVerificationActive: false,
+        accountSurfaceActive: false,
         notify: runtime.notify,
         readerData: runtime.reader.data,
         readerDataLoaded: runtime.reader.loaded,
         showLinuxDoVerification: runtime.account.showLinuxDoVerification,
         showNodeSeekVerification: (message) =>
           runtime.account.requestNodeSeekVerification(message || 'NodeSeek 需要完成 Cloudflare 验证'),
+        requestYaohuoVerification: runtime.account.requestYaohuoVerification,
         showYaohuoLogin: runtime.account.showYaohuoLogin,
         readGateway: runtime.account.readGateway
       });
@@ -1110,7 +1164,7 @@ describe('app runtime startup', () => {
   });
 
   it('forwards the exact create-topic read recovery to the existing linux.do verification host', async () => {
-    const hook = await renderHook(() => useAppRuntime());
+    const { result: app } = await renderHook(() => useAppRuntime());
     const recovery: ReadRecovery = {
       queryKey: ['create-topic', 'tags'],
       isCurrent: () => true,
@@ -1118,7 +1172,7 @@ describe('app runtime startup', () => {
       cancel: jest.fn()
     };
     expect(
-      await hook.result.current.routes!.topicComposerRouteRuntime.openAccount('linuxdo', '读取标签需要验证', recovery)
+      await app.current.routes!.topicComposerRouteRuntime.openAccount('linuxdo', '读取标签需要验证', recovery)
     ).toBe(true);
     expect(mockShowLinuxDoVerification).toHaveBeenCalledWith('读取标签需要验证', recovery);
   });
@@ -1135,14 +1189,14 @@ describe('app runtime startup', () => {
       useFeedController({
         active: true,
         enabledSources: feed?.enabledSources || [],
-        enabledSourcesKey: feed?.enabledSourcesKey || '',
         readerData: feed?.reader.data || empty,
         readerDataLoaded: feed?.reader.loaded || false,
         catalogCategories: [],
-        linuxDoVerificationActive: false,
+        accountSurfaceActive: false,
         notify: mockNotify,
         showLinuxDoVerification: mockNotify,
         showNodeSeekVerification: mockNotify,
+        requestYaohuoVerification: mockNotify,
         showYaohuoLogin: mockNotify,
         readGateway: mockReadGateway as unknown as ReadGateway
       });
@@ -1161,18 +1215,16 @@ describe('app runtime startup', () => {
       expect(runtime.enabledSources).toEqual([]);
     }
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(
-      expect.objectContaining({ ready: true, contentSourcesReady: false, enabledSources: [] })
+      expect.objectContaining({ readerDataLoaded: true, hasCommittedSourceSettings: false, visibleContentSources: [] })
     );
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        contentSourcesReady: false,
-        enabledNotificationSources: [],
-        committedNotificationSources: expect.objectContaining({ enabled: [] })
+        hasCommittedSourceSettings: false,
+        visibleNotificationSources: [],
+        persistedNotificationAccess: expect.objectContaining({ enabled: [] })
       })
     );
-    expect(hook.result.current.forumCatalog).toEqual(
-      expect.objectContaining({ active: false, enabledFeedSources: [] })
-    );
+    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ ready: false, enabledFeedSources: [] }));
     mockImportReader.mockRejectedValueOnce(new Error('bad backup'));
     await actAndWait(() => expect(routes.moreRouteRuntime.reader.importBackup('bad')).rejects.toThrow('bad backup'));
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual([]);
@@ -1188,9 +1240,9 @@ describe('app runtime startup', () => {
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual(['nodeseek']);
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        contentSourcesReady: true,
-        enabledNotificationSources: ['nodeseek'],
-        committedNotificationSources: expect.objectContaining({ enabled: ['nodeseek'] })
+        hasCommittedSourceSettings: true,
+        visibleNotificationSources: ['nodeseek'],
+        persistedNotificationAccess: expect.objectContaining({ enabled: ['nodeseek'] })
       })
     );
     await waitFor(() => expect(mockReadGateway.getFeed).toHaveBeenCalled());
@@ -1199,15 +1251,10 @@ describe('app runtime startup', () => {
   it('trusts the successfully loaded defaults on first install', async () => {
     mockActualReader = true;
     mockLoadReader.mockResolvedValueOnce(createEmptyReaderState());
-    const hook = await renderHook(() => useAppRuntime());
-    await waitFor(() => expect(hook.result.current.routes).not.toBeNull());
-    expect(hook.result.current.routes!.moreRouteRuntime.reader.status).toBe('ready');
-    expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual([
-      'v2ex',
-      'linuxdo',
-      'nodeseek',
-      'yaohuo'
-    ]);
+    const { result: app } = await renderHook(() => useAppRuntime());
+    await waitFor(() => expect(app.current.routes).not.toBeNull());
+    expect(app.current.routes!.moreRouteRuntime.reader.status).toBe('ready');
+    expect(app.current.routes!.feedRouteRuntime.enabledSources).toEqual(['v2ex', 'linuxdo', 'nodeseek', 'yaohuo']);
   });
 
   it('keeps More source changes separate from the committed notification settings until SQLite settles', async () => {
@@ -1216,30 +1263,31 @@ describe('app runtime startup', () => {
     mockLoadReader.mockResolvedValueOnce(initial);
     const write = Promise.withResolvers<ReaderChange>();
     mockCommitReader.mockReturnValueOnce(write.promise);
-    const hook = await renderHook(() => useAppRuntime());
-    await waitFor(() => expect(hook.result.current.routes?.moreRouteRuntime.reader.status).toBe('ready'));
+    const { result: app } = await renderHook(() => useAppRuntime());
+    await waitFor(() => expect(app.current.routes?.moreRouteRuntime.reader.status).toBe('ready'));
     const command: ReaderCommand = {
       type: 'settings',
       patch: { kind: 'set-source-enabled', source: 'nodeseek', enabled: false }
     };
-    await act(async () => hook.result.current.routes!.moreRouteRuntime.reader.commit(command));
+    await act(async () => app.current.routes!.moreRouteRuntime.reader.updateSettings(command.patch));
+    expect(mockCommitReader).toHaveBeenCalledWith(command);
     const pending = mockUseNotificationsRuntime.mock.calls.at(-1)![0];
-    expect(pending.enabledNotificationSources).not.toContain('nodeseek');
-    expect(pending.committedNotificationSources?.enabled).toContain('nodeseek');
-    const settings = hook.result.current.routes!.moreRouteRuntime.reader.data.settings;
+    expect(pending.visibleNotificationSources).not.toContain('nodeseek');
+    expect(pending.persistedNotificationAccess?.enabled).toContain('nodeseek');
+    const settings = app.current.routes!.moreRouteRuntime.reader.settings;
     await act(async () => write.resolve({ membership: [], counts: {}, changed: [], settings }));
-    const committed = mockUseNotificationsRuntime.mock.calls.at(-1)![0].committedNotificationSources;
+    const committed = mockUseNotificationsRuntime.mock.calls.at(-1)![0].persistedNotificationAccess;
     expect(committed?.enabled).not.toContain('nodeseek');
     expect(committed?.disableCounts.nodeseek).toBe(1);
   });
 
   it('exposes local routes while keeping WebViews blocked during proxy load', async () => {
-    const hook = await renderHook(() => useAppRuntime());
+    const { result: app } = await renderHook(() => useAppRuntime());
 
-    expect(hook.result.current.routes).not.toBeNull();
-    expect(hook.result.current.routes?.libraryRouteRuntime).toBeDefined();
-    expect(hook.result.current.routes?.moreRouteRuntime).toBeDefined();
-    expect(hook.result.current.routes?.userRouteRuntime.nodeSeekMessaging).toEqual({
+    expect(app.current.routes).not.toBeNull();
+    expect(app.current.routes?.libraryRouteRuntime).toBeDefined();
+    expect(app.current.routes?.moreRouteRuntime).toBeDefined();
+    expect(app.current.routes?.userRouteRuntime.nodeSeekMessaging).toEqual({
       identityKey: undefined,
       available: false
     });
@@ -1249,18 +1297,12 @@ describe('app runtime startup', () => {
   });
 
   it('keeps the navigation ready callback stable and preserves callback order', async () => {
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
-    const onReady = hook.result.current.routes!.onReady;
+    const { result: app, rerender } = await renderAppWithRevision();
+    const onReady = app.current.routes!.onReady;
 
-    await act(async () => hook.rerender({ revision: 1 }));
+    await act(async () => rerender({ revision: 1 }));
 
-    expect(hook.result.current.routes!.onReady).toBe(onReady);
+    expect(app.current.routes!.onReady).toBe(onReady);
     onReady();
     expectCalledOnce({ mockNotificationNavigationReady, mockHandleNavigationReady });
     expect(mockNotificationNavigationReady.mock.invocationCallOrder[0]).toBeLessThan(
@@ -1270,42 +1312,32 @@ describe('app runtime startup', () => {
 
   it('shares one Reader index and ignores unrelated ReaderData changes', async () => {
     mockReaderData = undefined;
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
-    const routes = hook.result.current.routes!;
-    const feedIndex = (routes.feedRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex;
+    const { result: app, rerender } = await renderAppWithRevision();
+    const routes = app.current.routes!;
+    const feedIndex = routes.feedRouteRuntime.topicStateIndex;
     const readerView = routes.feedRouteRuntime.reader.data;
 
     expect(feedIndex).toBeDefined();
     expect(routes.searchRouteRuntime).not.toHaveProperty('readerData');
     expect(routes.topicRouteRuntime.reader.data).toBe(readerView);
     expect(routes.userRouteRuntime.reader.data).toBe(readerView);
-    expect((routes.searchRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex).toBe(feedIndex);
-    expect((routes.libraryRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex).toBe(feedIndex);
-    expect((routes.userRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex).toBe(feedIndex);
+    expect(routes.searchRouteRuntime.topicStateIndex).toBe(feedIndex);
+    expect(routes.libraryRouteRuntime.topicStateIndex).toBe(feedIndex);
+    expect(routes.userRouteRuntime.topicStateIndex).toBe(feedIndex);
 
     mockReaderData = { ...mockReaderData!, followedUsers: { ...mockReaderData!.followedUsers } };
-    await act(async () => hook.rerender({ revision: 1 }));
-    expect(hook.result.current.routes!.userRouteRuntime.reader.data.followedUsers).toBe(mockReaderData.followedUsers);
-    expect(hook.result.current.routes!.searchRouteRuntime.topicStateIndex).toBe(feedIndex);
-    expect(
-      (hook.result.current.routes!.feedRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex
-    ).toBe(feedIndex);
+    await act(async () => rerender({ revision: 1 }));
+    expect(app.current.routes!.userRouteRuntime.reader.data.followedUsers).toBe(mockReaderData.followedUsers);
+    expect(app.current.routes!.searchRouteRuntime.topicStateIndex).toBe(feedIndex);
+    expect(app.current.routes!.feedRouteRuntime.topicStateIndex).toBe(feedIndex);
 
     mockReaderData = { ...mockReaderData!, favorites: { ...mockReaderData!.favorites } };
-    await act(async () => hook.rerender({ revision: 2 }));
-    expect(hook.result.current.routes!.topicRouteRuntime.reader.data.favorites).toBe(mockReaderData.favorites);
-    expect(
-      (hook.result.current.routes!.feedRouteRuntime as unknown as { topicStateIndex?: unknown }).topicStateIndex
-    ).toBe(feedIndex);
+    await act(async () => rerender({ revision: 2 }));
+    expect(app.current.routes!.topicRouteRuntime.reader.data.favorites).toBe(mockReaderData.favorites);
+    expect(app.current.routes!.feedRouteRuntime.topicStateIndex).toBe(feedIndex);
     mockReaderData = { ...mockReaderData!, settings: { ...mockReaderData!.settings, theme: 'dark' } };
-    await act(async () => hook.rerender({ revision: 3 }));
-    expect(hook.result.current.routes!.topicRouteRuntime.reader.data.settings.theme).toBe('dark');
+    await act(async () => rerender({ revision: 3 }));
+    expect(app.current.routes!.topicRouteRuntime.reader.data.settings.theme).toBe('dark');
   });
 
   it('ignores a navigator ready callback after the startup host has unmounted', async () => {
@@ -1366,7 +1398,7 @@ describe('app runtime startup', () => {
   it.each(['feed-first', 'catalog-first'])(
     'settles only after Feed and Categories reach terminal state: %s',
     async (order) => {
-      const hook = await renderHook(() => useInitialForegroundRuntime());
+      const hook = await renderHook(useInitialForegroundRuntime);
 
       expect(hook.result.current.initialForegroundReady).toBe(false);
       expect(hook.result.current.feedContentReady).toBe(false);
@@ -1389,55 +1421,58 @@ describe('app runtime startup', () => {
     }
   );
 
+  it('starts background work on a ready deep link and keeps it ready on return', async () => {
+    const hook = await renderHook(useInitialForegroundRuntime);
+    await act(async () => hook.result.current.onDestinationReady('search'));
+    expect(hook.result.current.initialForegroundReady).toBe(false);
+    await act(async () => hook.result.current.onDestinationReady('topic'));
+    expect(hook.result.current).toMatchObject({ feedContentReady: false, initialForegroundReady: true });
+    await act(async () => hook.result.current.onDestinationReady('feed'));
+    expect(hook.result.current.initialForegroundReady).toBe(true);
+  });
+
   it('ignores the empty catalog projection before ReaderData is loaded', async () => {
     mockReaderDataLoaded = false;
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
+    const { result: app, rerender } = await renderAppWithRevision();
 
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ active: false, onSettled: undefined }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: false, onSettled: undefined }));
 
     mockReaderDataLoaded = true;
-    await act(async () => hook.rerender({ revision: 1 }));
-    expect(hook.result.current.forumCatalog).toEqual(
-      expect.objectContaining({ active: true, onSettled: expect.any(Function) })
-    );
+    await act(async () => rerender({ revision: 1 }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: true, onSettled: expect.any(Function) }));
   });
 
   it('starts foreground transport immediately and background work after first Feed content', async () => {
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
+    const { result: app, rerender } = await renderAppWithRevision();
 
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ active: true, deferSecondary: true }));
-    expect(hook.result.current.forumCatalog).toEqual(
-      expect.objectContaining({ readGateway: mockReadGateway, sessionEpochs: mockForumSessionEpochs })
-    );
-    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ ready: true }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: true, feedContentReady: false }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ readGateway: mockReadGateway }));
+    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: false }));
-    expect(hook.result.current.routes!.feedRouteRuntime.account.readGateway).toBe(mockReadGateway);
-    expect(hook.result.current.routes!.feedRouteRuntime.account.sessionEpochs).toBe(mockForumSessionEpochs);
-    expect(hook.result.current.routes!.topicRouteRuntime.account.readGateway).toBe(mockReadGateway);
-    expect(hook.result.current.routes!.topicRouteRuntime.account.sessionEpochs).toBe(mockForumSessionEpochs);
+    const feedGateway = app.current.routes!.feedRouteRuntime.account.readGateway;
+    expect(feedGateway.getFeed).toBe(mockReadGateway.getFeed);
+    expect(feedGateway.getReadPlan).toBe(mockReadGateway.getReadPlan);
+    const topicGateway = app.current.routes!.topicRouteRuntime.account.readGateway;
+    expect(topicGateway.getTopic).toBe(mockReadGateway.getTopic);
+    expect(topicGateway.getReadPlan).toBe(mockReadGateway.getReadPlan);
+    expect(topicGateway).not.toHaveProperty('getFeed');
+    expect(topicGateway).not.toHaveProperty('getUserDetails');
+    expect(app.current.routes!.notificationRouteRuntime).not.toHaveProperty('onNavigationReady');
+    expect(app.current.routes!.notificationRouteRuntime).not.toHaveProperty('unreadTotal');
+    expect(app.current.routes!.topicRouteRuntime.account.sessionEpochs).toBe(mockForumSessionEpochs);
 
     await act(async () =>
       (
-        hook.result.current.routes!.feedRouteRuntime as unknown as {
+        app.current.routes!.feedRouteRuntime as unknown as {
           onInitialContentReady?: () => void;
         }
       ).onInitialContentReady?.()
     );
-    await act(async () => hook.rerender({ revision: 1 }));
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ deferSecondary: false }));
-    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ ready: true }));
+    await act(async () => rerender({ revision: 1 }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ feedContentReady: true }));
+    expect(app.current.routes!.feedRouteRuntime.account.readGateway).toBe(feedGateway);
+    expect(app.current.routes!.topicRouteRuntime.account.readGateway).toBe(topicGateway);
+    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: true }));
   });
 
@@ -1446,15 +1481,8 @@ describe('app runtime startup', () => {
     mockActualAccount = true;
     mockActualNetwork = true;
     const secureStoreRead = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
-    mockReaderData = createEmptyReaderData();
-    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((entry) => ({
-      ...entry,
-      enabled: entry.source === 'v2ex'
-    }));
-    let releasePreparation!: () => void;
-    const preparation = new Promise<void>((resolve) => {
-      releasePreparation = resolve;
-    });
+    enableOnly('v2ex');
+    const { promise: preparation, resolve: releasePreparation } = Promise.withResolvers<void>();
     mockApplyNetworkProxy.mockReturnValue(preparation);
     mockNetworkFetcher.mockImplementation(async () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 4_000));
@@ -1462,14 +1490,14 @@ describe('app runtime startup', () => {
         '<div class="cell item"><a class="topic-link" href="/t/901#reply0">Fresh topic</a><a class="node" href="/go/create">Create</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:00:00 +08:00"></span></div>'
       );
     });
-    const hook = await renderHook(() => useAppRuntime());
+    const { result: app, unmount } = await renderHook(() => useAppRuntime());
     let pending: ReturnType<ReadGateway['getFeed']> | undefined;
     let settled = false;
     try {
-      await waitFor(() => expect(hook.result.current.routes).not.toBeNull());
+      await waitFor(() => expect(app.current.routes).not.toBeNull());
       await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1));
       await act(async () => {
-        pending = hook.result.current.routes!.feedRouteRuntime.account.readGateway.getFeed({ source: 'all', limit: 1 });
+        pending = app.current.routes!.feedRouteRuntime.account.readGateway.getFeed({ source: 'all', limit: 1 });
         void pending.then(
           () => {
             settled = true;
@@ -1501,36 +1529,42 @@ describe('app runtime startup', () => {
         await jest.advanceTimersByTimeAsync(5_000);
         await pending;
       });
-      await hook.unmount();
+      await unmount();
       secureStoreRead.mockRestore();
       jest.useRealTimers();
     }
   });
 
-  it('loads Search categories even before the initial Feed is visible', async () => {
-    mockScreen = 'search';
-    const hook = await renderHook(() => useAppRuntime());
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ active: true, deferSecondary: false }));
+  it('loads remote Search categories before Feed is painted and defers them on a cold Feed', async () => {
+    enableOnly('v2ex');
+    const read = mockReadGateway.getCategories.mockClear();
+    const routes = jest.spyOn(appRoutesModule, 'AppRoutes').mockImplementation(() => <></>);
+    try {
+      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      expect(read).toHaveBeenCalledTimes(0);
+      mockScreen = 'search';
+      await app.rerender(<AppComposition />);
+      await waitFor(() =>
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'v2ex' }), expect.anything())
+      );
+      expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: false }));
+    } finally {
+      routes.mockRestore();
+    }
   });
 
   it('withholds routes and remote queries until local account sessions are restored', async () => {
     mockSessionsReady = false;
-    const hook = await renderHook(
-      ({ revision }: { revision: number }) => {
-        void revision;
-        return useAppRuntime();
-      },
-      { initialProps: { revision: 0 } }
-    );
+    const { result: app, rerender } = await renderAppWithRevision();
 
-    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ ready: true }));
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ active: false }));
-    expect(hook.result.current.routes).toBeNull();
+    expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: false }));
+    expect(app.current.routes).toBeNull();
 
     mockSessionsReady = true;
-    await act(async () => hook.rerender({ revision: 1 }));
+    await act(async () => rerender({ revision: 1 }));
 
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ active: true }));
-    expect(hook.result.current.routes).not.toBeNull();
+    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: true }));
+    expect(app.current.routes).not.toBeNull();
   });
 });

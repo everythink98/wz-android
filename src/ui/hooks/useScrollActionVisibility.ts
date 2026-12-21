@@ -20,6 +20,7 @@ export function useScrollActionVisibility({
     viewportHeight: number;
   } | null>(null);
   const reset = useCallback(() => {
+    if (!scrollRef.current) return;
     scrollRef.current = null;
     setVisible(true);
   }, []);

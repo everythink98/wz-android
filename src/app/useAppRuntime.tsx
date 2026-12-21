@@ -1,18 +1,11 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useReaderRuntime } from './useReaderRuntime';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
-import type { LibraryRouteRuntimeValue } from '@/features/library/LibraryRouteRuntime';
-import type { StoreRouteRuntimeValue } from '@/features/store/StoreRouteRuntime';
-import type { MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
 import type { SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
-import type { TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
-import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
-import type { UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
-import { nodeSeekUserIdForSession } from '@/domain/session/siteSessionState';
 import { useAppTheme } from './useAppTheme';
 import { useEffectiveReaderFontSettings } from '@/ui/theme/useReaderFonts';
 import { useForumCatalogRuntime, type ForumCatalogRuntimeOptions } from './useForumCatalogRuntime';
@@ -21,29 +14,26 @@ import { TopicTitleEmojiQueryContext } from '@/ui/topic/TopicTitleEmoji';
 import { useAppBackHandler } from './useAppBackHandler';
 import { useAppDiagnosticsRuntime } from './useAppDiagnosticsRuntime';
 import { useAppLifecycleRuntime } from './useAppLifecycleRuntime';
-import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
-import type { NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { moreBadgeState as notificationMoreBadgeState } from '@/ui/navigation/moreBadge';
-import {
-  currentRecoveryRoute,
-  hasAppRoute,
-  isAccountCenterFocused,
-  openLibraryRoute,
-  openNodeSeekCreditsRoute,
-  openLinuxDoStoreRoute,
-  openLinuxDoCreditRoute,
-  openNotificationsRoute
-} from './appNavigation';
-import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
+import { currentRecoveryRoute, hasAppRoute, isAccountCenterFocused } from './appNavigation';
 import { useContentSourceQueryCleanup } from './useContentSourceQueryCleanup';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
 import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useAppTopicNavigationRuntime } from './useAppTopicNavigationRuntime';
+import { useMoreRoutes } from './routes/useMoreRoutes';
+import { useNotificationRoute } from './routes/useNotificationRoute';
+import { useTopicRoutes } from './routes/useTopicRoutes';
+import { useReadingRoutes } from './routes/useReadingRoutes';
 
 type RuntimeRoutes = NonNullable<ReturnType<typeof useAppRuntime>['routes']>;
-type CatalogOptions = ForumCatalogRuntimeOptions & { titleEmojiActive?: boolean };
+type CatalogOptions = Omit<ForumCatalogRuntimeOptions, 'active' | 'deferSecondary'> &
+  Pick<ReturnType<typeof useAppLifecycleRuntime>, 'getCurrentScreen' | 'subscribeNavigation' | 'feedContentReady'> & {
+    ready: boolean;
+    titleEmojiAllowed: boolean;
+    getTitleEmojiUrls: Parameters<typeof titleEmojiQuery>[0];
+  };
 
 export function ForumCatalogRoutes({
   options,
@@ -59,10 +49,25 @@ export function ForumCatalogRoutes({
     }
   ) => ReactNode;
 }) {
-  const { categories } = useForumCatalogRuntime(options);
+  // Keep route changes local to the queries whose access changes.
+  const scope = useSyncExternalStore(options.subscribeNavigation, () => {
+    if (!options.ready) return 'off';
+    const screen = options.getCurrentScreen();
+    if (screen === 'feed' && !options.feedContentReady) return 'first-feed';
+    if (screen === 'feed' || screen === 'search') return 'lists';
+    return screen === 'user' ? 'user' : 'off';
+  });
+  const { categories } = useForumCatalogRuntime({
+    active: scope === 'first-feed' || scope === 'lists',
+    deferSecondary: scope === 'first-feed',
+    enabledFeedSources: options.enabledFeedSources,
+    onSettled: options.onSettled,
+    readGateway: options.readGateway
+  });
+  const titleEmojiActive = options.titleEmojiAllowed && (scope === 'lists' || scope === 'user');
   const emojiQuery = useMemo(
-    () => titleEmojiQuery(options.readGateway.getEmojiUrls, options.titleEmojiActive === true),
-    [options.readGateway.getEmojiUrls, options.titleEmojiActive]
+    () => titleEmojiQuery(options.getTitleEmojiUrls, titleEmojiActive),
+    [options.getTitleEmojiUrls, titleEmojiActive]
   );
   const feed = routes?.feedRouteRuntime;
   const search = routes?.searchRouteRuntime;
@@ -97,19 +102,11 @@ export function useAppRuntime() {
     onReady: handleNavigationReady,
     onScreenChange: publishNavigationScreen,
     openUserRoute,
-    sharedScreen,
+    subscribeNavigation,
     width
   } = lifecycle;
-  const {
-    commitReaderData,
-    committedContentSources,
-    readerData,
-    readerDataLoaded,
-    readerStatus,
-    readerDataRef,
-    importBackup,
-    exportBackup
-  } = useReaderRuntime({ notify });
+  const reader = useReaderRuntime({ notify });
+  const { commitReaderData, contentSources, readerData, readerDataLoaded, readerDataRef } = reader;
 
   const { favorites, history, followedUsers, settings } = readerData;
   const readerView = useMemo(
@@ -130,33 +127,16 @@ export function useAppRuntime() {
     readCurrentNetworkProxyStatus,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   } = networkRuntime;
-  const settingsTrusted = readerStatus === 'ready';
-  const contentSourceProjection = useMemo(
-    () => projectContentSourcePreferences(readerData.settings.contentSources, settingsTrusted),
-    [readerData.settings.contentSources, settingsTrusted]
-  );
-  const committedNotificationSources = useMemo(
-    () => ({
-      enabled: projectContentSourcePreferences(committedContentSources.preferences, settingsTrusted)
-        .notificationSources,
-      disableCounts: committedContentSources.disableCounts
-    }),
-    [committedContentSources, settingsTrusted]
-  );
-  const {
-    enabledSources,
-    enabledSourcesKey,
-    notificationSources: enabledNotificationSources,
-    sessionSources: enabledSessionSources
-  } = contentSourceProjection;
-  useContentSourceQueryCleanup(enabledSources, enabledSourcesKey);
+  const { hasCommittedSourceSettings, visibleContentSources, visibleSessionSources } = contentSources;
+  useContentSourceQueryCleanup(visibleContentSources);
 
+  const moreSectionActive = useSyncExternalStore(subscribeNavigation, () => getCurrentScreen() === 'more');
   const accountRuntime = useAccountRuntime({
     appActive,
     beforeRequest: ensureNetworkProxyReady,
-    contentSourcesReady: settingsTrusted,
-    discourseAuthRedirect: lifecycle.discourseAuthRedirect ?? null,
-    enabledSources,
+    hasCommittedSourceSettings,
+    discourseAuthRedirect: lifecycle.discourseAuthRedirect,
+    visibleContentSources,
     fetcher: networkProxyFetcher,
     initialAuthDeepLinkSettled: lifecycle.initialAuthDeepLinkSettled,
     isAccountCenterFocused,
@@ -167,15 +147,15 @@ export function useAppRuntime() {
     openUser: openUserRoute,
     proxyEnabled: networkProxyState.enabled,
     readCurrentNetworkProxyStatus,
-    ready: readerDataLoaded,
+    readerDataLoaded,
     recoveryNavigation: {
       getPublishedRoute: lifecycle.getPublishedRecoveryRoute,
       getRoute: currentRecoveryRoute,
       hasRoute: hasAppRoute,
-      subscribe: lifecycle.subscribeNavigation,
+      subscribe: subscribeNavigation,
       tabBarHeight: lifecycle.tabBarHeight
     },
-    screen: sharedScreen,
+    moreSectionActive,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   });
   const updateRuntime = useAppUpdateRuntime({
@@ -189,18 +169,7 @@ export function useAppRuntime() {
     () => createTopicListItemStateIndex({ favorites, history, settings: { listDensity }, reading: readingState }),
     [favorites, history, listDensity, readingState]
   );
-  const {
-    accountSessionViewModels,
-    forumSessionEpochs,
-    getLinuxDoUserAgent,
-    getNodeSeekUserAgent,
-    notificationFetcher,
-    notificationPrivateAccessAllowed,
-    readGateway,
-    reconcileAccountStatus,
-    sessionsReady,
-    statusBusy
-  } = accountRuntime.read;
+  const { accountSessionViewModels, forumSessionEpochs, readGateway, sessionsReady, statusBusy } = accountRuntime.read;
   const topicMediaLane = (source: 'linuxdo' | 'nodeseek' | 'yaohuo') => {
     const plan = readGateway.getReadPlan(source, 'topic');
     return plan.state === 'ready' && plan.lane === 'authenticated' ? ('authenticated' as const) : ('public' as const);
@@ -217,21 +186,14 @@ export function useAppRuntime() {
     [linuxDoMediaLane, nodeSeekMediaLane, yaohuoMediaLane]
   );
   const {
-    ensureNodeImageApiKey,
-    ensureWritableSession,
-    isWritableSessionTicketCurrent,
-    onSessionExpired,
-    requestAccountRecheck
-  } = accountRuntime.write;
-  const {
     beginLinuxDoPacketAuthorization,
     closeTopmostSurface: closeTopmostAccountSurface,
     linuxDoVerificationVisible: showLinuxDoPanel,
     requestNodeSeekVerification,
     showLinuxDoVerification,
+    requestYaohuoVerification,
     showYaohuoLogin
   } = accountRuntime.hosts;
-  const accountCommand = useLatestCallback(accountRuntime.center.handleAccountCenterCommand);
   const openAccountSurface = useLatestCallback(createAccountSurfaceOpener(accountRuntime));
   const {
     entryPrefetch,
@@ -239,61 +201,27 @@ export function useAppRuntime() {
     onScreenChange: handleNavigationScreenChange
   } = useAppTopicNavigationRuntime({
     appActive,
-    enabledSources,
+    enabledSources: visibleContentSources,
     readGateway,
-    sessionEpochs: forumSessionEpochs,
     sessions: accountSessionViewModels,
     sessionsReady,
     publishNavigationScreen,
     cardIndex: nextTopicStateIndex
   });
-  const nodeSeekMediaUserAgent = getNodeSeekUserAgent();
-  const effectiveNodeSeekUserId = nodeSeekUserIdForSession(accountSessionViewModels.nodeseek);
-  const notificationsRuntime = useNotificationsRuntime({
+  const {
+    notificationRouteRuntime,
+    onNavigationReady: handleNotificationNavigationReady,
+    hasUnreadNotifications
+  } = useNotificationRoute({
     appActive,
-    contentSourcesReady: settingsTrusted,
-    enabledNotificationSources,
-    committedNotificationSources,
-    fetcher: notificationFetcher,
-    getLinuxDoUserAgent,
-    getNodeSeekUserAgent,
-    onSessionExpired,
-    requestAccountRecheck,
-    openSource: openNotificationsRoute,
-    privateAccessAllowed: notificationPrivateAccessAllowed,
-    remoteReady: initialForegroundReady && sessionsReady,
-    sessionEpochs: forumSessionEpochs,
-    sessions: accountSessionViewModels
+    contentSources,
+    read: accountRuntime.read,
+    write: accountRuntime.write,
+    initialForegroundReady,
+    contentWidth,
+    notify,
+    openAccountSurface
   });
-  const notificationRouteRuntime = useMemo<NotificationRouteRuntimeValue>(
-    () => ({
-      ...notificationsRuntime,
-      composer: {
-        ensureNodeImageApiKey,
-        ensureWritableSession,
-        getDiscourseEmojiUrls: readGateway.getEmojiUrls,
-        isWritableSessionTicketCurrent
-      },
-      contentWidth,
-      notify,
-      reconcileAccountStatus,
-      openAccountSurface: async (source, message, request) => {
-        await openAccountSurface(source, message, request);
-      }
-    }),
-    [
-      contentWidth,
-      ensureNodeImageApiKey,
-      ensureWritableSession,
-      isWritableSessionTicketCurrent,
-      notificationsRuntime,
-      notify,
-      readGateway.getEmojiUrls,
-      reconcileAccountStatus,
-      openAccountSurface
-    ]
-  );
-  const { onNavigationReady: handleNotificationNavigationReady } = notificationsRuntime;
   const onNavigationReady = useMemo(
     () => () => {
       handleNotificationNavigationReady();
@@ -307,38 +235,23 @@ export function useAppRuntime() {
     nodeseek: showNodeSeekPanel,
     yaohuo: showYaohuoPanel
   } = accountRuntime.hosts.surfaces;
-  const catalogsReady = settingsTrusted && sessionsReady && !linuxDoSurface && !showNodeSeekPanel && !showYaohuoPanel;
-  const forumCatalogActive = catalogsReady && (sharedScreen === 'feed' || sharedScreen === 'search');
-  const forumCatalogDeferSecondary = sharedScreen === 'feed' && !feedContentReady;
-  const titleEmojiActive =
-    appActive &&
-    catalogsReady &&
-    !forumCatalogDeferSecondary &&
-    enabledSources.includes('linuxdo') &&
-    !accountSessionViewModels.linuxdo.isVerifying &&
-    accountSessionViewModels.linuxdo.status !== 'verification-required' &&
-    (forumCatalogActive || sharedScreen === 'user');
-  const forumCatalogOnSettled = readerDataLoaded && sessionsReady ? onCatalogSettled : undefined;
-  const forumCatalog = useMemo<CatalogOptions>(
-    () => ({
-      titleEmojiActive,
-      active: forumCatalogActive,
-      deferSecondary: forumCatalogDeferSecondary,
-      enabledFeedSources: enabledSources,
-      onSettled: forumCatalogOnSettled,
-      readGateway,
-      sessionEpochs: forumSessionEpochs
-    }),
-    [
-      enabledSources,
-      forumCatalogActive,
-      forumCatalogDeferSecondary,
-      forumCatalogOnSettled,
-      forumSessionEpochs,
-      readGateway,
-      titleEmojiActive
-    ]
-  );
+  const catalogsReady =
+    hasCommittedSourceSettings && sessionsReady && !linuxDoSurface && !showNodeSeekPanel && !showYaohuoPanel;
+  const forumCatalog: CatalogOptions = {
+    ready: catalogsReady,
+    feedContentReady,
+    enabledFeedSources: visibleContentSources,
+    getCurrentScreen,
+    onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
+    readGateway,
+    getTitleEmojiUrls: readGateway.getEmojiUrls,
+    subscribeNavigation,
+    titleEmojiAllowed:
+      appActive &&
+      visibleContentSources.includes('linuxdo') &&
+      !accountSessionViewModels.linuxdo.isVerifying &&
+      accountSessionViewModels.linuxdo.status !== 'verification-required'
+  };
   const { appUpdateBusy, appUpdateInfo } = updateRuntime;
   const { metadata: diagnosticMetadata } = useAppDiagnosticsRuntime({
     accountSessionViewModels,
@@ -348,7 +261,7 @@ export function useAppRuntime() {
     getCurrentScreen,
     proxyEnabled: networkProxyState.enabled,
     statusBusy,
-    subscribeNavigation: lifecycle.subscribeNavigation,
+    subscribeNavigation,
     themeDark: theme.dark
   });
 
@@ -358,441 +271,68 @@ export function useAppRuntime() {
     linuxDoVerificationVisible: showLinuxDoPanel,
     closeTopmostAccountSurface,
     getCurrentScreen,
-    subscribeNavigation: lifecycle.subscribeNavigation
+    subscribeNavigation
   });
 
-  const readingAccount = useMemo(
-    () => ({
-      readGateway,
-      sessionEpochs: forumSessionEpochs,
-      openLogin: openAccountSurface,
-      requestNodeSeekVerification,
-      showLinuxDoVerification,
-      showYaohuoLogin
-    }),
-    [
-      readGateway,
-      forumSessionEpochs,
-      openAccountSurface,
-      requestNodeSeekVerification,
-      showLinuxDoVerification,
-      showYaohuoLogin
-    ]
+  const recovery = useMemo(
+    () => ({ requestNodeSeekVerification, showLinuxDoVerification, requestYaohuoVerification, showYaohuoLogin }),
+    [requestNodeSeekVerification, showLinuxDoVerification, requestYaohuoVerification, showYaohuoLogin]
   );
   const readerContext = useMemo(
     () => ({ commit: commitReaderData, data: readerView, dataRef: readerDataRef }),
     [commitReaderData, readerView, readerDataRef]
   );
 
-  const topicRouteRuntime = useMemo<TopicRouteRuntimeValue>(
-    () => ({
-      enabledSources,
-      entryPrefetch,
-      account: {
-        ...readingAccount,
-        beginLinuxDoPacketAuthorization,
-        sessionViewModels: accountSessionViewModels,
-        ensureNodeImageApiKey,
-        ensureWritableSession,
-        isWritableSessionTicketCurrent,
-        getLinuxDoUserAgent,
-        getNodeSeekUserAgent,
-        nodeSeekUserId: effectiveNodeSeekUserId,
-        onSessionExpired,
-        requestAccountRecheck,
-        reconcileAccountStatus
-      },
-      appActive,
-      contentWidth,
-      ensureNetworkProxyReady,
-      fetcher: networkProxyFetcher,
-      networkProxyWebViewBlockMessage,
-      nodeSeekMediaUserAgent,
-      notify,
-      reader: readerContext,
-      readerStyle: readerStyleContext
-    }),
-    [
-      readingAccount,
-      readerContext,
-      enabledSources,
-      accountSessionViewModels,
-      appActive,
-      beginLinuxDoPacketAuthorization,
-      contentWidth,
-      effectiveNodeSeekUserId,
-      entryPrefetch,
-      ensureNetworkProxyReady,
-      ensureNodeImageApiKey,
-      ensureWritableSession,
-      isWritableSessionTicketCurrent,
-      getLinuxDoUserAgent,
-      networkProxyFetcher,
-      networkProxyWebViewBlockMessage,
-      nodeSeekMediaUserAgent,
-      getNodeSeekUserAgent,
-      notify,
-      onSessionExpired,
-      requestAccountRecheck,
-      readerStyleContext,
-      reconcileAccountStatus
-    ]
+  const { handleAccountCenterCommand } = accountRuntime.center;
+  const checkAccount = useLatestCallback(
+    (site: Parameters<typeof openAccountSurface>[0]) => void handleAccountCenterCommand({ type: 'check-site', site })
   );
-
-  const topicComposerRouteRuntime = useMemo<TopicComposerRouteRuntimeValue>(
-    () => ({
-      enabledSources,
-      sessions: accountSessionViewModels,
-      sessionEpochs: forumSessionEpochs,
-      appActive,
-      fetcher: networkProxyFetcher,
-      ensureNetworkProxyReady,
-      ensureWritableSession,
-      isWritableSessionTicketCurrent,
-      ensureNodeImageApiKey,
-      getUserAgent: (source) => (source === 'nodeseek' ? getNodeSeekUserAgent() : getLinuxDoUserAgent()),
-      getEmojiUrls: readGateway.getEmojiUrls,
-      getReadPlan: readGateway.getReadPlan,
-      getLinuxDoTopicCreationContext: readGateway.getLinuxDoTopicCreationContext,
-      getTopicEditContext: readGateway.getTopicEditContext,
-      getTopic: readGateway.getTopic,
-      onSessionExpired,
-      requestAccountRecheck,
-      checkAccount: (site) => void accountCommand({ type: 'check-site', site }),
-      openAccount: openAccountSurface,
-      notify
-    }),
-    [
-      enabledSources,
-      accountSessionViewModels,
-      forumSessionEpochs,
-      appActive,
-      networkProxyFetcher,
-      ensureNetworkProxyReady,
-      ensureWritableSession,
-      isWritableSessionTicketCurrent,
-      ensureNodeImageApiKey,
-      getNodeSeekUserAgent,
-      getLinuxDoUserAgent,
-      readGateway.getEmojiUrls,
-      readGateway.getReadPlan,
-      readGateway.getLinuxDoTopicCreationContext,
-      readGateway.getTopicEditContext,
-      readGateway.getTopic,
-      onSessionExpired,
-      requestAccountRecheck,
-      accountCommand,
-      openAccountSurface,
-      notify
-    ]
-  );
-
-  const userRouteRuntime = useMemo<UserRouteRuntimeValue>(
-    () => ({
-      enabledSources,
-      account: {
-        ...readingAccount,
-        reconcileAccountStatus
-      },
-      nodeSeekMessaging: {
-        identityKey: notificationsRuntime.identityKeys.nodeseek,
-        available: notificationsRuntime.activeSources.includes('nodeseek')
-      },
-      notify,
-      reader: readerContext,
-      topicStateIndex
-    }),
-    [
-      readingAccount,
-      readerContext,
-      enabledSources,
-      notificationsRuntime.identityKeys.nodeseek,
-      notificationsRuntime.activeSources,
-      notify,
-      reconcileAccountStatus,
-      topicStateIndex
-    ]
-  );
-
-  const feedRouteRuntime = useMemo<Omit<FeedRouteRuntimeValue, 'catalogCategories'>>(
-    () => ({
-      enabledSources,
-      enabledSourcesKey,
-      account: {
-        ...readingAccount,
-        linuxDoVerificationVisible: linuxDoSurface,
-        nodeSeekVerificationVisible: showNodeSeekPanel,
-        yaohuoVerificationVisible: showYaohuoPanel
-      },
-      notify,
-      reader: {
-        data: readerView,
-        loaded: readerDataLoaded
-      },
-      onInitialContentReady: onFeedInitialContentReady,
-      topicStateIndex
-    }),
-    [
-      readingAccount,
-      enabledSources,
-      enabledSourcesKey,
-      onFeedInitialContentReady,
-      notify,
-      readerView,
-      readerDataLoaded,
-      linuxDoSurface,
-      showNodeSeekPanel,
-      showYaohuoPanel,
-      topicStateIndex
-    ]
-  );
-
-  const searchRouteRuntime = useMemo<Omit<SearchRouteRuntimeValue, 'catalogCategories'>>(
-    () => ({
-      enabledSources,
-      account: {
-        ...readingAccount,
-        linuxDoVerificationVisible: showLinuxDoPanel,
-        reconcileAccountStatus,
-        sessionViewModels: accountSessionViewModels
-      },
-      notify,
-      topicStateIndex
-    }),
-    [
-      readingAccount,
-      enabledSources,
-      accountSessionViewModels,
-      notify,
-      reconcileAccountStatus,
-      showLinuxDoPanel,
-      topicStateIndex
-    ]
-  );
-
-  const libraryRouteRuntime = useMemo<LibraryRouteRuntimeValue>(
-    () => ({
-      readingGateway: readGateway,
-      enabledSources,
-      notify,
-      reader: {
-        commit: commitReaderData,
-        data: readerData,
-        dataRef: readerDataRef,
-        loaded: readerDataLoaded
-      },
-      topicStateIndex
-    }),
-    [
-      readGateway,
-      commitReaderData,
-      enabledSources,
-      notify,
-      readerData,
-      readerDataLoaded,
-      readerDataRef,
-      topicStateIndex
-    ]
-  );
-
-  const refreshMoreLinuxDoLevel = useLatestCallback(accountRuntime.center.account.refreshLinuxDoLevel);
-  const closeMoreAccountPanels = useLatestCallback(accountRuntime.hosts.closePanels);
-  const moreAccountRuntime = useMemo<MoreRouteRuntimeValue['account']>(
-    () => ({
-      active: appActive,
-      enabledSessionSources,
-      read: {
-        gateway: readGateway,
-        sessionEpochs: forumSessionEpochs,
-        sessions: accountRuntime.read.accountSessionViewModels,
-        statusBusy: accountRuntime.read.statusBusy
-      },
-      center: {
-        linuxDoCredit: {
-          open: accountRuntime.center.linuxDoCredit.open,
-          connectSilently: accountRuntime.center.linuxDoCredit.connectSilently,
-          busy: accountRuntime.center.linuxDoCredit.busy
-        },
-        openLinuxDoStore: openLinuxDoStoreRoute,
-        openLinuxDoCredit: () => {
-          const session = accountRuntime.read.accountSessionViewModels.linuxdo;
-          const user = session.currentUser;
-          if (user && session.canWrite && session.identityTrust === 'confirmed') {
-            openLinuxDoCreditRoute({
-              identityKey: `linuxdo:${user.id}`,
-              userId: user.id,
-              username: user.username || user.id
-            });
-          }
-        },
-        openCredits: (currency) => {
-          const user = accountRuntime.read.accountSessionViewModels.nodeseek.currentUser;
-          if (user && accountRuntime.read.accountSessionViewModels.nodeseek.canWrite) {
-            openNodeSeekCreditsRoute({ identityKey: `nodeseek:${user.id}`, userId: user.id, currency });
-          }
-        },
-        command: accountCommand,
-        credentials: {
-          summaries: accountRuntime.center.credentials.credentialSummaries,
-          pendingFillSite: accountRuntime.center.credentials.pendingCredentialFillSite
-        },
-        linuxDoLevel: {
-          busy: accountRuntime.center.account.linuxDoLevelBusy,
-          error: accountRuntime.center.account.linuxDoLevelError,
-          profile: accountRuntime.center.account.linuxDoLevelProfile,
-          refresh: refreshMoreLinuxDoLevel
-        },
-        nodeImageKey: accountRuntime.center.nodeImage.key,
-        nodeSeek: {
-          busy: accountRuntime.center.nodeSeek.busy,
-          state: accountRuntime.center.nodeSeek.state,
-          checkIn: accountRuntime.center.nodeSeek.checkIn,
-          observeBoard: accountRuntime.center.nodeSeek.observeBoard
-        }
-      },
-      surfaces: {
-        closeAll: closeMoreAccountPanels,
-        linuxdo: accountRuntime.hosts.surfaces.linuxdo,
-        nodeseek: accountRuntime.hosts.surfaces.nodeseek,
-        yaohuo: accountRuntime.hosts.surfaces.yaohuo
-      }
-    }),
-    [
-      appActive,
-      enabledSessionSources,
-      readGateway,
-      forumSessionEpochs,
-      accountRuntime.read.accountSessionViewModels,
-      accountRuntime.read.statusBusy,
-      accountCommand,
-      accountRuntime.center.linuxDoCredit.open,
-      accountRuntime.center.linuxDoCredit.connectSilently,
-      accountRuntime.center.linuxDoCredit.busy,
-      accountRuntime.center.credentials.credentialSummaries,
-      accountRuntime.center.credentials.pendingCredentialFillSite,
-      accountRuntime.center.account.linuxDoLevelBusy,
-      accountRuntime.center.account.linuxDoLevelError,
-      accountRuntime.center.account.linuxDoLevelProfile,
-      refreshMoreLinuxDoLevel,
-      accountRuntime.center.nodeImage.key,
-      accountRuntime.center.nodeSeek.busy,
-      accountRuntime.center.nodeSeek.state,
-      accountRuntime.center.nodeSeek.checkIn,
-      accountRuntime.center.nodeSeek.observeBoard,
-      closeMoreAccountPanels,
-      accountRuntime.hosts.surfaces.linuxdo,
-      accountRuntime.hosts.surfaces.nodeseek,
-      accountRuntime.hosts.surfaces.yaohuo
-    ]
-  );
-
-  const moreLibraryRuntime = useMemo<MoreRouteRuntimeValue['library']>(
-    () => ({
-      open: (tab) => {
-        openLibraryRoute(tab);
-      }
-    }),
-    []
-  );
-
-  const moreProxyRuntime = useMemo<MoreRouteRuntimeValue['proxy']>(
-    () => ({
-      activeProfile: networkRuntime.activeProfile,
-      applyError: networkRuntime.applyError,
-      applyStatus: networkRuntime.applyStatus,
-      canResetDamagedConfiguration: networkRuntime.canResetDamagedConfiguration,
-      confirmedState: networkRuntime.confirmedState,
-      effectiveMode: networkRuntime.effectiveMode,
-      proxyState: networkRuntime.proxyState,
-      summary: networkRuntime.summary,
-      deleteProxyProfile: networkRuntime.deleteProxyProfile,
-      selectProxyProfile: networkRuntime.selectProxyProfile,
-      setNetworkMode: networkRuntime.setNetworkMode,
-      networkProxyFetcher,
-      upsertProxyProfile: networkRuntime.upsertProxyProfile
-    }),
-    [
-      networkRuntime.activeProfile,
-      networkRuntime.applyError,
-      networkRuntime.applyStatus,
-      networkRuntime.canResetDamagedConfiguration,
-      networkRuntime.confirmedState,
-      networkRuntime.effectiveMode,
-      networkRuntime.proxyState,
-      networkRuntime.summary,
-      networkRuntime.deleteProxyProfile,
-      networkRuntime.selectProxyProfile,
-      networkRuntime.setNetworkMode,
-      networkProxyFetcher,
-      networkRuntime.upsertProxyProfile
-    ]
-  );
-
-  const moreRouteRuntime = useMemo<MoreRouteRuntimeValue>(
-    () => ({
-      account: moreAccountRuntime,
-      diagnostics: {
-        getCurrentScreen,
-        metadata: diagnosticMetadata
-      },
-      notify,
-      library: moreLibraryRuntime,
-      proxy: moreProxyRuntime,
-      reader: {
-        commit: commitReaderData,
-        data: readerData,
-        status: readerStatus,
-        importBackup,
-        exportBackup
-      },
-      update: updateRuntime
-    }),
-    [
-      moreAccountRuntime,
-      moreLibraryRuntime,
-      moreProxyRuntime,
-      commitReaderData,
-      diagnosticMetadata,
-      getCurrentScreen,
-      notify,
-      readerData,
-      importBackup,
-      readerStatus,
-      updateRuntime,
-      exportBackup
-    ]
-  );
-  const storeRouteRuntime = useMemo<StoreRouteRuntimeValue>(
-    () => ({
-      active: appActive,
-      enabled: enabledSessionSources.includes('linuxdo'),
-      session: accountSessionViewModels.linuxdo,
-      sessionEpoch: forumSessionEpochs.linuxdo,
-      access: accountRuntime.center.store,
-      fetcher: networkProxyFetcher,
-      notify,
-      login: () => {
-        const session = accountSessionViewModels.linuxdo;
-        if (session.status === 'verification-required') void accountCommand({ type: 'open-linuxdo-verification' });
-        else if (session.currentUser || session.identityTrust === 'unknown')
-          void accountCommand({ type: 'check-site', site: 'linuxdo' });
-        else openAccountSurface('linuxdo');
-      }
-    }),
-    [
-      appActive,
-      enabledSessionSources,
-      accountSessionViewModels.linuxdo,
-      forumSessionEpochs.linuxdo,
-      accountRuntime.center.store,
-      networkProxyFetcher,
-      notify,
-      accountCommand,
-      openAccountSurface
-    ]
-  );
+  const { topicRouteRuntime, topicComposerRouteRuntime } = useTopicRoutes({
+    enabledSources: visibleContentSources,
+    appActive,
+    contentWidth,
+    entryPrefetch,
+    reader: readerContext,
+    readerStyle: readerStyleContext,
+    notify,
+    read: accountRuntime.read,
+    write: accountRuntime.write,
+    recovery,
+    beginLinuxDoPacketAuthorization,
+    openAccountSurface,
+    checkAccount,
+    network: networkRuntime
+  });
+  const { userRouteRuntime, feedRouteRuntime, searchRouteRuntime, libraryRouteRuntime } = useReadingRoutes({
+    enabledSources: visibleContentSources,
+    read: accountRuntime.read,
+    recovery,
+    surfaces: accountRuntime.hosts.surfaces,
+    linuxDoVerificationVisible: showLinuxDoPanel,
+    openAccountSurface,
+    readerContext,
+    reader,
+    notifications: notificationRouteRuntime,
+    onFeedInitialContentReady,
+    notify,
+    topicStateIndex
+  });
+  const { moreRouteRuntime, storeRouteRuntime } = useMoreRoutes({
+    appActive,
+    enabledSessionSources: visibleSessionSources,
+    read: accountRuntime.read,
+    center: accountRuntime.center,
+    closePanels: accountRuntime.hosts.closePanels,
+    surfaces: accountRuntime.hosts.surfaces,
+    networkRuntime,
+    reader,
+    settings,
+    getCurrentScreen,
+    diagnosticMetadata,
+    updateRuntime,
+    notify
+  });
   const hasUpdateBadge = Boolean(appUpdateInfo || updateRuntime.artifact);
-  const hasUnreadNotifications = notificationsRuntime.unreadTotal > 0;
   const moreBadgeState = useMemo(
     () => notificationMoreBadgeState(hasUpdateBadge, hasUnreadNotifications),
     [hasUnreadNotifications, hasUpdateBadge]

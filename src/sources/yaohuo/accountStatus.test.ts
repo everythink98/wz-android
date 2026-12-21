@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { Fetcher } from '@/platform/network/request';
 
 const { emptySecureStore } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
 vi.mock('expo-secure-store', emptySecureStore);
@@ -7,6 +8,7 @@ vi.mock('react-native', () => ({ NativeModules: {} }));
 import { readYaohuoAccountStatus } from './accountStatus';
 import { readYaohuoJsonResponse, yaohuoLoginRequirementReason } from './sessionParser';
 import { htmlResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
+import { guestPages, signedInHome, signedInPages } from '../../../tests/helpers/yaohuoAccountPages';
 import { yaohuoLoginWithTurnstile } from '../../../tests/helpers/yaohuoLogin';
 
 it.each([200, 401])(
@@ -43,22 +45,20 @@ const readManagedCookieHeader = vi.fn(async () => ({
   header: 'sidyaohuo=safe'
 }));
 
+function accountStatus(fetcher: Fetcher, identityOnly?: boolean) {
+  return readYaohuoAccountStatus({
+    fetcher,
+    readManagedCookieHeader,
+    signal: new AbortController().signal,
+    ...(identityOnly === undefined ? {} : { identityOnly })
+  });
+}
+
 describe('Yaohuo account status', () => {
   it('stops after the signed-in homepage when it already names the current user', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = signedInPages('火友');
 
-    const result = await readYaohuoAccountStatus({
-      fetcher,
-      readManagedCookieHeader,
-      signal: new AbortController().signal
-    });
+    const result = await accountStatus(fetcher);
 
     expect(result).toMatchObject({
       failed: false,
@@ -71,26 +71,14 @@ describe('Yaohuo account status', () => {
   });
 
   it.each([false, true])('only reads a missing nickname when required (identityOnly: %s)', async (identityOnly) => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">空间</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response(
+    const fetcher = signedInPages(
+      '空间',
+      () =>
+        new Response(
           '<div class="content"><img class="uinfo-avatar-img" src="/album/upload/7.jpg">昵称:火友 <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub">贴子(1)</a><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(1)</a></div>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    const result = await readYaohuoAccountStatus({
-      fetcher,
-      readManagedCookieHeader,
-      signal: new AbortController().signal,
-      identityOnly
-    });
+        )
+    );
+    const result = await accountStatus(fetcher, identityOnly);
 
     expect(result).toMatchObject({
       failed: false,
@@ -118,11 +106,7 @@ describe('Yaohuo account status', () => {
 
   it('uses only the first topic page as the final nickname fallback', async () => {
     const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=45245">空间</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
-      }
+      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') return signedInHome('45245', '空间');
       if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=45245&siteid=1000') {
         return new Response(
           '<div class="content">用户:45245 <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=45245&type=pub">贴子(31)</a><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=45245">回复(1)</a></div>'
@@ -139,11 +123,7 @@ describe('Yaohuo account status', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    const result = await readYaohuoAccountStatus({
-      fetcher,
-      readManagedCookieHeader,
-      signal: new AbortController().signal
-    });
+    const result = await accountStatus(fetcher);
 
     expect(result).toMatchObject({
       failed: false,
@@ -156,23 +136,9 @@ describe('Yaohuo account status', () => {
   });
 
   it('preserves the proven identity as partial when nickname enrichment fails', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">空间</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response('temporarily unavailable', { status: 503 });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = signedInPages('空间', () => new Response('temporarily unavailable', { status: 503 }));
 
-    const result = await readYaohuoAccountStatus({
-      fetcher,
-      readManagedCookieHeader,
-      signal: new AbortController().signal
-    });
+    const result = await accountStatus(fetcher);
 
     expect(result).toMatchObject({
       failed: true,
@@ -185,23 +151,11 @@ describe('Yaohuo account status', () => {
   });
 
   it('projects only a canonical login form as an expired session', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response('<div class="listdata"><a href="/bbs-123.html">公开主题</a></div>');
-      }
-      if (input === 'https://www.yaohuo.me/waplogin.aspx?siteid=1000') {
-        return new Response(
-          '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = guestPages(
+      '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>'
+    );
 
-    const result = await readYaohuoAccountStatus({
-      fetcher,
-      readManagedCookieHeader,
-      signal: new AbortController().signal
-    });
+    const result = await accountStatus(fetcher);
 
     expect(result.failed).toBeUndefined();
     expect(result.session.currentUser).toBeUndefined();
@@ -212,21 +166,8 @@ describe('Yaohuo account status', () => {
     ['unknown document', '<main>maintenance</main>'],
     ['verification document', '<title>访问验证</title><script>CAPTCHA_CONFIG={}</script>']
   ])('keeps a %s unknown instead of clearing identity', async (_label, loginHtml) => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response('<div class="listdata"><a href="/bbs-123.html">公开主题</a></div>');
-      }
-      if (input === 'https://www.yaohuo.me/waplogin.aspx?siteid=1000') return new Response(loginHtml);
-      throw new Error(`unexpected ${input}`);
-    });
-
-    await expect(
-      readYaohuoAccountStatus({
-        fetcher,
-        readManagedCookieHeader,
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow(/暂时无法确认|访问验证/);
+    const fetcher = guestPages(loginHtml);
+    await expect(accountStatus(fetcher)).rejects.toThrow(/暂时无法确认|访问验证/);
   });
 
   it('propagates caller cancellation', async () => {
@@ -251,11 +192,7 @@ describe('Yaohuo account status', () => {
     const fetcher = vi.fn(() => new Promise<Response>(() => {}));
 
     try {
-      const request = readYaohuoAccountStatus({
-        fetcher,
-        readManagedCookieHeader,
-        signal: new AbortController().signal
-      });
+      const request = accountStatus(fetcher);
       const assertion = expect(request).rejects.toThrow('请求超时，请稍后重试');
 
       await vi.advanceTimersByTimeAsync(15_000);

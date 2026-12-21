@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { readerLibraryQueryKeys } from '@/platform/query/serverState';
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { projectReaderSources } from '@/domain/reader/contentSourcePreferences';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
 import { errorMessage } from '@/platform/network/errors';
@@ -8,6 +9,7 @@ import {
   createEmptyReaderState,
   readerStorageRestartMessage,
   type ReaderCommand,
+  type ReaderSettingsUpdate,
   type ReaderState
 } from '@/domain/reader/readerRecordState';
 import {
@@ -47,7 +49,11 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
   const queryClient = useQueryClient();
   const [commands] = useState(createReaderCommandQueue);
   const [view, setView] = useState(commands.snapshot);
-  const { data: readerData, status: readerStatus } = view;
+  const { data: readerData, status: readerStatus, committedContentSources } = view;
+  const contentSources = useMemo(
+    () => projectReaderSources(readerData.settings.contentSources, committedContentSources),
+    [readerData.settings.contentSources, committedContentSources]
+  );
   const readerDataRef = commands.dataRef;
   const notifyRef = useCommittedRef(notify);
   const publish = useCallback(() => {
@@ -107,6 +113,10 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
     [commands, notifyRef, publish, queryClient]
   );
 
+  const updateSettings = useCallback(
+    (patch: ReaderSettingsUpdate) => commitReaderData({ type: 'settings', patch }),
+    [commitReaderData]
+  );
   const importBackup = useCallback(
     async (json: string) => {
       if (commands.status === 'restart-required') throw new Error(readerStorageRestartMessage);
@@ -148,7 +158,8 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
 
   return {
     commitReaderData,
-    committedContentSources: view.committedContentSources,
+    updateSettings,
+    contentSources,
     readerData,
     readerStatus,
     readerDataLoaded: readerStatus !== 'loading',

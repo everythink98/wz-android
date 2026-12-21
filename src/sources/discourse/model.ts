@@ -607,10 +607,13 @@ export function discoursePostFields(
   const postType = Number(raw.post_type);
   const isSystemAction = postType === 2 || postType === 3;
   const reactions = reactionSummary(raw.reactions);
+  const reaction = raw.current_user_reaction;
   const currentUserReaction =
-    isRecord(raw.current_user_reaction) && typeof raw.current_user_reaction.id === 'string'
-      ? { id: raw.current_user_reaction.id, canUndo: raw.current_user_reaction.can_undo === true }
-      : null;
+    reaction === null
+      ? null
+      : isRecord(reaction) && typeof reaction.id === 'string' && reaction.id.trim()
+        ? { id: reaction.id, canUndo: reaction.can_undo === true }
+        : undefined;
   return {
     author: discourseDisplayName(raw) || username,
     authorId: username || undefined,
@@ -638,7 +641,7 @@ export function discoursePostFields(
     ...(postType === 1 || postType === 2 || postType === 3 || postType === 4 ? { postType } : {}),
     ...(actionCode ? { actionCode } : {}),
     ...(reactions ? { reactionSummary: reactions } : {}),
-    ...('current_user_reaction' in raw ? { currentUserReaction } : {})
+    ...(currentUserReaction !== undefined ? { currentUserReaction } : {})
   };
 }
 

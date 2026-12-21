@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { Linking } from 'react-native';
-import { parseForumTopicDestination, parseInternalTopicOpenLink } from '@/domain/forum/links';
+import { parseTopicOpenLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { isDiscourseAuthRedirectUrl } from '@/platform/network/discourseUserApiAuth';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -16,8 +16,8 @@ export type DiscourseAuthRedirectEvent = {
 };
 
 type AppDeepLinkNavigationOptions = {
-  onDiscourseAuthRedirect?: (event: DiscourseAuthRedirectEvent) => void;
-  onInitialAuthDeepLinkSettled?: (hasAuthRedirect: boolean) => void;
+  onDiscourseAuthRedirect: (event: DiscourseAuthRedirectEvent) => void;
+  onInitialUrlRead: (hasAuthRedirect: boolean) => void;
 };
 
 type TopicOpen = {
@@ -29,7 +29,7 @@ type TopicOpen = {
 export function useAppDeepLinkNavigation(
   linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'> = Linking,
   pushTopic: typeof pushTopicRoute = pushTopicRoute,
-  options?: AppDeepLinkNavigationOptions
+  options: AppDeepLinkNavigationOptions
 ) {
   const authRedirectSequenceRef = useRef(0);
   const callbacks = useCommittedRef(options);
@@ -66,20 +66,20 @@ export function useAppDeepLinkNavigation(
           finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
           return;
         }
-        seen.add('auth');
-        callbacks.current?.onDiscourseAuthRedirect?.({
+        callbacks.current.onDiscourseAuthRedirect({
           id: ++authRedirectSequenceRef.current,
           origin,
           url: url.trim()
         });
-        finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'applied' });
+        seen.add('auth');
+        finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'published' });
         return;
       }
       if (origin === 'cold' && seen.has('topic')) {
         finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
         return;
       }
-      const destination = url ? parseInternalTopicOpenLink(url) || parseForumTopicDestination(url) : null;
+      const destination = url ? parseTopicOpenLink(url) : null;
       if (!destination) {
         finishDiagnosticTrace(trace, url ? 'blocked' : 'noop', { reason: url ? 'unsupported' : 'not_ready' });
         return;
@@ -106,7 +106,7 @@ export function useAppDeepLinkNavigation(
       } catch {
         finishDiagnosticTrace(trace, 'failure', { reason: 'unknown' });
       } finally {
-        if (ready.current === deliver) callbacks.current?.onInitialAuthDeepLinkSettled?.(seen.has('auth'));
+        if (ready.current === deliver) callbacks.current.onInitialUrlRead(seen.has('auth'));
       }
     };
     void readInitial();

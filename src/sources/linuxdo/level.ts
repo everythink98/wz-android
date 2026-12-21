@@ -18,13 +18,7 @@ import {
   type DiscourseSummaryInput
 } from '@/sources/discourse/level';
 import { isRecord } from '@/domain/forum/html';
-import {
-  fetchWithTimeout,
-  RequestCanceledError,
-  REQUEST_CANCELED_MESSAGE,
-  type Fetcher,
-  type RequestOptions
-} from '@/platform/network/request';
+import { fetchWithTimeout, RequestCanceledError, type Fetcher, type RequestOptions } from '@/platform/network/request';
 import { ConnectLevelError, LINUXDO_CONNECT_HOME, parseLinuxDoConnectProgress } from './connectLevel';
 import { assertLinuxDoCurrentSession, linuxDoAccountRecheckError, LINUXDO_BASE_URL } from './protocol';
 
@@ -440,7 +434,7 @@ export async function getLinuxDoLevelProfile({
   const rethrowAccountFailure = (error: unknown) => {
     assertCurrent();
     if (
-      (error instanceof Error && error.message === REQUEST_CANCELED_MESSAGE) ||
+      error instanceof RequestCanceledError ||
       (isRecord(error) && (error.reason === 'cloudflare' || error.reason === 'account-recheck-required'))
     ) {
       throw error;
@@ -503,7 +497,7 @@ export async function getLinuxDoLevelProfile({
       profile = connect.profile;
     } catch (error) {
       assertCurrent();
-      if (error instanceof Error && error.message === REQUEST_CANCELED_MESSAGE) throw error;
+      if (error instanceof RequestCanceledError) throw error;
       if (error instanceof LinuxDoCloudflareError)
         return {
           ...withoutConnectProgress(profile, 'Connect 需要完成访问验证，请重试等级。'),

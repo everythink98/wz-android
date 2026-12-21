@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { expectCauses, rejectionOf } from './proofErrors';
 
 type Connection = { db: DatabaseSync; proof: boolean; closeAttempts: number };
 type Fault = { query: string; error: unknown; skip?: number; afterExecution?: boolean; target?: 'reopened' };
@@ -113,15 +114,6 @@ async function fixture() {
   return { store, original, verifyDeletionBoundaries, proofConnection };
 }
 
-async function failed(operation: Promise<unknown>) {
-  const outcome = await operation.then(
-    () => ({ kind: 'passed' as const }),
-    (error: unknown) => ({ kind: 'failed' as const, error })
-  );
-  if (outcome.kind !== 'failed') throw new Error('Expected failure');
-  return outcome.error;
-}
-
 const snapshotRows = 'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal';
 const replaceRows = 'DELETE FROM reader_records; DELETE FROM reader_deleted;';
 
@@ -164,7 +156,7 @@ it('verifies all twenty-seven deletion boundaries on real SQLite and restores th
 it('closes the acquired connection when the original snapshot read fails', async () => {
   const test = await fixture();
   harness.faults.push({ query: snapshotRows, error: 0 });
-  expect(await failed(test.verifyDeletionBoundaries())).toBe(0);
+  expect(await rejectionOf(test.verifyDeletionBoundaries())).toBe(0);
   expect(test.proofConnection().closeAttempts).toBe(1);
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
 });
@@ -174,10 +166,9 @@ it('attempts close after restoration fails and retains the original, restoration
   const restoration = new Error('Restore failed');
   vi.spyOn(test.store, 'importReaderDataBackup').mockRejectedValueOnce(0);
   harness.faults.push({ query: replaceRows, skip: 1, error: restoration }, { query: 'close', error: undefined });
-  const error = await failed(test.verifyDeletionBoundaries());
+  const error = await rejectionOf(test.verifyDeletionBoundaries());
   expect(test.proofConnection().closeAttempts).toBe(1);
-  if (!(error instanceof AggregateError)) throw new Error('Expected every cause');
-  expect(error.errors).toEqual([0, restoration, undefined]);
+  expectCauses(error, 0, restoration, undefined);
 });
 
 it('retains write and rollback acknowledgement failures after restoring the actual SQLite contents', async () => {
@@ -188,9 +179,8 @@ it('retains write and rollback acknowledgement failures after restoring the actu
     { query: replaceRows, error: write },
     { query: 'ROLLBACK', afterExecution: true, error: rollback }
   );
-  const error = await failed(test.verifyDeletionBoundaries());
-  if (!(error instanceof AggregateError)) throw new Error('Expected both transaction causes');
-  expect(error.errors).toEqual([write, rollback]);
+  const error = await rejectionOf(test.verifyDeletionBoundaries());
+  expectCauses(error, write, rollback);
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
   expect(test.proofConnection().closeAttempts).toBe(1);
 });
@@ -199,7 +189,7 @@ it('closes the connection if restoration verification fails', async () => {
   const test = await fixture();
   const verification = new Error('Restore readback failed');
   harness.faults.push({ query: snapshotRows, skip: 1, error: verification });
-  expect(await failed(test.verifyDeletionBoundaries())).toBe(verification);
+  expect(await rejectionOf(test.verifyDeletionBoundaries())).toBe(verification);
   expect(test.proofConnection().closeAttempts).toBe(1);
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
 });
@@ -209,9 +199,8 @@ it('retains the body error when restoration succeeds but closing fails', async (
   const body = new Error('Import failed');
   vi.spyOn(test.store, 'importReaderDataBackup').mockRejectedValueOnce(body);
   harness.faults.push({ query: 'close', error: false });
-  const error = await failed(test.verifyDeletionBoundaries());
-  if (!(error instanceof AggregateError)) throw new Error('Expected body and close causes');
-  expect(error.errors).toEqual([body, false]);
+  const error = await rejectionOf(test.verifyDeletionBoundaries());
+  expectCauses(error, body, false);
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
   expect(test.proofConnection().closeAttempts).toBe(1);
 });
@@ -223,9 +212,8 @@ it('retains reopened verification and close failures while restoring the origina
     { query: snapshotRows, target: 'reopened', error: read },
     { query: 'close', target: 'reopened', error: false }
   );
-  const error = await failed(test.verifyDeletionBoundaries());
-  if (!(error instanceof AggregateError)) throw new Error('Expected read and close causes');
-  expect(error.errors).toEqual([read, false]);
+  const error = await rejectionOf(test.verifyDeletionBoundaries());
+  expectCauses(error, read, false);
   expect(test.proofConnection().closeAttempts).toBe(1);
   expect(await test.store.exportReaderDataBackup()).toBe(test.original);
 });

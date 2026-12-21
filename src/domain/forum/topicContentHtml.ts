@@ -1,34 +1,21 @@
 import {
   createForumTextIndex,
-  decodeHtmlEntities,
   elementText,
   escapeHtmlAttribute,
   escapeHtmlText,
-  escapeQuotedHtmlTagDelimiters,
   forumElementReplacementNodes,
   nodeTagName,
   transformForumElements
 } from './html';
-import { htmlTagAttribute } from './htmlSegments';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
 import { FORUM_REPLY_REFERENCE_TAG } from './contentTags';
 import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
 
 export { FORUM_REPLY_REFERENCE_TAG };
 const FORUM_USER_MENTION_CLASS = 'forum-user-mention';
-const USER_MENTION_PATTERN = new RegExp(`\\b${FORUM_USER_MENTION_CLASS}\\b`);
 const REPLY_MENTION_CLASS = 'forum-mention-link';
 const REPLY_FLOOR_CLASS = 'forum-floor-link';
 const V2EX_REPLY_REFERENCE_PATTERN = /(?:@([A-Za-z0-9_-]{1,32})(\s+))?(#\s*(\d+))(?![\w]|\.\d)/g;
-
-function withMentionClass(attributes: string) {
-  if (USER_MENTION_PATTERN.test(attributes)) return attributes;
-  const withClass = attributes.replace(
-    /\sclass=(["'])(.*?)\1/i,
-    (_match, quote: string, value: string) => ` class=${quote}${value} ${FORUM_USER_MENTION_CLASS}${quote}`
-  );
-  return withClass === attributes ? `${attributes} class="${FORUM_USER_MENTION_CLASS}"` : withClass;
-}
 
 function isForumUserMentionHref(href: string) {
   return (
@@ -38,50 +25,36 @@ function isForumUserMentionHref(href: string) {
   );
 }
 
-function mentionLabel(label: string) {
-  return `@${label.replace(/^@+/, '')}`;
-}
-
-function markForumUserMentions(html: string) {
-  if (!html.includes('@')) return html;
-  return html.replace(
-    /(@?)<a\b([^>]*\bhref=(["'])[^"']+\3[^>]*)>([^<]+)<\/a>/gi,
-    (match, prefix: string, attributes: string, _quote: string, label: string) => {
-      if (!prefix && (!label.startsWith('@') || label.length < 2)) return match;
-      const href = htmlTagAttribute(`<a${attributes}>`, 'href');
-      return href && isForumUserMentionHref(href)
-        ? `<a${withMentionClass(attributes)}>${mentionLabel(label)}</a>`
-        : match;
-    }
+function allowsInlineReferences(node: HTMLElement) {
+  return (
+    !/^(?:a|pre|code|script|style)$|math|terminal/i.test(node.rawTagName || '') &&
+    !(node.rawAttrs && /forum-(?:math|terminal)/i.test(node.getAttribute('class') || ''))
   );
 }
 
+function normalizeUserMention(link: HTMLElement, previous: Node | undefined) {
+  if (!isForumUserMentionHref(link.getAttribute('href') || '')) return;
+  if (!link.childNodes.every((child) => child instanceof TextNode)) return;
+  const label = elementText(link);
+  const prefix = previous instanceof TextNode && previous.rawText.endsWith('@');
+  if (!label || (!prefix && !label.startsWith('@'))) return;
+  // The site can put the same mention marker on either side of the opening tag.
+  if (prefix) previous.rawText = previous.rawText.slice(0, -1);
+  appendClass(link, FORUM_USER_MENTION_CLASS);
+  link.set_content(new TextNode(escapeHtmlText(`@${label.replace(/^@+/, '')}`)));
+}
+
 export function normalizeForumUserMentionNodes(root: HTMLElement) {
-  const previousByParent = new Map<HTMLElement, Map<Node, Node>>();
-  root.querySelectorAll('a[href]').forEach((link) => {
-    const href = link.getAttribute('href') || '';
-    if (!isForumUserMentionHref(href)) return;
-    if (link.childNodes.some((child) => child instanceof HTMLElement && /^[a-z]/i.test(child.rawTagName || ''))) return;
-    const label = elementText(link);
-    if (/<[a-z][^>]*>/i.test(link.innerHTML)) return;
-    if (!label.startsWith('@')) {
-      const parent = link.parentNode;
-      if (!parent) return;
-      let siblings = previousByParent.get(parent);
-      if (!siblings) {
-        siblings = new Map();
-        for (let i = 1; i < parent.childNodes.length; i++) {
-          siblings.set(parent.childNodes[i], parent.childNodes[i - 1]);
-        }
-        previousByParent.set(parent, siblings);
-      }
-      const previous = siblings.get(link);
-      if (!previous || previous.rawTagName || !previous.rawText.endsWith('@')) return;
-      previous.rawText = previous.rawText.slice(0, -1);
+  const pending = [root];
+  while (pending.length) {
+    const { childNodes } = pending.pop()!;
+    for (let index = 0; index < childNodes.length; index++) {
+      const child = childNodes[index];
+      if (!(child instanceof HTMLElement)) continue;
+      if (nodeTagName(child) === 'a') normalizeUserMention(child, childNodes[index - 1]);
+      else if (child.childNodes.length && allowsInlineReferences(child)) pending.push(child);
     }
-    appendClass(link, FORUM_USER_MENTION_CLASS);
-    link.set_content([new TextNode(escapeHtmlText(mentionLabel(label)))]);
-  });
+  }
 }
 
 function replyAnchor(label: string, attributes: Record<string, string>) {
@@ -96,10 +69,7 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
   const pending = [{ parent: root, enabled: Boolean(topicUrl) }];
   while (pending.length) {
     const { parent, enabled } = pending.pop()!;
-    const canLink =
-      enabled &&
-      !/^(?:a|pre|code|blockquote|script|style)$|math|terminal/i.test(parent.rawTagName || '') &&
-      !(parent.rawAttrs && /forum-(?:math|terminal)/i.test(parent.getAttribute('class') || ''));
+    const canLink = enabled && nodeTagName(parent) !== 'blockquote' && allowsInlineReferences(parent);
     let children: Node[] | undefined;
     let previousMention: string | undefined;
     for (let childIndex = 0; childIndex < parent.childNodes.length; childIndex++) {
@@ -275,16 +245,4 @@ export function markNodeSeekReplyReferenceNodes(root: HTMLElement, baseUrl?: str
     changed = true;
   });
   return changed;
-}
-
-export function normalizeRenderableHtml(html: string | undefined) {
-  const clean = (html || '').trim();
-  if (!clean) {
-    return '<p></p>';
-  }
-  const normalized = escapeQuotedHtmlTagDelimiters(clean, { stripReplyReferences: true });
-  if (/<\/?[A-Za-z][A-Za-z0-9:-]*(?=[\s/>])/.test(normalized)) {
-    return markForumUserMentions(normalized);
-  }
-  return `<p>${escapeHtmlText(decodeHtmlEntities(normalized))}</p>`;
 }

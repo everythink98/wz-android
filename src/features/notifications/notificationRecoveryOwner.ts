@@ -3,7 +3,7 @@ import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import type { NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
+import type { NotificationInboxRuntime } from './NotificationRouteRuntime';
 import { notificationReadAction } from './notificationReadBlocks';
 
 type Ticket = Readonly<{ controller: AbortController }>;
@@ -49,7 +49,7 @@ export async function retryNotificationRead({
   trace
 }: {
   source: NotificationSource;
-  runtime: Pick<NotificationRouteRuntimeValue, 'notify' | 'openAccountSurface' | 'reconcileAccountStatus'>;
+  runtime: Pick<NotificationInboxRuntime, 'notify' | 'openAccountSurface' | 'reconcileAccountStatus'>;
   error?: SourceErrorInfo;
   surfaceCurrent(): boolean;
   current(): boolean;
@@ -94,8 +94,12 @@ export async function retryNotificationRead({
   if (info && action !== 'retry') {
     const needsVerification = action === 'verify';
     const reason = needsVerification ? 'verification_required' : 'login_required';
+    const accepted = await runtime.openAccountSurface(source, info.message, needsVerification ? recovery : undefined);
+    if (accepted === false) {
+      if (trace) finishDiagnosticTrace(trace, 'blocked', { source, reason });
+      return;
+    }
     if (trace) markDiagnosticStage(trace, 'guard', { source, state: 'open', reason });
-    await runtime.openAccountSurface(source, info.message, needsVerification ? recovery : undefined);
     if (trace) finishDiagnosticTrace(trace, 'blocked', { source, state: 'open', reason });
   } else {
     await read(reconciled);

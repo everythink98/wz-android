@@ -1,4 +1,6 @@
-import type { FeedSource, SourceErrorInfo, SourceErrorKind, SourceErrors } from '@/domain/forum/models';
+import type { FeedSource, Source, SourceErrorInfo, SourceErrorKind, SourceErrors } from '@/domain/forum/models';
+import type { SourceReadAction } from '@/domain/forum/readPlan';
+import { isSessionSource } from '@/domain/forum/sourceCatalog';
 import { isCanceledRequest } from '@/platform/network/errors';
 
 const KNOWN_ERROR_KINDS = new Set<SourceErrorKind>([
@@ -64,6 +66,14 @@ export function sourceReadRecoveryOutcome(
 
 export function yaohuoErrorRequiresLoginPanel(error?: SourceErrorInfo) {
   return error?.kind === 'login-required' || error?.kind === 'login-expired';
+}
+
+export function sourceReadAction(source: Source, error: SourceErrorInfo): SourceReadAction | null {
+  if (error.kind === 'verification-required' && isSessionSource(source))
+    return { type: 'verify', source, message: error.message };
+  if (source === 'yaohuo' && yaohuoErrorRequiresLoginPanel(error))
+    return { type: 'login', source, message: error.message };
+  return null;
 }
 
 export function formatSourceErrorMessages(errors: SourceErrors, sourceLabel: (source: FeedSource) => string) {

@@ -1,3 +1,4 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -28,6 +29,10 @@ assert(Number.isSafeInteger(repetitions) && repetitions > 0, '--repeat must be a
 const filter = match && new RegExp(match);
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
 assert(serial && sdk, 'Pass --serial and set ANDROID_HOME.');
+if (suppliedApk)
+  checkAndroidArtifact(process.cwd(), path.resolve(suppliedApk), {
+    entry: 'dev/forum-selection-proof/table-gestures.tsx'
+  });
 const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { encoding: 'utf8', windowsHide: true }).trim();
 const avd = readProofAvd(adb);
 assert(['WZ_ForumSelection_Test_API35', sharedApi35Avd].includes(avd), 'Expected an isolated selection AVD');

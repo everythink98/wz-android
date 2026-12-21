@@ -1,3 +1,5 @@
+import { evidence, offlineIdentity, saveOfflineResult } from './verification-evidence.mjs';
+import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
@@ -7,43 +9,37 @@ import { fileURLToPath } from 'node:url';
 const defaultRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PARALLEL_LINT_MAX_WORKERS = 6;
 
+function verifyWave(name, ...names) {
+  const steps = names.map((script) => {
+    if (script === 'check-version') {
+      const command = 'node scripts/check-version.mjs';
+      return Object.freeze({ name: script, command, gateCommand: command });
+    }
+    return Object.freeze({
+      name: script,
+      script,
+      stream: script === 'test:ui',
+      gateCommand: script === 'build:composer' ? undefined : script === 'test' ? 'npm test' : `npm run ${script}`
+    });
+  });
+  return Object.freeze({ name, steps: Object.freeze(steps) });
+}
+
 export const VERIFY_WAVES = Object.freeze([
-  Object.freeze({
-    name: 'prepare',
-    steps: Object.freeze([Object.freeze({ name: 'build:composer', script: 'build:composer' })])
-  }),
-  Object.freeze({
-    name: 'static-and-unit',
-    steps: Object.freeze([
-      Object.freeze({ name: 'lint', script: 'lint', gateCommand: 'npm run lint' }),
-      Object.freeze({ name: 'format:check', script: 'format:check', gateCommand: 'npm run format:check' }),
-      Object.freeze({
-        name: 'check:architecture',
-        script: 'check:architecture',
-        gateCommand: 'npm run check:architecture'
-      }),
-      Object.freeze({
-        name: 'test:architecture',
-        script: 'test:architecture',
-        gateCommand: 'npm run test:architecture'
-      }),
-      Object.freeze({ name: 'test:docs', script: 'test:docs', gateCommand: 'npm run test:docs' }),
-      Object.freeze({ name: 'check:docs', script: 'check:docs', gateCommand: 'npm run check:docs' }),
-      Object.freeze({ name: 'typecheck', script: 'typecheck', gateCommand: 'npm run typecheck' }),
-      Object.freeze({
-        name: 'check-version',
-        command: 'node scripts/check-version.mjs',
-        gateCommand: 'node scripts/check-version.mjs'
-      }),
-      Object.freeze({ name: 'test', script: 'test', gateCommand: 'npm test' })
-    ])
-  }),
-  Object.freeze({
-    name: 'ui-tests',
-    steps: Object.freeze([
-      Object.freeze({ name: 'test:ui', script: 'test:ui', gateCommand: 'npm run test:ui', stream: true })
-    ])
-  })
+  verifyWave('prepare', 'build:composer'),
+  verifyWave(
+    'static-and-unit',
+    'lint',
+    'format:check',
+    'check:architecture',
+    'test:tooling:node',
+    'test:scripts',
+    'check:docs',
+    'typecheck',
+    'check-version',
+    'test'
+  ),
+  verifyWave('ui-tests', 'test:ui')
 ]);
 
 export const VERIFY_GATE_COMMANDS = Object.freeze(
@@ -131,6 +127,7 @@ export async function runVerify({
   writeStdout = (text) => process.stdout.write(text),
   writeStderr = (text) => process.stderr.write(text)
 } = {}) {
+  if (!waves.length || waves.some((wave) => !wave.steps.length)) throw new Error('verify NO_TESTS: empty wave');
   const scripts = packageScripts ?? JSON.parse(readFileSync(path.join(rootDir, 'package.json'), 'utf8')).scripts ?? {};
   const env = buildVerifyChildEnv(rootDir);
   const startedAt = performance.now();
@@ -177,11 +174,34 @@ export async function runVerify({
     writeStdout(`  ${status}  ${record.name.padEnd(20)} ${(record.durationMs / 1000).toFixed(2)}s\n`);
   }
   writeStdout(`  TOTAL ${''.padEnd(19)} ${(totalMs / 1000).toFixed(2)}s\n`);
-  return { ok: !failed, totalMs, results };
+  const skipped = executionWaves
+    .flatMap((wave) => wave.steps)
+    .slice(results.length)
+    .map((step) => step.name);
+  if (skipped.length) writeStdout(`[verify] SKIPPED ${skipped.join(', ')}\n`);
+  writeStdout(`[verify] offline ${failed ? 'FAIL' : 'PASS'} executed=${results.length} skipped=${skipped.length}\n`);
+  return { ok: !failed, totalMs, results, skipped };
 }
 
 if (import.meta.main) {
-  const sequential = process.argv.includes('--sequential');
+  const {
+    values: { sequential }
+  } = parseArgs({ options: { sequential: { type: 'boolean' } } });
+  const startedAt = Date.now();
+  const inputs = offlineIdentity(defaultRootDir);
   const outcome = await runVerify({ sequential });
+  const changed = inputs.source !== offlineIdentity(defaultRootDir).source;
+  const report = evidence({
+    scope: 'offline',
+    status: outcome.ok ? 'PASS' : 'FAIL',
+    historical: changed,
+    inputs,
+    startedAt,
+    checks: outcome.results.map((item) => item.name),
+    skipped: outcome.skipped,
+    failed: outcome.results.filter((item) => item.exitCode !== 0).map((item) => item.name)
+  });
+  saveOfflineResult(defaultRootDir, report);
+  if (changed) console.warn('[verify] 执行期间工作区发生变化，结果仅作历史参考');
   if (!outcome.ok) process.exitCode = 1;
 }

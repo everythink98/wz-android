@@ -16,7 +16,6 @@ import {
   type DiagnosticOutcome,
   type DiagnosticOperation,
   type DiagnosticPhase,
-  type DiagnosticScalar,
   type DiagnosticTrace,
   type DiagnosticWriter
 } from './diagnosticPolicy';
@@ -53,7 +52,11 @@ export function beginDiagnosticTrace(
   return trace;
 }
 
-export function markDiagnosticStage(trace: DiagnosticTrace, phase: DiagnosticPhase, fields: DiagnosticFields = {}) {
+export function markDiagnosticStage(
+  trace: DiagnosticTrace,
+  phase: Exclude<DiagnosticPhase, 'finish'>,
+  fields: DiagnosticFields = {}
+) {
   if (traceStates.get(trace)?.kind !== 'finished') {
     emit(trace, phase, 'success', fields, Date.now());
   }
@@ -70,18 +73,8 @@ export function finishDiagnosticTrace(
     return;
   }
   traceStates.set(trace, { kind: 'finished' });
-  const hint = state?.hint;
-  if (hint && (outcome === 'success' || outcome === 'noop' || outcome === 'partial')) {
-    emit(
-      trace,
-      'finish',
-      hint.outcome === 'failure' ? 'failure' : outcome === 'partial' ? 'partial' : hint.outcome,
-      { ...fields, ...hint.fields },
-      now
-    );
-    return;
-  }
-  emit(trace, 'finish', outcome, fields, now);
+  const hint = outcome === 'success' || outcome === 'noop' || outcome === 'partial' ? state?.hint : null;
+  emit(trace, 'finish', hint?.outcome ?? outcome, hint ? { ...fields, ...hint.fields } : fields, now);
 }
 
 export function hintDiagnosticOutcome(
@@ -94,16 +87,12 @@ export function hintDiagnosticOutcome(
     return;
   }
   const previous = state?.hint;
-  if (!previous) {
-    traceStates.set(trace, { kind: 'open', hint: { outcome, fields: { ...fields } } });
-    return;
-  }
-  const nextIsAtLeastAsSevere = outcome === 'failure' || previous.outcome === 'partial';
   traceStates.set(trace, {
     kind: 'open',
-    hint: nextIsAtLeastAsSevere
-      ? { outcome, fields: { ...previous.fields, ...fields } }
-      : { outcome: previous.outcome, fields: { ...fields, ...previous.fields } }
+    hint:
+      previous?.outcome === 'failure' && outcome === 'partial'
+        ? { outcome: previous.outcome, fields: { ...fields, ...previous.fields } }
+        : { outcome, fields: { ...previous?.fields, ...fields } }
   });
 }
 
@@ -116,13 +105,13 @@ export function withDiagnosticFetcher(trace: DiagnosticTrace, fetcher: Diagnosti
     const requestFields: DiagnosticFields = {
       requestId: context.requestId,
       ...(parent ? { parentRequestId: parent.requestId } : {}),
-      endpoint: endpointClass(input, requestInit?.method),
-      method: safeMethod(requestInit?.method)
+      endpoint: endpointClass(input, requestInit.method),
+      method: safeMethod(requestInit.method)
     };
     try {
       const url = new URL(input);
       const topicId = url.hostname === 'linux.do' && url.pathname.match(/^\/t\/(\d+)(?:\/\d+)?\.json$/)?.[1];
-      if (topicId && safeMethod(requestInit.method) === 'GET') {
+      if (topicId && requestFields.method === 'GET') {
         const headers = new Headers(requestInit.headers);
         Object.assign(requestFields, {
           source: 'linuxdo',
@@ -211,21 +200,27 @@ export function recordDiagnosticError(
   const now = Date.now();
   const trace = createTrace(area, operation, now);
   const reason = normalizeDiagnosticReason(error);
-  const fields: Record<string, DiagnosticScalar | undefined> = {
-    ...context,
-    reason,
-    exceptionKind: safeExceptionKind(error)
-  };
-  if (error instanceof Error) {
-    fields.errorName = error.name;
-    fields.message = reason;
-    if (error.stack) {
-      fields.stack = sanitizeErrorStack(error.stack, error.name);
-      fields.stackFormat = context.stackFormat || (/\(address at /.test(error.stack) ? 'hermes' : 'source');
-    }
-  }
-  traceStates.set(trace, { kind: 'finished' });
-  emit(trace, 'finish', 'failure', fields, now);
+  const exception = error instanceof Error ? error : null;
+  const stack = exception?.stack;
+  const stackFormat: DiagnosticFields['stackFormat'] =
+    context.stackFormat || (stack && /\(address at /.test(stack) ? 'hermes' : 'source');
+  finishDiagnosticTrace(
+    trace,
+    'failure',
+    {
+      ...context,
+      reason,
+      exceptionKind: safeExceptionKind(error),
+      ...(exception ? { errorName: exception.name, message: reason } : {}),
+      ...(exception && stack
+        ? {
+            stack: sanitizeErrorStack(stack, exception.name),
+            stackFormat
+          }
+        : {})
+    },
+    now
+  );
 }
 
 function emit(

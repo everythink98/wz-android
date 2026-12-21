@@ -29,7 +29,7 @@ import {
   releaseReadNetworkRuntimeGeneration,
   retainReadNetworkRuntimeGeneration
 } from '@/platform/network/networkProxy';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 const AUDIO_TIME_UPDATE_INTERVAL_SECONDS = 1;
 
@@ -525,19 +525,17 @@ export function TopicAudioSessionProvider({
   runtimeGeneration
 }: TopicAudioGate & { children: ReactNode }) {
   const playback = useMediaPlaybackSession();
-  const createSession = useCallback(
-    () => new TopicAudioSession({ active, paused, runtimeGeneration }, playback || new MediaPlaybackSession()),
-    [active, paused, playback, runtimeGeneration]
+  const createSession = useLatestCallback(
+    () => new TopicAudioSession({ active, paused, runtimeGeneration }, playback || new MediaPlaybackSession())
   );
-  const createSessionRef = useCommittedRef(createSession);
   const [session, setSession] = useState(createSession);
   useLayoutEffect(() => {
     if (session.isDisposed()) {
-      setSession(createSessionRef.current());
+      setSession(createSession());
       return;
     }
     return () => session.dispose();
-  }, [createSessionRef, playback, session]);
+  }, [createSession, playback, session]);
   useLayoutEffect(() => {
     session.updateGate({ active, paused, runtimeGeneration });
   }, [active, paused, runtimeGeneration, session]);

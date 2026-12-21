@@ -4,12 +4,13 @@ import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import { topicKey } from '@/domain/reader/readerData';
 import { applyFeedFilter, balanceTopicsBySource, mergeTopics } from '@/domain/forum/feed';
 import { sortTopicsByCreatedAt } from '@/domain/forum/html';
-import { buildSearchListItems, type SearchGroup } from '@/features/search/listItems';
+import type { SearchGroup } from '@/platform/query/searchPages';
+import { buildSearchListItems } from '@/features/search/listItems';
 import { createReplySearchCache, filterRepliesByQuery } from '@/features/topic/model/replySearch';
 import { createUserListItems, userListItemKey } from '@/features/user/userScreenItems';
 
 function measure<T>(name: string, operation: () => T) {
-  if (process.env.npm_lifecycle_event !== 'test:performance') return operation();
+  if (process.env.npm_lifecycle_event !== 'test:stress:offline') return operation();
 
   operation();
   const timings: number[] = [];

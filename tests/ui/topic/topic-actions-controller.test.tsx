@@ -1,12 +1,13 @@
+import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
+import { mockGetDocument, mockUploadNodeSeekReplyImage, pickedFileResult, mockNextPngPick } from './topicUploadFixture';
+import { mockLoadProxy } from './topicProxyFixture';
+import { queryPlan } from '../../helpers/readPlans';
 import {
-  mockLoadProxy,
   mockRunNodeSeekAction,
   runNodeSeekActionActual,
   mockRunYaohuoAction,
   mockRunLinuxDoAction,
   runLinuxDoActionActual,
-  mockGetDocument,
-  mockUploadNodeSeekReplyImage,
   poll,
   ownedNodeSeekPoll,
   detail,
@@ -18,8 +19,6 @@ import {
   plainSnapshot,
   mockAlertPress,
   mockAlertCancel,
-  pickedFileResult,
-  mockNextPngPick,
   epochsWith,
   preparedFetcher,
   linuxDoCsrfFetcher,
@@ -29,8 +28,10 @@ import {
   fetchCallsByMethod,
   fetchPathnames,
   detailFor,
+  renderReplyActions,
   renderActions,
   type ActionsHook,
+  seedAndRenderReply,
   seedAndRender,
   rerenderActive,
   changeReplyDraft,
@@ -60,6 +61,10 @@ import { type YaohuoActionResult } from '@/sources/yaohuo/actionClient';
 import type { ReadGateway } from '@/sources/readGateway';
 import { getLinuxDoCategories } from '@/sources/linuxdo/reader';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
+import * as topicMutations from '@/features/topic/actions/useTopicActionMutations';
+import type { TopicMutationResult } from '@/features/topic/actions/topicActionRuntime';
+import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import { QueryTestWrapper } from '../QueryTestWrapper';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { removeUnconfirmedForumSourceQueries, resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
@@ -77,6 +82,24 @@ import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { NetworkProxyState } from '@/platform/network/networkProxy';
 import { expectCalledOnce, expectNoCalls } from '../checks';
+import { testLinuxDoInteractionConfig } from '../topicInteractionFixture';
+
+function observeReceipts() {
+  const run = topicMutations.useTopicActionMutations;
+  const receipts: TopicMutationResult[] = [];
+  jest.spyOn(topicMutations, 'useTopicActionMutations').mockImplementation((input) => {
+    const actions = run(input);
+    return {
+      ...actions,
+      executeMutation: async (...args) => {
+        const result = await actions.executeMutation(...args);
+        receipts.push(result);
+        return result;
+      }
+    };
+  });
+  return receipts;
+}
 
 const pollGroup = { id: 81, name: 'fixture_group' };
 
@@ -112,8 +135,67 @@ function unbookmarkedYaohuoTopic() {
   return detailFor('yaohuo', { bookmarked: false, categoryId: '177', polls: [] });
 }
 
+function holdNodeSeekAction<T = unknown>() {
+  const transport = Promise.withResolvers<T>();
+  mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+  return transport;
+}
 describe('topic action query mutations', () => {
-  setupTopicActions();
+  setupTopicActions('nodeseek', 'yaohuo', 'linuxdo');
+
+  it.each([
+    { phase: 'session', evidence: { reason: 'http-401' }, receipt: 'not-sent' },
+    { phase: 'write', evidence: { reason: 'http-401' }, receipt: 'rejected' },
+    { phase: 'write', evidence: { reason: 'http-401', serverRejected: false }, receipt: 'uncertain' },
+    { phase: 'write', evidence: { serverRejected: true }, receipt: 'rejected' },
+    { phase: 'write', evidence: {}, receipt: 'uncertain' }
+  ])('reports $receipt for $phase with $evidence without retrying', async ({ phase, evidence, receipt }) => {
+    const { ticket } = writableTicketFixture('nodeseek');
+    const topic = detailFor('nodeseek');
+    const failure = Object.assign(new Error('write receipt'), evidence);
+    const reportAccountError = jest.fn();
+    const task = jest.fn(
+      async (_ticket: WritableSessionTicket, { dispatchState }: { dispatchState: { mayHaveSent: boolean } }) => {
+        dispatchState.mayHaveSent = true;
+        throw failure;
+      }
+    );
+    const hook = await renderNativeHook(
+      () =>
+        topicMutations.useTopicActionMutations({
+          actionTopic: topic,
+          currentViewRef: { current: { topicDetail: topic, topicReplies: [] } },
+          assertWritableTicket: jest.fn(),
+          baseDecisionFor: () => ({ allowed: true, reason: 'allowed' }),
+          needsActionCheck: () => false,
+          ownsActionVisit: () => true,
+          cacheKeys: () => ({ detailKey: ['detail'], repliesKey: ['replies'], repliesReadPlanScope: 'scope' }),
+          detachReplyEdit: jest.fn(),
+          currentWritableTicket: () => true,
+          ensureWritableSession: async () => {
+            if (phase === 'session') throw failure;
+            return ticket;
+          },
+          reportAccountError,
+          showLinuxDoVerification: jest.fn(),
+          notify: jest.fn()
+        }),
+      { wrapper: QueryTestWrapper }
+    );
+    await actAndWait(async () => {
+      const result = await hook.result.current.executeMutation(topic, {
+        intent: 'write',
+        actionKey: 'like',
+        busy: true,
+        decision: { action: 'like' },
+        task,
+        trace: beginDiagnosticTrace('topic', 'interaction', { source: 'nodeseek' })
+      });
+      expect(result).toEqual({ receipt, page: 'current' });
+    });
+    expect(task).toHaveBeenCalledTimes(phase === 'write' ? 1 : 0);
+    expect(reportAccountError).toHaveBeenCalledTimes(phase === 'write' && 'reason' in evidence ? 1 : 0);
+  });
 
   it('opens and submits a verified NodeSeek author reply when cached ownership is implicit', async () => {
     const reply: Reply = { ...editableReply, authorId: '123', canEdit: undefined };
@@ -144,7 +226,7 @@ describe('topic action query mutations', () => {
     }));
     const topic = detailFor('linuxdo', { polls: [] });
     const { restricted, fetcher } = restrictedPollFixture('1001', [pollGroup]);
-    const hook = await renderActions({ topicDetail: topic, topicReplies: replies, fetcher });
+    const hook = await renderReplyActions({ topicDetail: topic, topicReplies: replies, fetcher });
     expect(reads).toEqual({ polls: replies.length, policies: 0 });
     for (const draft of ['one', 'two', 'three']) await changeReplyDraft(hook, draft);
     expect(hook.result.current.topicSession.state.replyContent).toBe('three');
@@ -166,7 +248,6 @@ describe('topic action query mutations', () => {
     async (source) => {
       const opening = detailFor(source, { closed: false, polls: [] });
       const hook = await renderActions({ topicDetail: opening });
-      await act(async () => hook.result.current.topicSession.commands.composer.toggle(false));
       expect(hook.result.current.canReplyAtRender).toBe(true);
       await act(async () =>
         hook.rerender({
@@ -197,7 +278,7 @@ describe('topic action query mutations', () => {
       }
       const opening = detailFor('yaohuo', { closed: false, polls: [], categoryId: '177' });
       const fetcher = jest.fn(async () => new Response(''));
-      const hook = await renderActions({ topicDetail: opening, fetcher });
+      const hook = await renderReplyActions({ topicDetail: opening, fetcher });
       await changeReplyDraft(hook, '仍在等待的草稿');
       const { pending } = await actStart(() =>
         stage === 'cookie'
@@ -225,7 +306,7 @@ describe('topic action query mutations', () => {
       const opening = detailFor(source, { closed: false, polls: [] });
       const notify = jest.fn();
       const fetcher = jest.fn(async () => new Response(''));
-      const hook = await renderActions({ topicDetail: opening, notify, fetcher });
+      const hook = await renderReplyActions({ topicDetail: opening, notify, fetcher });
       await changeReplyDraft(hook, '结束后保留的草稿');
       const staleSubmit = hook.result.current.actions.submitReply;
       const staleUpload = hook.result.current.actions.uploadReplyImageMarkup;
@@ -288,7 +369,7 @@ describe('topic action query mutations', () => {
         return pickedFileResult({ uri: 'file:///image.png', name: 'image.png' });
       });
       const opening = detailFor('linuxdo', { closed: false, polls: [] });
-      const hook = await renderActions({
+      const hook = await renderReplyActions({
         topicDetail: opening,
         fetcher: (input, init) => proxy.result.current.networkProxyFetcher(String(input), init)
       });
@@ -357,6 +438,29 @@ describe('topic action query mutations', () => {
     });
   });
 
+  it.each(['topic', 'editor', 'both'] as const)(
+    'opens one verification for a challenged poll lookup from %s',
+    async (reader) => {
+      const { restricted, fetcher } = restrictedPollFixture('420');
+      const session = Promise.withResolvers<Response>();
+      const verify = jest.fn();
+      const hook = await renderActions({
+        topicDetail: detailFor('linuxdo', { polls: reader === 'editor' ? [] : [restricted] }),
+        showLinuxDoVerification: verify,
+        fetcher: (input, init) =>
+          String(input).endsWith('/session/current.json') ? session.promise : fetcher(input, init)
+      });
+      const editor =
+        reader === 'topic' ? undefined : hook.result.current.actions.linuxDoEditor.onLoadLinuxDoPollCapabilities();
+      await act(async () => {
+        session.resolve(new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
+        if (editor) await expect(editor).rejects.toMatchObject({ reason: 'cloudflare' });
+      });
+      await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+      await hook.unmount();
+    }
+  );
+
   it('loads LinuxDo poll capabilities within the ticket and refreshes the composer after five minutes', async () => {
     let groupName = 'trust_level_1';
     const fetcher = jest.fn<typeof fetch>(async (input) => {
@@ -388,7 +492,9 @@ describe('topic action query mutations', () => {
       topicDetail: detailFor('linuxdo')
     });
 
-    const capabilities = await act(async () => await hook.result.current.actions.loadLinuxDoPollCapabilities());
+    const capabilities = await act(
+      async () => await hook.result.current.actions.linuxDoEditor.onLoadLinuxDoPollCapabilities()
+    );
 
     expect(capabilities).toEqual({
       groups: [{ id: 10, name: 'trust_level_1', displayName: '信任级别 1' }],
@@ -401,12 +507,12 @@ describe('topic action query mutations', () => {
     groupName = 'trust_level_2';
     appQueryClient.setQueryData(key, capabilities, { updatedAt: Date.now() - 4 * 60_000 });
     await act(async () =>
-      expect(await hook.result.current.actions.loadLinuxDoPollCapabilities()).toEqual(capabilities)
+      expect(await hook.result.current.actions.linuxDoEditor.onLoadLinuxDoPollCapabilities()).toEqual(capabilities)
     );
     expect(fetcher).toHaveBeenCalledTimes(3);
     appQueryClient.setQueryData(key, capabilities, { updatedAt: Date.now() - 6 * 60_000 });
     await act(async () =>
-      expect(await hook.result.current.actions.loadLinuxDoPollCapabilities()).toMatchObject({
+      expect(await hook.result.current.actions.linuxDoEditor.onLoadLinuxDoPollCapabilities()).toMatchObject({
         groups: [{ name: 'trust_level_2' }]
       })
     );
@@ -420,7 +526,7 @@ describe('topic action query mutations', () => {
   ])('only allows a restricted LinuxDo vote for the confirmed group ($membership)', async ({ groups, voteAllowed }) => {
     const { restricted, fetcher } = restrictedPollFixture('420', groups);
     const hook = await renderActions({ topicDetail: detailFor('linuxdo', { polls: [restricted] }), fetcher });
-    await actAndWait(() => hook.result.current.actions.loadLinuxDoPollCapabilities());
+    await actAndWait(() => hook.result.current.actions.linuxDoEditor.onLoadLinuxDoPollCapabilities());
     await waitForState(() =>
       expect(hook.result.current.actions.decisionFor({ action: 'vote', poll: restricted }).allowed).toBe(voteAllowed)
     );
@@ -430,17 +536,17 @@ describe('topic action query mutations', () => {
 
   function runLinuxDoReadAction(hook: ActionsHook, operation: string) {
     const { actions } = hook.result.current;
-    if (operation === 'templates') return actions.loadLinuxDoTemplates();
-    if (operation === 'poll-capabilities') return actions.loadLinuxDoPollCapabilities();
-    if (operation === 'template-use') return actions.useLinuxDoTemplate('7');
-    return actions.resolveLinuxDoUpload('upload://fixture.png');
+    if (operation === 'templates') return actions.linuxDoEditor.onLoadLinuxDoTemplates();
+    if (operation === 'poll-capabilities') return actions.linuxDoEditor.onLoadLinuxDoPollCapabilities();
+    if (operation === 'template-use') return actions.linuxDoEditor.onUseLinuxDoTemplate('7');
+    return actions.linuxDoEditor.onResolveLinuxDoUpload('upload://fixture.png');
   }
 
   it.each(casePairs(['templates', 'poll-capabilities', 'template-use', 'upload-url'], [401, 403, 404]))(
     'reports %s login HTTP %s failures to Account without replaying',
     async (operation, status) => {
       const onSessionExpired = jest.fn();
-      const requestAccountRecheck = jest.fn();
+      const requestAccountRecheck = jest.fn<RequestAccountRecheck>();
       const fetcher = linuxDoCsrfFetcher(() => new Response('{"errors":["您需要登录才能执行此操作。"]}', { status }), {
         prepare: false
       });
@@ -480,7 +586,7 @@ describe('topic action query mutations', () => {
     async (operation) => {
       let current = true;
       const onSessionExpired = jest.fn();
-      const requestAccountRecheck = jest.fn();
+      const requestAccountRecheck = jest.fn<RequestAccountRecheck>();
       const fetcher = linuxDoCsrfFetcher(
         () => {
           current = false;
@@ -523,7 +629,7 @@ describe('topic action query mutations', () => {
 
     await act(async () => {
       try {
-        await hook.result.current.actions.useLinuxDoTemplate('7');
+        await hook.result.current.actions.linuxDoEditor.onUseLinuxDoTemplate('7');
       } catch (error) {
         failure = error;
       }
@@ -542,7 +648,7 @@ describe('topic action query mutations', () => {
       const { snapshot, ticket } = writableTicketFixture('nodeseek');
       const baseFetcher = jest.fn(async () => new Response('{"success":true}'));
       const proxy = await renderNativeHook(() => useNetworkProxyRuntime({ notify: jest.fn(), baseFetcher }));
-      const hook = await renderActions({
+      const hook = await renderReplyActions({
         fetcher: (input, init) => proxy.result.current.networkProxyFetcher(String(input), init),
         ensureWritableSession: async () => ticket,
         isWritableSessionTicketCurrent: (candidate) => validateWritableSessionTicket(candidate, snapshot)
@@ -557,7 +663,7 @@ describe('topic action query mutations', () => {
       if (change === 'identity') snapshot.identityKey = 'nodeseek:8';
       if (change === 'epoch') snapshot.sessionEpoch++;
       if (change === 'source-disabled') snapshot.sourceEnabled = false;
-      if (change === 'auth-surface') snapshot.authSurfaceOpen = true;
+      if (change === 'auth-surface') snapshot.sessionTransitionPending = true;
       await actResolveAndWait(loaded, () => pending, { enabled: false, activeId: null, profiles: [] });
       expect(baseFetcher).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
     }
@@ -574,7 +680,7 @@ describe('topic action query mutations', () => {
           if (change === 'identity') snapshot.identityKey = 'linuxdo:8';
           if (change === 'epoch') snapshot.sessionEpoch += 1;
           if (change === 'source-disabled') snapshot.sourceEnabled = false;
-          if (change === 'auth-surface') snapshot.authSurfaceOpen = true;
+          if (change === 'auth-surface') snapshot.sessionTransitionPending = true;
         }
         return jsonTextResponse(csrf ? { csrf: 'fixture' } : {});
       });
@@ -608,7 +714,7 @@ describe('topic action query mutations', () => {
       readPlanScope,
       interactionReads: { getReplies }
     });
-    await actAndWait(() => hook.result.current.actions.interact('upvote', reply.commentId));
+    await actAndWait(() => hook.result.current.actions.interactOnNodeSeek('upvote', reply.commentId));
     await expectLikeVerification(hook, reply, 'upvote');
     expect(cachedFirstReply(repliesKey)).toMatchObject({ upvoted: false, upvoteCount: 2 });
     expect(hook.result.current.actions.decisionFor({ action: 'like', interaction: 'like', target: reply }).reason).toBe(
@@ -626,8 +732,8 @@ describe('topic action query mutations', () => {
       hook.result.current.actions.decisionFor({ action: 'like', interaction: 'upvote', target: reply }).reason
     ).toBe('allowed');
     await hook.unmount();
-    const enabled = { enabledSources: ['nodeseek'] as const, enabledSourcesKey: 'nodeseek' };
-    const disabled = { enabledSources: [], enabledSourcesKey: '' };
+    const enabled = ['nodeseek'] as const;
+    const disabled = [] as const;
     cleanupContentSourceQueries(appQueryClient, enabled, disabled);
     cleanupContentSourceQueries(appQueryClient, disabled, enabled);
     resetForumSourceQueries('nodeseek', appQueryClient);
@@ -640,7 +746,7 @@ describe('topic action query mutations', () => {
       readPlanScope: nextScope,
       interactionReads: { getReplies }
     });
-    await actAndWait(() => returned.result.current.actions.interact('upvote', reply.commentId));
+    await actAndWait(() => returned.result.current.actions.interactOnNodeSeek('upvote', reply.commentId));
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(getReplies).toHaveBeenCalledWith({
       source: 'nodeseek',
@@ -672,6 +778,23 @@ describe('topic action query mutations', () => {
     }
   );
 
+  it('keeps a confirmed collection through an overlapping refresh and accepts a later read (TOPIC-04)', async () => {
+    const transport = holdNodeSeekAction();
+    const topic = detailFor('nodeseek', { collected: false, collectionCount: 8 });
+    const { hook, detailKey } = await seedAndRender({ topicDetail: topic });
+    const { pending } = await actStart(() => hook.result.current.actions.collectOnNodeSeekSite());
+    await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
+    const read = Promise.withResolvers<TopicDetail>();
+    const refresh = appQueryClient.fetchQuery({ queryKey: detailKey, staleTime: 0, queryFn: () => read.promise });
+    await actResolveAndWait(transport, () => pending, { success: true, message: 'added', postCollectionCount: 9 });
+    await actResolveAndWait(read, () => refresh, { ...topic, title: 'new title' });
+    expect(cachedTopic(detailKey)).toMatchObject({ title: 'new title', collected: true, collectionCount: 9 });
+    await act(async () => {
+      await appQueryClient.fetchQuery({ queryKey: detailKey, staleTime: 0, queryFn: async () => topic });
+    });
+    expect(cachedTopic(detailKey)).toMatchObject({ collected: false, collectionCount: 8 });
+  });
+
   it('treats a completed NodeSeek target as the same decision-chain outcome', async () => {
     const completed = { ...detail, upvoted: true };
     const hook = await renderActions({ topicDetail: completed });
@@ -680,7 +803,7 @@ describe('topic action query mutations', () => {
       hook.result.current.actions.decisionFor({ action: 'like', interaction: 'upvote', target: completed })
     ).toEqual({ allowed: false, reason: 'already-complete' });
 
-    await actAndWait(() => hook.result.current.actions.interact('upvote', completed.commentId));
+    await actAndWait(() => hook.result.current.actions.interactOnNodeSeek('upvote', completed.commentId));
     expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
   });
 
@@ -701,11 +824,7 @@ describe('topic action query mutations', () => {
 
   it('applies optimistic writes only to the current read-plan cache scope', async () => {
     const readPlanScope = 'authenticated:nodeseek:0';
-    const legacyKey = forumQueryKeys.topic({
-      source: detail.source,
-      topicId: detail.id,
-      scope: initialForumSessionEpochs
-    });
+    const legacyKey = forumQueryKeys.topic(queryPlan(detail.source, 'topic'), detail.id);
     appQueryClient.setQueryData(legacyKey, detail);
     const { hook, detailKey } = await seedAndRender({ readPlanScope });
 
@@ -722,12 +841,8 @@ describe('topic action query mutations', () => {
       .spyOn(appQueryClient, 'cancelQueries')
       .mockImplementation(async () => cancellation.promise);
     const { hook, detailKey } = await seedAndRender({ isWritableSessionTicketCurrent: () => ticketCurrent });
-    let collection!: Promise<void>;
 
-    await act(async () => {
-      collection = hook.result.current.actions.collectOnNodeSeekSite();
-      await Promise.resolve();
-    });
+    const { pending: collection } = await actStart(() => hook.result.current.actions.collectOnNodeSeekSite());
     await waitFor(() => expect(cancelQueries).toHaveBeenCalledTimes(3));
 
     ticketCurrent = false;
@@ -768,7 +883,7 @@ describe('topic action query mutations', () => {
     const ensureWritableSession = jest.fn(async () => {
       throw new WritableSessionBlockedError('登录状态暂时无法确认，请重试', 'identity_pending');
     });
-    const hook = await renderActions({ ensureWritableSession });
+    const hook = await renderReplyActions({ ensureWritableSession });
 
     await actAndWait(() => hook.result.current.actions.uploadReplyImageMarkup());
 
@@ -776,18 +891,13 @@ describe('topic action query mutations', () => {
   });
 
   it('rejects a duplicate reply submit before a second scoped transport is queued', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
-    const { hook } = await seedAndRender();
-    let first!: Promise<void>;
-    let duplicate!: Promise<void>;
+    const transport = holdNodeSeekAction();
+    const { hook } = await seedAndRenderReply();
 
     await changeReplyDraft(hook, 'one reply');
-    await act(async () => {
-      first = hook.result.current.actions.submitReply();
-      duplicate = hook.result.current.actions.submitReply();
-      await Promise.resolve();
-    });
+    const {
+      pending: [first, duplicate]
+    } = await actStart(() => [hook.result.current.actions.submitReply(), hook.result.current.actions.submitReply()]);
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
 
     await actResolveAndWait(transport, () => Promise.all([first, duplicate]), { success: true });
@@ -798,12 +908,9 @@ describe('topic action query mutations', () => {
   it('preserves a native reply draft changed and restored while its request is pending', async () => {
     const transport = Promise.withResolvers<YaohuoActionResult>();
     mockRunYaohuoAction.mockImplementationOnce(async () => transport.promise);
-    const { hook } = await seedAndRender({ topicDetail: detailFor('yaohuo') });
-    let pending!: Promise<void>;
+    const { hook } = await seedAndRenderReply({ topicDetail: detailFor('yaohuo') });
     await changeReplyDraft(hook, 'original draft');
-    await act(async () => {
-      pending = hook.result.current.actions.submitReply();
-    });
+    const { pending } = await actStart(() => hook.result.current.actions.submitReply());
     await waitFor(() => expect(mockRunYaohuoAction).toHaveBeenCalledTimes(1));
     await act(async () => {
       hook.result.current.topicSession.commands.composer.changeContent('changed draft');
@@ -835,7 +942,7 @@ describe('topic action query mutations', () => {
   it('rejects a reply when the runtime already serves another account before the screen updates', async () => {
     const next = { source: 'nodeseek', identityKey: 'nodeseek:7', sessionEpoch: 0 } as const;
     const ensureWritableSession = jest.fn(async () => next);
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       ensureWritableSession,
       isWritableSessionTicketCurrent: (ticket) => ticket.identityKey === next.identityKey
     });
@@ -850,7 +957,7 @@ describe('topic action query mutations', () => {
     async (stage) => {
       const ticket = Promise.withResolvers<WritableSessionTicket>();
       const ensureWritableSession = jest.fn(() => ticket.promise);
-      const { hook } = await seedAndRender({ ensureWritableSession });
+      const { hook } = await seedAndRenderReply({ ensureWritableSession });
       await changeReplyDraft(hook, '保留这份草稿');
       const submit = hook.result.current.actions.submitReply;
       let result: Promise<void> | undefined;
@@ -875,22 +982,17 @@ describe('topic action query mutations', () => {
   );
 
   it('settles a confirmed reply without refreshing an inactive Topic route', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
-    const refreshTopicReplies = jest.fn(async () => 'completed');
-    const { hook, detailKey, repliesKey } = await seedAndRender({ active: true, refreshTopicReplies });
-    const newestKey = forumQueryKeys.replies(detailKey, 'newest');
+    const transport = holdNodeSeekAction();
+    const refreshTopicReplies = jest.fn(async () => 'completed' as const);
+    const { hook, detailKey, repliesKey } = await seedAndRenderReply({ active: true, refreshTopicReplies });
+    const newestKey = forumQueryKeys.replies(detailKey, 'newest', '');
     appQueryClient.setQueryData(newestKey, {
       pages: [{ items: [], hasMore: false, nextPage: null }],
       pageParams: [{ kind: 'start' }]
     });
-    let submission!: Promise<void>;
 
     await changeReplyDraft(hook, 'reply after navigation');
-    await act(async () => {
-      submission = hook.result.current.actions.submitReply();
-      await Promise.resolve();
-    });
+    const { pending: submission } = await actStart(() => hook.result.current.actions.submitReply());
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
 
     await rerenderActive(hook, false);
@@ -912,7 +1014,7 @@ describe('topic action query mutations', () => {
       async () => 'failed'
     );
     const notify = jest.fn();
-    const { hook, detailKey, repliesKey } = await seedAndRender({
+    const { hook, detailKey, repliesKey } = await seedAndRenderReply({
       notify,
       refreshTopicReplies,
       topicDetail: detailFor('linuxdo', { canCreatePost: true, polls: [] })
@@ -948,7 +1050,7 @@ describe('topic action query mutations', () => {
     mockRunNodeSeekAction.mockResolvedValueOnce(
       located ? { success: true, redirect: '/post-42-4', redirectHash: '#32' } : { success: true }
     );
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       notify,
       refreshTopicReplies,
       siteSessionViewModels: nodeSeekLoggedInViewModels()
@@ -975,19 +1077,15 @@ describe('topic action query mutations', () => {
     const refreshTopicReplies = jest.fn(async () => refresh.promise);
     let ticketCurrent = true;
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       isWritableSessionTicketCurrent: () => ticketCurrent,
       notify,
       refreshTopicReplies,
       topicDetail: detailFor('linuxdo', { canCreatePost: true, polls: [] })
     });
     await changeReplyDraft(hook, 'confirmed reply');
-    let submission!: Promise<void>;
 
-    await act(async () => {
-      submission = hook.result.current.actions.submitReply();
-      await Promise.resolve();
-    });
+    const { pending: submission } = await actStart(() => hook.result.current.actions.submitReply());
     await waitFor(() => expect(refreshTopicReplies).toHaveBeenCalledTimes(1));
     const nextScope = epochsWith({ linuxdo: 1 });
     const nextDetail = detailFor('linuxdo', { title: 'new epoch canary' });
@@ -1006,17 +1104,12 @@ describe('topic action query mutations', () => {
     'keeps the new session cache untouched after a stale %s collection',
     async (outcome) => {
       const recordedEvents = captureDiagnosticEvents();
-      const transport = Promise.withResolvers<{ success: true }>();
-      mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+      const transport = holdNodeSeekAction<{ success: true }>();
       let ticketCurrent = true;
       const notify = jest.fn();
       const { hook, detailKey } = await seedAndRender({ isWritableSessionTicketCurrent: () => ticketCurrent, notify });
-      let collection!: Promise<void>;
 
-      await act(async () => {
-        collection = hook.result.current.actions.collectOnNodeSeekSite();
-        await Promise.resolve();
-      });
+      const { pending: collection } = await actStart(() => hook.result.current.actions.collectOnNodeSeekSite());
       await waitFor(() => expect(cachedTopic(detailKey)?.collected).toBe(true));
 
       const nextScope = epochsWith({ nodeseek: 1 });
@@ -1084,7 +1177,7 @@ describe('topic action query mutations', () => {
       { prepare: false }
     );
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       isWritableSessionTicketCurrent: () => ticketCurrent,
       fetcher,
       notify,
@@ -1100,15 +1193,12 @@ describe('topic action query mutations', () => {
   });
 
   it('rolls an optimistic interaction back when its transport fails', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+    const transport = holdNodeSeekAction();
     const { hook, detailKey } = await seedAndRender();
-    let interaction!: Promise<void>;
 
-    await act(async () => {
-      interaction = hook.result.current.actions.interact('upvote', detail.commentId);
-      await Promise.resolve();
-    });
+    const { pending: interaction } = await actStart(() =>
+      hook.result.current.actions.interactOnNodeSeek('upvote', detail.commentId)
+    );
     await waitFor(() => expect(cachedTopic(detailKey)?.upvoted).toBe(true));
     await waitFor(() =>
       expect(
@@ -1125,20 +1215,17 @@ describe('topic action query mutations', () => {
   });
 
   it('does not roll an old reply snapshot over a newer target window', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+    const transport = holdNodeSeekAction();
     const original = { ...editableReply, canLike: true, upvoted: false };
     const target = { ...editableReply, commentId: 150, floor: 50, author: 'target' };
     const { hook, repliesKey } = await seedAndRender({
       topicDetail: { ...detail, replyCount: 1 },
       topicReplies: [original]
     });
-    let interaction!: Promise<void>;
 
-    await act(async () => {
-      interaction = hook.result.current.actions.interact('upvote', original.commentId);
-      await Promise.resolve();
-    });
+    const { pending: interaction } = await actStart(() =>
+      hook.result.current.actions.interactOnNodeSeek('upvote', original.commentId)
+    );
     await waitFor(() => expect(cachedFirstReply(repliesKey)?.upvoted).toBe(true));
     appQueryClient.setQueryData(repliesKey, {
       pages: [{ items: [target], currentPage: 5, currentOffset: 40, hasMore: false, nextPage: null }],
@@ -1151,14 +1238,13 @@ describe('topic action query mutations', () => {
   });
 
   it('projects an interaction into both loaded reply orders', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+    const transport = holdNodeSeekAction();
     const reply = { ...editableReply, canLike: true, upvoted: false };
     const { hook, detailKey, repliesKey } = await seedAndRender({
       topicDetail: { ...detail, replyCount: 1 },
       topicReplies: [reply]
     });
-    const newestKey = forumQueryKeys.replies(detailKey, 'newest');
+    const newestKey = forumQueryKeys.replies(detailKey, 'newest', '');
     const resetNewest = () =>
       appQueryClient.setQueryData(newestKey, {
         pages: [{ items: [reply], hasMore: false, nextPage: null }],
@@ -1166,12 +1252,10 @@ describe('topic action query mutations', () => {
       });
     resetNewest();
     const cancelQueries = jest.spyOn(appQueryClient, 'cancelQueries');
-    let interaction!: Promise<void>;
 
-    await act(async () => {
-      interaction = hook.result.current.actions.interact('upvote', reply.commentId);
-      await Promise.resolve();
-    });
+    const { pending: interaction } = await actStart(() =>
+      hook.result.current.actions.interactOnNodeSeek('upvote', reply.commentId)
+    );
     await waitFor(() => expect(cachedFirstReply(newestKey)).toMatchObject({ upvoted: true }));
     resetNewest();
     await actResolveAndWait(transport, () => interaction, { success: true, current: 37 });
@@ -1183,22 +1267,17 @@ describe('topic action query mutations', () => {
   });
 
   it('keeps the current order cache when a pending submit crosses an order change', async () => {
-    const transport = Promise.withResolvers<unknown>();
-    mockRunNodeSeekAction.mockImplementationOnce(async () => transport.promise);
+    const transport = holdNodeSeekAction();
     const refresh = Promise.withResolvers<'completed'>();
     const refreshTopicReplies = jest.fn(async () => refresh.promise);
-    const { hook, detailKey, repliesKey } = await seedAndRender({ refreshTopicReplies });
-    const newestKey = forumQueryKeys.replies(detailKey, 'newest');
+    const { hook, detailKey, repliesKey } = await seedAndRenderReply({ refreshTopicReplies });
+    const newestKey = forumQueryKeys.replies(detailKey, 'newest', '');
     appQueryClient.setQueryData(newestKey, {
       pages: [{ items: [{ ...editableReply, floor: 50 }], hasMore: false, nextPage: null }],
       pageParams: [{ kind: 'start' }]
     });
     await changeReplyDraft(hook, 'submitted after order change');
-    let submission!: Promise<void>;
-    await act(async () => {
-      submission = hook.result.current.actions.submitReply();
-      await Promise.resolve();
-    });
+    const { pending: submission } = await actStart(() => hook.result.current.actions.submitReply());
 
     await actResolveAndWait(transport, () => Promise.resolve(), { success: true });
     await waitFor(() => expect(refreshTopicReplies).toHaveBeenCalledTimes(1));
@@ -1222,14 +1301,12 @@ describe('topic action query mutations', () => {
       .mockImplementationOnce(async () => firstTransport.promise)
       .mockImplementationOnce(async () => secondTransport.promise);
     const { hook, detailKey } = await seedAndRender();
-    let interaction!: Promise<void>;
-    let collection!: Promise<void>;
-
-    await act(async () => {
-      interaction = hook.result.current.actions.interact('upvote', detail.commentId);
-      collection = hook.result.current.actions.collectOnNodeSeekSite();
-      await Promise.resolve();
-    });
+    const {
+      pending: { interaction, collection }
+    } = await actStart(() => ({
+      interaction: hook.result.current.actions.interactOnNodeSeek('upvote', detail.commentId),
+      collection: hook.result.current.actions.collectOnNodeSeekSite()
+    }));
 
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
     expect(cachedTopic(detailKey)).toMatchObject({ upvoted: true, collected: false });
@@ -1242,15 +1319,27 @@ describe('topic action query mutations', () => {
     expect(cachedTopic(detailKey)).toMatchObject({ upvoted: false, collected: false });
   });
 
+  const likeReads = {
+    getLinuxDoInteractionConfig: async () => ({ ...testLinuxDoInteractionConfig, reactionsEnabled: false })
+  };
+  const readLike = () =>
+    prepareReplyContent(
+      { ...editableReply, floor: 1, commentId: 987654, liked: false, likeCount: 3, canLike: true },
+      'linuxdo'
+    );
   const linuxDoLikeTopic = (patch: Partial<TopicDetail> = {}) =>
     detailFor('linuxdo', { canLike: true, commentId: 987654, liked: true, likeCount: 4, polls: [], ...patch });
 
   it('cancels an existing like when canLike reflects can_undo=true and blocks when expired (P3-LD-1)', async () => {
     mockRunLinuxDoAction.mockResolvedValueOnce({ id: 987654, actions_summary: [{ id: 2, can_act: true }] });
     const notify = jest.fn();
-    const { hook, detailKey } = await seedAndRender({ notify, topicDetail: linuxDoLikeTopic() });
+    const { hook, detailKey } = await seedAndRender({
+      notify,
+      interactionReads: likeReads,
+      topicDetail: linuxDoLikeTopic()
+    });
 
-    await actAndWait(() => hook.result.current.actions.interact('like', 987654));
+    await actAndWait(() => hook.result.current.actions.reactToPost(987654));
 
     expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1259,24 +1348,25 @@ describe('topic action query mutations', () => {
     );
     expect(cachedTopic(detailKey)).toMatchObject({ liked: false, likeCount: 3 });
     expect(hook.result.current.actions.actionBusy).toBe(false);
-    expect(notify).not.toHaveBeenCalledWith('当前帖子不能点赞');
+    expect(notify).not.toHaveBeenCalledWith('当前内容不允许此操作');
 
     mockRunLinuxDoAction.mockClear();
     const expiredNotify = jest.fn();
     const { hook: expiredHook } = await seedAndRender({
       notify: expiredNotify,
+      interactionReads: likeReads,
       topicDetail: linuxDoLikeTopic({ canLike: false })
     });
-    await actAndWait(() => expiredHook.result.current.actions.interact('like', 987654));
+    await actAndWait(() => expiredHook.result.current.actions.reactToPost(987654));
     expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
-    expect(expiredNotify).toHaveBeenCalledWith('当前帖子不能点赞');
+    expect(expiredNotify).toHaveBeenCalledWith('当前内容不允许此操作');
   });
 
   it('restores an existing like when cancellation fails', async () => {
     mockRunLinuxDoAction.mockRejectedValueOnce(new Error('temporary failure'));
-    const { hook, detailKey } = await seedAndRender({ topicDetail: linuxDoLikeTopic() });
+    const { hook, detailKey } = await seedAndRender({ interactionReads: likeReads, topicDetail: linuxDoLikeTopic() });
 
-    await actAndWait(() => hook.result.current.actions.interact('like', 987654));
+    await actAndWait(() => hook.result.current.actions.reactToPost(987654));
 
     expect(cachedTopic(detailKey)).toMatchObject({ liked: true, likeCount: 4 });
   });
@@ -1295,21 +1385,25 @@ describe('topic action query mutations', () => {
     async ({ status, payload }) => {
       const topic = linuxDoLikeTopic({ liked: false, likeCount: 3 });
       const onSessionExpired = jest.fn();
-      const fetcher = linuxDoCsrfFetcher((input) => {
-        if (new URL(String(input)).pathname === '/posts/987654.json')
-          return Response.json({ id: 987654, topic_id: 42, actions_summary: [{ id: 2, can_act: true }] });
-        return Response.json(payload, { status });
+      const fetcher = linuxDoCsrfFetcher(() => Response.json(payload, { status }));
+      const getReply = jest.fn<ReadGateway['getReply']>().mockResolvedValue(readLike());
+      const { hook, detailKey } = await seedAndRender({
+        topicDetail: topic,
+        fetcher,
+        onSessionExpired,
+        interactionReads: { ...likeReads, getReply }
       });
-      const { hook, detailKey } = await seedAndRender({ topicDetail: topic, fetcher, onSessionExpired });
-      await actAndWait(() => hook.result.current.actions.interact('like', 987654));
+      await actAndWait(() => hook.result.current.actions.reactToPost(987654));
       expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
       expect(cachedTopic(detailKey)).toMatchObject({ liked: false, likeCount: 3 });
       await expectLikeVerification(hook, topic);
-      await actAndWait(() => hook.result.current.actions.interact('like', 987654));
-      expect(fetchPathnames(fetcher).filter((path) => path !== '/session/csrf')).toEqual([
-        '/post_actions',
-        '/posts/987654.json'
-      ]);
+      await actAndWait(() => hook.result.current.actions.reactToPost(987654));
+      expect(fetchPathnames(fetcher).filter((path) => path !== '/session/csrf')).toEqual(['/post_actions']);
+      expect(getReply).toHaveBeenCalledTimes(1);
+      expect(getReply).toHaveBeenCalledWith(
+        expect.objectContaining({ source: 'linuxdo', id: '42', floor: 1 }),
+        expect.anything()
+      );
     }
   );
 
@@ -1317,7 +1411,7 @@ describe('topic action query mutations', () => {
     'requires confirmation before resending a linux.do reply with matching post and errors on HTTP %s',
     async (status) => {
       const onSessionExpired = jest.fn();
-      const requestAccountRecheck = jest.fn();
+      const requestAccountRecheck = jest.fn<RequestAccountRecheck>();
       const recheck = status === 403 || status === 404;
       const fetcher = linuxDoCsrfFetcher(() =>
         Response.json(
@@ -1328,7 +1422,7 @@ describe('topic action query mutations', () => {
           { status }
         )
       );
-      const hook = await renderActions({
+      const hook = await renderReplyActions({
         topicDetail: detailFor('linuxdo'),
         fetcher,
         onSessionExpired,
@@ -1350,10 +1444,11 @@ describe('topic action query mutations', () => {
   it('applies a confirmed like only to the exact topic cache', async () => {
     mockRunLinuxDoAction.mockResolvedValueOnce({ id: 987654, actions_summary: [{ id: 2, acted: true }] });
     const { hook, detailKey } = await seedAndRender({
+      interactionReads: likeReads,
       topicDetail: linuxDoLikeTopic({ liked: false, likeCount: 3 })
     });
 
-    await actAndWait(() => hook.result.current.actions.interact('like', 987654));
+    await actAndWait(() => hook.result.current.actions.reactToPost(987654));
 
     expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1402,12 +1497,8 @@ describe('topic action query mutations', () => {
     mockRunYaohuoAction.mockImplementationOnce(async () => transport.promise);
     const notify = jest.fn();
     const { hook, detailKey } = await seedAndRender({ notify, topicDetail: unbookmarkedYaohuoTopic() });
-    let favorite!: Promise<void>;
 
-    await act(async () => {
-      favorite = hook.result.current.actions.favoriteOnYaohuoSite();
-      await Promise.resolve();
-    });
+    const { pending: favorite } = await actStart(() => hook.result.current.actions.favoriteOnYaohuoSite());
     await waitFor(() => expect(mockRunYaohuoAction).toHaveBeenCalledTimes(1));
     expect(hook.result.current.actions.actionBusy).toBe(false);
     expect(cachedTopic(detailKey)?.bookmarked).toBe(true);
@@ -1505,11 +1596,11 @@ describe('topic action query mutations', () => {
       () => jsonTextResponse({ errors: ['您需要登录才能执行此操作。'] }, { status: 403 }),
       { prepare: false, csrf: 'token' }
     );
-    const requestAccountRecheck = jest.fn();
+    const requestAccountRecheck = jest.fn<RequestAccountRecheck>();
     const onSessionExpired = jest.fn();
     const showLinuxDoVerification = jest.fn();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       fetcher,
       requestAccountRecheck,
       onSessionExpired,
@@ -1532,6 +1623,36 @@ describe('topic action query mutations', () => {
     expect(hook.result.current.topicSession.state.replyContent).toBe('reply draft');
   });
 
+  it.each(['same session', 'replacement session'])(
+    'reports a late bookmark 401 after blur for the %s',
+    async (mode) => {
+      const onSessionExpired = jest.fn();
+      const notify = jest.fn();
+      const response = Promise.withResolvers<Response>();
+      const fetcher = linuxDoCsrfFetcher(() => response.promise);
+      const { hook } = await seedAndRender({
+        topicDetail: detailFor('linuxdo', { bookmarked: false }),
+        fetcher,
+        notify,
+        onSessionExpired
+      });
+      const { pending } = await actStart(() => hook.result.current.actions.bookmarkOnDiscourseSite());
+      await waitFor(() => expect(fetcher.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+      await hook.rerender({
+        active: false,
+        sessionEpochs:
+          mode === 'same session'
+            ? initialForumSessionEpochs
+            : epochsWith({ linuxdo: initialForumSessionEpochs.linuxdo + 1 })
+      });
+      await actResolveAndWait(response, () => pending, new Response('{"errors":["请先登录"]}', { status: 401 }));
+      if (mode === 'same session')
+        expect(onSessionExpired).toHaveBeenCalledWith('linuxdo', initialForumSessionEpochs.linuxdo);
+      else expect(onSessionExpired).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([401, 403])('only expires a write ticket on 401 and never replays HTTP %i', async (status) => {
     const fetcher = jest.fn(
       async () => new Response(status === 401 ? '<html>login</html>' : '<html>forbidden</html>', { status })
@@ -1542,7 +1663,7 @@ describe('topic action query mutations', () => {
       return { success: true };
     });
     const onSessionExpired = jest.fn();
-    const { hook } = await seedAndRender({ fetcher, onSessionExpired });
+    const { hook } = await seedAndRenderReply({ fetcher, onSessionExpired });
     await changeReplyDraft(hook, 'reply body');
     await submitReplyDraft(hook);
     expectCalledOnce({ fetcher, mockRunNodeSeekAction });
@@ -1558,7 +1679,7 @@ describe('topic action query mutations', () => {
     mockRunNodeSeekAction.mockRejectedValueOnce(error);
     const onSessionExpired = jest.fn();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({ notify, onSessionExpired });
+    const { hook } = await seedAndRenderReply({ notify, onSessionExpired });
     await changeReplyDraft(hook, 'reply body');
 
     await actAndWait(() => expect(hook.result.current.actions.submitReply()).resolves.toBeUndefined());
@@ -1612,7 +1733,7 @@ describe('topic action query mutations', () => {
     mockRunLinuxDoAction.mockRejectedValueOnce(error);
     const onSessionExpired = jest.fn();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       notify,
       onSessionExpired,
       topicDetail: detailFor('linuxdo', { canCreatePost: true, polls: [] })
@@ -1633,7 +1754,7 @@ describe('topic action query mutations', () => {
     const onSessionExpired = jest.fn();
     const showLinuxDoLogin = jest.fn();
     const verify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       openLogin: showLinuxDoLogin,
       showLinuxDoVerification: verify,
       onSessionExpired,
@@ -1657,7 +1778,7 @@ describe('topic action query mutations', () => {
     const openLogin = jest.fn();
     const verify = jest.fn();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       openLogin,
       showLinuxDoVerification: verify,
       notify,
@@ -1695,11 +1816,13 @@ describe('topic action query mutations', () => {
         onSessionExpired,
         notify
       });
-      if (source === 'nodeseek') await changeReplyDraft(hook, 'reply body');
-      let action!: Promise<void>;
-      await act(async () => {
+      if (source === 'nodeseek') {
+        await act(() => hook.result.current.topicSession.commands.composer.toggle(true));
+        await changeReplyDraft(hook, 'reply body');
+      }
+      const { pending: action } = await actStart(() => {
         const { actions } = hook.result.current;
-        action = source === 'nodeseek' ? actions.submitReply() : actions.favoriteOnYaohuoSite();
+        return source === 'nodeseek' ? actions.submitReply() : actions.favoriteOnYaohuoSite();
       });
       await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
       ticketCurrent = !stale;
@@ -1826,6 +1949,76 @@ describe('topic action query mutations', () => {
     }
   });
 
+  it.each(['bookmark', 'vote'] as const)(
+    'distinguishes a failed prerequisite from a dispatched linux.do %s',
+    async (action) => {
+      const receipts = observeReceipts();
+      const target = { ...poll, postId: '987654', name: 'choice' };
+      const topic = detailFor('linuxdo', { commentId: 987654, bookmarked: false, polls: [target] });
+      const getTopic = jest.fn<ReadGateway['getTopic']>().mockResolvedValue(prepareTopicContent(topic));
+      let prepareFailed = false;
+      let writes = 0;
+      let reads = 0;
+      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === '/session/csrf') {
+          if (prepareFailed) return Response.json({ csrf: 'fixture' });
+          prepareFailed = true;
+          throw new Error('offline');
+        }
+        if (init?.method === 'GET') {
+          reads++;
+          return Response.json({
+            id: 987654,
+            topic_id: 42,
+            polls: [
+              {
+                id: 81,
+                name: 'choice',
+                options: [
+                  { id: '1', html: 'A' },
+                  { id: '2', html: 'B' }
+                ]
+              }
+            ]
+          });
+        }
+        prepareRequestToSend(init);
+        writes++;
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      });
+      const { hook } = await seedAndRender({ topicDetail: topic, fetcher, interactionReads: { getTopic } });
+      const submit = () =>
+        actAndWait(() =>
+          action === 'bookmark'
+            ? hook.result.current.actions.bookmarkOnDiscourseSite()
+            : hook.result.current.actions.votePoll(target, ['1'])
+        );
+      await submit();
+      expect(writes).toBe(0);
+      expect(receipts[0]?.receipt).toBe('not-sent');
+      await submit();
+      expect(receipts[1]?.receipt).toBe('uncertain');
+      expect(hook.result.current.actions.decisionFor({ action, poll: target }).reason).toBe('verify');
+      await submit();
+      expect(writes).toBe(1);
+      expect(reads + getTopic.mock.calls.length).toBe(1);
+      expect(receipts[2]?.receipt).toBe('checked');
+    }
+  );
+
+  it('reports a failed file selection as not sent without leaving an upload warning', async () => {
+    const receipts = observeReceipts();
+    mockGetDocument.mockRejectedValueOnce(new Error('picker failed'));
+    const fetcher = jest.fn<typeof fetch>();
+    const hook = await renderReplyActions({ topicDetail: detailFor('linuxdo'), fetcher });
+    await actAndWait(() => hook.result.current.actions.uploadReplyImageMarkup());
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(receipts[0]?.receipt).toBe('not-sent');
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
+  });
+
   it.each(
     (['bookmark', 'like', 'vote'] as const).flatMap((action) => [200, 422].map((status) => ({ action, status })))
   )(
@@ -1868,6 +2061,7 @@ describe('topic action query mutations', () => {
           });
         }
         if (init?.method === 'POST' || init?.method === 'PUT') {
+          prepareRequestToSend(init);
           writes++;
           return writes === 1
             ? Response.json({ success: false, errors: ['原站已拒绝'] }, { status })
@@ -1875,11 +2069,12 @@ describe('topic action query mutations', () => {
         }
         throw new Error('unexpected request');
       });
-      const options = { topicDetail: topic, notify, fetcher, interactionReads: { getTopic } };
+      const getReply = jest.fn<ReadGateway['getReply']>().mockResolvedValue(readLike());
+      const options = { topicDetail: topic, notify, fetcher, interactionReads: { ...likeReads, getTopic, getReply } };
       let { hook, detailKey } = await seedAndRender(options);
       const submit = (choices = ['1']) => {
         const actions = hook.result.current.actions;
-        if (action === 'like') return actions.interact('like', 987654);
+        if (action === 'like') return actions.reactToPost(987654);
         if (action === 'bookmark') return actions.bookmarkOnDiscourseSite();
         return actions.votePoll(targetPoll, choices);
       };
@@ -1898,7 +2093,7 @@ describe('topic action query mutations', () => {
       await actAndWait(() => submit());
       expect(writes).toBe(2);
       expectUnchanged();
-      expect(notify).toHaveBeenCalledWith(expect.stringContaining('待核对'));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining(action === 'like' ? '请先核对' : '待核对'));
       const decision = () =>
         hook.result.current.actions.decisionFor({
           action,
@@ -1929,11 +2124,31 @@ describe('topic action query mutations', () => {
       expect(decision()).toBe('verify');
       await actAndWait(() => submit([]));
       expect(writes).toBe(2);
-      expect(action === 'bookmark' ? getTopic.mock.calls.length : reads).toBe(1);
+      expect(
+        action === 'bookmark' ? getTopic.mock.calls.length : action === 'like' ? getReply.mock.calls.length : reads
+      ).toBe(1);
       expectUnchanged();
       await waitFor(() => expect(decision()).not.toBe('verify'));
     }
   );
+
+  it('does not publish a late bookmark check failure on the next route', async () => {
+    const notify = jest.fn();
+    let focused = true;
+    const getTopic = jest.fn<ReadGateway['getTopic']>().mockImplementationOnce(async () => {
+      focused = false;
+      throw new Error('未能核对收藏');
+    });
+    const { hook } = await seedAndRender({
+      topicDetail: detailFor('linuxdo', { bookmarked: undefined }),
+      isRouteFocused: () => focused,
+      notify,
+      interactionReads: { getTopic }
+    });
+    await actAndWait(() => hook.result.current.actions.bookmarkOnDiscourseSite());
+    expect(getTopic).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
+  });
 
   it('handles linux.do Post-only, valid Topic, and incomplete Topic bookmarks without unsafe writes (#5)', async () => {
     // 1) Post-only bookmark -> Topic is unbookmarked, allows POST /bookmarks.json
@@ -1967,6 +2182,7 @@ describe('topic action query mutations', () => {
     );
     expect(cachedTopic(withIdKey)).toMatchObject({ bookmarked: false, bookmarkId: undefined });
 
+    const checks = captureDiagnosticEvents();
     // 3) Incomplete Topic bookmark (bookmarked=true without bookmarkId) -> verify state, 0 writes, read-only reconcile
     mockRunLinuxDoAction.mockClear();
     const notify = jest.fn();
@@ -1993,6 +2209,8 @@ describe('topic action query mutations', () => {
     expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
     expect(getTopic).toHaveBeenCalledTimes(2);
     expect(cachedTopic(missingIdKey)).toMatchObject({ bookmarked: true, bookmarkId: 777 });
+    expect(checks).toContainEqual(expect.objectContaining({ phase: 'finish', outcome: 'success' }));
+    expect(checks.some((event) => event.serverConfirmed)).toBe(false);
     expect(notify).toHaveBeenCalledWith('已核对原站收藏状态');
   });
 
@@ -2006,7 +2224,7 @@ describe('topic action query mutations', () => {
     });
     const notify = jest.fn();
     mockRunLinuxDoAction.mockClear();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       topicDetail: detailFor('linuxdo', { categoryId: '4', canCreatePost: true, isPrivateMessage: false }),
       notify
     });
@@ -2035,7 +2253,7 @@ describe('topic action query mutations', () => {
     });
 
     await actAndWait(() =>
-      expect(hook.result.current.actions.searchReplyMentions('alice')).rejects.toMatchObject({
+      expect(hook.result.current.actions.yaohuoEditor.onLoadYaohuoMentions('alice')).rejects.toMatchObject({
         status: 401,
         reason: 'http-401'
       })
@@ -2044,18 +2262,16 @@ describe('topic action query mutations', () => {
     expect(onSessionExpired).toHaveBeenCalledWith('yaohuo', 3);
 
     await actAndWait(() =>
-      expect(hook.result.current.actions.searchReplyMentions('alice')).rejects.toMatchObject({
+      expect(hook.result.current.actions.yaohuoEditor.onLoadYaohuoMentions('alice')).rejects.toMatchObject({
         source: 'yaohuo',
         loginRequired: true
       })
     );
     expect(onSessionExpired).toHaveBeenCalledTimes(1);
 
-    let stalePending!: Promise<unknown>;
-    await act(async () => {
-      stalePending = hook.result.current.actions.searchReplyMentions('alice');
-      await Promise.resolve();
-    });
+    const { pending: stalePending } = await actStart(() =>
+      hook.result.current.actions.yaohuoEditor.onLoadYaohuoMentions('alice')
+    );
     await hook.rerender({ sessionEpochs: epochsWith({ yaohuo: 4 }) });
     await actResolveAndWait(
       deferred,

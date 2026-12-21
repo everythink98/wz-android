@@ -113,7 +113,10 @@ export function TopicPolls({
         const showPollSubmit = decision.reason !== 'unsupported';
         const manageDecision = decisionFor?.({ action: 'manage-poll', poll });
         const showPollLock =
-          source === 'nodeseek' && !poll.closed && manageDecision?.allowed === true && Boolean(onLockPoll);
+          source === 'nodeseek' &&
+          manageDecision?.allowed === true &&
+          (!poll.closed || manageDecision.reason === 'verify') &&
+          Boolean(onLockPoll);
         const pollKey = `${keyPrefix}-${topicPollKey(poll, index)}`;
         const yaohuoResults = source === 'yaohuo' && Boolean(poll.voted || poll.readonly);
         const totalVotes = pollTotalVotes(poll);
@@ -122,7 +125,7 @@ export function TopicPolls({
         const discoursePollReady = !isDiscourseSource(source) || Boolean(poll.postId && poll.name);
         const pollReadonly = Boolean(poll.readonly || decision.reason === 'unsupported');
         const voteAvailable = !pollReadonly && !poll.closed && !poll.voted && discoursePollReady;
-        const checking = isDiscourseSource(source) && decision.allowed && decision.reason === 'verify';
+        const checking = decision.allowed && decision.reason === 'verify';
         const canParticipate = voteAvailable && decision.allowed && !checking;
         const votePending = voteAvailable && decision.reason === 'pending';
         const showVoteAction = canParticipate || votePending || checking;
@@ -254,7 +257,7 @@ export function TopicPolls({
                   {showPollLock ? (
                     <AppButton
                       compact
-                      label="锁定投票"
+                      label={manageDecision?.reason === 'verify' ? '核对原站锁定状态' : '锁定投票'}
                       variant="ghost"
                       disabled={actionBusy}
                       onPress={() => onLockPoll?.(poll)}

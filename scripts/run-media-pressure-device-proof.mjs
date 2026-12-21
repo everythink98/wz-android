@@ -1,3 +1,4 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -5,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import pngjs from 'pngjs';
+import { parseAndroidVersionCode, parseInstalledBaseApkPath, parseRetainedInstallation } from './adb-runtime.mjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
 import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { inspectMediaPressureClip, recordMediaPressureEntry } from './media-pressure-clip.mjs';
@@ -65,15 +67,14 @@ export function assertMediaPressureFrames(frames, fullscreenEntries) {
   }
 }
 
-export function mediaPressureIdentity(packageDump, apkPath, apkHash) {
-  const uid = packageDump.match(/^\s*(?:userId|appId)=(\d+)/m)?.[1];
-  const firstInstallTime = packageDump.match(/^\s*firstInstallTime=(.+)$/m)?.[1]?.trim();
-  const versionCode = packageDump.match(/^\s*versionCode=(\d+)/m)?.[1];
-  check(/User 0:.*installed=true/.test(packageDump), 'Package is not installed for user 0');
-  check(uid && firstInstallTime && versionCode, 'Incomplete installed package identity');
-  check(/^\/data\/app\/[^\r\n]+\/base\.apk$/.test(apkPath), 'Missing installed base.apk path');
+export function readMediaPressureIdentity(shell) {
+  const packageDump = shell('dumpsys', 'package', pkg);
+  const { uid, firstInstallTime } = parseRetainedInstallation(packageDump, pkg);
+  const versionCode = parseAndroidVersionCode(packageDump);
+  const apkPath = parseInstalledBaseApkPath(shell('pm', 'path', '--user', '0', pkg));
+  const apkHash = shell('sha256sum', apkPath).trim().split(/\s+/)[0];
   check(/^[a-f0-9]{64}$/.test(apkHash), 'Installed APK hash is unavailable');
-  return { uid, firstInstallTime, versionCode: Number(versionCode), apkPath, apkHash };
+  return { uid, firstInstallTime, versionCode, apkPath, apkHash };
 }
 
 export function assertMediaPressureReceipt(receipt, expected, complete = false) {
@@ -273,7 +274,11 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   }
   const output = path.resolve(values.output);
   check(!existsSync(output), 'Output directory already exists; preserving existing evidence');
-  const apkHash = hash(readFileSync(path.resolve(values.apk)));
+  const artifact = checkAndroidArtifact(path.resolve(import.meta.dirname, '..'), path.resolve(values.apk), {
+    entry: 'dev/media-pressure-proof/index.tsx'
+  });
+  check(!values['build-id'] || values['build-id'] === artifact.buildId, 'Proof build ID mismatch');
+  const apkHash = artifact.sha256;
   mkdirSync(output, { recursive: true });
   // Index 0 and the last requested round always include fullscreen and Home, even off cadence.
   // The original ten minutes cover 20 rounds and 5 such cycles. Add 10s per extra playback round
@@ -311,14 +316,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     memoryEvidence: []
   };
   const persist = () => writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2));
-  const identity = () => {
-    const apkPath = shell('pm', 'path', '--user', '0', pkg)
-      .trim()
-      .replace(/^package:/, '');
-    check(/^\/data\/app\/[^\r\n]+\/base\.apk$/.test(apkPath), 'Installed package has no unique base.apk');
-    const installedHash = shell('sha256sum', apkPath).trim().split(/\s+/)[0];
-    return mediaPressureIdentity(shell('dumpsys', 'package', pkg), apkPath, installedHash);
-  };
+  const identity = () => readMediaPressureIdentity(shell);
   let safeToDrive = false;
   let startedEpoch;
   let pid;
@@ -392,7 +390,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     result.avd = assertMediaPressureAvd(readProofAvd((...args) => adb(args)));
     result.before = identity();
     check(result.before.apkHash === apkHash, 'Installed APK differs from --apk; runner never installs');
-    expected = { token, versionCode: result.before.versionCode, buildId: values['build-id'], rounds, externalEvery };
+    expected = { token, versionCode: result.before.versionCode, buildId: artifact.buildId, rounds, externalEvery };
     startedEpoch = Number(shell('date', '+%s').trim());
     check(Number.isFinite(startedEpoch), 'Device epoch unavailable');
     agent(['open', pkg, '--no-test-ime']);

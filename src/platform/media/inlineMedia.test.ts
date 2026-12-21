@@ -16,11 +16,39 @@ const joy = {
 };
 const sticker = { class: 'sticker', alt: 'ac01', src: 'https://www.nodeseek.com/static/image/sticker/ac/01.png' };
 const stickerRow = { ...sticker, 'data-forum-sticker-row': 'true' };
+function xhjSticker(id: string, format = 'png') {
+  return {
+    class: 'sticker',
+    alt: 'xhj' + id,
+    src: 'https://www.nodeseek.com/static/image/sticker/xhj/' + id + '.' + format
+  };
+}
+
 const xhj = { alt: 'xhj032', src: 'https://cdn.example.com/xhj032.png' };
 
 describe('inline media layout', () => {
-  it('uses the source dimensions for small forum emoji display', () => {
-    expect(inlineForumImageDisplaySize(joy)).toEqual({ width: 20, height: 20 });
+  it.each([
+    ['small forum emoji', joy, 20, 20],
+    ['xhj without dimensions', xhj, 48, 48],
+    ['known NodeSeek sticker', sticker, 64, 55],
+    ['xhj placeholder', xhjSticker('001'), 48, 48],
+    ['readable sticker', { ...sticker, width: '30', height: '26' }, 30, 26],
+    ['oversized xhj', { ...xhj, title: 'xhj032', width: '120', height: '99' }, 64, 53],
+    [
+      'generic large emoji',
+      {
+        class: 'emoji',
+        alt: ':party:',
+        title: ':party:',
+        src: 'https://cdn.example.com/emoji/party.png',
+        width: '64',
+        height: '64'
+      },
+      24,
+      24
+    ]
+  ] as const)('sizes the %s at default scale', (_label, attributes, width, height) => {
+    expect(inlineForumImageDisplaySize(attributes)).toEqual({ width, height });
   });
 
   it('centers a Fabric image attachment in the text line', () => {
@@ -45,34 +73,24 @@ describe('inline media layout', () => {
     });
   });
 
-  it('caps trusted bounded assets without font scaling or dimension guesses', () => {
-    const attributes = {
-      [FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE]: 'true',
-      src: 'https://forum.example/face/wave.gif'
-    };
-
-    expect(inlineForumImageDisplaySize(attributes, 1.6, 320, { width: 100, height: 100 })).toEqual({
-      width: 100,
-      height: 100
+  const bounded = { [FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE]: 'true', src: 'https://forum.example/face/wave.gif' };
+  it.each([
+    [100, 100, 100, 100],
+    [60, 30, 60, 30],
+    [800, 400, 100, 50],
+    [200, 800, 25, 100]
+  ])('caps a bounded %dx%d image without font scaling', (width, height, displayWidth, displayHeight) => {
+    expect(inlineForumImageDisplaySize(bounded, 1.6, 320, { width, height })).toEqual({
+      width: displayWidth,
+      height: displayHeight
     });
-    expect(inlineForumImageDisplaySize(attributes, 1.6, 320, { width: 60, height: 30 })).toEqual({
-      width: 60,
-      height: 30
+  });
+  it('uses explicit bounded dimensions before decoded dimensions', () => {
+    const image = { ...bounded, height: '40', width: '80' };
+    expect(inlineForumImageDisplaySize(image, 1.6, 320, { width: 800, height: 400 })).toEqual({
+      width: 80,
+      height: 40
     });
-    expect(inlineForumImageDisplaySize(attributes, 1.6, 320, { width: 800, height: 400 })).toEqual({
-      width: 100,
-      height: 50
-    });
-    expect(inlineForumImageDisplaySize(attributes, 1.6, 320, { width: 200, height: 800 })).toEqual({
-      width: 25,
-      height: 100
-    });
-    expect(
-      inlineForumImageDisplaySize({ ...attributes, height: '40', width: '80' }, 1.6, 320, {
-        width: 800,
-        height: 400
-      })
-    ).toEqual({ width: 80, height: 40 });
   });
 
   it('leaves breathing room after an inline quote avatar', () => {
@@ -89,44 +107,12 @@ describe('inline media layout', () => {
       )
     ).toEqual({ marginRight: 6, transform: [{ translateY: 1 }] });
   });
-  it('uses a readable inline size for xhj sticker images without explicit dimensions', () => {
-    expect(inlineForumImageDisplaySize(xhj)).toEqual({ width: 48, height: 48 });
-  });
-
-  it('uses known NodeSeek sticker source dimensions when source omits dimensions', () => {
-    expect(inlineForumImageDisplaySize(sticker)).toEqual({ width: 64, height: 55 });
-  });
-
-  it('uses a neutral placeholder instead of guessing one size for every xhj sticker', () => {
-    expect(
-      inlineForumImageDisplaySize({
-        class: 'sticker',
-        alt: 'xhj001',
-        src: 'https://www.nodeseek.com/static/image/sticker/xhj/001.png'
-      })
-    ).toEqual({ width: 48, height: 48 });
-  });
-
-  it('keeps inline sticker source dimensions when they are already readable', () => {
-    expect(inlineForumImageDisplaySize({ ...sticker, width: '30', height: '26' })).toEqual({ width: 30, height: 26 });
-  });
   it.each([
-    ['4096', '1', { width: 64, height: 1 }],
-    ['1', '4096', { width: 1, height: 64 }]
-  ])('keeps a visible edge for an inline sticker sized %s by %s', (width, height, expected) => {
-    expect(
-      inlineForumImageDisplaySize({
-        class: 'sticker',
-        src: 'https://www.nodeseek.com/static/image/sticker/ac/01.png',
-        width: String(width),
-        height: String(height)
-      })
-    ).toEqual(expected);
-  });
-
-  it('caps inline NodeSeek xhj sticker source dimensions without treating them as emoji', () => {
-    const large = { ...xhj, title: 'xhj032', width: '120', height: '99' };
-    expect(inlineForumImageDisplaySize(large)).toEqual({ width: 64, height: 53 });
+    ['4096', '1', 64, 1],
+    ['1', '4096', 1, 64]
+  ] as const)('keeps a visible edge for an inline sticker sized %s by %s', (width, height, w, h) => {
+    const image = { class: 'sticker', src: sticker.src, width, height };
+    expect(inlineForumImageDisplaySize(image)).toEqual({ width: w, height: h });
   });
 
   it('uses NodeSeek sticker source dimensions as the fallback row size', () => {
@@ -140,36 +126,23 @@ describe('inline media layout', () => {
     }
   });
 
-  it('scales sticker rows down to the app content width while preserving aspect ratio', () => {
-    expect(inlineForumImageDisplaySize(stickerRow, 1, 180)).toEqual({ width: 99, height: 86 });
-  });
-
-  it('does not scale sticker rows with the reader font size', () => {
-    expect(inlineForumImageDisplaySize(stickerRow, 1.6, 320)).toEqual({ width: 100, height: 87 });
+  it.each([
+    [1, 180, 99, 86],
+    [1.6, 320, 100, 87]
+  ])('fits sticker rows at font scale %s and content width %s', (scale, content, width, height) => {
+    expect(inlineForumImageDisplaySize(stickerRow, scale, content)).toEqual({ width, height });
   });
 
   it('keeps decoded sticker dimensions within 100dp after reader font scaling', () => {
-    expect(
-      inlineForumImageDisplaySize(
-        {
-          class: 'sticker',
-          alt: 'xhj015',
-          src: 'https://www.nodeseek.com/static/image/sticker/xhj/015.gif'
-        },
-        1.3,
-        320,
-        { width: 82, height: 82 }
-      )
-    ).toEqual({ width: 100, height: 100 });
+    const decoded = { width: 82, height: 82 };
+    expect(inlineForumImageDisplaySize(xhjSticker('015', 'gif'), 1.3, 320, decoded)).toEqual({
+      width: 100,
+      height: 100
+    });
   });
 
   it('fills one missing sticker axis from the decoded aspect ratio', () => {
-    const attributes = {
-      class: 'sticker',
-      alt: 'xhj003',
-      src: 'https://www.nodeseek.com/static/image/sticker/xhj/003.png'
-    };
-
+    const attributes = xhjSticker('003');
     const decoded = { width: 57, height: 48 };
     for (const axis of [{ width: '57' }, { height: '48' }]) {
       expect(inlineForumImageDisplaySize({ ...attributes, ...axis }, 1, 320, decoded)).toEqual({
@@ -179,30 +152,11 @@ describe('inline media layout', () => {
     }
   });
 
-  it('keeps small standalone sticker row source dimensions instead of enlarging them', () => {
-    expect(inlineForumImageDisplaySize({ ...stickerRow, width: '30', height: '26' })).toEqual({
-      width: 30,
-      height: 26
-    });
-  });
-
-  it('uses explicit sticker row dimensions when content width is unknown', () => {
-    expect(inlineForumImageDisplaySize({ ...stickerRow, width: '120', height: '99' })).toEqual({
-      width: 120,
-      height: 99
-    });
-  });
-
-  it('caps generic forum emoji near text size when source dimensions are large', () => {
-    expect(
-      inlineForumImageDisplaySize({
-        class: 'emoji',
-        alt: ':party:',
-        title: ':party:',
-        src: 'https://cdn.example.com/emoji/party.png',
-        width: '64',
-        height: '64'
-      })
-    ).toEqual({ width: 24, height: 24 });
+  it.each([
+    [30, 26],
+    [120, 99]
+  ])('keeps a %dx%d sticker row at its explicit size without a known width', (width, height) => {
+    const attributes = { ...stickerRow, width: String(width), height: String(height) };
+    expect(inlineForumImageDisplaySize(attributes)).toEqual({ width, height });
   });
 });

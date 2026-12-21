@@ -1,4 +1,8 @@
-import { LinuxDoCreditError, type LinuxDoCreditAccount } from '@/domain/forum/linuxDoCredit';
+import {
+  isLinuxDoCreditAccessError,
+  LinuxDoCreditError,
+  type LinuxDoCreditAccount
+} from '@/domain/forum/linuxDoCredit';
 
 export function linuxDoCreditPresentation(
   account: LinuxDoCreditAccount | undefined,
@@ -6,8 +10,7 @@ export function linuxDoCreditPresentation(
   forumVerificationRequired: boolean
 ) {
   const accessError = error instanceof LinuxDoCreditError ? error.kind : undefined;
-  const needsConnection =
-    accessError === 'disconnected' || accessError === 'authorization-required' || accessError === 'identity-mismatch';
+  const needsConnection = isLinuxDoCreditAccessError(error);
   const visibleAccount = needsConnection ? undefined : account;
   const webAction = forumVerificationRequired || needsConnection || accessError === 'verification-required';
   const connectLabel = forumVerificationRequired

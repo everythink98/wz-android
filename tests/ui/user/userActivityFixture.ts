@@ -1,3 +1,4 @@
+import { inactiveReadingDependencies } from '../../helpers/reading';
 import { jest } from '@jest/globals';
 import { createReadGateway } from '@/sources/readGateway';
 import type { Source } from '@/domain/forum/models';
@@ -5,7 +6,6 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createUserActivityResponse } from '../../fixtures/userActivityEvidence';
 
 export type Handoff = 'settled' | 'open' | 'resuming';
@@ -26,14 +26,19 @@ export function userActivityFixture(
     return activityResponse?.(url, handoff) ?? responseFor(url, failure);
   };
   const gateway = createReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
     nodeSeekUserAgent: () => 'test-agent',
-    getEnabledSources: () => [source],
+    getVisibleContentSources: () => [source],
     readSessionRuntimeSnapshot: (site) => ({
       source: site,
       authenticated: true,
-      authSurfaceOpen: handoff !== 'settled',
+      sessionTransitionPending: handoff !== 'settled',
       ...(handoff === 'resuming' ? { foregroundReadDuringHandoff: true } : {}),
       identityKey: `${site}:7`,
       identityTrust: 'confirmed',
@@ -49,8 +54,8 @@ export function userActivityFixture(
       reconcileAccountStatus: async () => undefined,
       openLogin: jest.fn(),
       requestNodeSeekVerification: showNodeSeekVerification,
-      sessionEpochs: initialForumSessionEpochs,
       showLinuxDoVerification: jest.fn(() => undefined),
+      requestYaohuoVerification: jest.fn(() => true),
       showYaohuoLogin: jest.fn()
     },
     nodeSeekMessaging: { identityKey: 'nodeseek:123', available: true },

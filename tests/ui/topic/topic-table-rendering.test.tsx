@@ -266,6 +266,55 @@ function semanticBoundary(
   );
 }
 
+function TableScope({ scopeKey = 'opening', children }: { scopeKey?: string; children: React.ReactNode }) {
+  return (
+    <TopicTableScrollProvider>
+      <TopicSplitDisclosureScope scopeKey={scopeKey}>{children}</TopicSplitDisclosureScope>
+    </TopicTableScrollProvider>
+  );
+}
+
+function testTableRenderers(minColumnWidth = 96) {
+  const renderers = createTopicTableRenderers({ minColumnWidth, styles });
+  return {
+    Table: renderers.table as React.ComponentType<any>,
+    Td: renderers.td as React.ComponentType<any>,
+    Th: renderers.th as React.ComponentType<any>
+  };
+}
+
+async function renderOverflowTable(semanticId: string, testID?: string) {
+  const { Table } = testTableRenderers();
+  const source = table([[cell(), cell(), cell(), cell(), cell(), cell()]]);
+  const TableDefault = ({ style }: { style?: StyleProp<ViewStyle> }) => <View testID={testID} style={style} />;
+  const screen = await render(
+    <TableScope>
+      {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, { columns: 6, semanticId })}
+    </TableScope>
+  );
+  return screen.getByTestId('topic-html-table-scroll');
+}
+
+function touch(absoluteX: number, absoluteY: number) {
+  return { allTouches: [{ absoluteX, absoluteY }], numberOfTouches: 1 };
+}
+
+function twoTouches(absoluteX: number, absoluteY: number) {
+  return {
+    allTouches: [
+      { absoluteX, absoluteY },
+      { absoluteX: 140, absoluteY: 240 }
+    ],
+    numberOfTouches: 2
+  };
+}
+
+function beginDrag(scroll: Parameters<typeof fireEvent>[0], start = touch(100, 200)) {
+  const owner = { activate: jest.fn(), fail: jest.fn() };
+  scroll.props.onTouchesDown?.(start, owner);
+  return { ...owner, move: (event: ReturnType<typeof touch>) => scroll.props.onTouchesMove?.(event, owner) };
+}
+
 function CompiledContentFixture({
   html,
   selectable,
@@ -282,13 +331,11 @@ function CompiledContentFixture({
     .map((row) => <TopicContentBlock key={row.keySuffix} contentWidth={320} row={row} selectable={selectable} />);
   return (
     <TopicSplitDisclosureProvider value={store}>
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          <TRenderEngineProvider>
-            <RenderHTMLConfigProvider>{blocks}</RenderHTMLConfigProvider>
-          </TRenderEngineProvider>
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>
+        <TRenderEngineProvider>
+          <RenderHTMLConfigProvider>{blocks}</RenderHTMLConfigProvider>
+        </TRenderEngineProvider>
+      </TableScope>
     </TopicSplitDisclosureProvider>
   );
 }
@@ -348,24 +395,47 @@ describe('native topic structured rendering', () => {
     toast.mockRestore();
   });
 
-  it('fills narrow NodeSeek tables and honors colspan', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const Td = renderers.td as React.ComponentType<any>;
-    const Th = renderers.th as React.ComponentType<any>;
-    const CellDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID={`cell-${tnode.attributes.id}`} style={style} />
+  type RendererInput = { tnode: TestNode; style?: StyleProp<ViewStyle> };
+  function tableLayout({
+    minColumnWidth,
+    cellStyle = {},
+    renderContent,
+    cellId = (node) => 'cell-' + node.attributes.id
+  }: {
+    minColumnWidth?: number;
+    cellStyle?: ViewStyle;
+    renderContent?: (node: TestNode) => React.ReactNode;
+    cellId?: (node: TestNode) => string;
+  } = {}) {
+    const { Table, Td, Th } = testTableRenderers(minColumnWidth);
+    const CellDefault = ({ style, tnode }: RendererInput) => (
+      <View testID={cellId(tnode)} style={style}>
+        {renderContent?.(tnode)}
+      </View>
     );
-    const TableDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID={`table-${tnode.attributes.id}`} style={style}>
-        {(tnode.children[0]?.children || []).flatMap((row) =>
-          row.children.map((node, index) => {
+    const TableDefault = ({ style, tnode }: RendererInput) => (
+      <View testID={tnode.attributes.id ? 'table-' + tnode.attributes.id : 'table'} style={style}>
+        {tnode.children[0]?.children.flatMap((row) =>
+          row.children.map((node, index, cells) => {
             const Cell = node.tagName === 'th' ? Th : Td;
-            return <Cell key={node.attributes.id} {...rendererProps(node, CellDefault, index, row.children.length)} />;
+            const props = rendererProps(node, CellDefault, index, cells.length);
+            return <Cell key={node.attributes.id ?? index} {...props} style={cellStyle} />;
           })
         )}
       </View>
     );
+    return function renderTable(source: TestNode, layout?: Parameters<typeof semanticBoundary>[1]) {
+      const body = <Table {...rendererProps(source, TableDefault)} />;
+      return layout ? semanticBoundary(body, layout) : body;
+    };
+  }
+
+  function styleOf(screen: Awaited<ReturnType<typeof render>>, id: string) {
+    return StyleSheet.flatten(screen.getByTestId(id).props.style);
+  }
+
+  it('fills narrow NodeSeek tables and honors colspan', async () => {
+    const layout = tableLayout();
     const threeColumns = table(
       [[cell('th', { id: 'three-a' }), cell('td', { id: 'three-b' }), cell('td', { id: 'three-c' })]],
       { id: 'three' }
@@ -379,180 +449,99 @@ describe('native topic structured rendering', () => {
     const inferred = table([[wide, cell('td', { id: 'inferred-end' })]], { id: 'inferred' });
 
     const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(threeColumns, TableDefault)} />, {
-            columns: 3,
-            semanticId: 'three'
-          })}
-          {semanticBoundary(<Table {...rendererProps(twoColumns, TableDefault)} />, { columns: 2, semanticId: 'two' })}
-          <Table {...rendererProps(inferred, TableDefault)} />
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>
+        {layout(threeColumns, { columns: 3, semanticId: 'three' })}
+        {layout(twoColumns, { columns: 2, semanticId: 'two' })}
+        {layout(inferred)}
+      </TableScope>
     );
 
-    expect(StyleSheet.flatten(screen.getByTestId('table-three').props.style)).toMatchObject({ width: 320 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-three-a').props.style)).toMatchObject({
+    expect(styleOf(screen, 'table-three')).toMatchObject({ width: 320 });
+    expect(styleOf(screen, 'cell-three-a')).toMatchObject({
       flexBasis: 320 / 3,
       width: 320 / 3
     });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-two-a').props.style)).toMatchObject({ width: 160 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-two-wide').props.style)).toMatchObject({ width: 320 });
-    expect(StyleSheet.flatten(screen.getByTestId('table-inferred').props.style)).toMatchObject({ width: 384 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-inferred-wide').props.style)).toMatchObject({ width: 288 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-inferred-end').props.style)).toMatchObject({
+    expect(styleOf(screen, 'cell-two-a')).toMatchObject({ width: 160 });
+    expect(styleOf(screen, 'cell-two-wide')).toMatchObject({ width: 320 });
+    expect(styleOf(screen, 'table-inferred')).toMatchObject({ width: 384 });
+    expect(styleOf(screen, 'cell-inferred-wide')).toMatchObject({ width: 288 });
+    expect(styleOf(screen, 'cell-inferred-end')).toMatchObject({
       borderBottomWidth: 0,
       width: 96
     });
   });
 
   it('keeps media inside an equally sized table cell', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const Td = renderers.td as React.ComponentType<any>;
     const source = table([[cell('td', { id: 'label' }), cell('td', { id: 'media' })]]);
     const ContentWidthProbe = ({ testID }: { testID: string }) => (
       <View testID={testID} style={{ width: useForumContentWidth() }} />
     );
-    const CellDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => {
-      const availableWidth = useForumContentWidth();
-      return (
-        <View testID={`cell-${tnode.attributes.id}`} style={style}>
-          {tnode.attributes.id === 'media' ? <View testID="table-media" style={{ width: availableWidth }} /> : null}
-        </View>
-      );
-    };
-    const TableDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID="media-table" style={style}>
-        {tnode.children[0]?.children[0]?.children.map((node, index, cells) => (
-          <Td
-            key={node.attributes.id}
-            {...rendererProps(node, CellDefault, index, cells.length)}
-            style={{ borderRightWidth: 1, paddingHorizontal: 10 }}
-          />
-        ))}
-      </View>
-    );
-
+    const layout = tableLayout({
+      cellStyle: { borderRightWidth: 1, paddingHorizontal: 10 },
+      renderContent: (node) => node.attributes.id === 'media' && <ContentWidthProbe testID="table-media" />
+    });
     const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          <ContentWidthProbe testID="outside-table-media" />
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, { columns: 2 })}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>
+        <ContentWidthProbe testID="outside-table-media" />
+        {layout(source, { columns: 2 })}
+      </TableScope>
     );
 
-    expect(StyleSheet.flatten(screen.getByTestId('media-table').props.style)).toMatchObject({ width: 320 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-label').props.style)).toMatchObject({ width: 160 });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-media').props.style)).toMatchObject({ width: 160 });
-    expect(StyleSheet.flatten(screen.getByTestId('table-media').props.style)).toMatchObject({ width: 140 });
-    expect(StyleSheet.flatten(screen.getByTestId('outside-table-media').props.style)).toMatchObject({ width: 320 });
+    expect(styleOf(screen, 'table')).toMatchObject({ width: 320 });
+    expect(styleOf(screen, 'cell-label')).toMatchObject({ width: 160 });
+    expect(styleOf(screen, 'cell-media')).toMatchObject({ width: 160 });
+    expect(styleOf(screen, 'table-media')).toMatchObject({ width: 140 });
+    expect(styleOf(screen, 'outside-table-media')).toMatchObject({ width: 320 });
   });
 
   it('gives the table perimeter a single stroke owner', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const Td = renderers.td as React.ComponentType<any>;
+    const layout = tableLayout();
     const source = table([
       [cell('td', { id: 'top-left' }), cell('td', { id: 'top-right' })],
       [cell('td', { id: 'bottom-left' }), cell('td', { id: 'bottom-right' })]
     ]);
-    const CellDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID={`cell-${tnode.attributes.id}`} style={style} />
-    );
-    const TableDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID="single-stroke-table" style={style}>
-        {tnode.children[0]?.children.flatMap((row) =>
-          row.children.map((node, index) => (
-            <Td key={node.attributes.id} {...rendererProps(node, CellDefault, index, row.children.length)} />
-          ))
-        )}
-      </View>
-    );
     const fixture = (part: 'only' | 'first') => (
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
-            columns: 2,
-            part,
-            semanticId: 'single-stroke'
-          })}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>{layout(source, { columns: 2, part, semanticId: 'single-stroke' })}</TableScope>
     );
 
     const screen = await render(fixture('only'));
-    expect(StyleSheet.flatten(screen.getByTestId('cell-top-left').props.style)?.borderBottomWidth).not.toBe(0);
-    expect(StyleSheet.flatten(screen.getByTestId('cell-bottom-left').props.style)).toMatchObject({
+    expect(styleOf(screen, 'cell-top-left')?.borderBottomWidth).not.toBe(0);
+    expect(styleOf(screen, 'cell-bottom-left')).toMatchObject({
       borderBottomWidth: 0
     });
-    expect(StyleSheet.flatten(screen.getByTestId('cell-bottom-right').props.style)).toMatchObject({
+    expect(styleOf(screen, 'cell-bottom-right')).toMatchObject({
       borderBottomWidth: 0,
       borderRightWidth: 0
     });
 
     await screen.rerender(fixture('first'));
-    expect(StyleSheet.flatten(screen.getByTestId('cell-bottom-left').props.style)?.borderBottomWidth).not.toBe(0);
+    expect(styleOf(screen, 'cell-bottom-left')?.borderBottomWidth).not.toBe(0);
   });
 
   it('scales minimum columns and bounds hostile colspan to 80 columns', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 120, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const Td = renderers.td as React.ComponentType<any>;
-    const source = table([[cell('td', { colspan: '80' }), cell('td', { colspan: '80' })]]);
-    const CellDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View
-        testID={tnode === source.children[0]?.children[0]?.children[0] ? 'first-cell' : 'last-cell'}
-        style={style}
-      />
-    );
-    const TableDefault = ({ style, tnode }: { style?: StyleProp<ViewStyle>; tnode: TestNode }) => (
-      <View testID="bounded-table" style={style}>
-        {tnode.children[0]?.children[0]?.children.map((node, index, cells) => (
-          <Td key={index} {...rendererProps(node, CellDefault, index, cells.length)} />
-        ))}
-      </View>
-    );
-
-    const fixture = (columns: number) => (
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, { columns })}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
-    );
+    const first = cell('td', { colspan: '80' });
+    const source = table([[first, cell('td', { colspan: '80' })]]);
+    const layout = tableLayout({
+      minColumnWidth: 120,
+      cellId: (node) => (node === first ? 'first-cell' : 'last-cell')
+    });
+    const fixture = (columns: number) => <TableScope>{layout(source, { columns })}</TableScope>;
     const screen = await render(fixture(80));
 
-    expect(StyleSheet.flatten(screen.getByTestId('bounded-table').props.style)).toMatchObject({ width: 80 * 120 });
-    expect(StyleSheet.flatten(screen.getByTestId('first-cell').props.style)).toMatchObject({ width: 79 * 120 });
-    expect(StyleSheet.flatten(screen.getByTestId('last-cell').props.style)).toMatchObject({ width: 120 });
+    expect(styleOf(screen, 'table')).toMatchObject({ width: 80 * 120 });
+    expect(styleOf(screen, 'first-cell')).toMatchObject({ width: 79 * 120 });
+    expect(styleOf(screen, 'last-cell')).toMatchObject({ width: 120 });
     expect(screen.getByTestId('topic-html-table-scroll').props).toMatchObject({
       accessibilityHint: '横向滑动查看更多',
       scrollEnabled: false
     });
     await screen.rerender(fixture(3));
-    expect(StyleSheet.flatten(screen.getByTestId('first-cell').props.style)).toMatchObject({ width: 240 });
-    expect(StyleSheet.flatten(screen.getByTestId('last-cell').props.style)).toMatchObject({ width: 120 });
+    expect(styleOf(screen, 'first-cell')).toMatchObject({ width: 240 });
+    expect(styleOf(screen, 'last-cell')).toMatchObject({ width: 120 });
   });
 
   it('gives table overflow one thresholded horizontal pan and a passive scroll owner', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const source = table([[cell(), cell(), cell(), cell(), cell(), cell()]]);
-    const TableDefault = ({ style }: { style?: StyleProp<ViewStyle> }) => <View testID="gesture-table" style={style} />;
-
-    const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
-            columns: 6,
-            semanticId: 'gesture-table'
-          })}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
-    );
-    const scroll = screen.getByTestId('topic-html-table-scroll');
+    const scroll = await renderOverflowTable('gesture-table', 'gesture-table');
 
     expect(scroll.props.scrollEnabled).toBe(false);
     expect(scroll.props.gestureConfig).toMatchObject({
@@ -665,11 +654,9 @@ describe('native topic structured rendering', () => {
     const cell = (row: (typeof tables)[number]) => (
       <TRenderEngineProvider>
         <RenderHTMLConfigProvider renderers={renderers}>
-          <TopicTableScrollProvider>
-            <TopicSplitDisclosureScope scopeKey="opening">
-              <TopicContentBlock contentWidth={320} row={row} />
-            </TopicSplitDisclosureScope>
-          </TopicTableScrollProvider>
+          <TableScope>
+            <TopicContentBlock contentWidth={320} row={row} />
+          </TableScope>
         </RenderHTMLConfigProvider>
       </TRenderEngineProvider>
     );
@@ -688,30 +675,28 @@ describe('native topic structured rendering', () => {
 
   it('preserves the wide fragment offset when its narrow sibling measures', async () => {
     const tree = (narrow: boolean) => (
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="same-topic">
+      <TableScope scopeKey="same-topic">
+        <TopicHorizontalScroll
+          semanticId="code"
+          testID="wide-fragment"
+          accessibilityLabel="宽"
+          contentWidth={900}
+          viewportWidth={300}
+        >
+          <View />
+        </TopicHorizontalScroll>
+        {narrow ? (
           <TopicHorizontalScroll
             semanticId="code"
-            testID="wide-fragment"
-            accessibilityLabel="宽"
-            contentWidth={900}
+            testID="narrow-fragment"
+            accessibilityLabel="窄"
+            contentWidth={320}
             viewportWidth={300}
           >
             <View />
           </TopicHorizontalScroll>
-          {narrow ? (
-            <TopicHorizontalScroll
-              semanticId="code"
-              testID="narrow-fragment"
-              accessibilityLabel="窄"
-              contentWidth={320}
-              viewportWidth={300}
-            >
-              <View />
-            </TopicHorizontalScroll>
-          ) : null}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+        ) : null}
+      </TableScope>
     );
     const view = await render(tree(false));
     await fireEvent(view.getByTestId('wide-fragment'), 'accessibilityAction', {
@@ -737,22 +722,20 @@ describe('native topic structured rendering', () => {
         sessionKey="horizontal-proof"
       >
         <TopicSelectionRowProvider active>
-          <TopicTableScrollProvider>
-            <TopicSplitDisclosureScope scopeKey="opening">
-              {['first', 'second', 'unrelated'].map((id) => (
-                <TopicHorizontalScroll
-                  key={id}
-                  accessibilityLabel={id}
-                  testID={id}
-                  semanticId={id === 'unrelated' ? 'other-table' : 'shared-table'}
-                  contentWidth={640}
-                  viewportWidth={320}
-                >
-                  <View />
-                </TopicHorizontalScroll>
-              ))}
-            </TopicSplitDisclosureScope>
-          </TopicTableScrollProvider>
+          <TableScope>
+            {['first', 'second', 'unrelated'].map((id) => (
+              <TopicHorizontalScroll
+                key={id}
+                accessibilityLabel={id}
+                testID={id}
+                semanticId={id === 'unrelated' ? 'other-table' : 'shared-table'}
+                contentWidth={640}
+                viewportWidth={320}
+              >
+                <View />
+              </TopicHorizontalScroll>
+            ))}
+          </TableScope>
         </TopicSelectionRowProvider>
       </TopicSelectionSurface>
     );
@@ -805,205 +788,114 @@ describe('native topic structured rendering', () => {
     );
 
     const scroll = screen.getByTestId('selection-owner-code-scroll');
-    const horizontalState = { activate: jest.fn(), fail: jest.fn() };
     mockCancelNativeSelection.mockClear();
-
-    scroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      horizontalState
-    );
-    scroll.props.onTouchesMove?.(
-      { allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 },
-      horizontalState
-    );
+    const horizontalState = beginDrag(scroll);
+    horizontalState.move(touch(105, 201));
 
     expectCalledOnce({ activate: horizontalState.activate, mockCancelNativeSelection });
     expect(mockPanGestures[0]?.config.block).toBe(mockNativeGestures[0]);
 
-    const verticalState = { activate: jest.fn(), fail: jest.fn() };
-    scroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      verticalState
-    );
-    scroll.props.onTouchesMove?.(
-      { allTouches: [{ absoluteX: 101, absoluteY: 220 }], numberOfTouches: 1 },
-      verticalState
-    );
+    const verticalState = beginDrag(scroll);
+    verticalState.move(touch(101, 220));
 
     expectCalledOnce({ fail: verticalState.fail, mockCancelNativeSelection });
   });
 
   it('claims a deliberate horizontal drag before native text selection can own it', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
-    const source = table([[cell(), cell(), cell(), cell(), cell(), cell()]]);
-    const TableDefault = ({ style }: { style?: StyleProp<ViewStyle> }) => <View style={style} />;
-    const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
-            columns: 6,
-            semanticId: 'selection-race-table'
-          })}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
-    );
-    const scroll = screen.getByTestId('topic-html-table-scroll');
-    const stateManager = { activate: jest.fn(), fail: jest.fn() };
-
-    scroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      stateManager
-    );
-    scroll.props.onTouchesMove?.(
-      { allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 },
-      stateManager
-    );
+    const scroll = await renderOverflowTable('selection-race-table');
+    const stateManager = beginDrag(scroll);
+    stateManager.move(touch(105, 201));
 
     expect(scroll.props.gestureConfig).toMatchObject({ manualActivation: true, maxPointers: 1 });
     expect(stateManager.activate).toHaveBeenCalledTimes(1);
     expect(stateManager.fail).not.toHaveBeenCalled();
 
-    scroll.props.onTouchesMove?.(
-      { allTouches: [{ absoluteX: 105, absoluteY: 220 }], numberOfTouches: 1 },
-      stateManager
-    );
+    stateManager.move(touch(105, 220));
     expect(stateManager.activate).toHaveBeenCalledTimes(1);
     expect(stateManager.fail).not.toHaveBeenCalled();
 
-    const belowLock = { activate: jest.fn(), fail: jest.fn() };
-    scroll.props.onTouchesDown?.({ allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 }, belowLock);
-    scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: 103, absoluteY: 203 }], numberOfTouches: 1 }, belowLock);
+    const belowLock = beginDrag(scroll);
+    belowLock.move(touch(103, 203));
     expectNoCalls({ activate: belowLock.activate, fail: belowLock.fail });
 
     for (const { x, y } of [
       { x: 102, y: 205 },
       { x: 104, y: 204 }
     ]) {
-      const verticalOwner = { activate: jest.fn(), fail: jest.fn() };
-      scroll.props.onTouchesDown?.(
-        { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-        verticalOwner
-      );
-      scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: x, absoluteY: y }], numberOfTouches: 1 }, verticalOwner);
+      const verticalOwner = beginDrag(scroll);
+      verticalOwner.move(touch(x, y));
       expect(verticalOwner.activate).not.toHaveBeenCalled();
       expect(verticalOwner.fail).toHaveBeenCalledTimes(1);
     }
 
-    const extraPointer = { activate: jest.fn(), fail: jest.fn() };
-    scroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      extraPointer
-    );
-    scroll.props.onTouchesMove?.(
-      {
-        allTouches: [
-          { absoluteX: 105, absoluteY: 201 },
-          { absoluteX: 140, absoluteY: 240 }
-        ],
-        numberOfTouches: 2
-      },
-      extraPointer
-    );
+    const extraPointer = beginDrag(scroll);
+    extraPointer.move(twoTouches(105, 201));
     expect(extraPointer.activate).not.toHaveBeenCalled();
     expect(extraPointer.fail).toHaveBeenCalledTimes(1);
 
-    for (const invalidStart of [
-      {
-        allTouches: [
-          { absoluteX: 100, absoluteY: 200 },
-          { absoluteX: 140, absoluteY: 240 }
-        ],
-        numberOfTouches: 2
-      },
-      { allTouches: [], numberOfTouches: 1 }
-    ]) {
-      const invalidStartOwner = { activate: jest.fn(), fail: jest.fn() };
-      scroll.props.onTouchesDown?.(invalidStart, invalidStartOwner);
+    const missingTouch = { allTouches: [], numberOfTouches: 1 };
+    for (const invalidStart of [twoTouches(100, 200), missingTouch]) {
+      const invalidStartOwner = beginDrag(scroll, invalidStart);
       expect(invalidStartOwner.activate).not.toHaveBeenCalled();
       expect(invalidStartOwner.fail).toHaveBeenCalledTimes(1);
-      scroll.props.onTouchesMove?.(
-        { allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 },
-        invalidStartOwner
-      );
+      invalidStartOwner.move(touch(105, 201));
       expectCalledOnce({ activate: invalidStartOwner.activate, fail: invalidStartOwner.fail });
     }
 
-    const missingMove = { activate: jest.fn(), fail: jest.fn() };
-    scroll.props.onTouchesDown?.({ allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 }, missingMove);
-    scroll.props.onTouchesMove?.({ allTouches: [], numberOfTouches: 1 }, missingMove);
+    const missingMove = beginDrag(scroll);
+    missingMove.move(missingTouch);
     expect(missingMove.activate).not.toHaveBeenCalled();
     expect(missingMove.fail).toHaveBeenCalledTimes(1);
 
-    const latePointer = { activate: jest.fn(), fail: jest.fn() };
-    scroll.props.onTouchesDown?.({ allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 }, latePointer);
-    scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 }, latePointer);
-    scroll.props.onTouchesMove?.(
-      {
-        allTouches: [
-          { absoluteX: 106, absoluteY: 201 },
-          { absoluteX: 140, absoluteY: 240 }
-        ],
-        numberOfTouches: 2
-      },
-      latePointer
-    );
+    const latePointer = beginDrag(scroll);
+    latePointer.move(touch(105, 201));
+    latePointer.move(twoTouches(106, 201));
     expectCalledOnce({ activate: latePointer.activate, fail: latePointer.fail });
-    scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 }, latePointer);
+    latePointer.move(touch(105, 201));
     expect(latePointer.activate).toHaveBeenCalledTimes(2);
     expect(latePointer.fail).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a non-overflowing horizontal region unowned', async () => {
     const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          <TopicHorizontalScroll
-            accessibilityLabel="测试区域"
-            contentWidth={320}
-            semanticId="non-overflow"
-            testID="non-overflow-scroll"
-            viewportWidth={320}
-          >
-            <View />
-          </TopicHorizontalScroll>
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>
+        <TopicHorizontalScroll
+          accessibilityLabel="测试区域"
+          contentWidth={320}
+          semanticId="non-overflow"
+          testID="non-overflow-scroll"
+          viewportWidth={320}
+        >
+          <View />
+        </TopicHorizontalScroll>
+      </TableScope>
     );
     const scroll = screen.getByTestId('non-overflow-scroll');
-    const stateManager = { activate: jest.fn(), fail: jest.fn() };
-
-    scroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      stateManager
-    );
+    const stateManager = beginDrag(scroll);
 
     expect(stateManager.activate).not.toHaveBeenCalled();
     expect(stateManager.fail).toHaveBeenCalledTimes(1);
   });
 
   it('keeps split table geometry continuous and shares one horizontal offset', async () => {
-    const renderers = createTopicTableRenderers({ minColumnWidth: 96, styles });
-    const Table = renderers.table as React.ComponentType<any>;
+    const { Table } = testTableRenderers();
     const source = table([[cell(), cell(), cell(), cell(), cell(), cell()]]);
     const TableDefault = ({ style }: { style?: StyleProp<ViewStyle> }) => <View testID="split-table" style={style} />;
     const pair = (showLast: boolean) => (
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
-            columns: 6,
-            part: 'first',
-            semanticId: 'v2ex-table'
-          })}
-          {showLast
-            ? semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
-                columns: 6,
-                part: 'last',
-                semanticId: 'v2ex-table'
-              })
-            : null}
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope>
+        {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
+          columns: 6,
+          part: 'first',
+          semanticId: 'v2ex-table'
+        })}
+        {showLast
+          ? semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, {
+              columns: 6,
+              part: 'last',
+              semanticId: 'v2ex-table'
+            })
+          : null}
+      </TableScope>
     );
 
     const screen = await render(pair(true));
@@ -1046,11 +938,9 @@ describe('native topic structured rendering', () => {
     }).rows.filter((row): row is Extract<CompiledForumContentRow, { type: 'codeBlock' }> => row.type === 'codeBlock');
     expect(rows).toHaveLength(1);
     const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="reply:9:body">
-          <TopicContentBlock contentWidth={320} row={rows[0]} />
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope scopeKey="reply:9:body">
+        <TopicContentBlock contentWidth={320} row={rows[0]} />
+      </TableScope>
     );
 
     expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
@@ -1069,15 +959,8 @@ describe('native topic structured rendering', () => {
     expect(nativeBinding?.child.props.collapsable).toBe(false);
     expect(nativeBinding?.child.props.children).toMatchObject({ props: { testID: 'topic-code-frame' } });
     await fireEvent(codeScroll, 'contentSizeChange', 960, 21);
-    const stateManager = { activate: jest.fn(), fail: jest.fn() };
-    codeScroll.props.onTouchesDown?.(
-      { allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 },
-      stateManager
-    );
-    codeScroll.props.onTouchesMove?.(
-      { allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 },
-      stateManager
-    );
+    const stateManager = beginDrag(codeScroll);
+    stateManager.move(touch(105, 201));
     expect(stateManager.activate).toHaveBeenCalledTimes(1);
     expect(stateManager.fail).not.toHaveBeenCalled();
     expect(screen.getAllByRole('button', { name: '复制完整代码' })).toHaveLength(1);
@@ -1097,11 +980,9 @@ describe('native topic structured rendering', () => {
     if (!code || code.type !== 'codeBlock') throw new Error('Expected one semantic code block.');
 
     const screen = await render(
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="reply:9:body">
-          <TopicContentBlock contentWidth={320} query="line-52" row={code} />
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope scopeKey="reply:9:body">
+        <TopicContentBlock contentWidth={320} query="line-52" row={code} />
+      </TableScope>
     );
 
     expect(screen.getAllByTestId('topic-code-frame')).toHaveLength(1);
@@ -1127,11 +1008,9 @@ describe('native topic structured rendering', () => {
       .spyOn(globalThis, 'RegExp')
       .mockImplementation((pattern, flags) => new NativeRegExp(pattern, flags));
     const content = (query: string) => (
-      <TopicTableScrollProvider>
-        <TopicSplitDisclosureScope scopeKey="reply:9:body">
-          <TopicContentBlock contentWidth={320} query={query} row={code} />
-        </TopicSplitDisclosureScope>
-      </TopicTableScrollProvider>
+      <TableScope scopeKey="reply:9:body">
+        <TopicContentBlock contentWidth={320} query={query} row={code} />
+      </TableScope>
     );
     try {
       const screen = await render(content('LINE-[52]'));

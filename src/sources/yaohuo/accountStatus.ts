@@ -1,14 +1,14 @@
 import { accountStatusUrl } from '@/domain/forum/sourceUrls';
 import { summarizeCookieHeader } from '@/platform/network/cookieHeaderNames';
 import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
-import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { managedCookieHeaderOrThrow, type ManagedCookieReadResult } from '@/platform/network/managedCookies';
 import type { UserIdentity } from '@/domain/forum/models';
 import { parseHtml } from '@/domain/forum/html';
 import {
-  siteSessionStateFromEvents,
+  checkedSiteSession,
   type AccountStatusObservation,
-  type SiteSessionEvent
+  reduceSiteSessionState
 } from '@/domain/session/siteSessionState';
 import {
   beginDiagnosticTrace,
@@ -66,7 +66,7 @@ export async function readYaohuoAccountStatus({
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'yaohuo' });
   try {
     const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.yaohuo));
-    if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (signal.aborted) throw new RequestCanceledError();
     const cookieSummary = summarizeCookieHeader(cookieHeader).names;
     const diagnosticFetcher = withDiagnosticFetcher(trace, fetcher);
     markDiagnosticStage(trace, 'credential', { source: 'yaohuo', hasCredential: Boolean(cookieHeader) });
@@ -75,19 +75,10 @@ export async function readYaohuoAccountStatus({
     if (check.reason === 'verification') throw yaohuoLoginRequiredError('verification');
     if (!check.ok && !expired) throw new Error(check.message || '妖火登录状态暂时无法确认。');
     if (expired) {
-      if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+      if (signal.aborted) throw new RequestCanceledError();
       finishDiagnosticTrace(trace, 'success', { source: 'yaohuo' });
       return {
-        session: siteSessionStateFromEvents('yaohuo', [
-          {
-            type: 'cookie-loaded',
-            cookieSummary,
-            hasVerification: false,
-            loggedIn: false,
-            currentUser: null,
-            at: new Date().toISOString()
-          }
-        ])
+        session: checkedSiteSession('yaohuo', { cookieSummary, hasVerification: false, currentUser: null })
       };
     }
     const verifiedUser = 'currentUser' in check ? check.currentUser : undefined;
@@ -100,25 +91,17 @@ export async function readYaohuoAccountStatus({
       if (signal.aborted || isCanceledRequest(error)) throw error;
       profileError = error;
     }
-    if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (signal.aborted) throw new RequestCanceledError();
     finishDiagnosticTrace(trace, profileError ? 'partial' : 'success', {
       source: 'yaohuo',
       ...(profileError ? { reason: normalizeDiagnosticReason(profileError) } : {})
     });
-    const events: SiteSessionEvent[] = [
-      {
-        type: 'cookie-loaded',
-        cookieSummary,
-        hasVerification: false,
-        loggedIn: true,
-        currentUser,
-        at: new Date().toISOString()
-      }
-    ];
-    if (profileError) events.push({ type: 'check-failed', message: errorMessage(profileError) });
+    const session = checkedSiteSession('yaohuo', { cookieSummary, hasVerification: false, currentUser });
     return {
       failed: Boolean(profileError),
-      session: siteSessionStateFromEvents('yaohuo', events)
+      session: profileError
+        ? reduceSiteSessionState(session, { type: 'check-failed', message: errorMessage(profileError) })
+        : session
     };
   } catch (error) {
     const canceled = signal.aborted || isCanceledRequest(error);

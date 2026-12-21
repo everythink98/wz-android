@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render, renderHook, waitFor } from '@testing-library/react-native';
-import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { actAndWait, actStart, actResolveAndWait } from '../../helpers/actAndWait';
 import { lazy, Suspense, useLayoutEffect } from 'react';
 import { Text } from 'react-native';
 import { createRoot } from 'test-renderer';
@@ -60,6 +60,19 @@ jest.mock('expo-sharing', () => ({
   isAvailableAsync: () => mockIsSharingAvailableAsync(),
   shareAsync: (...args: unknown[]) => mockShareAsync(...args)
 }));
+
+type BackupOptions = Parameters<typeof useBackupStatusController>[0];
+
+function renderBackup(notify: BackupOptions['notify'], overrides: Partial<Omit<BackupOptions, 'notify'>> = {}) {
+  return renderHook(() =>
+    useBackupStatusController({
+      notify,
+      importBackup: async () => undefined,
+      exportBackup: async () => '{}',
+      ...overrides
+    })
+  );
+}
 
 describe('Backup status controller', () => {
   beforeEach(() => {
@@ -221,14 +234,9 @@ describe('Backup status controller', () => {
       const pending = Promise.withResolvers<void>();
       const notify = jest.fn();
       const importBackup = jest.fn(() => pending.promise);
-      const hook = await renderHook(() =>
-        useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
-      );
-      let result!: Promise<void>;
+      const hook = await renderBackup(notify, { importBackup });
       try {
-        await act(async () => {
-          result = hook.result.current.importBackupFile();
-        });
+        const { pending: result } = await actStart(() => hook.result.current.importBackupFile());
         await waitFor(() => expect(importBackup).toHaveBeenCalledTimes(1));
         await hook.unmount();
         await act(async () => {
@@ -249,14 +257,9 @@ describe('Backup status controller', () => {
       const pending = Promise.withResolvers<Awaited<ReturnType<typeof mockSaveBackupDocument>>>();
       mockSaveBackupDocument.mockReturnValueOnce(pending.promise);
       const notify = jest.fn();
-      const hook = await renderHook(() =>
-        useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup: async () => '{}' })
-      );
-      let result!: Promise<void>;
+      const hook = await renderBackup(notify);
       try {
-        await act(async () => {
-          result = hook.result.current.exportBackupFile();
-        });
+        const { pending: result } = await actStart(() => hook.result.current.exportBackupFile());
         await waitFor(() => expect(mockSaveBackupDocument).toHaveBeenCalledTimes(1));
         await hook.unmount();
         await act(async () => {
@@ -277,9 +280,7 @@ describe('Backup status controller', () => {
     });
     const notify = jest.fn();
     const importBackup = jest.fn(async () => undefined);
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify, { importBackup });
     await actAndWait(() => hook.result.current.importBackupFile());
     expect(mockGetDocumentAsync).toHaveBeenCalledWith(expect.objectContaining({ copyToCacheDirectory: false }));
     expect(importBackup).not.toHaveBeenCalled();
@@ -291,9 +292,7 @@ describe('Backup status controller', () => {
     const importBackup = jest.fn(async (_json: string) => {
       throw new Error('备份格式不兼容');
     });
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify, { importBackup });
     await actAndWait(() => hook.result.current.importBackupFile());
     expect(importBackup).toHaveBeenCalledWith('{broken');
     expect(notify).toHaveBeenCalledWith('备份格式不兼容');
@@ -304,9 +303,7 @@ describe('Backup status controller', () => {
     mockGetDocumentAsync.mockResolvedValue({ canceled: true, assets: [] });
     const notify = jest.fn(),
       importBackup = jest.fn(async () => undefined);
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify, { importBackup });
     await actAndWait(() => hook.result.current.importBackupFile());
     expectNoCalls({ importBackup, notify, mockDeleteAsync });
   });
@@ -315,9 +312,7 @@ describe('Backup status controller', () => {
     mockReadBackupDocument.mockResolvedValue(json);
     const notify = jest.fn(),
       importBackup = jest.fn(async (_json: string) => undefined);
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify, { importBackup });
     await actAndWait(() => hook.result.current.importBackupFile());
     expect(importBackup).toHaveBeenCalledWith(json);
     expect(notify).toHaveBeenCalledWith('备份已恢复，本机资料已合并');
@@ -326,13 +321,8 @@ describe('Backup status controller', () => {
     const exported = Promise.withResolvers<string>();
     const notify = jest.fn();
     const exportBackup = jest.fn(() => exported.promise);
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup })
-    );
-    let result: Promise<void>;
-    await act(async () => {
-      result = hook.result.current.exportBackupFile();
-    });
+    const hook = await renderBackup(notify, { exportBackup });
+    const { pending: result } = await actStart(() => hook.result.current.exportBackupFile());
     expectNoCalls({ mockWriteAsStringAsync, mockIsSharingAvailableAsync });
     await actResolveAndWait(exported, () => result, '{}');
     expect(exportBackup).toHaveBeenCalledTimes(1);
@@ -343,9 +333,7 @@ describe('Backup status controller', () => {
   it('does not report a canceled document picker as a saved backup', async () => {
     mockSaveBackupDocument.mockResolvedValue({ status: 'canceled' });
     const notify = jest.fn();
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify);
     await actAndWait(() => hook.result.current.exportBackupFile());
     expectNoCalls({ notify, mockShareAsync });
     expect(hook.result.current.backupOperation).toBe('idle');
@@ -353,9 +341,7 @@ describe('Backup status controller', () => {
   it('reports document-write failures without a silent sharing fallback', async () => {
     mockSaveBackupDocument.mockRejectedValue(new Error('备份写入失败'));
     const notify = jest.fn();
-    const hook = await renderHook(() =>
-      useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup: async () => '{}' })
-    );
+    const hook = await renderBackup(notify);
     await actAndWait(() => hook.result.current.exportBackupFile());
     expect(notify).toHaveBeenCalledWith('备份写入失败');
     expect(mockShareAsync).not.toHaveBeenCalled();

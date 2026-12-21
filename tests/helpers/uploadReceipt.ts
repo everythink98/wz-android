@@ -1,3 +1,17 @@
+import type { createUploadReceiptAttempt } from '@/platform/query/forumReplyUpload';
+
+export async function interruptDispatchedUpload(attempt: ReturnType<typeof createUploadReceiptAttempt>) {
+  const transport = new AbortController();
+  await attempt.transfer(
+    transport.signal,
+    () => true,
+    async (dispatch) => {
+      dispatch.mayHaveSent = true;
+      transport.abort();
+    }
+  );
+}
+
 export function mockUploadReceipt(response: Response, requestedUrl: string) {
   if (
     ['api.nodeimage.com', 'aapi.helioho.st', 'tc.qdqqd.com', 'linux.do'].includes(new URL(requestedUrl).hostname) &&

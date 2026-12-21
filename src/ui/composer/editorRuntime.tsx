@@ -166,8 +166,12 @@ function applyTheme(theme: RuntimeTheme) {
   root.style.setProperty('--ui-font-scale', String(theme.uiFontScale));
 }
 
+function isTopicDocument(config: RuntimeConfig | null) {
+  return config?.intentKind === 'create-topic' || config?.intentKind === 'edit-topic';
+}
+
 function isYaohuoTopic(config: RuntimeConfig) {
-  return config.site === 'yaohuo' && (config.intentKind === 'create-topic' || config.intentKind === 'edit-topic');
+  return config.site === 'yaohuo' && isTopicDocument(config);
 }
 
 function initialRuntimeSite(): RuntimeConfig['site'] | undefined {
@@ -220,37 +224,26 @@ function ActiveComposerEditorRuntime({
     document: TiptapEditor['state']['doc'];
     markdown: string;
   } | null>(null);
-  const [mode, setMode] = useState<ComposerMode>('rich');
-  const topicEditor = config?.intentKind === 'create-topic' || config?.intentKind === 'edit-topic';
+  const mode = config?.mode ?? 'rich';
+  const topicEditor = isTopicDocument(config);
   const yaohuoTopic = config && isYaohuoTopic(config);
   const yaohuoPreview = yaohuoTopic && config.readOnly && config.preview;
   const showRich = !yaohuoPreview && (mode === 'rich' || (!yaohuoTopic && config?.readOnly));
   const showSource = !yaohuoPreview && !showRich;
-  const modeRef = useRef<ComposerMode>('rich');
-  const commitMode = useCallback((next: ComposerMode, beforeFocus = false) => {
-    modeRef.current = next;
-    // Focus requires the target pane to be committed, not merely scheduled for a browser frame.
-    if (beforeFocus) flushSync(() => setMode(next));
-    else setMode(next);
-  }, []);
-  const revisionRef = useRef(0);
   const runtimeError = useCallback(
     (code: string, message: string) => {
       postMessage('ERROR', {
         code,
         message: message.slice(0, 300),
-        revision: revisionRef.current,
+        revision: runtimeDocument.revision,
         documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
       });
     },
     [runtimeDocument]
   );
-  const suppressChangesRef = useRef(false);
-  const sourceProgrammaticRef = useRef(false);
   const sourceHostRef = useRef<HTMLDivElement | null>(null);
   const sourceViewRef = useRef<EditorView | null>(null);
   const sourceStateHandoffRef = useRef<EditorState | null>(null);
-  const imageBusyRef = useRef(false);
   const imageKeyboardPolicyRef = useRef<{ id: string; element: HTMLElement; policy: string | null } | null>(null);
   const uploadSequenceRef = useRef(0);
   const autosaveTimerRef = useRef<number | null>(null);
@@ -379,9 +372,7 @@ function ActiveComposerEditorRuntime({
         addProseMirrorPlugins: () => [
           new Plugin({
             filterTransaction: (transaction) =>
-              !transaction.docChanged ||
-              suppressChangesRef.current ||
-              (runtimeDocument.initialized && !runtimeDocument.submissionLocked)
+              !transaction.docChanged || runtimeDocument.changeOrigin('rich') !== 'blocked'
           })
         ]
       })
@@ -418,21 +409,13 @@ function ActiveComposerEditorRuntime({
           class: yaohuoSchema ? 'ProseMirror composer-document yaohuo-ubb' : 'ProseMirror composer-document',
           'data-empty':
             doc.childCount === 1 && doc.firstChild?.isTextblock && doc.firstChild.content.size === 0 ? 'true' : 'false',
-          'aria-label':
-            runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
-              ? '主题正文富文本编辑器'
-              : '回复正文富文本编辑器',
-          'data-placeholder':
-            runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
-              ? '输入正文内容…'
-              : '输入回复内容…',
+          'aria-label': isTopicDocument(runtimeDocument.config) ? '主题正文富文本编辑器' : '回复正文富文本编辑器',
+          'data-placeholder': isTopicDocument(runtimeDocument.config) ? '输入正文内容…' : '输入回复内容…',
           spellcheck: 'true'
         })
       },
       onUpdate: () => {
-        if (suppressChangesRef.current) return;
-        revisionRef.current += 1;
-        scheduleSignalsRef.current();
+        if (runtimeDocument.recordInput('rich')) scheduleSignalsRef.current();
       }
     },
     [yaohuoSchema]
@@ -443,6 +426,35 @@ function ActiveComposerEditorRuntime({
       builder === 'more' && mode === 'rich' ? richHistoryState(currentEditor) : null
   });
   const editorRef = useCommittedRef(editor);
+  const focusPane = useCallback(() => {
+    if (runtimeDocument.mode === 'rich') editorRef.current?.commands.focus();
+    else sourceViewRef.current?.focus();
+  }, [editorRef, runtimeDocument]);
+
+  const blurPanes = useCallback(() => {
+    // Tiptap defers its blur command to the next frame, which can clear a newer focus request.
+    editorRef.current?.view.dom.blur();
+    sourceViewRef.current?.contentDOM.blur();
+  }, [editorRef]);
+
+  const insertAtSelection = useCallback(
+    (markdown: string, focusSource = true) => {
+      if (runtimeDocument.mode === 'rich') {
+        if (editorRef.current) insertMarkdown(editorRef.current, markdown);
+        return;
+      }
+      const view = sourceViewRef.current;
+      if (!view) return;
+      if (view.state.field(yaohuoLineBreaksField, false)) {
+        const { from, to } = view.state.selection.main;
+        const change = yaohuoSourceChange(view.state, from, to, markdown);
+        view.dispatch({ ...change, selection: { anchor: from + change.changes.insert.length } });
+      } else view.dispatch(view.state.replaceSelection(markdown));
+      if (focusSource) view.focus();
+    },
+    [editorRef, runtimeDocument]
+  );
+
   const getRichMarkdown = useCallback(() => {
     const current = editorRef.current;
     if (!current) return '';
@@ -479,34 +491,31 @@ function ActiveComposerEditorRuntime({
     [runtimeDocument]
   );
 
-  const makeSnapshot = useCallback(
-    (forcedMode?: ComposerMode): ComposerSnapshot => {
-      const snapshotMode = forcedMode || modeRef.current;
-      const markdown = snapshotMode === 'source' ? getSourceMarkdown() : getRichMarkdown();
-      const analysis = getMarkdownAnalysis(markdown);
-      let polls: PendingNodeSeekPoll[] = [];
-      if (runtimeDocument.config?.site === 'nodeseek') {
-        polls =
-          snapshotMode === 'source'
-            ? pollsForSource(analysis.sourcePolls, runtimeDocument.pendingPolls)
-            : readPollsFromEditor(editorRef.current, analysis.hasPollMarker, runtimeDocument.pendingPolls);
-      }
-      return {
-        revision: revisionRef.current,
-        markdown,
-        mode: snapshotMode,
-        isEmpty: analysis.isEmpty,
-        validationIssues: validateMarkdown(analysis, runtimeDocument.config, runtimeDocument.pendingPolls),
-        pendingNodeSeekPolls: polls
-      };
-    },
-    [editorRef, getMarkdownAnalysis, getRichMarkdown, getSourceMarkdown, runtimeDocument]
-  );
+  const makeSnapshot = useCallback((): ComposerSnapshot => {
+    const snapshotMode = runtimeDocument.mode;
+    const markdown = snapshotMode === 'source' ? getSourceMarkdown() : getRichMarkdown();
+    const analysis = getMarkdownAnalysis(markdown);
+    let polls: PendingNodeSeekPoll[] = [];
+    if (runtimeDocument.config?.site === 'nodeseek') {
+      polls =
+        snapshotMode === 'source'
+          ? pollsForSource(analysis.sourcePolls, runtimeDocument.pendingPolls)
+          : readPollsFromEditor(editorRef.current, analysis.hasPollMarker, runtimeDocument.pendingPolls);
+    }
+    return {
+      revision: runtimeDocument.revision,
+      markdown,
+      mode: snapshotMode,
+      isEmpty: analysis.isEmpty,
+      validationIssues: validateMarkdown(analysis, runtimeDocument.config, runtimeDocument.pendingPolls),
+      pendingNodeSeekPolls: polls
+    };
+  }, [editorRef, getMarkdownAnalysis, getRichMarkdown, getSourceMarkdown, runtimeDocument]);
 
   const postSnapshot = useCallback(
-    (requestId?: string, forcedMode?: ComposerMode, markdownFrom?: string) => {
+    (requestId?: string, markdownFrom?: string) => {
       if (!runtimeDocument.initialized) return;
-      const snapshot = makeSnapshot(forcedMode);
+      const snapshot = makeSnapshot();
       const context = {
         documentEpoch: runtimeDocument.config?.documentEpoch ?? 0,
         ...(requestId ? { requestId } : {})
@@ -537,34 +546,46 @@ function ActiveComposerEditorRuntime({
     [makeSnapshot, runtimeDocument]
   );
 
-  const syncEditability = useCallback(() => {
-    const editable = !runtimeDocument.submissionLocked && !runtimeDocument.config?.readOnly;
-    const editor = editorRef.current;
-    if (editor && editor.options.editable !== editable) editor.setEditable(editable, false);
-    const source = sourceViewRef.current;
-    if (source && source.state.facet(EditorView.editable) !== editable)
-      source.dispatch({ effects: sourceEditability.reconfigure(EditorView.editable.of(editable)) });
-  }, [editorRef, runtimeDocument]);
+  const syncEditability = useCallback(
+    (editable = Boolean(runtimeDocument.editableConfig)) => {
+      const editor = editorRef.current;
+      if (editor && editor.options.editable !== editable) editor.setEditable(editable, false);
+      const source = sourceViewRef.current;
+      if (source && source.state.facet(EditorView.editable) !== editable)
+        source.dispatch({ effects: sourceEditability.reconfigure(EditorView.editable.of(editable)) });
+    },
+    [editorRef, runtimeDocument]
+  );
 
-  const postInputSnapshot = useCallback(
-    (requestId: string, documentEpoch: number, purpose: 'close' | 'submit') => {
+  const postRequestedSnapshot = useCallback(
+    ({
+      requestId,
+      closeDocumentEpoch,
+      submission,
+      markdownFrom
+    }: Extract<ComposerHostMessage, { type: 'REQUEST_SNAPSHOT' }>['payload']) => {
+      const config = runtimeDocument.config;
+      const closing = closeDocumentEpoch !== undefined;
+      // The topic controller can send a requested draft immediately. Capture its pending
+      // input as for close, without locking out edits after the submitted revision.
+      if (!submission && !closing && !isTopicDocument(config)) return postSnapshot(requestId, markdownFrom);
+      const documentEpoch = submission?.documentEpoch ?? closeDocumentEpoch ?? config?.documentEpoch ?? 0;
       const generation = runtimeDocument.generation;
-      const mode = modeRef.current;
-      const submitting = purpose === 'submit';
+      const mode = runtimeDocument.mode;
       const reject = () =>
         postMessage('ERROR', {
           requestId,
           documentEpoch,
-          revision: revisionRef.current,
-          code: submitting ? 'submit-snapshot-unavailable' : 'close-snapshot-unavailable',
-          message: submitting ? '输入尚未同步，请确认正文后重试' : '暂时无法确认最新正文，请稍后重试关闭'
+          revision: runtimeDocument.revision,
+          code: closing ? 'close-snapshot-unavailable' : 'submit-snapshot-unavailable',
+          message: closing ? '暂时无法确认最新正文，请稍后重试关闭' : '输入尚未同步，请确认正文后重试'
         });
       if (!runtimeDocument.initialized || (runtimeDocument.config?.documentEpoch ?? 0) !== documentEpoch)
         return reject();
       const editor = editorRef.current;
       const view = mode === 'source' ? sourceViewRef.current : editor && !editor.isDestroyed ? editor.view : null;
       if (!view) return reject();
-      if (submitting) {
+      if (submission) {
         if (!runtimeDocument.beginSubmission(requestId)) return reject();
         // Ask the IME to commit before making either editor non-editable.
         (view instanceof EditorView ? view.contentDOM : view.dom).blur();
@@ -572,15 +593,15 @@ function ActiveComposerEditorRuntime({
       // An already settled edit is captured inline. Bound only the wait for pending input.
       const deadline = performance.now() + 600;
       const capture = () => {
-        if (!runtimeDocument.initialized || runtimeDocument.generation !== generation || modeRef.current !== mode)
+        if (!runtimeDocument.initialized || runtimeDocument.generation !== generation || runtimeDocument.mode !== mode)
           return reject();
         try {
           if (flushEditorInput(view)) {
-            if (submitting) {
-              if (runtimeDocument.config?.readOnly || !runtimeDocument.lockSubmission(requestId)) return reject();
+            if (submission) {
+              if (!runtimeDocument.lockSubmission(requestId)) return reject();
               syncEditability();
             }
-            return postSnapshot(requestId, mode);
+            return postSnapshot(requestId, markdownFrom);
           }
           if (performance.now() < deadline) {
             window.setTimeout(capture, 20);
@@ -599,7 +620,7 @@ function ActiveComposerEditorRuntime({
   const postState = useCallback(() => {
     if (!runtimeDocument.initialized) return;
     const currentEditor = editorRef.current;
-    const currentMode = modeRef.current;
+    const currentMode = runtimeDocument.mode;
     const isEmpty = () => {
       if (currentMode === 'rich') {
         const first = currentEditor?.state.doc.firstChild;
@@ -622,7 +643,7 @@ function ActiveComposerEditorRuntime({
     };
     postMessage('STATE_CHANGED', {
       documentEpoch: runtimeDocument.config?.documentEpoch ?? 0,
-      revision: revisionRef.current,
+      revision: runtimeDocument.revision,
       mode: currentMode,
       isEmpty: isEmpty(),
       ...(currentMode === 'source' ? { canUndo: true, canRedo: true } : richHistoryState(currentEditor))
@@ -668,16 +689,12 @@ function ActiveComposerEditorRuntime({
             EditorView.lineWrapping,
             EditorView.cspNonce.of('wz-composer-runtime'),
             EditorView.contentAttributes.of(() => ({
-              'aria-label':
-                runtimeDocument.config?.intentKind === 'create-topic' ||
-                runtimeDocument.config?.intentKind === 'edit-topic'
-                  ? '主题正文源码编辑器'
-                  : '回复正文源码编辑器'
+              'aria-label': isTopicDocument(runtimeDocument.config) ? '主题正文源码编辑器' : '回复正文源码编辑器'
             })),
             EditorState.changeFilter.of((transaction) => {
-              if (sourceProgrammaticRef.current || !transaction.docChanged) return true;
-              if (!runtimeDocument.initialized || runtimeDocument.config?.readOnly || runtimeDocument.submissionLocked)
-                return false;
+              if (!transaction.docChanged) return true;
+              const origin = runtimeDocument.changeOrigin('source');
+              if (origin !== 'input') return origin === 'projection';
               if (yaohuo) return true;
               const { ranges } = transaction.startState.field(sourcePollProtectionField);
               let allowed = true;
@@ -691,9 +708,7 @@ function ActiveComposerEditorRuntime({
               return allowed;
             }),
             EditorView.updateListener.of((update) => {
-              if (!update.docChanged || sourceProgrammaticRef.current) return;
-              revisionRef.current += 1;
-              scheduleSignalsRef.current();
+              if (update.docChanged && runtimeDocument.recordInput('source')) scheduleSignalsRef.current();
             })
           ]
         });
@@ -717,14 +732,9 @@ function ActiveComposerEditorRuntime({
       }
       const view = ensureSourceView();
       if (!view || getSourceMarkdown() === value) return;
-      sourceProgrammaticRef.current = true;
-      try {
-        replaceCodeMirrorDocument(view, value);
-      } finally {
-        sourceProgrammaticRef.current = false;
-      }
+      runtimeDocument.project('source', () => replaceCodeMirrorDocument(view, value));
     },
-    [ensureSourceView, getSourceMarkdown]
+    [ensureSourceView, getSourceMarkdown, runtimeDocument]
   );
 
   const restoreImageKeyboardPolicy = useCallback((id?: string) => {
@@ -737,23 +747,29 @@ function ActiveComposerEditorRuntime({
     else owner.element.setAttribute('virtualkeyboardpolicy', owner.policy);
   }, []);
 
+  const pendingUpload = useCallback(() => {
+    const editor = editorRef.current;
+    return runtimeDocument.mode === 'rich'
+      ? editor && !editor.isDestroyed
+        ? imageUploadKey.getState(editor.state)
+        : null
+      : sourceViewRef.current?.state.field(sourceUploadField);
+  }, [editorRef, runtimeDocument]);
+
   const beginImageUpload = useCallback(
     (id: string, visible = true) => {
-      if (runtimeDocument.config?.readOnly || runtimeDocument.submissionLocked) return false;
+      if (!runtimeDocument.editableConfig) return false;
       const editor = editorRef.current;
       const source = sourceViewRef.current;
-      const pending =
-        modeRef.current === 'rich' && editor
-          ? imageUploadKey.getState(editor.state)
-          : source?.state.field(sourceUploadField);
-      if (imageBusyRef.current && (!visible || pending?.id !== id || pending.placeholder)) return false;
-      const input = modeRef.current === 'rich' ? editor?.view.dom : source?.contentDOM;
+      const pending = pendingUpload();
+      if (pending && (!visible || pending.id !== id || pending.placeholder)) return false;
+      const input = runtimeDocument.mode === 'rich' ? editor?.view.dom : source?.contentDOM;
       if (!input) return false;
       if (!visible) {
         // Chromium's gesture tail may show IME for an input that stayed focused
         // after Back. Hold its current keyboard state until native handoff ends.
         imageKeyboardPolicyRef.current = { id, element: input, policy: input.getAttribute('virtualkeyboardpolicy') };
-        if (modeRef.current === 'rich') input.setAttribute('virtualkeyboardpolicy', 'manual');
+        if (runtimeDocument.mode === 'rich') input.setAttribute('virtualkeyboardpolicy', 'manual');
       }
       try {
         if (visible) {
@@ -765,7 +781,7 @@ function ActiveComposerEditorRuntime({
           : undefined;
         // The hidden anchor maps through IME edits without content/selection writes.
         // Only the host's acknowledged activation may blur and render its widget.
-        if (modeRef.current === 'rich' && editor) {
+        if (runtimeDocument.mode === 'rich' && editor) {
           const range = pending?.id === id ? pending : insertionRange(editor.state.selection);
           editor.view.dispatch(
             editor.state.tr.setMeta(imageUploadKey, { id, from: range.from, to: range.to, placeholder })
@@ -783,35 +799,30 @@ function ActiveComposerEditorRuntime({
         restoreImageKeyboardPolicy(id);
         throw error;
       }
-      imageBusyRef.current = true;
       setImageBusy(true);
       return true;
     },
-    [editorRef, restoreImageKeyboardPolicy, runtimeDocument]
+    [editorRef, pendingUpload, restoreImageKeyboardPolicy, runtimeDocument]
   );
 
   const finishImageUpload = useCallback(
     (id: string, markdown?: string) => {
-      if (markdown && (runtimeDocument.config?.readOnly || runtimeDocument.submissionLocked)) return false;
+      if (markdown && !runtimeDocument.editableConfig) return false;
       const editor = editorRef.current;
       const source = sourceViewRef.current;
-      const pending =
-        modeRef.current === 'rich' && editor
-          ? imageUploadKey.getState(editor.state)
-          : source?.state.field(sourceUploadField);
+      const pending = pendingUpload();
       if (pending?.id !== id) return false;
       restoreImageKeyboardPolicy(id);
       // Release the UI even if parsing or inserting a confirmed upload throws.
-      imageBusyRef.current = false;
       setImageBusy(false);
-      if (modeRef.current === 'rich' && editor) {
+      if (runtimeDocument.mode === 'rich' && editor) {
         if (markdown) {
           try {
             if (editor.schema.nodes.yaohuoVideo) {
               insertYaohuoRich(editor, markdown, pending);
               editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
-            } else
-              editor
+            } else {
+              const applied = editor
                 .chain()
                 .insertContentAt({ from: pending.from, to: pending.to }, markdown, { contentType: 'markdown' })
                 .command(({ tr }) => {
@@ -819,6 +830,11 @@ function ActiveComposerEditorRuntime({
                   return true;
                 })
                 .run();
+              if (!applied) {
+                editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
+                return false;
+              }
+            }
           } catch (error) {
             editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
             throw error;
@@ -847,32 +863,33 @@ function ActiveComposerEditorRuntime({
       } else return false;
       return true;
     },
-    [editorRef, restoreImageKeyboardPolicy, runtimeDocument]
+    [editorRef, pendingUpload, restoreImageKeyboardPolicy, runtimeDocument]
   );
 
   const changeMode = useCallback(
     (nextMode: ComposerMode) => {
       runtimePanels.cancelPending();
       publishPanel();
-      if (runtimeDocument.config?.readOnly || runtimeDocument.submissionLocked) return;
+      if (!runtimeDocument.editableConfig) return;
       flushSync(closeBuilder);
-      if (nextMode === modeRef.current) {
-        postSnapshot(undefined, nextMode);
-        return;
-      }
-      if (imageBusyRef.current) {
+      if (nextMode === runtimeDocument.mode) return postSnapshot();
+      if (pendingUpload()) {
         runtimeError('image-upload-pending', '图片上传完成后再切换编辑模式');
-        postSnapshot(undefined, modeRef.current);
-        return;
+        return postSnapshot();
       }
+      const commitMode = () => {
+        runtimeDocument.modeChanged(nextMode);
+        // Focus requires the target pane to be committed synchronously.
+        flushSync(publishDocument);
+        focusPane();
+        postSnapshot();
+        postState();
+      };
       if (nextMode === 'source') {
         const markdown = getRichMarkdown();
         readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix), runtimeDocument.pendingPolls);
         setSource(markdown);
-        commitMode('source', true);
-        sourceViewRef.current?.focus();
-        postSnapshot(undefined, 'source');
-        postState();
+        commitMode();
         return;
       }
       const markdown = getSourceMarkdown();
@@ -891,26 +908,23 @@ function ActiveComposerEditorRuntime({
           view.focus();
         }
         runtimeError('markdown-invalid', issue.message);
-        postSnapshot(undefined, 'source');
+        postSnapshot();
         return;
       }
       try {
-        suppressChangesRef.current = true;
-        setExpressionConfig(editorRef.current, runtimeDocument.config);
-        if (getRichMarkdown() !== markdown) replaceRichMarkdownDocument(editorRef.current, markdown);
-        suppressChangesRef.current = false;
-        commitMode('rich', true);
-        editorRef.current?.commands.focus();
-        postSnapshot(undefined, 'rich');
-        postState();
+        runtimeDocument.project('rich', () => {
+          setExpressionConfig(editorRef.current, runtimeDocument.config);
+          if (getRichMarkdown() !== markdown) replaceRichMarkdownDocument(editorRef.current, markdown);
+        });
+        commitMode();
       } catch {
-        suppressChangesRef.current = false;
         runtimeError('markdown-parse-failed', 'Markdown 无法解析，已保留源码');
       }
     },
     [
       closeBuilder,
       editorRef,
+      focusPane,
       getMarkdownAnalysis,
       getRichMarkdown,
       getSourceMarkdown,
@@ -921,7 +935,8 @@ function ActiveComposerEditorRuntime({
       runtimeError,
       runtimePanels,
       publishPanel,
-      commitMode
+      pendingUpload,
+      publishDocument
     ]
   );
 
@@ -939,7 +954,6 @@ function ActiveComposerEditorRuntime({
     }
     const source = sourceViewRef.current;
     if (source?.state.field(sourceUploadField)) source.dispatch({ effects: sourceUploadEffect.of(null) });
-    imageBusyRef.current = false;
     setImageBusy(false);
     pollCapabilities.retire();
     templateCatalog.retire();
@@ -948,23 +962,21 @@ function ActiveComposerEditorRuntime({
   const applyInit = useCallback(
     (next: RuntimeConfig) => {
       const previous = runtimeDocument.config;
-      runtimeDocument.installing(next);
-      publishDocument();
-      sourceStateHandoffRef.current = null;
-      markdownAnalysisRef.current = null;
-      sourceMarkdownRef.current = null;
-      richMarkdownRef.current = null;
-      closeBuilder();
-      setExpressionsOpened(false);
-      setBuilderError('');
-      templateCatalog.reset();
-      publishTemplates();
-      setEmojiLimit(120);
-      pollCapabilities.reset();
-      publishPollCapabilities();
-      applyTheme(next.theme);
-      suppressChangesRef.current = true;
       try {
+        runtimeDocument.installing(next);
+        sourceStateHandoffRef.current = null;
+        markdownAnalysisRef.current = null;
+        sourceMarkdownRef.current = null;
+        richMarkdownRef.current = null;
+        closeBuilder();
+        setExpressionsOpened(false);
+        setBuilderError('');
+        templateCatalog.reset();
+        publishTemplates();
+        setEmojiLimit(120);
+        pollCapabilities.reset();
+        publishPollCapabilities();
+        applyTheme(next.theme);
         // Identical content can reuse NodeViews with requests from the previous document.
         if (previous) replaceRichMarkdownDocument(editorRef.current, '');
         setExpressionConfig(editorRef.current, next);
@@ -979,15 +991,13 @@ function ActiveComposerEditorRuntime({
         if (existingSource && existingSource.state === sourceState && previous?.intentKind !== next.intentKind) {
           existingSource.dispatch({});
         }
-        syncEditability();
+        syncEditability(!next.readOnly);
       } catch {
+        runtimeDocument.installationFailed();
+        publishDocument();
         runtimeError('document-init-failed', '编辑器无法加载这份草稿');
         return;
-      } finally {
-        suppressChangesRef.current = false;
       }
-      revisionRef.current = 0;
-      commitMode(next.mode);
       runtimeDocument.installed();
       publishDocument();
       postMessage('READY', { documentEpoch: next.documentEpoch ?? 0, revision: 0 });
@@ -1006,8 +1016,7 @@ function ActiveComposerEditorRuntime({
       publishPollCapabilities,
       templateCatalog,
       publishTemplates,
-      syncEditability,
-      commitMode
+      syncEditability
     ]
   );
 
@@ -1026,13 +1035,7 @@ function ActiveComposerEditorRuntime({
           applyInit(message.payload);
         return;
       }
-      if (message.type === 'REQUEST_SNAPSHOT') {
-        const { requestId, closeDocumentEpoch, submission, markdownFrom } = message.payload;
-        if (submission) postInputSnapshot(requestId, submission.documentEpoch, 'submit');
-        else if (closeDocumentEpoch !== undefined) postInputSnapshot(requestId, closeDocumentEpoch, 'close');
-        else postSnapshot(requestId, undefined, markdownFrom);
-        return;
-      }
+      if (message.type === 'REQUEST_SNAPSHOT') return postRequestedSnapshot(message.payload);
       if (message.type === 'DESTROY') {
         const panelWasOpen = runtimePanels.snapshot.builder !== null || runtimePanels.snapshot.pending;
         const epoch = runtimeDocument.config?.documentEpoch ?? 0;
@@ -1084,15 +1087,12 @@ function ActiveComposerEditorRuntime({
         const current = runtimeDocument.config;
         if (!current) return;
         const { readOnly, preview } = message.payload;
-        if (readOnly && !current.readOnly && modeRef.current === 'source' && !isYaohuoTopic(current)) {
+        if (readOnly && !current.readOnly && runtimeDocument.mode === 'source' && !isYaohuoTopic(current)) {
           // Preview the source without changing its mode or replacing its undo history.
-          suppressChangesRef.current = true;
           try {
-            replaceRichMarkdownDocument(editorRef.current, getSourceMarkdown());
+            runtimeDocument.project('rich', () => replaceRichMarkdownDocument(editorRef.current, getSourceMarkdown()));
           } catch {
             runtimeError('markdown-parse-failed', '预览无法解析，已保留源码');
-          } finally {
-            suppressChangesRef.current = false;
           }
         }
         if (readOnly !== current.readOnly || preview !== current.preview) {
@@ -1102,8 +1102,7 @@ function ActiveComposerEditorRuntime({
         syncEditability();
         if (readOnly) {
           closeBuilder();
-          editorRef.current?.view.dom.blur();
-          sourceViewRef.current?.contentDOM.blur();
+          blurPanes();
         }
         return;
       }
@@ -1111,7 +1110,7 @@ function ActiveComposerEditorRuntime({
         const config = runtimeDocument.config;
         const { documentEpoch, requestId } = message.payload;
         if (config?.intentKind !== 'edit-reply' || (config.documentEpoch ?? 0) !== documentEpoch) return;
-        const source = modeRef.current === 'source';
+        const source = runtimeDocument.mode === 'source';
         const markdown = source ? getSourceMarkdown() : getRichMarkdown();
         const text = replyEditRecoveryText(
           markdown,
@@ -1134,20 +1133,11 @@ function ActiveComposerEditorRuntime({
       const command = message.payload;
       if (command.name === 'toolbar-action') {
         const current = runtimeDocument.config;
-        if (
-          !current ||
-          current.readOnly ||
-          runtimeDocument.submissionLocked ||
-          command.documentEpoch !== (current.documentEpoch ?? 0)
-        )
-          return;
+        if (!current || command.documentEpoch !== (current.documentEpoch ?? 0)) return;
         toolbarActionRef.current(command.action);
         return;
       }
-      if (
-        (runtimeDocument.config?.readOnly || runtimeDocument.submissionLocked) &&
-        ['insert-markdown', 'undo', 'redo', 'focus'].includes(command.name)
-      )
+      if (!runtimeDocument.editableConfig && ['insert-markdown', 'undo', 'redo', 'focus'].includes(command.name))
         return;
       if (command.name === 'set-discourse-emoji') {
         const currentConfig = runtimeDocument.config;
@@ -1156,24 +1146,11 @@ function ActiveComposerEditorRuntime({
         publishDocument();
         setExpressionConfig(editorRef.current, nextConfig);
       } else if (command.name === 'insert-markdown') {
-        if (modeRef.current === 'rich' && editorRef.current) insertMarkdown(editorRef.current, command.markdown);
-        else {
-          const view = sourceViewRef.current;
-          if (view && view.state.field(yaohuoLineBreaksField, false)) {
-            const { from, to } = view.state.selection.main;
-            const change = yaohuoSourceChange(view.state, from, to, command.markdown);
-            view.dispatch({ ...change, selection: { anchor: from + change.changes.insert.length } });
-          } else if (view) view.dispatch(view.state.replaceSelection(command.markdown));
-        }
+        insertAtSelection(command.markdown, false);
       } else if (command.name === 'upload-feedback') {
         const current = runtimeDocument.config;
         if (!current || command.documentEpoch !== (current.documentEpoch ?? 0)) return;
-        const currentEditor = editorRef.current;
-        const source = sourceViewRef.current;
-        const pending =
-          modeRef.current === 'rich' && currentEditor
-            ? imageUploadKey.getState(currentEditor.state)
-            : source?.state.field(sourceUploadField);
+        const pending = pendingUpload();
         if (!pending?.placeholder || pending.id !== command.uploadId) return;
         pending.placeholder.update({
           label: command.label,
@@ -1183,11 +1160,17 @@ function ActiveComposerEditorRuntime({
             : undefined
         });
       } else if (command.name === 'begin-image-upload' || command.name === 'finish-image-upload') {
-        const accepted =
-          command.documentEpoch === (runtimeDocument.config?.documentEpoch ?? 0) &&
-          (command.name === 'begin-image-upload'
-            ? beginImageUpload(command.uploadId)
-            : finishImageUpload(command.uploadId, command.markdown));
+        let accepted: boolean;
+        try {
+          accepted =
+            command.documentEpoch === (runtimeDocument.config?.documentEpoch ?? 0) &&
+            (command.name === 'begin-image-upload'
+              ? beginImageUpload(command.uploadId)
+              : finishImageUpload(command.uploadId, command.markdown));
+        } catch {
+          // Reject this exact request immediately so the host can release the anchor.
+          accepted = false;
+        }
         postMessage('UPLOAD_COMMAND_RESULT', {
           documentEpoch: command.documentEpoch,
           uploadId: command.uploadId,
@@ -1195,19 +1178,13 @@ function ActiveComposerEditorRuntime({
           accepted
         });
       } else if (command.name === 'focus') {
-        if (modeRef.current === 'rich') editorRef.current?.commands.focus();
-        else sourceViewRef.current?.focus();
+        focusPane();
       } else if (command.name === 'blur') {
         closeBuilder();
-        // Tiptap defers blur to the next frame, which can clear a newer focus request.
-        editorRef.current?.view.dom.blur();
-        sourceViewRef.current?.contentDOM.blur();
-      } else if (command.name === 'undo') {
-        if (modeRef.current === 'rich') editorRef.current?.commands.undo();
-        else if (sourceViewRef.current) undo(sourceViewRef.current);
-      } else if (command.name === 'redo') {
-        if (modeRef.current === 'rich') editorRef.current?.commands.redo();
-        else if (sourceViewRef.current) redo(sourceViewRef.current);
+        blurPanes();
+      } else if (command.name === 'undo' || command.name === 'redo') {
+        if (runtimeDocument.mode === 'rich') editorRef.current?.commands[command.name]();
+        else if (sourceViewRef.current) (command.name === 'undo' ? undo : redo)(sourceViewRef.current);
       } else if (command.name === 'host-action-result') {
         runtimeDocument.settleHostAction(command.requestId, command.result, command.error);
       }
@@ -1215,6 +1192,9 @@ function ActiveComposerEditorRuntime({
     [
       applyInit,
       beginImageUpload,
+      blurPanes,
+      focusPane,
+      insertAtSelection,
       clearEditorOperations,
       changeMode,
       closeBuilder,
@@ -1222,9 +1202,9 @@ function ActiveComposerEditorRuntime({
       finishImageUpload,
       getRichMarkdown,
       getSourceMarkdown,
-      postInputSnapshot,
+      pendingUpload,
+      postRequestedSnapshot,
       syncEditability,
-      postSnapshot,
       runtimeDocument,
       runtimeError,
       runtimePanels,
@@ -1294,13 +1274,12 @@ function ActiveComposerEditorRuntime({
   }, [applyInit, documentState, editor, runtimeDocument]);
 
   const showBuilder = (next: Exclude<ComposerBuilder, null>) => {
-    const current = runtimeDocument.config;
-    if (!current || current.readOnly || runtimeDocument.submissionLocked || runtimePanels.pending) return;
+    const current = runtimeDocument.editableConfig;
+    if (!current || runtimePanels.pending) return;
     const open = (target: Exclude<ComposerBuilder, null>) => {
       if (target === 'emoji' || target === 'stickers') setExpressionsOpened(true);
       setBuilderError('');
-      editorRef.current?.view.dom.blur();
-      sourceViewRef.current?.contentDOM.blur();
+      blurPanes();
       runtimePanels.present(target);
       publishPanel();
     };
@@ -1317,8 +1296,7 @@ function ActiveComposerEditorRuntime({
       () => {
         if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
         publishPanel();
-        if (runtimeDocument.initialized && !runtimeDocument.config?.readOnly && !runtimeDocument.submissionLocked)
-          open(request.target);
+        if (runtimeDocument.editableConfig) open(request.target);
       },
       (error: unknown) => {
         if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
@@ -1331,8 +1309,7 @@ function ActiveComposerEditorRuntime({
   const returnToEditor = () => {
     postMessage('RETURN_TO_EDITOR', { documentEpoch: runtimeDocument.config?.documentEpoch ?? 0 });
     flushSync(closeBuilder);
-    if (modeRef.current === 'rich') editorRef.current?.commands.focus();
-    else sourceViewRef.current?.focus();
+    focusPane();
   };
   const previewTopic = () => {
     closeBuilder();
@@ -1343,20 +1320,8 @@ function ActiveComposerEditorRuntime({
     });
   };
 
-  const insertAtSelection = (markdown: string) => {
-    if (modeRef.current === 'rich' && editorRef.current) {
-      insertMarkdown(editorRef.current, markdown);
-      return;
-    }
-    const view = sourceViewRef.current;
-    if (view) {
-      view.dispatch(view.state.replaceSelection(markdown));
-      view.focus();
-    }
-  };
-
   const insertExpression = (raw: string) => {
-    if (modeRef.current === 'source' || !editorRef.current) {
+    if (runtimeDocument.mode === 'source' || !editorRef.current) {
       const view = sourceViewRef.current;
       if (view) view.dispatch(view.state.replaceSelection(raw));
     } else {
@@ -1398,7 +1363,7 @@ function ActiveComposerEditorRuntime({
     rich: (chain: FormatChain, editor: TiptapEditor) => FormatChain | null,
     layout: 'inline' | 'block' = 'inline'
   ) => {
-    if (modeRef.current === 'source') return transformSourceSelection(source, layout);
+    if (runtimeDocument.mode === 'source') return transformSourceSelection(source, layout);
     const current = editorRef.current;
     if (!current) return;
     const chain = current.chain();
@@ -1407,7 +1372,7 @@ function ActiveComposerEditorRuntime({
   };
 
   const applyLink = (href: string) => {
-    if (modeRef.current === 'source') {
+    if (runtimeDocument.mode === 'source') {
       transformSourceSelection((selected) => `[${selected || '链接文字'}](${href})`);
     } else {
       const current = editorRef.current;
@@ -1418,20 +1383,16 @@ function ActiveComposerEditorRuntime({
   };
 
   const uploadImage = async (kind: 'image' | 'video' = 'image') => {
-    if (imageBusyRef.current) return;
     const documentGeneration = runtimeDocument.generation;
     const isCurrentDocument = () => runtimeDocument.generation === documentGeneration;
     const uploadId = `reply-upload-${documentGeneration}-${++uploadSequenceRef.current}`;
     if (!beginImageUpload(uploadId, false)) return;
     try {
-      const result = await runtimeDocument.requestHostAction(
+      await runtimeDocument.requestHostAction(
         runtimeDocument.config,
         kind === 'video' ? 'upload-video' : 'upload-image',
         { uploadId }
       );
-      const markdown = typeof result === 'string' ? result : (result as { markdown?: string })?.markdown;
-      if (isCurrentDocument() && !finishImageUpload(uploadId, markdown) && markdown)
-        runtimeError('image-insert-failed', '无法在此位置插入媒体，请移到正文后重试');
     } catch (error) {
       if (isCurrentDocument())
         runtimeError('image-upload-failed', error instanceof Error ? error.message : '媒体上传失败');
@@ -1443,7 +1404,7 @@ function ActiveComposerEditorRuntime({
   };
 
   const openNodeSeekPoll = () => {
-    const node = modeRef.current === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
+    const node = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
     if (node) {
       setPollTitle(String(node.attrs.title || ''));
       setPollMultiple(Boolean(node.attrs.multiple));
@@ -1465,7 +1426,7 @@ function ActiveComposerEditorRuntime({
 
   const saveNodeSeekPoll = () => {
     try {
-      const selected = modeRef.current === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
+      const selected = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
       const localId = String(selected?.attrs.localId || generateNodeSeekPendingPollId());
       const previousRemoteId = String(selected?.attrs.remoteId || '');
       const poll = normalizePendingNodeSeekPoll({
@@ -1479,7 +1440,7 @@ function ActiveComposerEditorRuntime({
       });
       runtimeDocument.pendingPolls.set(poll.localId, poll);
       const attrs = { ...poll, options: JSON.stringify(poll.options) };
-      if (modeRef.current === 'source') insertSourceBlock(nodeSeekPendingPollToken(poll.localId));
+      if (runtimeDocument.mode === 'source') insertSourceBlock(nodeSeekPendingPollToken(poll.localId));
       else if (editor) insertBlockContent(editor, 'pendingNodeSeekPoll', attrs);
       returnToEditor();
     } catch (error) {
@@ -1488,7 +1449,7 @@ function ActiveComposerEditorRuntime({
   };
 
   const openStardust = () => {
-    const node = modeRef.current === 'rich' ? currentAtom(editor, 'nodeSeekStardust') : null;
+    const node = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'nodeSeekStardust') : null;
     setStardustAmount(String(node?.attrs.amount || 1));
     setStardustRefId(String(node?.attrs.refId ?? generateNodeSeekStardustRefId()));
     setStardustDescription(String(node?.attrs.description || 'Pay with Stardust'));
@@ -1509,7 +1470,7 @@ function ActiveComposerEditorRuntime({
       };
       const marker = serializeNodeSeekStardustReceive(receive);
       const attrs = { ...receive, modified: true, rawMarker: marker };
-      if (modeRef.current === 'source') insertSourceBlock(marker);
+      if (runtimeDocument.mode === 'source') insertSourceBlock(marker);
       else if (editor) insertBlockContent(editor, 'nodeSeekStardust', attrs);
       returnToEditor();
     } catch (error) {
@@ -1541,7 +1502,7 @@ function ActiveComposerEditorRuntime({
   }, [pollCapabilities, publishPollCapabilities, runtimeDocument]);
 
   const openLinuxPoll = () => {
-    const selected = modeRef.current === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
+    const selected = runtimeDocument.mode === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
     const parsed = selected?.attrs.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(selected.attrs.raw || '')) : null;
     setLinuxPoll(createLinuxDoPollForm(parsed));
     showBuilder('linuxdo-poll');
@@ -1559,7 +1520,7 @@ function ActiveComposerEditorRuntime({
         { ...draft, publicPoll },
         capabilities && editing ? { ...capabilities, canCreate: undefined } : capabilities
       );
-      if (modeRef.current === 'source') insertSourceBlock(raw);
+      if (runtimeDocument.mode === 'source') insertSourceBlock(raw);
       else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
       returnToEditor();
     } catch (error) {
@@ -1581,8 +1542,9 @@ function ActiveComposerEditorRuntime({
       hardbreak: '\\\n'
     };
     const value = kind === 'date' ? discourseDateMarkup() : values[kind];
-    if (kind === 'hardbreak' && modeRef.current === 'rich') editor?.chain().focus().setHardBreak().run();
-    else if (value && modeRef.current === 'source' && kind !== 'date' && kind !== 'hardbreak') insertSourceBlock(value);
+    if (kind === 'hardbreak' && runtimeDocument.mode === 'rich') editor?.chain().focus().setHardBreak().run();
+    else if (value && runtimeDocument.mode === 'source' && kind !== 'date' && kind !== 'hardbreak')
+      insertSourceBlock(value);
     else if (value) insertAtSelection(value);
     closeBuilder();
   };
@@ -1646,7 +1608,7 @@ function ActiveComposerEditorRuntime({
     [emojiPreviews, runtimeDocument, runtimePanels, publishDocument, closeBuilder]
   );
   const transformYaohuoSelection = (value: string | ((selected: string) => string), emptyPrefix?: string) => {
-    if (modeRef.current === 'rich') {
+    if (runtimeDocument.mode === 'rich') {
       const current = editorRef.current;
       if (!current) return;
       const range = typeof value === 'string' ? insertionRange(current.state.selection) : current.state.selection;
@@ -1668,7 +1630,7 @@ function ActiveComposerEditorRuntime({
     returnToEditor();
   };
   const mentionIds = () => {
-    const raw = modeRef.current === 'rich' ? getRichMarkdown() : getSourceMarkdown();
+    const raw = runtimeDocument.mode === 'rich' ? getRichMarkdown() : getSourceMarkdown();
     return new Set(yaohuoUbbAtoms(raw).flatMap((atom) => (atom.kind === 'mention' ? [atom.id] : [])));
   };
   const insertYaohuoMention = ({ id, nick }: YaohuoMention) => {
@@ -1679,17 +1641,17 @@ function ActiveComposerEditorRuntime({
   };
 
   function runToolbarAction(current: RuntimeConfig, action: ComposerToolbarAction) {
-    const isTopic = current.intentKind === 'create-topic' || current.intentKind === 'edit-topic';
+    const isTopic = isTopicDocument(current);
     if (current.site === 'yaohuo') {
-      if (action === 'upload-image' && !imageBusyRef.current) showBuilder('yaohuo-image');
-      else if (action === 'upload-video' && !imageBusyRef.current && current.intentKind !== 'private-message')
+      if (action === 'upload-image' && !pendingUpload()) showBuilder('yaohuo-image');
+      else if (action === 'upload-video' && !pendingUpload() && current.intentKind !== 'private-message')
         showBuilder('yaohuo-video');
       else if (action === 'emoji') showBuilder('yaohuo-emoji');
       else if (action === 'yaohuo-face') showBuilder('yaohuo-face');
       else if (action === 'mention' && !isTopic && current.intentKind !== 'private-message')
         showBuilder('yaohuo-mention');
       else if (action === 'format' || action === 'more' || action === 'link') showBuilder('yaohuo-tools');
-      else if (action === 'toggle-mode') changeMode(modeRef.current === 'rich' ? 'source' : 'rich');
+      else if (action === 'toggle-mode') changeMode(runtimeDocument.mode === 'rich' ? 'source' : 'rich');
       else if (action === 'focus-editor') returnToEditor();
       return;
     }
@@ -1790,9 +1752,8 @@ function ActiveComposerEditorRuntime({
   }
 
   useCommitRefValue(toolbarActionRef, (action) => {
-    const current = runtimeDocument.config;
-    if (!runtimeDocument.initialized || !current || current.readOnly || runtimeDocument.submissionLocked) return;
-    runToolbarAction(current, action);
+    const current = runtimeDocument.editableConfig;
+    if (current) runToolbarAction(current, action);
   });
 
   return (

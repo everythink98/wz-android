@@ -6,6 +6,7 @@ import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import {
   isConfirmedNodeSeekAction,
+  NodeSeekActionProtocolError,
   NODESEEK_ACTION_HEADERS,
   runNodeSeekAction,
   unconfirmedNodeSeekVerification
@@ -113,7 +114,7 @@ export async function createNodeSeekTopic({
     }
     if (isRecord(error) && error.serverRejected === true)
       return { status: 'rejected', message: error instanceof Error ? error.message : 'NodeSeek 拒绝了发帖请求' };
-    if (error instanceof Error && error.message === 'NodeSeek 返回内容格式不正确')
+    if (error instanceof NodeSeekActionProtocolError)
       return { status: 'unknown', message: 'NodeSeek 返回了无法确认的结果，请到原站核对' };
     throw error;
   }

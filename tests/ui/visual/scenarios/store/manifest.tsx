@@ -204,8 +204,6 @@ const preview: StoreContextValue = {
     }),
     markMessageRead: unavailable,
     submitOrder: unavailable,
-    retryOrder: unavailable,
-    reopenCheckout: unavailable,
     cancelOrder: unavailable,
     refreshOrder: unavailable,
     paymentUrl: unavailable

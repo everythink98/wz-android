@@ -22,6 +22,7 @@ import {
   readManagedCookieHeader as readManagedCookieHeaderFromNative,
   type ManagedCookieReadResult
 } from '@/platform/network/managedCookies';
+import { getCachedAccountSnapshot } from './accountSessionSnapshot';
 import { cancelForumSourceQueries, removeUnconfirmedForumSourceQueries } from './sessionQueryOwnership';
 import { sessionSources, sourceCatalog, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -50,7 +51,7 @@ import {
 type RefreshAccountStatusOptions = {
   silent?: boolean;
   onSiteChecked?: (site: SessionSource) => void | Promise<unknown>;
-  reconcile?: (source: SessionSource) => Promise<AccountReconcileResult>;
+  reconcile: (source: SessionSource) => Promise<AccountReconcileResult>;
 };
 type StatusSource = SessionSource;
 type SnapshotUpdater = (current: AccountSessionSnapshot) => AccountSessionSnapshot;
@@ -96,10 +97,6 @@ async function readStoredSite(source: StatusSource, signal: AbortSignal) {
   }
 }
 
-function readCachedSnapshot(source: StatusSource) {
-  return appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
-}
-
 function abortRunningProbe(
   source: StatusSource,
   probe: Extract<AccountProbeState, { kind: 'running' }>,
@@ -129,14 +126,6 @@ const stopVerifying: SnapshotUpdater = (snapshot) => {
     });
   return { ...snapshot, isVerifying: false };
 };
-
-function eventConfirmsTerminalIdentity(event: ScopedSiteSessionEvent) {
-  return (
-    event.type === 'login-expired' ||
-    event.type === 'cleared' ||
-    ((event.type === 'cookie-loaded' || event.type === 'session-updated') && event.loggedIn !== undefined)
-  );
-}
 
 function hasAuthoritativeObservedIdentity(source: StatusSource, observed: AccountSessionSnapshot, failed?: boolean) {
   if (observed.site !== source || observed.identityTrust === 'unknown') return false;
@@ -179,17 +168,18 @@ function useAccountSessionViewModel(source: StatusSource, activity: AccountActiv
     if (activity === 'restore-retrying')
       return createAccountSessionViewModel({ ...snapshot, restoreFailed: true, isVerifying: true });
     if (activity === 'restore-failed') return createAccountSessionViewModel({ ...snapshot, restoreFailed: true });
-    if (activity === 'logout') return { ...view, loggingOut: true as const, canWrite: false, summaryLabel: '退出中' };
+    if (activity === 'logout')
+      return { ...view, loggingOut: true as const, hasConfirmedAccount: false, summaryLabel: '退出中' };
     return createAccountSessionViewModel({ ...snapshot, handoffPending: true });
   }, [snapshot, activity]);
 }
 
 export function useAccountStatusController({
   accountActivity,
-  isAuthSurfaceOpen,
+  isSessionTransitionPending,
   isSourceIdentityReady,
-  enabledSources = sessionSources,
-  enabledSourcesReady = true,
+  enabledSources,
+  enabledSourcesReady,
   getLinuxDoUserAgent,
   fetcher,
   getNodeSeekUserAgent,
@@ -198,17 +188,17 @@ export function useAccountStatusController({
   onNodeSeekHomepage,
   readManagedCookieHeader = readManagedCookieHeaderFromNative
 }: {
-  accountActivity?: (source: StatusSource) => AccountActivity;
-  isAuthSurfaceOpen?: (source: StatusSource) => boolean;
-  isSourceIdentityReady?: (source: StatusSource) => boolean;
-  enabledSources?: readonly StatusSource[];
-  enabledSourcesReady?: boolean;
+  accountActivity: (source: StatusSource) => AccountActivity;
+  isSessionTransitionPending: (source: StatusSource) => boolean;
+  isSourceIdentityReady: (source: StatusSource) => boolean;
+  enabledSources: readonly StatusSource[];
+  enabledSourcesReady: boolean;
   getLinuxDoUserAgent: () => string;
   fetcher: Fetcher;
   getNodeSeekUserAgent: () => string;
   notify: (message: string) => void;
   onAccountStatusChanged: (source: StatusSource) => void;
-  onNodeSeekHomepage?: (overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>) => void;
+  onNodeSeekHomepage: (overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>) => void;
   readManagedCookieHeader?: (exactUrl: string) => Promise<ManagedCookieReadResult>;
 }) {
   const enabledInCatalogOrder = useMemo(
@@ -219,9 +209,9 @@ export function useAccountStatusController({
   const lifetimeRef = useRef<AbortController>(null);
   initializeRef(lifetimeRef, () => new AbortController());
 
-  const nodeseek = useAccountSessionViewModel('nodeseek', accountActivity?.('nodeseek'));
-  const linuxdo = useAccountSessionViewModel('linuxdo', accountActivity?.('linuxdo'));
-  const yaohuo = useAccountSessionViewModel('yaohuo', accountActivity?.('yaohuo'));
+  const nodeseek = useAccountSessionViewModel('nodeseek', accountActivity('nodeseek'));
+  const linuxdo = useAccountSessionViewModel('linuxdo', accountActivity('linuxdo'));
+  const yaohuo = useAccountSessionViewModel('yaohuo', accountActivity('yaohuo'));
   const accountSessionViewModels = useMemo<SiteSessionViewModels>(
     () => ({ linuxdo, nodeseek, yaohuo }),
     [linuxdo, nodeseek, yaohuo]
@@ -367,10 +357,10 @@ export function useAccountStatusController({
       if (
         owner.aborted ||
         !enabledSourcesRef.current.includes(event.site) ||
-        readCachedSnapshot(event.site)?.restoreFailed
+        getCachedAccountSnapshot(event.site)?.restoreFailed
       )
         return false;
-      const terminalEvent = eventConfirmsTerminalIdentity(event);
+      const terminalEvent = event.type === 'login-expired' || event.type === 'cleared';
       if (terminalEvent) supersedeProbe(event.site);
       const { next, previous } = commitAccountSnapshot(event.site, (current) =>
         accountSessionSnapshotFromEvent(current, event)
@@ -417,7 +407,7 @@ export function useAccountStatusController({
     }));
   }, []);
 
-  const reconcileAccountStatus = useCallback(
+  const probeAccountStatus = useCallback(
     (
       source: StatusSource,
       options: {
@@ -434,7 +424,7 @@ export function useAccountStatusController({
       } = {}
     ): Promise<AccountReconcileResult> => {
       const owner = lifetimeRef.current.signal;
-      if (owner.aborted || readCachedSnapshot(source)?.restoreFailed) return Promise.resolve({ status: 'stale' });
+      if (owner.aborted || getCachedAccountSnapshot(source)?.restoreFailed) return Promise.resolve({ status: 'stale' });
       if (!enabledSourcesRef.current.includes(source)) {
         const trace = beginDiagnosticTrace('session', 'account-reconcile', { source });
         finishDiagnosticTrace(trace, 'stale', { source, reason: 'source_disabled' });
@@ -604,7 +594,7 @@ export function useAccountStatusController({
             observation.nodeSeekHomepage &&
             next.currentUser?.id === observation.nodeSeekHomepage.userId
           )
-            onNodeSeekHomepage?.(observation.nodeSeekHomepage);
+            onNodeSeekHomepage(observation.nodeSeekHomepage);
           markDiagnosticStage(trace, 'apply', {
             source,
             state: 'applied',
@@ -689,8 +679,8 @@ export function useAccountStatusController({
 
   const restoreCommands = useCommittedRef({
     readManagedCookieHeader,
-    reconcileAccountStatus,
-    isAuthSurfaceOpen,
+    probeAccountStatus,
+    isSessionTransitionPending,
     isSourceIdentityReady
   });
   useEffect(() => {
@@ -733,7 +723,7 @@ export function useAccountStatusController({
     const deferred = candidates.filter(
       (source) =>
         !enabledSourcesRef.current.includes(source) ||
-        isSourceIdentityReady?.(source) === false ||
+        !isSourceIdentityReady(source) ||
         records.stored.some(([site, snapshot]) => site === source && snapshot?.restoreFailed)
     );
     const eligible = candidates.filter((source) => !deferred.includes(source));
@@ -791,8 +781,8 @@ export function useAccountStatusController({
                   const canMigrate = () =>
                     probesRef.current[source] === probe &&
                     enabledSourcesRef.current.includes(source) &&
-                    restoreCommands.current.isSourceIdentityReady?.(source) !== false &&
-                    !restoreCommands.current.isAuthSurfaceOpen?.(source);
+                    restoreCommands.current.isSourceIdentityReady(source) &&
+                    !restoreCommands.current.isSessionTransitionPending(source);
                   if (probe.kind !== 'idle' || !canMigrate()) return null;
                   const url = accountStatusUrl[source];
                   try {
@@ -819,7 +809,7 @@ export function useAccountStatusController({
                   }
                   if (!canMigrate()) return null;
                   candidateCount += 1;
-                  const promise = restoreCommands.current.reconcileAccountStatus(source, { signal });
+                  const promise = restoreCommands.current.probeAccountStatus(source, { signal });
                   ownedProbes.push({ source, promise });
                   return promise;
                 })
@@ -896,7 +886,7 @@ export function useAccountStatusController({
 
   const statusBusy = enabledSourcesRef.current.some((source) => accountSessionViewModels[source].isVerifying);
   const refreshAccountStatus = useCallback(
-    async (options: RefreshAccountStatusOptions = {}) => {
+    async (options: RefreshAccountStatusOptions) => {
       const sources = enabledSourcesRef.current;
       const trace = beginDiagnosticTrace('session', 'account-refresh', {
         itemCount: sources.length,
@@ -908,7 +898,7 @@ export function useAccountStatusController({
       }
       const results = await Promise.all(
         sources.map(async (source) => {
-          const result = await (options.reconcile || reconcileAccountStatus)(source);
+          const result = await options.reconcile(source);
           if (result.status === 'same') await options.onSiteChecked?.(source);
           return result;
         })
@@ -926,7 +916,7 @@ export function useAccountStatusController({
       );
       notify(failedSites.length ? `账号状态部分刷新失败：${failedSites.join('、')}` : '账号状态已刷新');
     },
-    [notify, persistenceFailures, reconcileAccountStatus]
+    [notify, persistenceFailures]
   );
 
   return {
@@ -938,7 +928,7 @@ export function useAccountStatusController({
     setLogoutPending,
     hydrated,
     interruptedSources,
-    reconcileAccountStatus,
+    probeAccountStatus,
     refreshAccountStatus,
     restoreFailed: restoreState.kind === 'failed',
     retryStoredAccounts,

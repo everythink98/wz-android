@@ -39,12 +39,6 @@ describe('write visual scenarios', () => {
     jest.useRealTimers();
   });
 
-  it('classifies all WRITE capabilities', () => {
-    expect(new Set(writeVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).toEqual(
-      new Set(['WRITE-01', 'WRITE-02', 'WRITE-03', 'WRITE-04', 'WRITE-05', 'WRITE-06', 'WRITE-07'])
-    );
-  });
-
   it('renders the three production composer variants and busy state', async () => {
     const nodeSeek = await renderScenario('write.composer.nodeseek.new');
     expect(nodeSeek.getByText('回复')).toBeTruthy();

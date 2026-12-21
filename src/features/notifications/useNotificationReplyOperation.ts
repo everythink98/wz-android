@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from 'react';
-import type { RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
+import type { UploadProgressEvent } from '@/platform/network/request';
 import type { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
@@ -23,8 +23,6 @@ type Operation =
       phase: 'sending';
       controller: AbortController;
       visit: ScopedVisit;
-      settle: NonNullable<ReturnType<Submission['begin']>>;
-      dispatchState: RequestDispatchState;
     };
 
 function createReplyOperation(publish: (next: Operation) => void) {
@@ -49,14 +47,13 @@ function createReplyOperation(publish: (next: Operation) => void) {
     owns,
     cancelConfirmation,
     hasOperation: () => operation.phase !== 'idle',
-    beginSend(visit: ScopedVisit, submission: Submission) {
+    beginSend(visit: ScopedVisit, submission: Submission, approval?: 'retry-confirmed') {
       if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
-      const settle = submission.begin();
-      if (!settle) return null;
+      const attempt = submission.begin(approval);
+      if (!attempt) return null;
       const controller = new AbortController();
-      const dispatchState: RequestDispatchState = { mayHaveSent: false };
-      commit({ phase: 'sending', controller, settle, dispatchState, visit });
-      return { controller, dispatchState, settle };
+      commit({ phase: 'sending', controller, visit });
+      return { controller, ...attempt };
     },
     beginUpload(visit: ScopedVisit) {
       if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
@@ -95,7 +92,7 @@ function createReplyOperation(publish: (next: Operation) => void) {
       if (phase && phase !== current.phase) return;
       if (current.phase === 'confirming') return cancelConfirmation();
       if (current.phase === 'idle') return;
-      if (current.phase === 'sending') current.settle(current.dispatchState.mayHaveSent ? 'uncertain' : 'failed');
+      // The delivery owns settlement, including aborts after dispatch.
       // A canceled picker still owns its native result until it returns, but only within the same visit.
       if (current.phase !== 'uploading' || !current.visit.isCurrent()) commit({ phase: 'idle' });
       current.controller.abort();

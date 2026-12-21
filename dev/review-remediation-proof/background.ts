@@ -117,6 +117,7 @@ TaskManager.defineTask(taskName, async () => {
     write(config, 'running', { startedAt, states });
     const before = JSON.stringify(await loadNotificationState());
     const worker = runNotificationBackgroundWorker({
+      privateAccessAllowed: () => true,
       sources: ['nodeseek'],
       sourceAllowed: () => true,
       network: {
@@ -124,7 +125,13 @@ TaskManager.defineTask(taskName, async () => {
           config.mode === 'deadline'
             ? new Promise<void>(() => {})
             : new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        probeAccess: async () => ({ identityKey: 'nodeseek:headless-proof', userId: 'headless-proof' }),
+        probeAccess: async () => ({
+          fetcher: async () => {
+            throw new Error('Unexpected notification read');
+          },
+          identityKey: 'nodeseek:headless-proof',
+          userId: 'headless-proof'
+        }),
         listPage: async () => ({ items: [], quality: 'complete', hasMore: false, cursor: null })
       },
       store: notificationWorkerStore,

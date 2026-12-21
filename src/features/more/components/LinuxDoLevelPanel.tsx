@@ -45,9 +45,9 @@ export function LinuxDoLevelPanel({
   onRefresh: () => void;
 }) {
   const [tab, setTab] = useState<LinuxDoLevelTab>('progress');
-  const requirements = siteSession.canWrite && tab === 'progress' ? profile?.requirements : undefined;
+  const requirements = siteSession.hasConfirmedAccount && tab === 'progress' ? profile?.requirements : undefined;
   const rows = useMemo(() => requirements?.map((item) => renderRequirement(item, styles)), [requirements, styles]);
-  if (!siteSession.canWrite) {
+  if (!siteSession.hasConfirmedAccount) {
     return (
       <View style={styles.stack}>
         <Text style={styles.meta}>{loginMessage}</Text>

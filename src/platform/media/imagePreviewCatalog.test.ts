@@ -93,12 +93,13 @@ describe('image preview catalog', () => {
     try {
       const catalog = projectImagePreviewCatalog(prepared, {
         contentSource: 'linuxdo',
+        readLane: 'authenticated' as const,
         referrer: { documentUrl: 'https://linux.do/t/42' },
         sessionIdentity: 'linuxdo:1'
       });
       expect(normalize).toHaveBeenCalledTimes(0);
       for (const suffix of ['', '-640', '-1280']) {
-        const preview = imagePreviewListFromCatalog(catalog, `https://cdn.example.com/1999${suffix}.jpg`, 'linuxdo');
+        const preview = imagePreviewListFromCatalog(catalog, 'linuxdo', `https://cdn.example.com/1999${suffix}.jpg`);
         expect(preview.index).toBe(1_999);
         expect(preview.items[preview.index].originalUri).toBe('https://cdn.example.com/1999-1280.jpg');
       }
@@ -119,70 +120,53 @@ describe('image preview catalog', () => {
     ]);
   });
 
-  it('separates one URL when its final Referer differs', () => {
-    const imageUrl = 'https://i.imgur.com/shared.png';
-    const referrer = { documentUrl: 'https://www.v2ex.com/t/1233346' } as const;
-    const mediaContext = { contentSource: 'v2ex', referrer, sessionIdentity: 'v2ex:7' } as const;
+  it.each(['origin', undefined] as const)('keeps a tap with %s policy separate from no-referrer', (policy) => {
+    const source = 'https://i.imgur.com/shared.png';
+    const referrer = { documentUrl: 'https://www.v2ex.com/t/1233346' };
+    const mediaContext = {
+      contentSource: 'v2ex',
+      readLane: 'public' as const,
+      referrer: { ...referrer },
+      sessionIdentity: 'v2ex:7'
+    } as const;
+    const descriptor = { source, referrerPolicy: 'no-referrer' } as const;
     const result = catalog(
-      [
-        { source: imageUrl, referrerPolicy: 'no-referrer' },
-        { source: imageUrl, referrerPolicy: 'origin' }
-      ],
+      policy ? [descriptor, { source, referrerPolicy: policy }] : [descriptor],
       300,
       2,
       mediaContext
     );
-
-    expect(result.items).toEqual([
-      { displayUri: imageUrl, originalUri: imageUrl, referrerPolicy: 'no-referrer' },
-      { displayUri: imageUrl, originalUri: imageUrl, referrerPolicy: 'origin' }
-    ]);
-    expect(imagePreviewListFromCatalog(result, imageUrl, 'v2ex', undefined, 'origin')).toEqual({
-      contentSource: 'v2ex',
-      index: 1,
-      items: result.items,
-      referrer
-    });
+    const item = { displayUri: source, originalUri: source };
+    const items = [{ ...item, referrerPolicy: 'no-referrer' }, policy ? { ...item, referrerPolicy: policy } : item];
+    if (policy) expect(result.items).toEqual(items);
+    const tapped = policy
+      ? imagePreviewListFromCatalog(result, 'v2ex', source, undefined, undefined, policy)
+      : imagePreviewListFromCatalog(result, 'v2ex', source);
+    expect(tapped).toEqual({ contentSource: 'v2ex', index: 1, items, referrer });
   });
+
+  function v2exContext(documentUrl = 'https://www.v2ex.com/t/42') {
+    return {
+      contentSource: 'v2ex',
+      readLane: 'public' as const,
+      referrer: { documentUrl },
+      sessionIdentity: 'v2ex:1'
+    } as const;
+  }
 
   it('keeps two same-origin originals separate if only one may send a Referer after a redirect', () => {
     const source = 'https://www.v2ex.com/full.jpg';
-    const context = {
-      contentSource: 'v2ex',
-      referrer: { documentUrl: 'https://www.v2ex.com/t/42' },
-      sessionIdentity: 'v2ex:1'
-    } as const;
+    const context = v2exContext();
     const result = catalog([{ source }, { source, referrerPolicy: 'same-origin' }], 300, 2, context);
     expect(result.items).toHaveLength(2);
     expect(result.indexForUrl(source)).toBe(0);
     expect(result.indexForUrl(source, 'same-origin')).toBe(1);
   });
 
-  it('does not reuse an explicit policy when the tapped image uses the document policy', () => {
-    const imageUrl = 'https://i.imgur.com/shared.png';
-    const referrer = { documentUrl: 'https://www.v2ex.com/t/1233346' } as const;
-    const mediaContext = { contentSource: 'v2ex', referrer, sessionIdentity: 'v2ex:7' } as const;
-    const result = catalog([{ source: imageUrl, referrerPolicy: 'no-referrer' }], 300, 2, mediaContext);
-
-    expect(imagePreviewListFromCatalog(result, imageUrl, 'v2ex')).toEqual({
-      contentSource: 'v2ex',
-      index: 1,
-      items: [
-        { displayUri: imageUrl, originalUri: imageUrl, referrerPolicy: 'no-referrer' },
-        { displayUri: imageUrl, originalUri: imageUrl }
-      ],
-      referrer
-    });
-  });
-
   it('compares the effective Referer of the requested original or its thumbnail', () => {
     const source = 'https://images.invalid/thumb.jpg';
     const originalSource = 'https://www.v2ex.com/full.jpg';
-    const context = {
-      contentSource: 'v2ex',
-      referrer: { documentUrl: 'https://www.v2ex.com/t/42' },
-      sessionIdentity: 'v2ex:1'
-    } as const;
+    const context = v2exContext();
     const first = { source, originalSource, referrerPolicy: 'strict-origin' } as const;
     const result = catalog([first], 300, 2, context);
     expect(result.indexForUrl(source)).toBe(0);
@@ -197,6 +181,49 @@ describe('image preview catalog', () => {
     expect(mixed.indexForUrl(source, 'strict-origin', originalSource)).toBe(0);
     expect(mixed.indexForUrl(source, undefined, originalSource)).toBe(1);
   });
+
+  it.each(['https://cdn.invalid/a.jpg', 'https://cdn.invalid/b.jpg'])(
+    'uses the tapped thumbnail policy for %s when two policies agree only on the original',
+    (thumbnail) => {
+      const documentUrl = 'https://forum.invalid/t/42?q=page';
+      const mediaContext = v2exContext(documentUrl);
+      const originalSource = 'http://original.invalid/full.jpg';
+      const explicit = {
+        source: 'https://cdn.invalid/a.jpg',
+        originalSource,
+        referrerPolicy: 'no-referrer-when-downgrade'
+      } as const;
+      const implicit = { source: thumbnail, originalSource };
+      for (const descriptors of [
+        [explicit, implicit],
+        [implicit, explicit]
+      ]) {
+        const result = catalog(descriptors, 300, 2, mediaContext);
+        expect(result.items).toHaveLength(1);
+        for (const [source, policy, expected] of [
+          [implicit.source, undefined, 'https://forum.invalid/'],
+          [explicit.source, explicit.referrerPolicy, documentUrl]
+        ] as const) {
+          const preview = imagePreviewListFromCatalog(
+            result,
+            'v2ex',
+            source,
+            undefined,
+            undefined,
+            policy,
+            originalSource
+          );
+          expect(preview.items).toBe(result.items);
+          const item = imagePreviewItemAt(preview, preview.index);
+          expect(item.displayUri).toBe(source);
+          expect(item.originalUri).toBe(originalSource);
+          const options = { mediaContext, referrerPolicy: item.referrerPolicy };
+          expect(imageRequestSource.imageRequestHeadersForUrl(item.displayUri, options)?.Referer).toBe(expected);
+          expect(imageRequestSource.imageRequestHeadersForUrl(item.originalUri, options)?.Referer).toBeUndefined();
+        }
+      }
+    }
+  );
 
   it('links the responsive body URL and lightbox original to one media diagnostic ref', () => {
     const displayUrl = 'https://cdn.example.com/diagnostic-display-640.webp';
@@ -228,20 +255,13 @@ describe('image preview catalog', () => {
     expect(diagnosticRef('media', firstOriginal)).not.toBe(diagnosticRef('media', secondOriginal));
   });
 
+  const cdn = (name: string) => 'https://cdn.example.com/' + name;
+  const widthCandidates = (prefix: string, widths: number[]) =>
+    widths.map((w) => cdn(prefix + w + '.jpg') + ' ' + w + 'w').join(', ');
+
   it('keeps the responsive body image separate from the lightbox original', () => {
-    expect(
-      catalog([
-        {
-          source: 'https://cdn.example.com/optimized.png',
-          lightboxOriginal: 'https://cdn.example.com/original.png'
-        }
-      ]).items
-    ).toEqual([
-      {
-        displayUri: 'https://cdn.example.com/optimized.png',
-        originalUri: 'https://cdn.example.com/original.png'
-      }
-    ]);
+    const image = { source: cdn('optimized.png'), lightboxOriginal: cdn('original.png') };
+    expect(catalog([image]).items).toEqual([{ displayUri: cdn('optimized.png'), originalUri: cdn('original.png') }]);
   });
 
   it('rejects an unsafe original and keeps the sharpest safe source', () => {
@@ -255,40 +275,24 @@ describe('image preview catalog', () => {
   });
 
   it('resolves body candidates at content width and keeps explicit originals', () => {
-    expect(
-      catalog([
-        {
-          source: 'https://cdn.example.com/a-fallback.jpg',
-          dataOriginal: 'https://cdn.example.com/a-original.jpg',
-          sourceSet:
-            'https://cdn.example.com/a-320.jpg 320w, https://cdn.example.com/a-640.jpg 640w, https://cdn.example.com/a-1280.jpg 1280w'
-        },
-        {
-          source: 'https://cdn.example.com/b-fallback.jpg',
-          sourceSet:
-            'https://cdn.example.com/b-360.jpg 360w, https://cdn.example.com/b-720.jpg 720w, https://cdn.example.com/b-1440.jpg 1440w'
-        }
-      ]).items
-    ).toEqual([
+    const result = catalog([
       {
-        displayUri: 'https://cdn.example.com/a-640.jpg',
-        originalUri: 'https://cdn.example.com/a-original.jpg'
+        source: cdn('a-fallback.jpg'),
+        dataOriginal: cdn('a-original.jpg'),
+        sourceSet: widthCandidates('a-', [320, 640, 1280])
       },
-      {
-        displayUri: 'https://cdn.example.com/b-720.jpg',
-        originalUri: 'https://cdn.example.com/b-1440.jpg'
-      }
+      { source: cdn('b-fallback.jpg'), sourceSet: widthCandidates('b-', [360, 720, 1440]) }
+    ]);
+    expect(result.items).toEqual([
+      { displayUri: cdn('a-640.jpg'), originalUri: cdn('a-original.jpg') },
+      { displayUri: cdn('b-720.jpg'), originalUri: cdn('b-1440.jpg') }
     ]);
   });
 
   it('selects the smallest responsive candidate that covers the rendered pixel width', () => {
     const attributes = {
       src: 'https://cdn.example.com/fallback.jpg',
-      srcset: [
-        'https://cdn.example.com/320.jpg 320w',
-        'https://cdn.example.com/640.jpg 640w',
-        'https://cdn.example.com/1280.jpg 1280w'
-      ].join(', '),
+      srcset: widthCandidates('', [320, 640, 1280]),
       width: '1280',
       height: '720'
     };
@@ -299,20 +303,6 @@ describe('image preview catalog', () => {
       displaySize: { width: 1280, height: 720 }
     });
     expect(selectImageDisplaySource(attributes, 800, 2)?.uri).toBe('https://cdn.example.com/1280.jpg');
-  });
-
-  it('caps a body candidate at 2048 physical pixels', () => {
-    expect(
-      selectImageDisplaySource(
-        {
-          src: 'https://cdn.example.com/fallback.jpg',
-          srcset:
-            'https://cdn.example.com/1024.jpg 1024w, https://cdn.example.com/2048.jpg 2048w, https://cdn.example.com/4096.jpg 4096w'
-        },
-        1_400,
-        2
-      )?.uri
-    ).toBe('https://cdn.example.com/2048.jpg');
   });
 
   it('preserves tied responsive sources and rejects an invalid trailing candidate', () => {
@@ -344,60 +334,38 @@ describe('image preview catalog', () => {
     }
   });
 
-  it('selects density candidates and falls back from unreliable candidate sets', () => {
-    expect(
-      selectImageDisplaySource(
-        {
-          src: 'https://cdn.example.com/fallback.jpg',
-          srcset:
-            'https://cdn.example.com/1x.jpg 1x, https://cdn.example.com/2x.jpg 2x, https://cdn.example.com/3x.jpg 3x'
-        },
-        300,
-        2.5
-      )?.uri
-    ).toBe('https://cdn.example.com/3x.jpg');
-    expect(
-      selectImageDisplaySource(
-        {
-          src: 'https://cdn.example.com/fallback.jpg',
-          srcset: 'https://cdn.example.com/wide.jpg 1200w, https://cdn.example.com/retina.jpg 2x'
-        },
-        300,
-        2
-      )
-    ).toEqual({ uri: 'https://cdn.example.com/fallback.jpg', candidateKind: 'src' });
+  it.each([
+    ['caps width at 2048px', 1400, 2, widthCandidates('', [1024, 2048, 4096]), cdn('2048.jpg')],
+    ['rounds density up', 300, 2.5, [1, 2, 3].map((x) => cdn(x + 'x.jpg') + ' ' + x + 'x').join(', '), cdn('3x.jpg')],
+    ['rejects mixed descriptors', 300, 2, cdn('wide.jpg 1200w') + ', ' + cdn('retina.jpg 2x'), cdn('fallback.jpg')]
+  ] as const)('%s', (_case, width, density, srcset, uri) => {
+    const src = 'https://cdn.example.com/fallback.jpg';
+    const selected = selectImageDisplaySource({ src, srcset }, width, density);
+    if (uri === src) expect(selected).toEqual({ uri, candidateKind: 'src' });
+    else expect(selected?.uri).toBe(uri);
   });
 
-  it('uses lazy attributes only when src is absent or a known placeholder', () => {
-    expect(
-      selectImageDisplaySource(
-        {
-          src: 'https://cdn.example.com/thumb.jpg',
-          'data-src': 'https://cdn.example.com/lazy.jpg',
-          'data-original': 'https://cdn.example.com/original.jpg'
-        },
-        300,
-        2
-      )?.uri
-    ).toBe('https://cdn.example.com/thumb.jpg');
-    expect(
-      selectImageDisplaySource(
-        {
-          src: 'https://cdn.example.com/transparent.gif',
-          'data-src': 'https://cdn.example.com/lazy.jpg',
-          'data-original': 'https://cdn.example.com/original.jpg'
-        },
-        300,
-        2
-      )
-    ).toEqual({ uri: 'https://cdn.example.com/lazy.jpg', candidateKind: 'data-src' });
+  it.each([
+    ['thumb.jpg', 'https://cdn.example.com/thumb.jpg', 'src'],
+    ['transparent.gif', 'https://cdn.example.com/lazy.jpg', 'data-src']
+  ] as const)('uses lazy attributes only for a known placeholder (%s)', (file, uri, candidateKind) => {
+    const selected = selectImageDisplaySource(
+      {
+        src: 'https://cdn.example.com/' + file,
+        'data-src': 'https://cdn.example.com/lazy.jpg',
+        'data-original': 'https://cdn.example.com/original.jpg'
+      },
+      300,
+      2
+    );
+    expect(selected).toEqual({ uri, candidateKind });
   });
 
   it('refuses unsafe or relative tapped URLs as active preview requests', () => {
     const result = catalog([]);
 
-    expect(imagePreviewListFromCatalog(result, 'javascript:x.png', 'linuxdo').items).toEqual([]);
-    expect(imagePreviewListFromCatalog(result, '/api/image-proxy?id=1', 'linuxdo').items).toEqual([]);
+    expect(imagePreviewListFromCatalog(result, 'linuxdo', 'javascript:x.png').items).toEqual([]);
+    expect(imagePreviewListFromCatalog(result, 'linuxdo', '/api/image-proxy?id=1').items).toEqual([]);
   });
 
   it('recognizes direct image links and proxied image links only', () => {
@@ -416,8 +384,8 @@ describe('image preview catalog', () => {
         { source: 'https://cdn.example.com/b.png' },
         { source: 'https://cdn.example.com/a.jpg' }
       ]),
-      'https://cdn.example.com/b.png',
-      'linuxdo'
+      'linuxdo',
+      'https://cdn.example.com/b.png'
     );
 
     expect(result).toEqual({
@@ -442,7 +410,7 @@ describe('image preview catalog', () => {
       300,
       2
     );
-    const preview = imagePreviewListFromCatalog(result, 'https://cdn.example.com/640.png', null, {
+    const preview = imagePreviewListFromCatalog(result, null, 'https://cdn.example.com/640.png', {
       width: 640,
       height: 360
     });
@@ -453,6 +421,19 @@ describe('image preview catalog', () => {
       originalUri: 'https://cdn.example.com/original.png',
       displaySize: { width: 640, height: 360 }
     });
+  });
+
+  it('scopes a rendered poster to the tapped item and keeps the original and reading floor for subsequent opens', () => {
+    const source = 'https://img.invalid/a.svg';
+    const poster = 'file:///cache/posters/a.png';
+    const readingOrigin = { topicId: '42', floor: 3 };
+    const result = catalog([{ source, readingOrigin }, { source: 'https://img.invalid/b.svg' }]);
+    const opened = imagePreviewListFromCatalog(result, 'linuxdo', source, undefined, poster);
+    expect(imagePreviewItemAt(opened, 0)).toMatchObject({ displayUri: poster, originalUri: source, readingOrigin });
+    expect(imagePreviewItemAt(opened, 1)).toBe(result.items[1]);
+    const reopened = imagePreviewListFromCatalog(result, 'linuxdo', source, undefined, 'https://img.invalid/x.png');
+    expect(imagePreviewItemAt(reopened, 0)).toMatchObject({ displayUri: source, originalUri: source, readingOrigin });
+    expect(imagePreviewItemAt(opened, 0)?.displayUri).toBe(poster);
   });
 
   it('keeps generic tiny images previewable regardless of decoded size', () => {
@@ -478,7 +459,7 @@ describe('image preview catalog', () => {
 
   it('keeps descriptor images previewable when their URLs have no file extension', () => {
     const url = 'https://www.nodeseek.com/api/attachments/123';
-    const result = imagePreviewListFromCatalog(catalog([{ source: url }]), url, 'nodeseek');
+    const result = imagePreviewListFromCatalog(catalog([{ source: url }]), 'nodeseek', url);
 
     expect(result).toEqual({
       contentSource: 'nodeseek',

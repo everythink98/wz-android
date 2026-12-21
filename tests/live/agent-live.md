@@ -9,7 +9,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 按以下顺序执行：
 
 1. 按 `tests/contracts/capabilities.json` 与改动影响选定能力 ID 与 Profile（`targeted` 仅跑直接受影响能力与共享边界；`full` 跑本文全部适用场景，先运行 `npm run verify`）。
-2. 执行覆盖安装启动检查（`npm run smoke:android` / `scripts/smoke-android.mjs`）与相关自动化回放（`npm run test:device` / `scripts/run-device-replay.mjs` 经 `scripts/sensitive-replay.mjs` 跑 `tests/device/*.ad`；未登录用独立 AVD 跑 `npm run test:device:logged-out` / `scripts/run-logged-out-device-replay.mjs` 对应 `tests/device-logged-out/logged-out-readonly.ad`）。
+2. 用 `npm run test:plan -- smoke:android test:device` 核对范围，可加 `--apk <路径>` 先查构建记录。实际执行 Smoke 和 Replay 时包路径是位置参数。仅作旧版对照时显式加 `--historical`，不能用历史结果代替当前验收。`npm run smoke:android` 覆盖安装、启动并执行所选目录的设备回放（默认 `tests/device/*.ad`）。同包、同设备状态、同回放集合已通过时直接复用回放结果。只验证已安装包的回放时用 `npm run test:device`。游客回放用独立 AVD 跑 `npm run test:device:logged-out`，对应 `tests/device-logged-out/logged-out-readonly.ad`。
 3. 执行本文不涉及远端写入的适用场景并汇报结果。
 4. 列出拟执行的远端写操作（站点、具体对象、是否可逆及恢复方式），**仅执行用户当次明确同意的写入场景**。
 
@@ -22,7 +22,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 - 原站验证按下文「CF 验证与无人值守」结算。当前来源受阻时继续其他独立场景。
 - **目标与取证**：用户提供主题 URL 时，以 `exp+wz-android://open-topic?url=<encoded>` 直达 App 详情。找不到合格目标时记 `NOT_VERIFIED`，不得用搜索或相似帖子替代。截图和界面层级导出按 [AGENTS.md](../../AGENTS.md#设备与数据安全) 执行。运行产物若意外暴露敏感值，立即停止取证并删除相关产物。
 - **永久排除**：编辑或删除已有历史内容/他人内容/无法清理的临时内容；NodeSeek「反对」；备份上云；真实发送含图草稿；清除登录、卸载、清数据或重置设备；未经当次授权的正式更新确认安装（只读/取消与受控验证见 `LOCAL-UPDATE-01`）。
-- **逐次授权门禁**：先完成并汇报全部非远端写入场景，再逐项请求本次授权。`LIVE-ACCOUNT-03`、`LIVE-WRITE-01` 至 `LIVE-WRITE-03` 与 `LIVE-WRITE-05`（含三站图片上传草稿，即使不发送亦按远端写入处理）仅对当次同意的对象与动作有效，不跨任务延续；未回复/拒绝/未列入项记 `NOT_VERIFIED`。可逆写操作须记录初态、恢复并刷新核对；不可逆操作只提交一次，结果不明确时不得重试。NodeSeek 获准发帖/回复/编删优先在 App 内原站确认并使用「沙盒」测试分区（不硬编码 category ID），使用唯一中文标识并在结束清理确认；本机收藏/关注、图片保存、备份导入导出、代理和外观变更不属于远端写入，有初态者须恢复。
+- **逐次授权门禁**：先完成并汇报全部非远端写入场景，再逐项请求本次授权。`LIVE-ACCOUNT-03`、`LIVE-WRITE-01` 至 `LIVE-WRITE-03` 与 `LIVE-WRITE-05` 中的远端写操作（含三站图片上传草稿，即使不发送亦按远端写入处理）仅对当次同意的对象与动作有效，不跨任务延续；未回复/拒绝/未列入项记 `NOT_VERIFIED`。可逆写操作须记录初态、恢复并刷新核对；不可逆操作只提交一次，结果不明确时不得重试。NodeSeek 获准发帖/回复/编删优先在 App 内原站确认并使用「沙盒」测试分区（不硬编码 category ID），使用唯一中文标识并在结束清理确认；本机收藏/关注、图片保存、备份导入导出、代理和外观变更不属于远端写入，有初态者须恢复。
 - **LD 士多**的收藏、补货提醒、领券、标记已读与订单操作涉及远端状态，按下文 `LIVE-STORE-03` 至 `LIVE-STORE-05` 区分只读和逐项授权。士多收藏与阅坛本机收藏分开验收。
 
 ### CF 验证与无人值守
@@ -49,7 +49,10 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 ### LIVE-NAV-01 底部导航整格点击
 
 - **能力与前置**：`NAV-01`（保持 `NOTIFY-03` 未读与更新提示分离及无障碍文案）。匹配 APK、竖屏主 AVD、无弹层首页；只读记录 `firstInstallTime`，读取 `main-tab-feed/search/notifications/more` 实际 bounds 并保存首页底栏截图。
-- **步骤与 oracle**：四按钮在保留外层 padding 的内容区内首尾相接、互不重叠、高 `48dp`。从另一 tab 出发，分别在每格上下左右边缘内侧 2 px 及相邻边界两侧各点一次（坐标每次由当前 hierarchy 推导，不录成 `.ad`），均只选中坐标所属 tab 并显示对应页面。视觉保持原规格：第三格「消息」为 `Bell`、第四格「我的」为 `UserRound`；未读只点亮消息，更新只点亮我的。
+- **触控区尺寸**。按[视觉原则](../../DESIGN.md)，四个按钮各自的**最小可点击高度为 48 dp**，允许随内容增高。取各 `main-tab-*` 按钮的 `bounds`，排除底栏外层留白和系统安全区。用当前有效密度逐格检查 `(bottom - top) × 160 / dpi ≥ 48`。例如 420 dpi 下，125 px 不通过，126 px 和 137 px 都满足高度要求。
+- **相邻边界**。保留底栏外层留白。每对相邻按钮都应满足 `左格.right = 右格.left`，留缝或重叠 1 px 都不通过。在无弹层首页设置 `ANDROID_SERIAL`，运行 [`node scripts/check-tab-bar.mjs`](../../scripts/check-tab-bar.mjs) 检查高度和边界。回归样本包括 440 dpi、宽 320 dp 的默认字号与 1.3 倍字号。
+- **整格点击**。每次从另一个页签出发，分别点击目标按钮上、下、左、右边缘内侧 2 px。再对每条分界线的横坐标 `x`，在按钮高度中点分别点 `x - 1` 和 `x`，前者属于左格，后者属于右格。共 22 次，每次均只选中点击位置所属的页签并显示对应页面。坐标每次从当前界面层级推导，不录成 `.ad`。
+- **图标与提示**。第三格「消息」用 `Bell`，第四格「我的」用 `UserRound`。未读只点亮消息，更新只点亮我的。
 - **恢复与边界**：恢复首页，确认 `firstInstallTime` 未变且无 crash/ANR/RedBox/意外重启；全程零搜索、零动态打开、零写入。
 
 ### LIVE-NAV-02 四站内部楼层 deep link
@@ -90,6 +93,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 ### LIVE-READ-02 搜索、筛选与投票目标
 
 - **能力与自动化基线**：`SEARCH-01/02/03/04`、`TOPIC-01`。静态多源与 V2EX 节点/时间/作者面板开合由 `tests/device/search-multi-source.ad` 覆盖。
+- **最近搜索记录的触控区**。保留记录的分组外观，按每条记录分别测量搜索、删除两个按钮的可点击边界。两个按钮的高度都必须至少为 48 dp，允许更高，热区不可重叠。检查各自的 `(bottom - top) × 160 / dpi ≥ 48`。不要把整行高度、留白或图标尺寸当作按钮的可点击高度。可在画廊「未输入与最近记录」中检查，无须删除真实记录。
 - **Live 步骤与 oracle**：受影响来源每「来源 × Search」仅发一次 probe；无给定 URL 而需投票目标时搜准确词「投票」并打开实际含选项与提交控件的 Topic（仅见结果页不算）。验证提交后暴露当前终态、来源/筛选隔离、打开帖子返回保关键词与筛选；通过 `search-filter-node` / `search-filter-node-query` / `search-filter-input-v2ex-author`（真实系统输入法收键盘后保位与草稿）及登录源分类/标签/发帖人/范围子页，核对单面板、返回保草稿、关闭不应用及长列表底部操作可用。
 
 ### LIVE-READ-03 Topic、User 与状态恢复
@@ -116,11 +120,15 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
   3. **linux.do 长代码与长图稳定**：`https://linux.do/t/topic/2556285` App 内「更多」对照原站第 9 层，52 行连续代码框慢/快/反向横拖与纵拖分离、静止长按可选；停在「对比一下5.5」与各长图边界无触摸 60 s 可见性翻转 0，滚过长图无「显→白→显」或请求波，预览/离返及 `adb shell am force-stop com.wz.reader` 冷启重进后复核一致。
   4. **linux.do 删帖占位与公式**：`https://linux.do/t/topic/2835903` 与 `/2` 首条回复显「帖子已被作者删除」且首屏/目标窗/单条楼序一致（空作者删除与真 `deleted_at` 不伪造）；`https://linux.do/t/topic/2833212/4` 两公式排版为 SVG 无溢出、基线随正文、失败保原 TeX 且零网络/WebView 重试、普通 `$...$` 不转换。
   5. **NodeSeek 终端四 Tab 与代码慢横拖**：`https://www.nodeseek.com/post-812712-1` 切换「💻基本信息 / 🎬IP质量 / 🌐网络质量 / 📍回程路由」核对首末行/全文/ANSI 与评论 Markdown 一致（复制提示不代剪贴板全文对照），长图↔code Tab 两轮切换不滞留 `topic-image-idle`；在 `post-812712-1` 与 `https://www.nodeseek.com/post-899272-1` 代码区录屏执行 `240px / 5s` 慢横拖及快/反/斜/纵拖/途中加指，代码横移且无放大镜、选择手柄、ActionMode 或 `LONG_PRESS` 触感，静止长按可选且拖动合法手柄无放大镜，选区首次 Back 只取消选区、干净横拖后首次 Back 正常返回；查找隐藏恢复与子页 Back 保 active tab，换帖回首 Tab。
-  6. **NodeSeek 千图有界挂载**：`https://www.nodeseek.com/post-863650-1` 每 row `<=4` 有界挂载，自动原图随 viewport/prefetch 挂载，离窗保 base/比例/行高、回窗 150 ms 恢复、不旋转已成功 lease；同 PID 两轮同滚动后 `warm <=8`、`running <=4`、`original <=1`，mounted media 与 PSS 不持续增长，无 ANR/OOM/Fatal/PID 重启。
+  6. **NodeSeek 千图有界挂载**。在 `https://www.nodeseek.com/post-863650-1` 用同一 PID 重复两轮相同的下滑与回滑。
+     - 每行挂载 `<=4` 个媒体。自动原图跟随可见和预取范围。行仍在绘制范围内时，离开预取范围保留底图、比例和行高，回窗 150 ms 恢复，保留已成功的加载租约（lease）。整行退出绘制范围后，闲置行释放原图和底图视图。回滑时保持已知比例和行高。
+     - 核对 `warm <=8`、`running <=4`、`original <=1`。另计已经成功显示、仍挂在窗口上的图片，区分可见和屏外。每轮滑动中与停下后都检查画面，挂载数与 PSS 不持续增长，无空白、比例错位、ANR、OOM、Fatal 或 PID 重启。
+     - 跟踪同一张图离屏、离开绘制范围和回滑后的状态。分开记录缓存命中、传输中取消和同一请求标识的再次下载。仅凭回滑时立即出图或在途数很低，无法确定视图是否已释放。缺少视图观测时单列证据缺口。
   7. **冷折叠引用与跨站 prose**：`https://www.nodeseek.com/post-889473-1` 第 12 楼「哼」冷折叠展开一次图片自行显示、块图间距未放大；`https://www.nodeseek.com/post-890382-1`、`https://linux.do/t/topic/2556285`、`https://www.v2ex.com/t/1233470`、`https://www.yaohuo.me/bbs-1570569.html` 核对同 prose theme、无重复 hairline、额外 16 dp 内缩或空带，NodeSeek 样本核对浅/深色、紧凑/标准/宽松行距与 `130%` 字号后恢复初设。
   8. **inline permit、妖火 GIF 与旧式 `<font>`**：linux.do `t/topic/342888` inline 媒体普通 permit wave 不退白；`https://www.yaohuo.me/bbs-1577052.html` 第 2 楼 `/face/狂踩.gif`（最长边 `<=100`）与第 2 页 13 楼外链 GIF（紧跟句尾 30×30 不换行）在 `font_scale=0.9/1.0` 下文字 `#3249`/`#3247` 完整无遮挡并与原站核对；`https://www.yaohuo.me/bbs-5248.html` 先从 App 内登录态原站 WebView 只读对照，再 deep link 核对「前言」「将严格控制灌水！」「论坛总规则」及三章与末句完整、`size=5/6` 层级、三色语义、行距/`130%` 字号不裁字、静止长按可复制，结束恢复设置。
   9. **连续表情换行（TOPIC-01/03）**。在 App 内打开 [linux.do 第 4 楼](https://linux.do/t/topic/3381279/4) 的原站页，对照第三条回复末尾的 5 个 `:sob:`，确认它们在同一段内且中间没有手动换行。回到原生页，核对文字和 5 个表情共享同一段可选正文，宽度足够时第 5 个跟在第 4 个后面。窄屏或放大字号时按剩余宽度自然换行，等待加载、显示和重试时保留表情位置。原站和 App 正文列宽、字号可不同，按各自可用宽度核对。
   10. **妖火站内表情补充样本**。对照 [原帖](https://www.yaohuo.me/bbs-1570569.html) 与[第 14 楼](https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=14)，核对 `/face/汗.gif`（70×92）后直接接文字，`font_scale=0.9/1.0` 下图片保持原比例、文字不被遮挡。第 8 项旧帖不可访问时，单独记录旧帖的验证缺口，外链 GIF 仍需独立验收。
+  11. **评论视频触控（TOPIC-02/03）**。在[妖火原帖](https://www.yaohuo.me/bbs-1619291.html)第 15 楼「其中一个版本」完整露出暂停的 30 秒视频和播放键，运行 `node scripts/check-reply-video-gestures.mjs --serial <serial>`。轻触播放键后显示暂停键、画面和进度前进，暂停后进度稳定。单击画面收起或显示控件，双击切换播放，纵拖仍能滚动帖子。用手指或脚本模拟带微小移动的轻触，单用 `adb shell input tap` 会漏掉评论长按复制拦截移动事件的情况。
 - **边界**：全程只读，不回复、不互动、不保存图片。
 
 ### LIVE-READ-08 千图预览 ready catalog 与点击延迟
@@ -226,9 +234,17 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
   3. 记录妖火初态（若初停则先启并结算），停用一次并做重启与前后台往返：五入口隐藏妖火，旧 Topic/User/Notification 入口 fail-closed 到明确状态（仅捕获到 host 级请求证据时判妖火零请求，否则网络轴记 `NOT_VERIFIED`）。
   4. 恢复妖火初态与四站原序，重启逐项复读且 `firstInstallTime` 不变；任一恢复失败立即停止后续变更并报告残留。
 
-## 站点互动与上传（均须逐次授权）
+## 站点互动、编辑器与上传
 
-以下场景仅在用户完成前序只读验收汇报并明确逐项同意后执行：
+按实际动作判断权限。先完成和汇报适用的非写入检查，再请求逐项授权。全局永久排除项始终有效。
+
+| 动作 | 执行条件 |
+| --- | --- |
+| 本地隔离 | 空草稿预览、模拟回执和故障注入可独立执行，使用隔离数据。 |
+| 设备只读 | 观察布局、打开选择器后取消。保留已有草稿与设备数据。 |
+| 原站读取 | 按只读范围查看已获准的内容和菜单，遇验证按全局规则处理。会标记已读或改变原站状态的操作归入写入。 |
+| 原站写入 | 逐站、逐对象、逐动作授权。上传即写入，部分管理链接首次 GET 就会生效。 |
+| 本人操作 | 密码、支付密码、验证码和点选挑战交由本人。授权页遵循全局 OAuth 规则。 |
 
 ### LIVE-WRITE-01 NodeSeek 互动
 
@@ -245,11 +261,18 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 - **能力与步骤**：`WRITE-03`。入口/登录态/目标明确时执行（收藏不得每次重读 WebView Cookie），记录初态、每步只点一次并最终恢复。已收藏取消后按钮回未选中、重进未收藏且 App 内原站「我的收藏」消失，再收藏恢复黄色「取消收藏」且重进与原站一致（未收藏反向验证）。
 - **oracle**：在收藏按钮、正文图与回复同屏位以 30 fps 录制点击前静置至确认后 ≥1 s，逐帧核对无跳楼、图片未退灰占位、无大面积明暗跳变（单张前后截图不可替代）；客户端提示不代三方一致。被验证阻断或状态不明记 `BLOCKED_BY_ENV`/失败/`NOT_VERIFIED`，不重提。
 
-### LIVE-WRITE-05 三站图片上传草稿
+### LIVE-WRITE-05 三站编辑与图片上传草稿
+
+#### 本地、只读与本人操作
+
+编辑、删除确认关联 `WRITE-02`，键盘和触摸关联 `WRITE-05`。
 
 - **妖火普通帖预览**。使用空草稿或隔离测试数据，选择「妖火茶馆」和「普通帖」，检查版块、帖子类型、附件、标题、正文的左右边距。在可视化和源码模式下分别输入混合 UBB 加粗、换行和代码，点「预览」核对格式，点「编辑」核对原文、光标和撤销记录。预览不向原站提交表单。未授权发布时只在隔离环境模拟发布反馈。
 - **妖火发帖和管理（WRITE-07）**。用隔离回执检查发布后进入对应主题、未知时在「我的帖子」核对，以及确认已发布不重发、不清除更新版本。本人主帖的「更多操作」直接列出编辑和妖火允许的结束、删除操作。只读验收查看菜单后关闭，允许从编辑入口检查原生密码框并取消。原站要求密码时由本人验证，核对验证跳转后直接载入该帖的原生编辑器，已有本机修改时保留草稿，未点保存前不发送修改。用隔离请求检查删帖、结束帖直接成功和原站要求密码两种路径。删除本人回复仅在 App 内核对费用和附件，缺少费用时回读本楼，确认后不传密码，返回跳转时保留回复且不重发。只读验收可在三种操作的原生确认框点「取消」。真站的结束、删除链接首次 GET 即可能写入，须对目标和动作另行授权。
 - **编辑器只读检查**。在 360 dp 窄屏和放大字号下打开妖火发帖、编帖及回复编辑器，核对工具栏可横向到达、表情与提及面板可操作、点回正文可继续输入。在空草稿打开系统选择器并取消，确认没有发送文件。妖火私信使用原生输入框，物理设备语音输入见 `REG-WRITE-095`。
+
+#### 需要逐项授权的远端操作
+
 - **取消后的核对**。在当次获准的上传对象上，分别检查发送前和发送后取消。发送前取消应能返回草稿。已经发出且缺少回执时，应保留待核对提示，连续点击不得重复发出请求。linux.do 同一私信会话在消息详情和主题页应看到同一提示。编帖仅保存标题后重开，待核对附件应仍在。
 
 - **能力与步骤**：`WRITE-01`、`WRITE-04`。使用本次新建的空草稿，NodeSeek、linux.do、妖火各上传一张测试图，验证 Markdown/UBB 插入与预览/提示，**绝不发送**。若入口已有用户草稿，换用获准的空草稿目标。
@@ -262,7 +285,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 
 ## `LOCAL-UPDATE-01` 更新包复用与断点续传
 
-- **能力与自动化/受控组件**：`MORE-04`。Native 响应单测见 `patches/expo-file-system+58.0.16.patch`（`DownloadResponseTest`），UI 交互契约见 `tests/ui/more/app-update-runtime.test.tsx`，独立本机受控服务与开发入口见 `scripts/app-update-proof-server.mjs`（仅监听本机，提供 `/manifest`、`/stats`、`/apk`、`/200`、`/416`、`/wrong-range`、`/disconnect`）与 `dev/app-update-proof/index.tsx`（只写 `document/wz-update-proof`，不修改生产下载地址或内置 signer）。
+- **能力与自动化/受控组件**：`MORE-04`。Native 响应单测见 [DownloadResponseTest](../androidUnit/expo-file-system/expo/modules/filesystem/DownloadResponseTest.kt)，UI 交互契约见 `tests/ui/more/app-update-runtime.test.tsx`，独立本机受控服务与开发入口见 `scripts/app-update-proof-server.mjs`（仅监听本机，提供 `/manifest`、`/stats`、`/apk`、`/200`、`/416`、`/wrong-range`、`/disconnect`）与 `dev/app-update-proof/index.tsx`（只写 `document/wz-update-proof`，不修改生产下载地址或内置 signer）。
 - **前置**：记录 revision、APK SHA、设备、包名/版本/signer/`firstInstallTime`；独立未登录 AVD 仅覆盖安装开发包，不改生产 manifest/signer。
 - **受控下载与续传步骤**：经 `scripts/app-update-proof-server.mjs` 验证 206 仅传剩余字节（`bodyBytes == fixture.size - diskOffset`）、200 覆盖、错误区间写入前拒绝、416 与断流保文件；暂停后复量文件长度不变；结束进程重开后 Range 起点等于实际文件长度，完整文件 SHA 与 fixture 一致（仅记字节数/Range/hash，不输出代理/凭据）。
 - **生产面板与系统安装步骤**：下载部分 → 离返 More 仍在下 → 暂停 → 断网/代理未就绪继续失败且保断点 → 恢复网络继续 → 杀进程重开手动续传 → 校验完成。核对前台完成仅唤起安装确认、后台完成不自动弹起回前台手动安装；恢复/检查说明等待原因，暂停未结算禁用继续，总大小未知仅显已下字节，校验/安装确认不残留「正在下载」，TalkBack 可读进度与禁用态，错误保操作入口，不同新版并发展示与「下载新版」语义一致。

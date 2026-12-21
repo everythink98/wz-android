@@ -1,12 +1,13 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
-import { assertMediaPressureAvd, mediaPressureIdentity } from './run-media-pressure-device-proof.mjs';
+import { assertMediaPressureAvd, readMediaPressureIdentity } from './run-media-pressure-device-proof.mjs';
 import { readProofAvd } from './isolated-proof-avd.mjs';
 
 const { values } = parseArgs({
@@ -25,6 +26,10 @@ check(
   values.serial && values.apk && values.output && /^[a-f0-9]{32}$/.test(values['build-id']),
   'Expected --serial --apk --build-id --output'
 );
+const artifact = checkAndroidArtifact(path.resolve(import.meta.dirname, '..'), path.resolve(values.apk), {
+  entry: 'dev/media-pressure-proof/image-cache-entry.tsx'
+});
+check(!values['build-id'] || values['build-id'] === artifact.buildId, 'Proof build ID mismatch');
 const cycles = Number(values.cycles);
 check(Number.isSafeInteger(cycles) && cycles > 0, 'Use a positive integer for --cycles');
 const output = resolveNewScratchOutput(
@@ -43,20 +48,9 @@ const adb = (args, binary = false) =>
   });
 const shell = (...args) => adb(['shell', ...args]).trim();
 assertMediaPressureAvd(readProofAvd((...args) => adb(args)));
-const identity = () => {
-  const apkPath = shell('pm', 'path', '--user', '0', pkg)
-    .split(/\r?\n/)
-    .find((v) => v.endsWith('/base.apk'))
-    ?.slice(8);
-  check(apkPath && /^\/data\/app\/[^\r\n]+\/base\.apk$/.test(apkPath), 'Missing installed base APK');
-  const hash = shell('sha256sum', apkPath).split(/\s/)[0];
-  return mediaPressureIdentity(shell('dumpsys', 'package', pkg), apkPath, hash);
-};
+const identity = () => readMediaPressureIdentity(shell);
 const before = identity();
-check(
-  before.apkHash === createHash('sha256').update(readFileSync(values.apk)).digest('hex'),
-  'Install the matching proof APK before running'
-);
+check(before.apkHash === artifact.sha256, 'Install the matching proof APK before running');
 mkdirSync(output, { recursive: true });
 const result = { before, token: randomUUID(), cycles, visits: [], idle: [], passed: false };
 const save = () => writeFileSync(path.join(output, 'summary.json'), JSON.stringify(result, null, 2));

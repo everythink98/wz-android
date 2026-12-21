@@ -8,24 +8,19 @@ import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createPersonalStyles } from './personalStyles';
-import { storeAccountActionLabel, useStoreRouteRuntime } from './StoreRouteRuntime';
+import { useStoreOwner } from './StoreContext';
+import { useStoreRouteRuntime } from './StoreRouteRuntime';
 
-export function ConnectSheet({
-  confirmed,
-  skip,
-  confirm
-}: {
-  confirmed: boolean;
-  skip: () => void;
-  confirm: () => void;
-}) {
-  const { session, notify } = useStoreRouteRuntime();
+export function ConnectSheet({ page }: { page: string }) {
+  const { session, accountAction, notify } = useStoreRouteRuntime();
+  const { confirmed, dismissPrompt, confirm, checkAccount } = useStoreOwner();
   const [agreed, setAgreed] = useState(false);
   const { styles, theme } = useReaderThemeStyles(createPersonalStyles);
   const busy = session.isVerifying || session.loggingOut || session.status === 'authorizing';
+  const cancel = () => dismissPrompt('cancel');
   return (
-    <ModalSheetFrame visible backdropLabel="暂不连接" onRequestClose={skip}>
-      <ModalSheetHeader title="连接 LD 士多" closeLabel="关闭连接提示" onClose={skip} />
+    <ModalSheetFrame visible backdropLabel="暂不连接" onRequestClose={cancel}>
+      <ModalSheetHeader title="连接 LD 士多" closeLabel="关闭连接提示" onClose={cancel} />
       <ScrollView contentContainerStyle={styles.detail}>
         <Text style={styles.body}>连接后可搜索、收藏、领券和兑换商品。你也可以先逛逛，稍后在「我的士多」里连接。</Text>
         {confirmed ? (
@@ -54,13 +49,13 @@ export function ConnectSheet({
           </>
         ) : null}
         <AppButton
-          label={confirmed ? '使用 L 站账号连接' : storeAccountActionLabel(session)}
+          label={accountAction.label}
           variant="solid"
           style={styles.action}
           disabled={!!busy || (confirmed && !agreed)}
-          onPress={confirm}
+          onPress={confirmed ? confirm : () => checkAccount(page)}
         />
-        <AppButton label="先逛逛" style={styles.action} variant="ghost" onPress={skip} />
+        <AppButton label="先逛逛" style={styles.action} variant="ghost" onPress={() => dismissPrompt('browse')} />
       </ScrollView>
     </ModalSheetFrame>
   );

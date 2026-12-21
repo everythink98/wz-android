@@ -34,7 +34,11 @@ globalThis.fetch = async () => {
 };
 
 const theme = createTheme(createEmptyReaderData().settings);
-const context: ForumMediaRequestContext = { contentSource: null, sessionIdentity: 'local-media-pressure:0' };
+const context: ForumMediaRequestContext = {
+  contentSource: null,
+  readLane: 'public' as const,
+  sessionIdentity: 'local-media-pressure:0'
+};
 type Control = ReturnType<typeof useTopicAudioControl>;
 type Record = {
   player: VideoPlayer;

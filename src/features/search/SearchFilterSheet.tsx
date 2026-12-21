@@ -15,8 +15,8 @@ import {
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { ModalSheetFrame } from '@/ui/controls/ModalSheetFrame';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { DiscourseFilterPickerPage, useDiscourseFilterPickers, type CandidateReads } from './DiscourseFilterPickers';
 import { FilterCandidateInput, type FilterAppearance } from './SearchFilterControls';
@@ -90,9 +90,8 @@ export type SearchFilterPlacement = FilterAppearance & {
 type SearchFilterSheetProps = SearchFilterPlacement & {
   active: boolean;
   categories: Category[];
-  sessionEpochs: ForumSessionEpochs;
   requestsEnabled: boolean;
-  readPlanScopes: { tags: string; users: string };
+  readPlans: CandidateReads['readPlans'];
   searchFilters: SearchFilterState;
   onLoadV2exNodes: (signal: AbortSignal) => Promise<Category[]>;
   onSearchDiscourseTags: CandidateReads['searchDiscourseTags'];
@@ -100,13 +99,13 @@ type SearchFilterSheetProps = SearchFilterPlacement & {
 };
 
 export function SearchFilterSheet(props: SearchFilterSheetProps) {
-  const { active, categories, sessionEpochs, readPlanScopes, source, searchFilters, styles, theme } = props;
+  const { active, categories, readPlans, source, searchFilters, styles, theme } = props;
   const [visible, setVisible] = useState(false);
   if (!active && visible) setVisible(false);
   const applied = searchFilters[source];
   const appliedUsername = isDiscourseSearchFilter(applied) ? applied.username : '';
   const queryClient = useQueryClient();
-  const authorKey = forumQueryKeys.searchAuthorLabels(sessionEpochs.linuxdo, readPlanScopes.users);
+  const authorKey = forumQueryKeys.searchAuthorLabels(readPlans.users);
   const { data: authors } = useQuery<DiscourseUserOption[]>({
     queryKey: authorKey,
     queryFn: skipToken,
@@ -189,9 +188,8 @@ function toggleValue<Value>(items: Value[], value: Value): Value[] {
 
 function SearchFilterEditor({
   categories,
-  sessionEpochs,
   requestsEnabled,
-  readPlanScopes,
+  readPlans,
   source,
   onLoadV2exNodes,
   styles,
@@ -214,8 +212,10 @@ function SearchFilterEditor({
   const scrollOffsets = useRef<ScrollOffsets>({});
   const [editor, setEditor] = useState<FilterEditorState>({ page: 'main', draft: applied });
   const { page, draft } = editor;
+  const visit = useScopedVisit(source + ':' + page);
   const draftFilter = 'fieldDraft' in editor ? editor.fieldDraft : draft;
   const [pickerQuery, setPickerQuery] = useState('');
+  const changePickerQuery = useVisitCallback(visit, (value: string) => setPickerQuery(value));
   const [filterError, setFilterError] = useState<DiscourseSearchFilterError | null>(null);
   const [moreVisible, setMoreVisible] = useState(() => hasAdvancedSearchFilters(applied));
   const close = () => {
@@ -253,12 +253,14 @@ function SearchFilterEditor({
   }, [applied]);
 
   function editDraft(edit: (value: SourceSearchFilter) => SourceSearchFilter) {
+    if (!visit.isCurrent()) return;
     setFilterError(null);
-    setEditor((current) =>
-      'fieldDraft' in current
+    setEditor((current) => {
+      if (current.page !== page) return current;
+      return 'fieldDraft' in current
         ? { ...current, fieldDraft: edit(current.fieldDraft) }
-        : { ...current, draft: edit(current.draft) }
-    );
+        : { ...current, draft: edit(current.draft) };
+    });
   }
 
   function updateDraft(partial: Partial<SourceSearchFilter>) {
@@ -270,8 +272,7 @@ function SearchFilterEditor({
     discourseDraft,
     picker: page === 'tags' || page === 'author' ? page : null,
     query: pickerQuery,
-    readPlanScopes,
-    sessionEpochs,
+    readPlans,
     enabled: requestsEnabled,
     searchDiscourseTags: onSearchDiscourseTags,
     searchDiscourseUsers: onSearchDiscourseUsers
@@ -284,11 +285,12 @@ function SearchFilterEditor({
   const appearance = { styles, theme };
 
   function changePage(nextPage: SearchFilterPage, fieldOutcome: 'cancel' | 'confirm' = 'cancel') {
-    if (nextPage === page) return;
+    if (!visit.isCurrent() || nextPage === page) return;
     Keyboard.dismiss();
     if (nextPage !== 'main') delete scrollOffsets.current[nextPage];
     setPickerQuery('');
     setEditor((current) => {
+      if (current.page !== page) return current;
       const nextDraft = fieldOutcome === 'confirm' && 'fieldDraft' in current ? current.fieldDraft : current.draft;
       return isFilterFieldPage(nextPage)
         ? { page: nextPage, draft: nextDraft, fieldDraft: nextDraft }
@@ -301,6 +303,7 @@ function SearchFilterEditor({
   }
 
   function applyDraft() {
+    if (!visit.isCurrent()) return;
     const error = isDiscourseSearchFilter(draft) && discourseSearchFilterError(draft);
     if (error) {
       setFilterError(error);
@@ -347,7 +350,7 @@ function SearchFilterEditor({
           id={page === 'nodes' ? 'search-filter-node-query' : 'search-filter-input-category'}
           label={page === 'nodes' ? '搜索节点' : source === 'yaohuo' ? '搜索版块' : '搜索分类'}
           value={pickerQuery}
-          onChange={setPickerQuery}
+          onChange={changePickerQuery}
         />
       ) : null}
       {page === 'tags' || page === 'author' ? (
@@ -356,7 +359,7 @@ function SearchFilterEditor({
           id={page === 'tags' ? 'search-filter-input-tags' : 'search-filter-input-author'}
           label={page === 'tags' ? '搜索标签' : '搜索作者'}
           value={pickerQuery}
-          onChange={setPickerQuery}
+          onChange={changePickerQuery}
         />
       ) : null}
       {page === 'nodes' ? (
@@ -410,6 +413,7 @@ function SearchFilterEditor({
                 draftFilter={discourseDraft}
                 toggleTag={toggleTag}
                 selectAuthor={(user) => {
+                  if (!visit.isCurrent()) return;
                   onSelectAuthor(user);
                   updateDraft({ username: user.username });
                   returnToMain();

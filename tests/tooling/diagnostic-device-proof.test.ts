@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { selectDiagnosticProofSerial, verifyDiagnosticProof } from '../../scripts/run-diagnostic-device-proof.mjs';
 import { readProofAvd } from '../../scripts/isolated-proof-avd.mjs';
@@ -12,8 +12,6 @@ import { expectIncludes } from '../unit/checks';
 
 const require = createRequire(import.meta.url);
 const { SourceMapGenerator } = require('source-map');
-const fixtures: string[] = [];
-afterEach(() => fixtures.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
 const buildId = 'a'.repeat(32);
 const prior = `process-${'b'.repeat(32)}`;
@@ -64,12 +62,19 @@ function evidence(mode: 'java' | 'js' | 'renderer' | 'promise') {
       exitReason: mode === 'promise' ? 'user-stopped' : 'crash'
     })
   };
-  return { mode, ready, after };
+  return { mode, ready, after, symbolsDirectory: symbols() };
+}
+
+function expectRestartRejected(
+  input: ReturnType<typeof evidence>,
+  changes: Partial<typeof input.after>,
+  reason: RegExp
+) {
+  expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, ...changes } })).toThrow(reason);
 }
 
 function symbols() {
-  const directory = mkdtempSync(path.join(tmpdir(), 'wz-diagnostic-proof-'));
-  fixtures.push(directory);
+  const directory = temporaryDirectory('wz-diagnostic-proof-');
   const map = new SourceMapGenerator({ file: 'index.android.bundle' });
   map.addMapping({
     generated: { line: 1, column: 100 },
@@ -133,13 +138,12 @@ describe('isolated diagnostic device proof', () => {
     expect(fixture.init).toContain(`'"${fixture.buildId}"'`);
     expectIncludes(fixture.manifest, 'android:debuggable="true"', 'DiagnosticsProofFaultActivity');
     expect(fixture.java).toContain('throw new IllegalStateException("PRIVATE_TEST_PAYLOAD")');
-    expect(readFileSync(path.join(process.cwd(), 'index.ts'), 'utf8')).not.toContain('diagnostics-proof');
   });
 
   it.each(['java', 'js', 'renderer', 'promise'] as const)(
     'proves %s retention in a different process with matching symbols',
     (mode) => {
-      const result = verifyDiagnosticProof({ ...evidence(mode), symbolsDirectory: symbols() });
+      const result = verifyDiagnosticProof(evidence(mode));
       expect(result.mode).toBe(mode);
       expect(result.previousExit).toBe(mode === 'promise' ? 'user-stopped' : 'crash');
       expect(result).toMatchObject({ appSessionId, pendingTraceId, lastPendingPhase: 'apply', faultEventCount: 1 });
@@ -154,7 +158,7 @@ describe('isolated diagnostic device proof', () => {
   );
 
   it('requires the exact archived R8 mapping before accepting the Java fault source', () => {
-    const input = { ...evidence('java'), symbolsDirectory: symbols() };
+    const input = evidence('java');
     writeFileSync(path.join(input.symbolsDirectory, 'mapping.txt'), 'damaged');
     expect(() => verifyDiagnosticProof(input)).toThrow(/checksum/);
     input.symbolsDirectory = symbols();
@@ -165,38 +169,24 @@ describe('isolated diagnostic device proof', () => {
   });
 
   it('rejects missing or completed pre-fault operations and mismatched JS sessions', () => {
-    const input = { ...evidence('js'), symbolsDirectory: symbols() };
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, jsLines: line({ operation: 'startup', traceId: pendingTraceId, phase: 'intent' }) }
-      })
-    ).toThrow(/pending operation/);
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: {
-          ...input.after,
-          jsLines: input.after.jsLines + line({ operation: 'startup', traceId: pendingTraceId, phase: 'finish' })
-        }
-      })
-    ).toThrow(/pending operation/);
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, jsLines: input.after.jsLines.replaceAll(appSessionId, 'session-wrong-cccc') }
-      })
-    ).toThrow(/pending operation/);
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, crashLines: input.after.crashLines.replaceAll(appSessionId, 'session-wrong-cccc') }
-      })
-    ).toThrow(/fault.*session/i);
+    const input = evidence('js');
+    const { jsLines, crashLines } = input.after;
+    for (const lines of [
+      line({ operation: 'startup', traceId: pendingTraceId, phase: 'intent' }),
+      jsLines + line({ operation: 'startup', traceId: pendingTraceId, phase: 'finish' }),
+      jsLines.replaceAll(appSessionId, 'session-wrong-cccc')
+    ]) {
+      expectRestartRejected(input, { jsLines: lines }, /pending operation/);
+    }
+    expectRestartRejected(
+      input,
+      { crashLines: crashLines.replaceAll(appSessionId, 'session-wrong-cccc') },
+      /fault.*session/i
+    );
   });
 
   it('allows the same fault copied across persistent channels but rejects a second exception record', () => {
-    const input = { ...evidence('renderer'), symbolsDirectory: symbols() };
+    const input = evidence('renderer');
     input.after.jsLines += input.after.crashLines;
     expect(verifyDiagnosticProof(input).faultEventCount).toBe(1);
     input.after.jsLines += input.after.crashLines.replace('trace-3', 'trace-4');
@@ -204,31 +194,23 @@ describe('isolated diagnostic device proof', () => {
   });
 
   it('rejects stale sessions, missing crash evidence, incorrect exit attribution and a mismatched build', () => {
-    const input = { ...evidence('java'), symbolsDirectory: symbols() };
-    expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, processSessionId: prior } })).toThrow(
-      /restart/
-    );
-    expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, crashLines: '' } })).toThrow(/fault/);
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, nativeLines: input.after.nativeLines.replace(prior, `process-${'d'.repeat(32)}`) }
-      })
-    ).toThrow(/previous-exit/);
-    expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, buildId: 'd'.repeat(32) } })).toThrow(
-      /build/
-    );
+    const input = evidence('java');
+    expectRestartRejected(input, { processSessionId: prior }, /restart/);
+    expectRestartRejected(input, { crashLines: '' }, /fault/);
+    const nativeLines = input.after.nativeLines.replace(prior, `process-${'d'.repeat(32)}`);
+    expectRestartRejected(input, { nativeLines }, /previous-exit/);
+    expectRestartRejected(input, { buildId: 'd'.repeat(32) }, /build/);
   });
 
   it.each(['wrong build', 'conflicting exits'])('rejects ambiguous restart evidence with %s', (scenario) => {
-    const input = { ...evidence('js'), symbolsDirectory: symbols() };
+    const input = evidence('js');
     const wrongBuild = input.after.nativeLines.replace(`"previousBuildId":"${buildId}"`, '"previousBuildId":"other"');
     input.after.nativeLines = scenario === 'wrong build' ? wrongBuild : input.after.nativeLines + wrongBuild;
     expect(() => verifyDiagnosticProof(input)).toThrow(/previous-exit/);
   });
 
   it('retains the actual system exit reason when Android later kills a process with a fatal JS error', () => {
-    const input = { ...evidence('js'), symbolsDirectory: symbols() };
+    const input = evidence('js');
     input.after.nativeLines = input.after.nativeLines.replace(
       '"exitReason":"crash"',
       '"exitReason":"other","exitReasonCode":9'
@@ -237,22 +219,11 @@ describe('isolated diagnostic device proof', () => {
   });
 
   it('rejects private payload leakage, dev mode, unavailable storage and non-proof symbol mappings', () => {
-    const input = { ...evidence('promise'), symbolsDirectory: symbols() };
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, jsLines: input.after.jsLines + line({ message: 'PRIVATE_TEST_PAYLOAD' }) }
-      })
-    ).toThrow(/private/);
+    const input = evidence('promise');
+    const { jsLines } = input.after;
+    expectRestartRejected(input, { jsLines: jsLines + line({ message: 'PRIVATE_TEST_PAYLOAD' }) }, /private/);
     expect(() => verifyDiagnosticProof({ ...input, ready: { ...input.ready, isDev: true } })).toThrow(/Release Hermes/);
-    expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, health: { available: false } } })).toThrow(
-      /storage/
-    );
-    expect(() =>
-      verifyDiagnosticProof({
-        ...input,
-        after: { ...input.after, jsLines: input.after.jsLines.replace('[bundle]:1:100', '[bundle]:1:0') }
-      })
-    ).toThrow(/proof source/);
+    expectRestartRejected(input, { health: { available: false } }, /storage/);
+    expectRestartRejected(input, { jsLines: jsLines.replace('[bundle]:1:100', '[bundle]:1:0') }, /proof source/);
   });
 });

@@ -35,13 +35,23 @@ function preparedAccountForm(sessionId: string, baseline: InitialAuthBaseline) {
   return reduceCustomLoginState(initial, { type: 'prepare-ready', sessionId });
 }
 
-function submitLinuxDoForm(ids: { sessionId: string; attemptId: string }, token: string) {
-  const form = preparedAccountForm(ids.sessionId, anonymousBaseline('linuxdo'));
-  const popup = reduceCustomLoginState(form, { type: 'submit-form', ...ids, enteredAccount: 'alice' });
+function submitLoginForm(site: CustomLoginSite, ids: { sessionId: string; attemptId: string }) {
+  const form = preparedAccountForm(ids.sessionId, anonymousBaseline(site));
+  const submit = { type: 'submit-form' as const, ...ids, enteredAccount: 'alice' };
+  if (site !== 'linuxdo') {
+    const ready = reduceCustomLoginState(form, {
+      type: 'inline-captcha-ready',
+      sessionId: ids.sessionId,
+      inlineGeneration: form.inlineCaptchaGeneration,
+      captcha: { provider: 'turnstile', token: 'inline', obtainedAt: 1000 }
+    });
+    return reduceCustomLoginState(ready, submit);
+  }
+  const popup = reduceCustomLoginState(form, submit);
   return reduceCustomLoginState(popup, {
     type: 'captcha-popup-succeeded',
     ...ids,
-    captchaPayload: { provider: 'hcaptcha', token, obtainedAt: 1000 }
+    captchaPayload: { provider: 'hcaptcha', token: 'popup', obtainedAt: 1000 }
   });
 }
 
@@ -93,16 +103,11 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
     'clears the %s account confirmation when its login page navigates',
     (site) => {
       const ids = { sessionId: 'legacy', attemptId: 'inspect-account' };
-      const initial = createCustomLoginState({
-        site,
-        sessionId: ids.sessionId,
-        entryMode: 'account',
-        baseline: createUnknownAuthBaseline(site)
-      });
-      const webView = reduceCustomLoginState(initial, { ...ids, type: 'prepare-ready', target: 'legacy_webview' });
+      const form = preparedAccountForm(ids.sessionId, createUnknownAuthBaseline(site));
+      const webView = reduceCustomLoginState(form, { ...ids, type: 'open-site-login-webview' });
       const verifying = reduceCustomLoginState(webView, {
         ...ids,
-        type: 'legacy-webview-login-detected',
+        type: 'site-login-webview-login-detected',
         needsSessionInit: false
       });
       const candidate = reduceCustomLoginState(verifying, {
@@ -110,12 +115,15 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
         type: 'verify-resolved',
         reconciled: makeLoggedInReconcile(site, makeUser(site, '7', 'alice'))
       });
-      expect(candidate).toMatchObject({ phase: 'legacy_webview', lastOutcome: { kind: 'ambiguous-baseline-account' } });
+      expect(candidate).toMatchObject({
+        phase: 'site_login_webview',
+        lastOutcome: { kind: 'ambiguous-baseline-account' }
+      });
 
       const navigated = { ...ids, type: 'login-webview-session', status: 'navigated' } as const;
       expect(reduceCustomLoginState(candidate, { ...navigated, attemptId: 'obsolete' })).toBe(candidate);
       expect(reduceCustomLoginState(candidate, navigated)).toMatchObject({
-        phase: 'legacy_webview',
+        phase: 'site_login_webview',
         lastOutcome: null,
         lastReceipt: null,
         notice: null
@@ -149,7 +157,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
             ]
           : [
               { ...ids, type: 'start-browser-otp', proxyEnabled: false },
-              { ...ids, type: 'browser-otp-claimed' },
+              { ...ids, type: 'browser-otp-claimed', restoredBaseline: initial.baseline },
               { ...ids, type: 'browser-otp-prepare-ready' },
               { ...ids, type: 'browser-otp-uncertain', reason: 'network-error' }
             ];
@@ -170,21 +178,14 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
   it.each(['linuxdo', 'nodeseek', 'yaohuo'] as const)(
     'retries only the identity read after a submitted %s login',
     (site) => {
-      const base = createCustomLoginState({
-        site,
-        sessionId: 'session',
-        entryMode: 'account',
-        baseline: anonymousBaseline(site)
-      });
       const ids = { sessionId: 'session', attemptId: 'submitted' };
-      const receipt = { kind: 'credential-submit' as const, site, enteredAccount: 'alice' };
-      const verifying = {
-        ...base,
+      const submitted = reduceCustomLoginState(submitLoginForm(site, ids), { type: 'stage2-dispatched', ...ids });
+      const receipt = { kind: 'uncertain' as const, site, enteredAccount: 'alice', reason: 'network-error' };
+      const verifying = reduceCustomLoginState(submitted, {
+        type: 'stage2-submit-completed',
         ...ids,
-        phase: 'verifying' as const,
-        pendingReceipt: receipt,
-        returnPhaseOnUnconfirmed: 'custom_form' as const
-      };
+        receipt
+      });
       const pending = reduceCustomLoginState(verifying, {
         type: 'verify-resolved',
         ...ids,
@@ -210,19 +211,11 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
     (failedPhase) => {
       const site = 'linuxdo';
       const ids = { sessionId: 'challenge', attemptId: 'one' };
-      const base = createCustomLoginState({
-        site,
-        entryMode: 'account',
-        sessionId: ids.sessionId,
-        baseline: createUnknownAuthBaseline(site)
-      });
-      const verifying = {
-        ...base,
+      const verifying = reduceCustomLoginState(submitLoginForm(site, ids), {
         ...ids,
-        phase: 'verifying' as const,
-        pendingReceipt: { kind: 'uncertain' as const, site: 'linuxdo' as const },
-        returnPhaseOnUnconfirmed: 'custom_form' as const
-      };
+        type: 'stage2-submit-completed',
+        receipt: { kind: 'uncertain', site, reason: 'network-error' }
+      });
       const blocked = {
         ...ids,
         type: 'verify-resolved' as const,
@@ -356,72 +349,34 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
     }
   });
 
-  it('returns confirmed-reauth when baseline is A, actual is A, and receipt explicitly matches A', () => {
-    const baselineA = confirmedBaseline('yaohuo', '42', 'alice');
-    const userA = makeUser('yaohuo', '42', 'alice');
+  it.each(['ALICE', '42'])('confirms a Yaohuo reauthentication by %s', (enteredAccount) => {
+    const actualUser = makeUser('yaohuo', '42', 'alice');
+    const outcome = evaluateLoginOutcome(
+      confirmedBaseline('yaohuo', '42', 'alice'),
+      { kind: 'credential-submit', site: 'yaohuo', enteredAccount },
+      makeLoggedInReconcile('yaohuo', actualUser, 'same')
+    );
+    expect(outcome).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser });
+  });
 
-    expect(
-      evaluateLoginOutcome(
-        baselineA,
-        { kind: 'credential-submit', site: 'yaohuo', enteredAccount: 'ALICE' },
-        makeLoggedInReconcile('yaohuo', userA, 'same')
-      )
-    ).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser: userA });
-
-    expect(
-      evaluateLoginOutcome(
-        baselineA,
-        { kind: 'credential-submit', site: 'yaohuo', enteredAccount: '42' },
-        makeLoggedInReconcile('yaohuo', userA, 'same')
-      )
-    ).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser: userA });
-
-    const linuxBaseline = confirmedBaseline('linuxdo', '7', 'charlie');
-    const charlie = makeUser('linuxdo', '7', 'charlie');
-    expect(
-      evaluateLoginOutcome(
-        linuxBaseline,
-        { kind: 'discourse-session', site: 'linuxdo', userId: '7', username: 'Charlie' },
-        makeLoggedInReconcile('linuxdo', charlie, 'same')
-      )
-    ).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser: charlie });
-
-    // Real getLinuxDoCurrentUserIdentity sets actualUser.id === username while /session.json returns numeric user.id (#27)
-    const runtimeLinuxUser = makeUser('linuxdo', 'alice', 'alice');
-    const runtimeLinuxBaseline = confirmedBaseline('linuxdo', 'alice', 'alice');
-    expect(
-      evaluateLoginOutcome(
-        runtimeLinuxBaseline,
-        { kind: 'discourse-session', site: 'linuxdo', userId: '7', username: 'Alice' },
-        makeLoggedInReconcile('linuxdo', runtimeLinuxUser, 'same')
-      )
-    ).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser: runtimeLinuxUser });
-
-    // True username mismatch or numeric ID mismatch still fails with discourse-session-mismatch
-    expect(
-      evaluateLoginOutcome(
-        runtimeLinuxBaseline,
-        { kind: 'discourse-session', site: 'linuxdo', userId: '7', username: 'bob' },
-        makeLoggedInReconcile('linuxdo', runtimeLinuxUser, 'same')
-      )
-    ).toMatchObject({
-      kind: 'unconfirmed',
-      confirmed: false,
-      reason: 'discourse-session-mismatch',
-      actualUser: runtimeLinuxUser
-    });
-    expect(
-      evaluateLoginOutcome(
-        linuxBaseline,
-        { kind: 'discourse-session', site: 'linuxdo', userId: '99', username: 'charlie' },
-        makeLoggedInReconcile('linuxdo', charlie, 'same')
-      )
-    ).toMatchObject({
-      kind: 'unconfirmed',
-      confirmed: false,
-      reason: 'discourse-session-mismatch',
-      actualUser: charlie
-    });
+  // The runtime uses a username as the identity even when the login receipt carries a numeric id.
+  it.each([
+    ['7', 'charlie', '7', 'Charlie', true],
+    ['alice', 'alice', '7', 'Alice', true],
+    ['alice', 'alice', '7', 'bob', false],
+    ['7', 'charlie', '99', 'charlie', false]
+  ] as const)('matches linux.do identity %s (%s) against receipt %s (%s)', (id, name, userId, username, matches) => {
+    const actualUser = makeUser('linuxdo', id, name);
+    const outcome = evaluateLoginOutcome(
+      confirmedBaseline('linuxdo', id, name),
+      { kind: 'discourse-session', site: 'linuxdo', userId, username },
+      makeLoggedInReconcile('linuxdo', actualUser, 'same')
+    );
+    expect(outcome).toMatchObject(
+      matches
+        ? { kind: 'confirmed-reauth', confirmed: true, actualUser }
+        : { kind: 'unconfirmed', confirmed: false, reason: 'discourse-session-mismatch', actualUser }
+    );
   });
 
   it('returns ambiguous-baseline-account when baseline is missing or unknown and receipt is otp-redirected or uncertain', () => {
@@ -483,7 +438,6 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
       reason: 'discourse-session-mismatch'
     });
 
-    // Logged out session -> still-logged-out
     expect(
       evaluateLoginOutcome(loggedOutBaseline, null, {
         status: 'anonymous',
@@ -491,7 +445,6 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
       })
     ).toEqual({ kind: 'still-logged-out', confirmed: false });
 
-    // Stale & unknown reconcile -> unconfirmed
     expect(evaluateLoginOutcome(loggedOutBaseline, null, { status: 'stale' })).toEqual({
       kind: 'unconfirmed',
       confirmed: false,
@@ -534,7 +487,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
       sessionId: 's1',
       notice: { tone: 'warning', message: '人机验证加载超时' }
     });
-    // Inline Turnstile completes -> stays in custom_form (inline_ready), ZERO transition to Stage 2
+    // The user must still submit the form after Turnstile completes.
     state = reduceCustomLoginState(state, {
       type: 'inline-captcha-ready',
       sessionId: 's1',
@@ -543,13 +496,9 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(state.phase).toBe('custom_form');
     expect(state.notice).toBeNull();
-    if (state.phase === 'custom_form') {
-      expect(state.formSubstate).toBe('inline_ready');
-      expect(state.inlineCaptcha?.token).toBe('cf-token-1');
-    }
+    if (state.phase === 'custom_form') expect(state.inlineCaptcha?.token).toBe('cf-token-1');
     expect(canSubmitCustomLoginForm(state)).toBe(true);
 
-    // Explicit user submit click now transitions to clean_submit_stage2
     const previousGen = state.inlineCaptchaGeneration;
     state = reduceCustomLoginState(state, {
       type: 'submit-form',
@@ -566,8 +515,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
 
   it('resets inline Turnstile when switching Yaohuo engine and drives Aliyun V3 popup -> Stage 2 -> verifying -> confirmed', () => {
     let state = preparedAccountForm('y1', anonymousBaseline('yaohuo'));
+    const ids = { sessionId: 'y1', attemptId: 'att-ali-1' };
 
-    // Cloudflare inline ready
     state = reduceCustomLoginState(state, {
       type: 'inline-captcha-ready',
       sessionId: 'y1',
@@ -575,21 +524,16 @@ describe('customLoginMachine explicit transitions & guards', () => {
       captcha: { provider: 'turnstile', token: 'yh-cf-1', obtainedAt: 1000 }
     });
     expect(state.phase).toBe('custom_form');
-    if (state.phase === 'custom_form') expect(state.formSubstate).toBe('inline_ready');
+    expect(canSubmitCustomLoginForm(state)).toBe(true);
 
-    // Switch to Aliyun resets inline state & bumps generation
     const oldGen = state.inlineCaptchaGeneration;
     state = reduceCustomLoginState(state, { type: 'select-yaohuo-engine', sessionId: 'y1', engine: 'aliyun' });
     expect(state.phase).toBe('custom_form');
     expect(state.yaohuoEngine).toBe('aliyun');
     expect(state.inlineCaptchaGeneration).toBe(oldGen + 1);
-    if (state.phase === 'custom_form') {
-      expect(state.formSubstate).toBe('form_idle');
-      expect(state.inlineCaptcha).toBeNull();
-    }
+    if (state.phase === 'custom_form') expect(state.inlineCaptcha).toBeNull();
     expect(getCustomLoginPopupProvider('yaohuo', state.yaohuoEngine)).toBe('aliyun');
 
-    // Stale Turnstile token from old generation is ignored
     const afterStaleInline = reduceCustomLoginState(state, {
       type: 'inline-captcha-ready',
       sessionId: 'y1',
@@ -598,21 +542,17 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(afterStaleInline).toBe(state);
 
-    // User clicks submit -> opens captcha_popup_stage1 (aliyun)
     state = reduceCustomLoginState(state, {
       type: 'submit-form',
-      sessionId: 'y1',
-      attemptId: 'att-ali-1',
+      ...ids,
       enteredAccount: '42'
     });
     expect(state.phase).toBe('captcha_popup_stage1');
     if (state.phase === 'captcha_popup_stage1') expect(state.provider).toBe('aliyun');
 
-    // Clean userDismiss returns to custom_form without error notice
     const dismissed = reduceCustomLoginState(state, {
       type: 'captcha-popup-dismissed',
-      sessionId: 'y1',
-      attemptId: 'att-ali-1'
+      ...ids
     });
     expect(dismissed.phase).toBe('custom_form');
     expect(dismissed.notice).toBeNull();
@@ -620,8 +560,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     // Aliyun success -> clean_submit_stage2 with waiting label
     state = reduceCustomLoginState(state, {
       type: 'captcha-popup-succeeded',
-      sessionId: 'y1',
-      attemptId: 'att-ali-1',
+      ...ids,
       captchaPayload: { provider: 'aliyun', captchaVerifyParam: '{"sig":"ok"}', obtainedAt: 3000 }
     });
     expect(state.phase).toBe('clean_submit_stage2');
@@ -630,8 +569,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     // Stage 2 completes -> verifying -> confirmed
     state = reduceCustomLoginState(state, {
       type: 'stage2-submit-completed',
-      sessionId: 'y1',
-      attemptId: 'att-ali-1',
+      ...ids,
       receipt: { kind: 'credential-submit', site: 'yaohuo', enteredAccount: '42' }
     });
     expect(state.phase).toBe('verifying');
@@ -640,8 +578,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     const yhUser = makeUser('yaohuo', '42', 'yh_alice');
     state = reduceCustomLoginState(state, {
       type: 'verify-resolved',
-      sessionId: 'y1',
-      attemptId: 'att-ali-1',
+      ...ids,
       reconciled: makeLoggedInReconcile('yaohuo', yhUser, 'changed')
     });
     expect(state.phase).toBe('confirmed');
@@ -651,10 +588,11 @@ describe('customLoginMachine explicit transitions & guards', () => {
     }
   });
 
-  it('tracks linux.do Path B OTP preparation, redemption, session_init, authoritative confirmation, and independent revokeStatus', () => {
-    let state = preparedAccountForm('ld-1', confirmedBaseline('linuxdo', '1', 'alice'));
+  it('confirms a linux.do account switch only after OTP redemption, initialization and identity check', () => {
+    const baseline = confirmedBaseline('linuxdo', '1', 'alice');
+    let state = preparedAccountForm('ld-1', baseline);
+    const ids = { sessionId: 'ld-1', attemptId: 'otp-1' };
 
-    // Blocked when proxy is enabled
     const blockedByProxy = reduceCustomLoginState(state, {
       type: 'start-browser-otp',
       sessionId: 'ld-1',
@@ -664,11 +602,9 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(blockedByProxy.phase).toBe('custom_form');
     expect(blockedByProxy.notice?.message).toContain('应用内代理');
 
-    // Allowed when proxy disabled -> browser_otp_wait
     state = reduceCustomLoginState(state, {
       type: 'start-browser-otp',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1',
+      ...ids,
       proxyEnabled: false
     });
     expect(state.phase).toBe('browser_otp_wait');
@@ -676,8 +612,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     // Foreground timeout shows multi-app coexistence fallback without leaving wait state
     state = reduceCustomLoginState(state, {
       type: 'browser-otp-foreground-timeout',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1'
+      ...ids
     });
     expect(state.phase).toBe('browser_otp_wait');
     if (state.phase === 'browser_otp_wait') expect(state.fallbackVisible).toBe(true);
@@ -685,16 +620,14 @@ describe('customLoginMachine explicit transitions & guards', () => {
     // Claimed -> browser_otp_prepare (0 WebViews, 0 requests)
     state = reduceCustomLoginState(state, {
       type: 'browser-otp-claimed',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1'
+      ...ids,
+      restoredBaseline: baseline
     });
     expect(state.phase).toBe('browser_otp_prepare');
-    if (state.phase === 'browser_otp_prepare') expect(state.substage).toBe('preparing-redemption');
 
     const prepareFailure = {
       type: 'browser-otp-prepare-failed',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1',
+      ...ids,
       message: '已开启代理，停止兑换'
     } as const;
     expect(reduceCustomLoginState(state, prepareFailure)).toMatchObject({
@@ -706,68 +639,55 @@ describe('customLoginMachine explicit transitions & guards', () => {
       notice: { tone: 'error' }
     });
 
-    // Happy path: prepare-ready -> redeem -> redirected -> session_init -> verifying -> confirmed
     state = reduceCustomLoginState(state, {
       type: 'browser-otp-prepare-ready',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1'
+      ...ids
     });
     expect(state.phase).toBe('browser_otp_redeem');
 
     state = reduceCustomLoginState(state, {
       type: 'browser-otp-redirected',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1'
+      ...ids
     });
     expect(state.phase).toBe('session_init');
 
     state = reduceCustomLoginState(state, {
       type: 'session-init-completed',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1'
+      ...ids
     });
     expect(state.phase).toBe('verifying');
 
     const userB = makeUser('linuxdo', '2', 'bob');
     state = reduceCustomLoginState(state, {
       type: 'verify-resolved',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1',
+      ...ids,
       reconciled: makeLoggedInReconcile('linuxdo', userB, 'same')
     });
     expect(state.phase).toBe('confirmed');
     if (state.phase === 'confirmed') {
       expect(state.outcome.kind).toBe('confirmed-switch');
       expect(state.confirmedUser).toEqual(userB);
-      expect(state.revokeStatus).toBeUndefined();
-    }
-
-    // Independent revoke failure NEVER overwrites or unconfirms confirmed login
-    const afterRevokeFailed = reduceCustomLoginState(state, {
-      type: 'otp-revoke-settled',
-      sessionId: 'ld-1',
-      attemptId: 'otp-1',
-      revokeStatus: 'failed'
-    });
-    expect(afterRevokeFailed.phase).toBe('confirmed');
-    expect(afterRevokeFailed.revokeStatus).toBe('failed');
-    if (afterRevokeFailed.phase === 'confirmed') {
-      expect(afterRevokeFailed.confirmedUser).toEqual(userB);
-      expect(afterRevokeFailed.outcome.kind).toBe('confirmed-switch');
     }
   });
 
-  it('opens CF recovery directly in the legacy WebView and blocks returning to the form', () => {
-    let cfState = createCustomLoginState({
-      sessionId: 'cf-1',
+  it.each(['account', 'fill'] as const)('keeps the %s login blocked after a preparation failure', (entryMode) => {
+    const sessionId = 'initial';
+    const initial = createCustomLoginState({
+      sessionId,
       site: 'linuxdo',
-      entryMode: 'cf-recovery',
+      entryMode,
       baseline: createUnknownAuthBaseline('linuxdo')
     });
-    cfState = reduceCustomLoginState(cfState, { type: 'prepare-ready', sessionId: 'cf-1', attemptId: 'cf-att' });
-    expect(cfState.phase).toBe('legacy_webview');
-    const blockedBack = reduceCustomLoginState(cfState, { type: 'legacy-webview-back-to-form', sessionId: 'cf-1' });
-    expect(blockedBack.phase).toBe('legacy_webview');
+    const ready = { type: 'prepare-ready' as const, sessionId };
+    const open = { type: 'open-site-login-webview' as const, sessionId, attemptId: 'web' };
+    expect(reduceCustomLoginState(initial, open)).toBe(initial);
+    const failed = reduceCustomLoginState(initial, { type: 'prepare-failed', sessionId, message: '交接未完成' });
+    expect(failed).toMatchObject({ phase: 'preparing', preparationError: '交接未完成' });
+    expect(reduceCustomLoginState(failed, ready)).toBe(failed);
+    expect(reduceCustomLoginState(failed, open)).toBe(failed);
+    const form = reduceCustomLoginState(initial, ready);
+    expect(form.phase).toBe('custom_form');
+    expect(reduceCustomLoginState(form, open).phase).toBe('site_login_webview');
   });
 
   it('ignores stale cold-start OTP callbacks and confirms only the approved ambiguous account', () => {
@@ -775,12 +695,17 @@ describe('customLoginMachine explicit transitions & guards', () => {
       sessionId: 'cold-1',
       site: 'linuxdo',
       entryMode: 'cold-start-otp',
+      attemptId: 'cold-att-1',
       baseline: createUnknownAuthBaseline('linuxdo')
     });
+    expect(coldState.phase).toBe('browser_otp_prepare');
+    expect(reduceCustomLoginState(coldState, { type: 'prepare-ready', sessionId: 'cold-1' })).toBe(coldState);
+    expect(
+      reduceCustomLoginState(coldState, { type: 'browser-otp-prepare-ready', sessionId: 'cold-1', attemptId: 'stale' })
+    ).toBe(coldState);
     coldState = reduceCustomLoginState(coldState, {
-      type: 'prepare-ready',
+      type: 'browser-otp-prepare-ready',
       sessionId: 'cold-1',
-      target: 'browser_otp_redeem',
       attemptId: 'cold-att-1'
     });
     expect(coldState.phase).toBe('browser_otp_redeem');
@@ -834,7 +759,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
 
   it('uses the selected two-factor method and ignores a successful receipt after cancellation', () => {
     const ids = { sessionId: 'ld-2', attemptId: 'ld-att-1' };
-    const submitted = submitLinuxDoForm(ids, 'hc-tok');
+    const submitted = submitLoginForm('linuxdo', ids);
     let ld2fa = reduceCustomLoginState(submitted, {
       type: 'stage2-require-2fa',
       ...ids,
@@ -883,10 +808,14 @@ describe('customLoginMachine explicit transitions & guards', () => {
 
   it('returns to the legacy WebView when identity verification still finds a logged-out session', () => {
     let legacy = preparedAccountForm('leg-1', anonymousBaseline('nodeseek'));
-    legacy = reduceCustomLoginState(legacy, { type: 'open-legacy-webview', sessionId: 'leg-1', attemptId: 'leg-att' });
-    expect(legacy.phase).toBe('legacy_webview');
     legacy = reduceCustomLoginState(legacy, {
-      type: 'legacy-webview-login-detected',
+      type: 'open-site-login-webview',
+      sessionId: 'leg-1',
+      attemptId: 'leg-att'
+    });
+    expect(legacy.phase).toBe('site_login_webview');
+    legacy = reduceCustomLoginState(legacy, {
+      type: 'site-login-webview-login-detected',
       sessionId: 'leg-1',
       attemptId: 'leg-att',
       needsSessionInit: false
@@ -901,13 +830,13 @@ describe('customLoginMachine explicit transitions & guards', () => {
         session: { site: 'nodeseek', status: 'anonymous', cookieSummary: [], isVerifying: false }
       }
     });
-    expect(legacy.phase).toBe('legacy_webview');
+    expect(legacy.phase).toBe('site_login_webview');
     expect(legacy.lastOutcome?.kind).toBe('still-logged-out');
   });
 
   it('routes Stage 2 rejection, Discourse success and a legacy challenge to their respective surfaces', () => {
     const ids = { sessionId: 's2-1', attemptId: 's2-a1' };
-    const s2 = submitLinuxDoForm(ids, 'hc-1');
+    const s2 = submitLoginForm('linuxdo', ids);
     const genBeforeReject = s2.inlineCaptchaGeneration;
     const rejected = reduceCustomLoginState(s2, {
       type: 'stage2-rejected',
@@ -929,7 +858,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(challenge.phase).toBe('access_challenge');
     expect(reduceCustomLoginState(challenge, { type: 'check-after-challenge', ...ids })).toBe(challenge);
     const returned = reduceCustomLoginState(challenge, {
-      type: 'legacy-webview-back-to-form',
+      type: 'site-login-webview-back-to-form',
       sessionId: ids.sessionId
     });
     expect(returned).toMatchObject({
@@ -938,6 +867,9 @@ describe('customLoginMachine explicit transitions & guards', () => {
       inlineCaptchaGeneration: genBeforeReject + 1
     });
     const sent = reduceCustomLoginState(s2, { type: 'stage2-access-challenge', ...ids, writeSent: true });
+    expect(reduceCustomLoginState(sent, { type: 'site-login-webview-back-to-form', sessionId: ids.sessionId })).toBe(
+      sent
+    );
     expect(reduceCustomLoginState(sent, { type: 'check-after-challenge', ...ids }).phase).toBe('verifying');
   });
 
@@ -952,8 +884,9 @@ describe('customLoginMachine explicit transitions & guards', () => {
     const first = { sessionId: 'otp-2', attemptId: 'w-1' };
     const second = { sessionId: 'otp-2', attemptId: 'w-2' };
     const reopening = reduceCustomLoginState(otp, { type: 'browser-otp-reopen-started', ...first });
-    expect(reduceCustomLoginState(reopening, { type: 'browser-otp-claimed', ...first })).toBe(reopening);
-    expect(reduceCustomLoginState(reopening, { type: 'browser-otp-claimed', ...second })).toBe(reopening);
+    const claimed = { type: 'browser-otp-claimed' as const, restoredBaseline: otp.baseline };
+    expect(reduceCustomLoginState(reopening, { ...claimed, ...first })).toBe(reopening);
+    expect(reduceCustomLoginState(reopening, { ...claimed, ...second })).toBe(reopening);
     expect(reduceCustomLoginState(reopening, { type: 'browser-otp-cancel-wait', sessionId: 'otp-2' }).phase).toBe(
       'custom_form'
     );
@@ -961,8 +894,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(reduceCustomLoginState(reopening, { ...reopened, attemptId: 'stale' })).toBe(reopening);
     otp = reduceCustomLoginState(reopening, reopened);
     expect(otp.attemptId).toBe('w-2');
-    expect(reduceCustomLoginState(otp, { type: 'browser-otp-claimed', ...first })).toBe(otp);
-    expect(reduceCustomLoginState(otp, { type: 'browser-otp-claimed', ...second }).phase).toBe('browser_otp_prepare');
+    expect(reduceCustomLoginState(otp, { ...claimed, ...first })).toBe(otp);
+    expect(reduceCustomLoginState(otp, { ...claimed, ...second }).phase).toBe('browser_otp_prepare');
     expect(
       reduceCustomLoginState(otp, { type: 'browser-otp-switch-github', sessionId: 'otp-2', attemptId: 'gh-2' }).phase
     ).toBe('github_oauth');
@@ -977,13 +910,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
       sessionId: 'cp-1',
       site: 'linuxdo',
       entryMode: 'cold-start-otp',
-      baseline: createUnknownAuthBaseline('linuxdo')
-    });
-    coldPrep = reduceCustomLoginState(coldPrep, {
-      type: 'prepare-ready',
-      sessionId: 'cp-1',
       attemptId: 'cp-att-1',
-      restoredBaseline: anonLinux
+      baseline: anonLinux
     });
     expect(coldPrep.phase).toBe('browser_otp_prepare');
     expect(coldPrep.baseline).toEqual(anonLinux);
@@ -1021,10 +949,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(ns.phase).toBe('custom_form');
     expect(ns.inlineCaptchaGeneration).toBe(initialInlineGen);
     expect(ns.notice).toMatchObject({ tone: 'warning', message: '验证超时' });
-    if (ns.phase === 'custom_form') {
-      expect(ns.formSubstate).toBe('form_idle');
-      expect(ns.inlineCaptcha).toBeNull();
-    }
+    expect(canSubmitCustomLoginForm(ns)).toBe(false);
+    if (ns.phase === 'custom_form') expect(ns.inlineCaptcha).toBeNull();
 
     // Explicit remount: true increments inlineCaptchaGeneration and clears notice when provided
     ns = reduceCustomLoginState(ns, {

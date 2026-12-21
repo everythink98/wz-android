@@ -1,14 +1,23 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { forumWriteReceiptKeys } from '@/platform/query/serverState';
+import { endForumWrites, forumWrites } from '@/platform/query/forumWrites';
 import { createNotificationReadReceipt } from './notificationReadReceipt';
 
-const key = forumWriteReceiptKeys.notificationRead('nodeseek', {
-  identityKey: 'nodeseek:7',
-  sessionEpoch: 0,
-  targetKey: 'conversation:9'
-});
-const receiptForView = (client = new QueryClient()) => createNotificationReadReceipt(client, key);
+const receiptForView = (client = new QueryClient()) =>
+  createNotificationReadReceipt(
+    forumWrites(client, { source: 'nodeseek', identityKey: 'nodeseek:7', sessionEpoch: 0 }),
+    'conversation:9'
+  );
+
+function timedReceipt() {
+  vi.useFakeTimers();
+  const receipt = receiptForView();
+  onTestFinished(() => {
+    receipt.cancel();
+    vi.useRealTimers();
+  });
+  return receipt;
+}
 
 it('only schedules newly arrived private message IDs after a dispatched receipt is canceled', () => {
   const client = new QueryClient();
@@ -35,10 +44,13 @@ it('does not restore a cleared session receipt when the earlier view settles or 
   const attempt = owner.begin()!;
   attempt.dispatch.mayHaveSent = true;
   client.clear();
+  expect(receiptForView(client).begin()).toBeNull();
+  endForumWrites(client, 'nodeseek');
   owner.completed(attempt, { confirmed: true });
   owner.cancel();
   expect(receiptForView(client).phase).toBe('idle');
-  expect(client.getQueryData(key)).toBeUndefined();
+  expect(owner.begin()).toBeNull();
+  expect(owner.canMarkAutomatically()).toBe(false);
 });
 
 describe('private-topic read receipt', () => {
@@ -91,23 +103,17 @@ describe('private-topic read receipt', () => {
   );
 
   it('schedules fresh higher floors without automatically replaying the lost timing', () => {
-    vi.useFakeTimers();
-    const receipt = receiptForView();
+    const receipt = timedReceipt();
     const ready = vi.fn();
-    try {
-      receipt.observePrivatePosts([2], performance.now());
-      vi.advanceTimersByTime(1000);
-      const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
-      receipt.failed(first);
-      receipt.observePrivatePosts([2, 3], performance.now());
-      receipt.schedulePrivateRead(1, ready);
-      vi.advanceTimersByTime(1000);
-      expect(ready).toHaveBeenCalledTimes(1);
-      expect(ready.mock.calls[0]?.[0].timings).toEqual({ 3: 1000 });
-    } finally {
-      receipt.cancel();
-      vi.useRealTimers();
-    }
+    receipt.observePrivatePosts([2], performance.now());
+    vi.advanceTimersByTime(1000);
+    const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
+    receipt.failed(first);
+    receipt.observePrivatePosts([2, 3], performance.now());
+    receipt.schedulePrivateRead(1, ready);
+    vi.advanceTimersByTime(1000);
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(ready.mock.calls[0]?.[0].timings).toEqual({ 3: 1000 });
   });
 
   it('shares confirmed floors across mounts without sharing unfinished viewport time', () => {
@@ -126,91 +132,73 @@ describe('private-topic read receipt', () => {
   });
 
   it.each([4000, 4999, 5001, 7965])('counts only new dwell for manual retry after refocus at %i ms', (at) => {
-    vi.useFakeTimers();
-    const receipt = receiptForView();
+    const receipt = timedReceipt();
     const automatic = vi.fn();
-    try {
-      receipt.observePrivatePosts([2], performance.now());
-      vi.advanceTimersByTime(1000);
-      const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
-      receipt.failed(first);
-      receipt.cancel();
-      vi.advanceTimersByTime(at - performance.now());
-      receipt.observePrivatePosts([2], performance.now());
-      receipt.schedulePrivateRead(1, automatic);
-      vi.advanceTimersByTime(999);
-      expect(receipt.privateTopicTimings(1, performance.now())).toBeUndefined();
-      vi.advanceTimersByTime(1);
-      expect(receipt.privateTopicTimings(1, performance.now())).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
-      expect(automatic).not.toHaveBeenCalled();
-    } finally {
-      receipt.cancel();
-      vi.useRealTimers();
-    }
+    receipt.observePrivatePosts([2], performance.now());
+    vi.advanceTimersByTime(1000);
+    const first = receipt.begin(receipt.privateTopicTimings(1, performance.now()))!;
+    receipt.failed(first);
+    receipt.cancel();
+    vi.advanceTimersByTime(at - performance.now());
+    receipt.observePrivatePosts([2], performance.now());
+    receipt.schedulePrivateRead(1, automatic);
+    vi.advanceTimersByTime(999);
+    expect(receipt.privateTopicTimings(1, performance.now())).toBeUndefined();
+    vi.advanceTimersByTime(1);
+    expect(receipt.privateTopicTimings(1, performance.now())).toEqual({ topicTime: 1000, timings: { 2: 1000 } });
+    expect(automatic).not.toHaveBeenCalled();
   });
 
   it('excludes time while reading is unavailable and resumes from the last visible dwell', () => {
-    vi.useFakeTimers();
-    const receipt = receiptForView();
+    const receipt = timedReceipt();
     const ready = vi.fn();
-    try {
-      receipt.observePrivatePosts([2], performance.now());
-      receipt.schedulePrivateRead(1, ready);
-      vi.advanceTimersByTime(400);
-      receipt.stopPrivateReading();
-      vi.advanceTimersByTime(3000);
-      receipt.schedulePrivateRead(1, ready);
-      expect(ready).not.toHaveBeenCalled();
-      receipt.observePrivatePosts([2], performance.now());
-      receipt.schedulePrivateRead(1, ready);
-      vi.advanceTimersByTime(599);
-      expect(ready).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(1);
-      expect(ready).toHaveBeenCalledTimes(1);
-    } finally {
-      receipt.cancel();
-      vi.useRealTimers();
-    }
+    receipt.observePrivatePosts([2], performance.now());
+    receipt.schedulePrivateRead(1, ready);
+    vi.advanceTimersByTime(400);
+    receipt.stopPrivateReading();
+    vi.advanceTimersByTime(3000);
+    receipt.schedulePrivateRead(1, ready);
+    expect(ready).not.toHaveBeenCalled();
+    receipt.observePrivatePosts([2], performance.now());
+    receipt.schedulePrivateRead(1, ready);
+    vi.advanceTimersByTime(599);
+    expect(ready).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(ready).toHaveBeenCalledTimes(1);
   });
 
   it('sleeps until an unread floor is due and has no wakeup when hidden, pending or already read', () => {
-    vi.useFakeTimers();
-    const receipt = receiptForView();
+    const receipt = timedReceipt();
     const ready = vi.fn();
     const see = (floors: number[]) => {
       receipt.observePrivatePosts(floors, performance.now());
       receipt.schedulePrivateRead(1, ready);
     };
-    try {
-      see([1]);
-      expect(vi.getTimerCount()).toBe(0);
-      see([2]);
-      expect(vi.getTimerCount()).toBe(1);
-      vi.advanceTimersByTime(400);
-      see([]);
-      expect(vi.getTimerCount()).toBe(0);
-      vi.advanceTimersByTime(3000);
-      see([2]);
-      vi.advanceTimersByTime(599);
-      expect(ready).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(1);
-      expect(ready).toHaveBeenCalledTimes(1);
-      expect(vi.getTimerCount()).toBe(0);
-      const attempt = receipt.begin(receipt.privateTopicTimings(1))!;
-      see([3]);
-      expect(vi.getTimerCount()).toBe(0);
-      vi.advanceTimersByTime(1200);
-      receipt.completed(attempt, { confirmed: true, remainingUnread: true });
-      expect(ready).toHaveBeenCalledTimes(2);
-      const next = receipt.begin(receipt.privateTopicTimings(1))!;
-      receipt.failed(next);
-      see([3]);
-      expect(vi.getTimerCount()).toBe(0);
-      expect(ready).toHaveBeenCalledTimes(2);
-    } finally {
-      receipt.cancel();
-      vi.useRealTimers();
-    }
+    see([1]);
+    expect(vi.getTimerCount()).toBe(0);
+    see([2]);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(400);
+    see([]);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(3000);
+    see([2]);
+    vi.advanceTimersByTime(599);
+    expect(ready).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    const attempt = receipt.begin(receipt.privateTopicTimings(1))!;
+    see([3]);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(1200);
+    receipt.completed(attempt, { confirmed: true, remainingUnread: true });
+    expect(ready).toHaveBeenCalledTimes(2);
+    const next = receipt.begin(receipt.privateTopicTimings(1))!;
+    receipt.failed(next);
+    see([3]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(ready).toHaveBeenCalledTimes(2);
   });
 
   it('records dwell only on visible unread floors of the current visit', () => {

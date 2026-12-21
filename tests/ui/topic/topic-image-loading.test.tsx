@@ -1,9 +1,9 @@
+import { AuthenticatedMedia } from '../../helpers/media';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createRoot } from 'test-renderer';
 import { TopicAudioSessionProvider, useTopicAudioControl } from '@/features/topic/media/TopicAudioSession';
 import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/media/mediaPlaybackSession';
-import { mockFetchSvgDocument } from '../svgDocumentFixture';
 import { createImageTouch } from '../imageTouchFixture';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { useLayoutEffect } from 'react';
@@ -57,6 +57,15 @@ import {
   publishReadNetworkRuntimeRotation
 } from '@/platform/network/readNetworkRuntime';
 import {
+  type FetchSpy,
+  rotateNodeSeekRuntime,
+  setupSvgRenderer,
+  svgPosterUrl,
+  svgResponse,
+  withFakeMediaTimers,
+  withMockFetch
+} from './mediaFixture';
+import {
   TopicBodyMediaCoordinatorProvider,
   TopicBodyMediaRowBoundary,
   useTopicBodyMediaLease,
@@ -75,9 +84,7 @@ const mockExpoImageProps = jest.fn<(props: MockExpoImageProps) => void>();
 const mockFlashListLayout = jest.fn();
 const mockUseImage = jest.fn();
 let mockVideoStatus = 'idle';
-let mockVideoPlaying = false;
 let mockVideoBufferedPosition = 0;
-let mockVideoCurrentTime = 0;
 let mockVideoDuration = 0;
 let mockVideoTrack: { size: { height: number; width: number } } | null = null;
 let mockReleasedVideoPlayerAccesses = 0;
@@ -86,14 +93,10 @@ const mockReplaceMediaSource = jest.fn(function (this: MockVideoPlayer, _source:
   return this;
 });
 let mockVideoSurfaceReady = true;
-function createMockManualVideoPlayer(_source: unknown) {
+function createMockManualVideoPlayer() {
   let released = false;
   let interval = 0;
-  let currentTime = mockVideoCurrentTime;
-  let duration = mockVideoDuration;
-  let playing = mockVideoPlaying;
-  let source: unknown = null;
-  let status = 'idle';
+  let currentTime = 0;
   const listeners = new Map<string, Set<(payload?: never) => void>>();
   const emit = (eventName: string, payload?: unknown) => {
     for (const listener of listeners.get(eventName) || []) listener(payload as never);
@@ -111,26 +114,17 @@ function createMockManualVideoPlayer(_source: unknown) {
     set currentTime(value: number) {
       currentTime = value;
     },
-    get duration() {
-      return duration;
-    },
+    duration: mockVideoDuration,
+    playing: false,
+    source: null as unknown,
+    status: 'idle',
     emit,
-    pause: jest.fn(() => {
-      playing = false;
-      emit('playingChange', { isPlaying: false });
-    }),
-    play: jest.fn(() => {
-      playing = true;
-      emit('playingChange', { isPlaying: true });
-    }),
+    pause: jest.fn(() => setPlaying(false)),
+    play: jest.fn(() => setPlaying(true)),
     replay: jest.fn(() => {
-      currentTime = 0;
-      playing = true;
-      emit('playingChange', { isPlaying: true });
+      player.currentTime = 0;
+      setPlaying(true);
     }),
-    get playing() {
-      return playing;
-    },
     get bufferedPosition() {
       return mockVideoBufferedPosition;
     },
@@ -140,20 +134,14 @@ function createMockManualVideoPlayer(_source: unknown) {
     }),
     replaceAsync: jest.fn(async (nextSource: unknown) => {
       mockReplaceMediaSource.call(player, nextSource);
-      source = nextSource;
-      currentTime = mockVideoCurrentTime;
-      duration = mockVideoDuration;
-      playing = mockVideoPlaying;
-      status = mockVideoStatus;
-      emit('statusChange', { status });
+      player.source = nextSource;
+      player.currentTime = 0;
+      player.duration = mockVideoDuration;
+      player.playing = false;
+      player.status = mockVideoStatus;
+      emit('statusChange', { status: player.status });
     }),
-    get source() {
-      return source;
-    },
     staysActiveInBackground: false,
-    get status() {
-      return status;
-    },
     get timeUpdateEventInterval() {
       return interval;
     },
@@ -165,10 +153,14 @@ function createMockManualVideoPlayer(_source: unknown) {
       interval = value;
     }
   };
+  function setPlaying(isPlaying: boolean): void {
+    player.playing = isPlaying;
+    emit('playingChange', { isPlaying });
+  }
   return player;
 }
 const mockCreateVideoPlayer = jest.fn((source: unknown) => {
-  const player = createMockManualVideoPlayer(null);
+  const player = createMockManualVideoPlayer();
   if (source !== null) void player.replaceAsync(source);
   return player;
 });
@@ -180,14 +172,6 @@ jest.mock('@/platform/android/androidWebViewUserAgent', () => ({
   getDefaultAndroidWebViewUserAgent: () => mockGetDefaultUserAgent()
 }));
 
-const svgPosterUrl = 'file:///cache/complex-svg-poster.png';
-const mockRenderSvgPoster = jest.fn(async (_svgBase64: string, _cacheKey: string) => ({
-  documentHeight: 1025,
-  documentWidth: 920,
-  height: 1025,
-  uri: svgPosterUrl,
-  width: 920
-}));
 const mockWebView = jest.fn((_props: unknown): React.ReactElement | null => null);
 const mockVideoView = jest.fn((_props: unknown) => null);
 const mockInlineImageGetSize = jest.spyOn(Image, 'getSizeWithHeaders').mockImplementation(() => undefined);
@@ -256,6 +240,19 @@ function videoSourceWasSet(uri: string) {
 
 function firstCreatedPlayer() {
   return mockCreateVideoPlayer.mock.results[0]!.value as MockVideoPlayer;
+}
+function waitForSources(count = 1, player?: MockVideoPlayer) {
+  return waitFor(() => expect(player?.replaceAsync ?? mockReplaceMediaSource).toHaveBeenCalledTimes(count));
+}
+async function preparedPlayer() {
+  await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
+  const player = firstCreatedPlayer();
+  await waitForSources(1, player);
+  return player;
+}
+function readyMedia(duration: number) {
+  mockVideoStatus = 'readyToPlay';
+  mockVideoDuration = duration;
 }
 
 function replacedPlayer(index = 0) {
@@ -326,13 +323,20 @@ function pngLoadEvent(
   return { cacheType, source: { height, mediaType: 'image/png', url, width } };
 }
 
+function displayImage(image: MockExpoImageProps | string) {
+  return act(() => (typeof image === 'string' ? latestImageProps(image) : image).onDisplay?.());
+}
+function failImage(image: MockExpoImageProps | string, error: string) {
+  return act(() => (typeof image === 'string' ? latestImageProps(image) : image).onError?.({ error }));
+}
+
 async function loadAndDisplayImage(
   props: MockExpoImageProps,
   dimensions = { height: 240, width: 320 },
   cacheType: 'none' | 'disk' | 'memory' = 'none'
 ) {
   await act(() => props.onLoad?.(pngLoadEvent(props.source?.uri || '', cacheType, dimensions)));
-  await act(() => props.onDisplay?.());
+  await displayImage(props);
 }
 
 function emitTimeUpdate(player: MockVideoPlayer, currentTime: number, bufferedPosition: number) {
@@ -345,27 +349,6 @@ function emitTimeUpdate(player: MockVideoPlayer, currentTime: number, bufferedPo
       currentTime
     });
   });
-}
-
-async function withFakeMediaTimers(run: () => Promise<void>, systemTime?: number) {
-  jest.useFakeTimers();
-  if (systemTime !== undefined) jest.setSystemTime(systemTime);
-  try {
-    await run();
-  } finally {
-    jest.useRealTimers();
-  }
-}
-
-type FetchSpy = jest.SpiedFunction<typeof global.fetch>;
-
-async function withMockFetch(run: (spy: FetchSpy) => Promise<void>) {
-  const fetchSpy = jest.spyOn(global, 'fetch');
-  try {
-    await run(fetchSpy);
-  } finally {
-    fetchSpy.mockRestore();
-  }
 }
 
 function pendingSvgResponse() {
@@ -388,11 +371,11 @@ function withPendingSvgFetch(run: (spy: FetchSpy, resolve: () => Promise<void>) 
   });
 }
 
-async function withMockWebView(
-  implementation: (props: unknown) => React.ReactElement | null,
-  run: () => Promise<void>
-) {
-  mockWebView.mockImplementation(implementation);
+async function withMockWebView(run: () => Promise<void>) {
+  mockWebView.mockImplementation((props) => {
+    if (!props || typeof props !== 'object') throw new Error('Expected WebView props');
+    return <View {...props} />;
+  });
   try {
     await run();
   } finally {
@@ -456,11 +439,11 @@ jest.mock('expo', () => ({
     return eventName === 'statusChange'
       ? { status: player.source === null ? 'idle' : mockVideoStatus }
       : eventName === 'playingChange'
-        ? { isPlaying: mockVideoPlaying }
+        ? { isPlaying: false }
         : eventName === 'videoTrackChange'
           ? { videoTrack: mockVideoTrack }
           : eventName === 'timeUpdate'
-            ? { bufferedPosition: mockVideoBufferedPosition, currentTime: mockVideoCurrentTime }
+            ? { bufferedPosition: mockVideoBufferedPosition, currentTime: 0 }
             : initialValue;
   })
 }));
@@ -550,13 +533,14 @@ const topic: TopicDetail = {
   url: 'https://yaohuo.me/bbs-1.html'
 };
 
+function mediaDiagnostics(source: 'nodeseek' | 'yaohuo', topicRef: string, networkMediaCount = 1) {
+  return {
+    diagnosticSession: { source, topicRef, networkMediaCount, plannedRowCount: 1 },
+    onDiagnosticFinish: jest.fn((_aggregate: unknown) => undefined)
+  };
+}
 function nodeSeekMediaSession(topicRef: string, networkMediaCount = 1) {
   return { source: 'nodeseek' as const, topicRef, networkMediaCount, plannedRowCount: 1 };
-}
-
-function rotateNodeSeekRuntime() {
-  const before = getReadNetworkRuntimeSnapshot();
-  return act(() => publishReadNetworkRuntimeRotation(before.generation + 1, 'nodeseek'));
 }
 
 function advanceMediaTimers(milliseconds: number) {
@@ -587,29 +571,14 @@ function MediaViewportRow({
 }
 
 function MediaCoordinatorRows({
-  active = true,
-  diagnosticSession,
-  paused = false,
   rows,
-  visibleRowKeys,
-  viewportRowKeys
-}: {
-  active?: boolean;
-  diagnosticSession?: React.ComponentProps<typeof TopicBodyMediaCoordinatorProvider>['diagnosticSession'];
-  paused?: boolean;
+  ...props
+}: Omit<React.ComponentProps<typeof MediaViewportRow>, 'children' | 'rowKey'> & {
   rows: readonly { content: React.ReactNode; rowKey: string }[];
-  visibleRowKeys?: readonly string[];
-  viewportRowKeys?: readonly string[];
 }) {
   const keys = rows.map((row) => row.rowKey);
   return (
-    <TopicBodyMediaCoordinatorProvider
-      active={active}
-      diagnosticSession={diagnosticSession}
-      paused={paused}
-      visibleRowKeys={visibleRowKeys ?? keys}
-      viewportRowKeys={viewportRowKeys ?? keys}
-    >
+    <TopicBodyMediaCoordinatorProvider active paused={false} visibleRowKeys={keys} viewportRowKeys={keys} {...props}>
       {rows.map(({ content, rowKey }) => (
         <TopicBodyMediaRowBoundary key={rowKey} rowKey={rowKey}>
           {content}
@@ -627,12 +596,13 @@ function renderMediaRow(
   return render(
     <MediaViewportRow rowKey={rowKey} {...props}>
       {children}
-    </MediaViewportRow>
+    </MediaViewportRow>,
+    { wrapper: AuthenticatedMedia }
   );
 }
 
 function renderImageHarness(props?: React.ComponentProps<typeof TopicImageHarness>) {
-  return render(<TopicImageHarness {...props} />);
+  return render(<TopicImageHarness {...props} />, { wrapper: AuthenticatedMedia });
 }
 
 function renderImageInRow(
@@ -673,7 +643,11 @@ function TopicVideo({
 } & Omit<React.ComponentProps<typeof ForumContentVideo>, 'mediaContext' | 'src' | 'theme'>) {
   return (
     <ForumContentVideo
-      mediaContext={{ contentSource: source, sessionIdentity: `${source ?? 'public'}:${id}` }}
+      mediaContext={{
+        contentSource: source,
+        readLane: source && source !== 'v2ex' ? 'authenticated' : 'public',
+        sessionIdentity: `${source ?? 'public'}:${id}`
+      }}
       src={src}
       theme={theme}
       {...rest}
@@ -716,6 +690,22 @@ function leaseImage(rowKey: string, src: string, alt: string) {
     );
   }
   return { image: <LeaseToggleImage />, setActive: (active: boolean) => setLeaseActive(active) };
+}
+
+function reportImageDimensions(
+  headers: Record<string, string> | undefined,
+  width: number,
+  height: number,
+  sessionId = headers?.['X-WZ-Image-Session']
+) {
+  return act(() =>
+    DeviceEventEmitter.emit('forumImageDimensions', {
+      sessionId,
+      traceId: headers?.['X-WZ-Image-Trace'],
+      width,
+      height
+    })
+  );
 }
 
 function fireInlineLoad(
@@ -909,10 +899,32 @@ function MediaLeaseBlockers({ count }: { count: number }) {
   );
 }
 
-const nodeSeekVideoMediaContext = { contentSource: 'nodeseek' as const, sessionIdentity: 'nodeseek:video-test' };
+const nodeSeekVideoMediaContext = {
+  contentSource: 'nodeseek' as const,
+  readLane: 'authenticated' as const,
+  sessionIdentity: 'nodeseek:video-test'
+};
 
 function CoordinatedVideoHarness({ src }: { src: string }) {
   return <ManagedTopicContentVideo mediaContext={nodeSeekVideoMediaContext} src={src} theme={theme} />;
+}
+
+function playerRow(rendererKey: string, attributes: Record<string, string>, mediaSessionIdentity?: string) {
+  return (
+    <MediaViewportRow rowKey="media-row">
+      <NodeSeekCustomMediaHarness
+        rendererKey={rendererKey}
+        attributes={attributes}
+        mediaSessionIdentity={mediaSessionIdentity}
+      />
+    </MediaViewportRow>
+  );
+}
+
+function renderManagedVideo(id: string) {
+  return renderMediaRow('video-row', <CoordinatedVideoHarness src={`https://cdn.example.com/${id}.mp4`} />, {
+    diagnosticSession: nodeSeekMediaSession(`topic-${id}`)
+  });
 }
 
 const linkCardIconUrl = 'https://img.example.com/link-icon.png';
@@ -922,6 +934,24 @@ const secondStickerUrl = 'https://img.example.com/second-sticker.png';
 const firstBilibiliIframeUrl = 'https://player.bilibili.com/player.html?aid=1';
 const secondBilibiliIframeUrl = 'https://player.bilibili.com/player.html?aid=2';
 
+function renderBeforeTrailingSticker(children: React.ReactNode, rowKey = 'special-media-row') {
+  return renderMediaRow(
+    rowKey,
+    <>
+      <MediaLeaseBlockers count={3} />
+      {children}
+      <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+    </>
+  );
+}
+
+async function loadingVideo(videoUrl: string, topicRef: string) {
+  const diagnostics = mediaDiagnostics('nodeseek', topicRef);
+  mockVideoStatus = 'loading';
+  const screen = await renderMediaRow('video-row', <CoordinatedVideoHarness src={videoUrl} />, diagnostics);
+  await waitFor(() => expect(videoSourceWasSet(videoUrl)).toBe(true));
+  return { screen, onDiagnosticFinish: diagnostics.onDiagnosticFinish };
+}
 function NodeSeekLinkCardHarness() {
   return (
     <NodeSeekCustomMediaHarness
@@ -984,7 +1014,7 @@ function audioRow(src: string, rowKey = 'audio-row') {
 }
 
 function recycledVideoTree(sessionIdentity: string, src: string) {
-  const mediaContext = { contentSource: 'yaohuo' as const, sessionIdentity };
+  const mediaContext = { contentSource: 'yaohuo' as const, readLane: 'authenticated' as const, sessionIdentity };
   const tree = (mounted: boolean) => (
     <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video']}>
       {mounted ? (
@@ -1001,15 +1031,12 @@ const reportSize = { height: 1025, width: 920 };
 const animatedSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><animate attributeName="opacity" /></svg>';
 
-function svgResponse(
-  svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"></svg>',
-  type = 'image/svg+xml'
-) {
-  return new Response(svg, { headers: { 'content-type': type } });
-}
-
 function yaohuoImageIdentity(url: string, epoch: number) {
-  const mediaContext = { contentSource: 'yaohuo', sessionIdentity: `yaohuo:${epoch}` } as const;
+  const mediaContext = {
+    contentSource: 'yaohuo',
+    readLane: 'authenticated' as const,
+    sessionIdentity: `yaohuo:${epoch}`
+  } as const;
   return originalImageDisplayIdentity(imageSourceFromUrl(url, { mediaContext }));
 }
 
@@ -1049,11 +1076,10 @@ it('retains a displayed original across equal rerenders while active revisions e
   }
 });
 
-describe('topic block image loading', () => {
-  let svgRendererDescriptor: PropertyDescriptor | undefined;
+describe('topic media', () => {
+  const mockRenderSvgPoster = setupSvgRenderer();
   let networkProxyDescriptor: PropertyDescriptor | undefined;
   beforeEach(() => {
-    svgRendererDescriptor = Object.getOwnPropertyDescriptor(NativeModules, 'SvgRendererModule');
     networkProxyDescriptor = Object.getOwnPropertyDescriptor(NativeModules, 'NetworkProxyModule');
     defaultMediaSessionIdentity = `test:${expect.getState().currentTestName ?? 'topic-image'}`;
     mockSourceHeaders = undefined;
@@ -1066,9 +1092,7 @@ describe('topic block image loading', () => {
     mockReplaceMediaSource.mockClear();
     mockCreateVideoPlayer.mockClear();
     mockVideoStatus = 'idle';
-    mockVideoPlaying = false;
     mockVideoBufferedPosition = 0;
-    mockVideoCurrentTime = 0;
     mockVideoDuration = 0;
     mockVideoTrack = null;
     mockReleasedVideoPlayerAccesses = 0;
@@ -1076,35 +1100,20 @@ describe('topic block image loading', () => {
     mockReleaseReadNetworkGeneration.mockClear();
     mockGetDefaultUserAgent.mockReset();
     mockGetDefaultUserAgent.mockResolvedValue('native-provider-user-agent');
-    mockRenderSvgPoster.mockClear();
     mockWebView.mockClear();
     mockVideoView.mockClear();
-    Object.defineProperties(NativeModules, {
-      SvgRendererModule: {
-        configurable: true,
-        enumerable: svgRendererDescriptor?.enumerable ?? true,
-        writable: true,
-        value: {
-          fetchSvgDocument: mockFetchSvgDocument,
-          renderPoster: mockRenderSvgPoster,
-          cancelSvgRequest: jest.fn()
-        }
-      },
-      NetworkProxyModule: {
-        configurable: true,
-        enumerable: networkProxyDescriptor?.enumerable ?? true,
-        writable: true,
-        value: {
-          retainReadNetworkGeneration: mockRetainReadNetworkGeneration,
-          releaseReadNetworkGeneration: mockReleaseReadNetworkGeneration
-        }
+    Object.defineProperty(NativeModules, 'NetworkProxyModule', {
+      configurable: true,
+      enumerable: networkProxyDescriptor?.enumerable ?? true,
+      writable: true,
+      value: {
+        retainReadNetworkGeneration: mockRetainReadNetworkGeneration,
+        releaseReadNetworkGeneration: mockReleaseReadNetworkGeneration
       }
     });
   });
 
   afterEach(() => {
-    if (svgRendererDescriptor) Object.defineProperty(NativeModules, 'SvgRendererModule', svgRendererDescriptor);
-    else delete NativeModules.SvgRendererModule;
     if (networkProxyDescriptor) Object.defineProperty(NativeModules, 'NetworkProxyModule', networkProxyDescriptor);
     else delete NativeModules.NetworkProxyModule;
   });
@@ -1200,33 +1209,21 @@ describe('topic block image loading', () => {
   });
 
   it('does not let whitespace-only art consume the remaining media permit', async () => {
-    await renderMediaRow(
-      'special-media-row',
-      <>
-        <MediaLeaseBlockers count={3} />
-        {[' ', '\t', '\n', ' \t '].map((src, index) => (
-          <NodeSeekCustomMediaHarness
-            key={`blank-art-${index}`}
-            rendererKey={FORUM_STICKER_TAG}
-            attributes={{ alt: 'blank art', src }}
-          />
-        ))}
-        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-      </>
+    await renderBeforeTrailingSticker(
+      [' ', '\t', '\n', ' \t '].map((src, index) => (
+        <NodeSeekCustomMediaHarness
+          key={`blank-art-${index}`}
+          rendererKey={FORUM_STICKER_TAG}
+          attributes={{ alt: 'blank art', src }}
+        />
+      ))
     );
 
     await waitFor(() => expect(latestImageProps(trailingStickerUrl)).toBeTruthy());
   });
 
   it('gives link-card icon, thumbnail, and sticker independent image leases', async () => {
-    await renderMediaRow(
-      'special-media-row',
-      <>
-        <MediaLeaseBlockers count={3} />
-        <NodeSeekLinkCardHarness />
-        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-      </>
-    );
+    await renderBeforeTrailingSticker(<NodeSeekLinkCardHarness />);
 
     await waitFor(() => expect(latestImageProps(linkCardIconUrl)).toBeTruthy());
     expect(imageWasRendered(linkCardThumbnailUrl)).toBe(false);
@@ -1238,7 +1235,7 @@ describe('topic block image loading', () => {
       recyclingKey: expect.stringContaining(`nodeseek:4:${linkCardIconUrl}`)
     });
 
-    await act(() => icon.onDisplay?.());
+    await displayImage(icon);
     await waitFor(() => expect(latestImageProps(linkCardThumbnailUrl)).toBeTruthy());
     const thumbnail = latestImageProps(linkCardThumbnailUrl);
     expect(thumbnail).toMatchObject({
@@ -1248,11 +1245,11 @@ describe('topic block image loading', () => {
     });
     expect(latestImageProps(linkCardIconUrl).recyclingKey).toBe(icon.recyclingKey);
 
-    await act(() => thumbnail.onError?.({ error: 'thumbnail failed' }));
+    await failImage(thumbnail, 'thumbnail failed');
     await waitFor(() => expect(latestImageProps(linkCardThumbnailUrl).source).not.toBe(thumbnail.source));
     const retriedThumbnail = latestImageProps(linkCardThumbnailUrl);
     expect(retriedThumbnail.recyclingKey).toBe(thumbnail.recyclingKey);
-    await act(() => retriedThumbnail.onError?.({ error: 'thumbnail retry failed' }));
+    await failImage(retriedThumbnail, 'thumbnail retry failed');
     await waitFor(() => expect(latestImageProps(trailingStickerUrl)).toBeTruthy());
     expect(latestImageProps(trailingStickerUrl)).toMatchObject({ allowDownscaling: true, cachePolicy: 'disk' });
   });
@@ -1292,40 +1289,55 @@ describe('topic block image loading', () => {
     );
     const view = await render(row(false));
     await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
-    await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+    await displayImage(videoStickerFallbackUrl);
     expect(videoStickerWebViews()).toHaveLength(0);
 
     await view.rerender(row(true));
     await waitFor(() => expect(videoStickerWebViews()).toHaveLength(1));
   });
 
+  async function renderScrollingStickers(extra?: React.ReactNode) {
+    const row = (visible: boolean, paused = false, nearby = true) => (
+      <MediaViewportRow
+        rowKey="reply"
+        visibleRowKeys={visible ? ['reply'] : []}
+        viewportRowKeys={nearby ? ['reply'] : []}
+        paused={paused}
+      >
+        <MediaScrollProbe />
+        <NodeSeekVideoStickerHarness />
+        {extra}
+      </MediaViewportRow>
+    );
+    const view = await render(row(false));
+    return {
+      view,
+      move: () => fireEvent(view.getByTestId('media-scroll'), 'touchMove'),
+      show: (state: 'visible' | 'nearby' | 'paused' | 'outside') =>
+        view.rerender(row(state === 'visible' || state === 'paused', state === 'paused', state !== 'outside'))
+    };
+  }
+
   it('starts only a settled, still visible sticker and keeps its player across another swipe', async () =>
     withFakeMediaTimers(async () => {
-      const row = (visible: boolean, paused = false) => (
-        <MediaViewportRow rowKey="reply" visibleRowKeys={visible ? ['reply'] : []} paused={paused}>
-          <MediaScrollProbe />
-          <NodeSeekVideoStickerHarness />
-        </MediaViewportRow>
-      );
-      const view = await render(row(false));
-      const move = () => fireEvent(view.getByTestId('media-scroll'), 'touchMove');
+      const { view, move, show } = await renderScrollingStickers();
       await move();
-      await view.rerender(row(true));
-      await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+      await show('visible');
+      await displayImage(videoStickerFallbackUrl);
       await advanceMediaTimers(220);
       await move();
       await advanceMediaTimers(220);
       expect(videoStickerWebViews()).toHaveLength(0);
-      await view.rerender(row(false));
+      await show('nearby');
       await advanceMediaTimers(500);
       expect(videoStickerWebViews()).toHaveLength(0);
 
       await move();
-      await view.rerender(row(true, true));
+      await show('paused');
       await advanceMediaTimers(500);
       expect(videoStickerWebViews()).toHaveLength(0);
       await move();
-      await view.rerender(row(true));
+      await show('visible');
       expect(videoStickerWebViews()).toHaveLength(0);
       await advanceMediaTimers(320);
       expect(videoStickerWebViews()).toHaveLength(1);
@@ -1345,19 +1357,16 @@ describe('topic block image loading', () => {
   });
 
   it('settles video-sticker readiness and iframe load before admitting the next resource', async () => {
-    await renderMediaRow(
-      'special-media-row',
+    await renderBeforeTrailingSticker(
       <>
-        <MediaLeaseBlockers count={3} />
         <NodeSeekVideoStickerHarness />
         <NodeSeekIframeHarness />
-        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
       </>
     );
 
     await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
     expect(mockWebView).not.toHaveBeenCalled();
-    await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+    await displayImage(videoStickerFallbackUrl);
     await waitFor(() => expect(videoStickerWebViews()).toHaveLength(1));
 
     await act(() => videoStickerWebViews()[0]!.onMessage?.({ nativeEvent: { data: 'wz-video-sticker-ready' } }));
@@ -1370,13 +1379,10 @@ describe('topic block image loading', () => {
 
   it('keeps a progressing video-sticker bootstrap alive beyond sixty seconds', async () =>
     withFakeMediaTimers(async () => {
-      const onDiagnosticFinish = jest.fn((_aggregate: unknown) => undefined);
-      const screen = await renderMediaRow('special-media-row', <NodeSeekVideoStickerHarness />, {
-        diagnosticSession: nodeSeekMediaSession('topic-video-sticker-buffering', 2),
-        onDiagnosticFinish
-      });
+      const diagnostics = mediaDiagnostics('nodeseek', 'topic-video-sticker-buffering', 2);
+      const screen = await renderMediaRow('special-media-row', <NodeSeekVideoStickerHarness />, diagnostics);
       await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
-      await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+      await displayImage(videoStickerFallbackUrl);
       await waitFor(() => expect(videoStickerWebViews().at(-1)).toBeTruthy());
       const latestSticker = () => videoStickerWebViews().at(-1)!;
       expect(latestSticker().source?.html).toContain("video.addEventListener('progress'");
@@ -1391,20 +1397,13 @@ describe('topic block image loading', () => {
       }
 
       await screen.unmount();
-      expectDiagnosticFinish(onDiagnosticFinish, { retryCount: 0, timeoutCount: 0, timerHighWater: 1 });
+      expectDiagnosticFinish(diagnostics.onDiagnosticFinish, { retryCount: 0, timeoutCount: 0, timerHighWater: 1 });
     }, 10_000));
 
   it('remounts a failed video sticker once before releasing its slot', async () => {
-    await renderMediaRow(
-      'special-media-row',
-      <>
-        <MediaLeaseBlockers count={3} />
-        <NodeSeekVideoStickerHarness />
-        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-      </>
-    );
+    await renderBeforeTrailingSticker(<NodeSeekVideoStickerHarness />);
     await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
-    await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+    await displayImage(videoStickerFallbackUrl);
     await waitFor(() => expect(videoStickerWebViews()).toHaveLength(1));
     const firstVideoSticker = videoStickerWebViews()[0]!;
     expect(imageWasRendered(trailingStickerUrl)).toBe(false);
@@ -1420,27 +1419,24 @@ describe('topic block image loading', () => {
   });
 
   it('detaches a displayed Bilibili browser off route and lets the reader retry a failed embed', async () =>
-    withMockWebView(
-      (props) => <View {...(props as { testID: string })} />,
-      async () => {
-        const tree = (active: boolean) => (
-          <MediaViewportRow rowKey="embed" active={active}>
-            <NodeSeekIframeHarness />
-          </MediaViewportRow>
-        );
-        const screen = await render(tree(true));
-        const embed = () => screen.getByTestId(/^topic-video-embed-(?!frame)/);
-        await fireEvent(embed(), 'load');
-        await screen.rerender(tree(false));
-        expect(screen.queryByTestId(/^topic-video-embed-(?!frame)/)).toBeNull();
-        await screen.rerender(tree(true));
-        await fireEvent(embed(), 'error');
-        await fireEvent(embed(), 'error');
-        await fireEvent.press(screen.getByLabelText('视频加载失败，点按重试'));
-        await fireEvent(embed(), 'load');
-        expect(screen.queryByLabelText('视频加载失败，点按重试')).toBeNull();
-      }
-    ));
+    withMockWebView(async () => {
+      const tree = (active: boolean) => (
+        <MediaViewportRow rowKey="embed" active={active}>
+          <NodeSeekIframeHarness />
+        </MediaViewportRow>
+      );
+      const screen = await render(tree(true));
+      const embed = () => screen.getByTestId(/^topic-video-embed-(?!frame)/);
+      await fireEvent(embed(), 'load');
+      await screen.rerender(tree(false));
+      expect(screen.queryByTestId(/^topic-video-embed-(?!frame)/)).toBeNull();
+      await screen.rerender(tree(true));
+      await fireEvent(embed(), 'error');
+      await fireEvent(embed(), 'error');
+      await fireEvent.press(screen.getByLabelText('视频加载失败，点按重试'));
+      await fireEvent(embed(), 'load');
+      expect(screen.queryByLabelText('视频加载失败，点按重试')).toBeNull();
+    }));
 
   it('settles an iframe error before admitting a second iframe', async () => {
     await renderMediaRow(
@@ -1517,7 +1513,7 @@ describe('topic block image loading', () => {
       />
     );
     const screen = await render(tree());
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
 
     expect(replacedPlayer()).toMatchObject({ timeUpdateEventInterval: 1 });
     expect(progress).not.toHaveBeenCalled();
@@ -1557,14 +1553,10 @@ describe('topic block image loading', () => {
 
   it('keeps a continuously buffering native video alive beyond sixty seconds', async () =>
     withFakeMediaTimers(async () => {
-      const videoUrl = 'https://cdn.example.com/long-buffering-video.mp4';
-      const onDiagnosticFinish = jest.fn((_aggregate: unknown) => undefined);
-      mockVideoStatus = 'loading';
-      const screen = await renderMediaRow('video-row', <CoordinatedVideoHarness src={videoUrl} />, {
-        diagnosticSession: nodeSeekMediaSession('topic-video-buffering'),
-        onDiagnosticFinish
-      });
-      await waitFor(() => expect(videoSourceWasSet(videoUrl)).toBe(true));
+      const { screen, onDiagnosticFinish } = await loadingVideo(
+        'https://cdn.example.com/long-buffering-video.mp4',
+        'topic-video-buffering'
+      );
 
       for (const bufferedPosition of [1, 2, 3, 4]) {
         await advanceMediaTimers(20_000);
@@ -1685,14 +1677,11 @@ describe('topic block image loading', () => {
         const originalUrl = 'https://cdn.example.com/runtime-deadline-original.png';
         const attributes =
           layer === 'original' ? { alt: '运行时轮换原图', 'data-original': originalUrl, src: displayUrl } : undefined;
-        const onDiagnosticFinish = jest.fn((_aggregate: unknown) => undefined);
+        const diagnostics = mediaDiagnostics('nodeseek', `topic-${layer}-runtime-deadline`, attributes ? 2 : 1);
         const screen = await renderImageInRow(
           `${layer}-image-row`,
           { attributes, topicSource: 'nodeseek' },
-          {
-            diagnosticSession: nodeSeekMediaSession(`topic-${layer}-runtime-deadline`, attributes ? 2 : 1),
-            onDiagnosticFinish
-          }
+          diagnostics
         );
         if (attributes) await loadAndDisplayImage(latestImageProps(displayUrl));
         const url = attributes ? originalUrl : imageUrl;
@@ -1703,7 +1692,7 @@ describe('topic block image loading', () => {
         expectImageRetry(url, firstImage);
         await advanceMediaTimers(200);
         await screen.unmount();
-        expectDiagnosticFinish(onDiagnosticFinish, { retryCount: 0, timeoutCount: 0 });
+        expectDiagnosticFinish(diagnostics.onDiagnosticFinish, { retryCount: 0, timeoutCount: 0 });
       }, 10_000)
   );
 
@@ -1730,7 +1719,7 @@ describe('topic block image loading', () => {
     const source = pending.source!;
     const revision = originalImageDisplayRevision(originalImageDisplayIdentity(source));
     await view.unmount();
-    await act(() => pending.onDisplay?.());
+    await displayImage(pending);
     expect(originalImageDisplayRevision(originalImageDisplayIdentity(source))).toBe(revision);
   });
 
@@ -1749,7 +1738,7 @@ describe('topic block image loading', () => {
 
     const retriedOriginal = expectImageRetry(originalUrl, firstOriginal);
     expect(latestImageProps(displayUrl).recyclingKey).toBe(displayImage.recyclingKey);
-    await act(() => firstOriginal.onError?.({ error: 'stale old generation' }));
+    await failImage(firstOriginal, 'stale old generation');
     expect(latestImageProps(originalUrl).recyclingKey).toBe(retriedOriginal.recyclingKey);
   });
 
@@ -1763,9 +1752,9 @@ describe('topic block image loading', () => {
     );
     await loadAndDisplayImage(latestImageProps(displayUrl));
     const firstOriginal = latestImageProps(originalUrl);
-    await act(() => firstOriginal.onError?.({ error: 'first original failure' }));
+    await failImage(firstOriginal, 'first original failure');
     const retriedOriginal = expectImageRetry(originalUrl, firstOriginal);
-    await act(() => retriedOriginal.onError?.({ error: 'second original failure' }));
+    await failImage(retriedOriginal, 'second original failure');
     expect(view.queryByTestId('topic-image-original')).toBeNull();
     const originalRenders = () => mockExpoImageProps.mock.calls.filter(([image]) => image.source?.uri === originalUrl);
     const originalRenderCount = originalRenders().length;
@@ -1822,7 +1811,7 @@ describe('topic block image loading', () => {
     );
     const before = getReadNetworkRuntimeSnapshot();
     const loadingVideo = await render(tree());
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const loadingPlayerCount = mockReplaceMediaSource.mock.calls.length;
 
     await act(() => publishReadNetworkRuntimeRotation(before.generation + 1, 'nodeseek'));
@@ -1859,14 +1848,10 @@ describe('topic block image loading', () => {
 
   it('resets the loading video deadline before a runtime rotation remount', async () =>
     withFakeMediaTimers(async () => {
-      const videoUrl = 'https://cdn.example.com/runtime-deadline-video.mp4';
-      const onDiagnosticFinish = jest.fn((_aggregate: unknown) => undefined);
-      mockVideoStatus = 'loading';
-      const screen = await renderMediaRow('video-row', <CoordinatedVideoHarness src={videoUrl} />, {
-        diagnosticSession: nodeSeekMediaSession('topic-video-runtime-deadline'),
-        onDiagnosticFinish
-      });
-      await waitFor(() => expect(videoSourceWasSet(videoUrl)).toBe(true));
+      const { screen, onDiagnosticFinish } = await loadingVideo(
+        'https://cdn.example.com/runtime-deadline-video.mp4',
+        'topic-video-runtime-deadline'
+      );
       const firstPlayerCount = mockReplaceMediaSource.mock.calls.length;
       await advanceMediaTimers(29_900);
       await rotateNodeSeekRuntime();
@@ -1895,12 +1880,9 @@ describe('topic block image loading', () => {
     const rendererKey = kind === 'video' ? FORUM_VIDEO_TAG : FORUM_AUDIO_TAG;
     const content = sanitizeContentHtml(raw, 'https://www.nodeseek.com/post-123-1');
     const node = parseForumContentHtml(content).querySelector(rendererKey)!;
-    const screen = await renderMediaRow(
-      'media-row',
-      <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={node.attributes} />
-    );
+    const screen = await render(playerRow(rendererKey, node.attributes));
     try {
-      await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+      await waitForSources();
       expectLastMediaSource({
         uri: url,
         contentType: mime ? 'hls' : 'auto',
@@ -1916,93 +1898,78 @@ describe('topic block image loading', () => {
     }
   });
 
-  it.each([
-    { kind: 'audio', rendererKey: FORUM_AUDIO_TAG },
-    { kind: 'video', rendererKey: FORUM_VIDEO_TAG }
-  ])('waits for the actual browser identity before creating the first $kind player', async ({ kind, rendererKey }) => {
-    const { promise: userAgent, resolve: resolveUserAgent } = Promise.withResolvers<string>();
-    mockGetDefaultUserAgent.mockImplementationOnce(() => userAgent);
-    const mediaUrl = `https://cdn.example.com/identity-gated.${kind === 'audio' ? 'mp3' : 'mp4'}`;
-    const screen = await renderMediaRow(
-      'media-row',
-      <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
-    );
+  const playerKinds = [
+    { kind: 'audio', rendererKey: FORUM_AUDIO_TAG, extension: 'mp3', retryLabel: '音频加载失败，点按重试' },
+    { kind: 'video', rendererKey: FORUM_VIDEO_TAG, extension: 'mp4', retryLabel: '视频加载失败，点按重试' }
+  ];
+  it.each(playerKinds)(
+    'waits for the actual browser identity before creating the first $kind player',
+    async ({ extension, rendererKey }) => {
+      const { promise: userAgent, resolve: resolveUserAgent } = Promise.withResolvers<string>();
+      mockGetDefaultUserAgent.mockImplementationOnce(() => userAgent);
+      const mediaUrl = `https://cdn.example.com/identity-gated.${extension}`;
+      const screen = await render(playerRow(rendererKey, { src: mediaUrl }));
 
-    try {
-      await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(1));
-      expectNoCalls({ mockCreateVideoPlayer, mockReplaceMediaSource });
-      await act(() => resolveUserAgent?.('resolved-browser-identity'));
-      await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
-      expectLastMediaSource({
-        uri: mediaUrl,
-        useCaching: true,
-        headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:4' }
-      });
-      expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1);
-    } finally {
-      await screen.unmount();
-      await act(() => resolveUserAgent?.('resolved-browser-identity'));
-    }
-  });
-
-  it.each([
-    { kind: 'audio', rendererKey: FORUM_AUDIO_TAG, action: 'unmount' },
-    { kind: 'video', rendererKey: FORUM_VIDEO_TAG, action: 'unmount' },
-    { kind: 'audio', rendererKey: FORUM_AUDIO_TAG, action: 'epoch' },
-    { kind: 'video', rendererKey: FORUM_VIDEO_TAG, action: 'epoch' }
-  ])('isolates a pending $kind identity after $action', async ({ kind, rendererKey, action }) => {
-    const { promise: userAgent, resolve: resolveUserAgent } = Promise.withResolvers<string>();
-    mockGetDefaultUserAgent.mockImplementation(() => userAgent);
-    const mediaUrl = `https://cdn.example.com/cancel-identity.${kind === 'audio' ? 'mp3' : 'mp4'}`;
-    const tree = (epoch: number) => (
-      <MediaViewportRow rowKey="media-row">
-        <NodeSeekCustomMediaHarness
-          rendererKey={rendererKey}
-          attributes={{ src: mediaUrl }}
-          mediaSessionIdentity={`nodeseek:${epoch}`}
-        />
-      </MediaViewportRow>
-    );
-    const screen = await render(tree(4));
-    try {
-      await waitFor(() => expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1));
-      expect(mockCreateVideoPlayer).not.toHaveBeenCalled();
-      if (action === 'unmount') await screen.unmount();
-      else await screen.rerender(tree(5));
-      await act(() => resolveUserAgent?.('resolved-browser-identity'));
-      if (action === 'unmount') {
+      try {
+        await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(1));
         expectNoCalls({ mockCreateVideoPlayer, mockReplaceMediaSource });
-        await waitFor(() => expect(mockReleaseReadNetworkGeneration).toHaveBeenCalledTimes(1));
-      } else {
-        await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+        await act(() => resolveUserAgent?.('resolved-browser-identity'));
+        await waitForSources();
         expectLastMediaSource({
           uri: mediaUrl,
-          headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:5' }
+          useCaching: true,
+          headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:4' }
         });
+        expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1);
+      } finally {
+        await screen.unmount();
+        await act(() => resolveUserAgent?.('resolved-browser-identity'));
       }
-    } finally {
-      if (action !== 'unmount') await screen.unmount();
-      await act(() => resolveUserAgent?.('resolved-browser-identity'));
     }
-  });
+  );
 
-  it.each([
-    { kind: 'audio', rendererKey: FORUM_AUDIO_TAG, retryLabel: '音频加载失败，点按重试' },
-    { kind: 'video', rendererKey: FORUM_VIDEO_TAG, retryLabel: '视频加载失败，点按重试' }
-  ])(
+  it.each(playerKinds.flatMap((kind) => ['unmount', 'epoch'].map((action) => ({ ...kind, action }))))(
+    'isolates a pending $kind identity after $action',
+    async ({ extension, rendererKey, action }) => {
+      const { promise: userAgent, resolve: resolveUserAgent } = Promise.withResolvers<string>();
+      mockGetDefaultUserAgent.mockImplementation(() => userAgent);
+      const mediaUrl = `https://cdn.example.com/cancel-identity.${extension}`;
+      const tree = (epoch: number) => playerRow(rendererKey, { src: mediaUrl }, `nodeseek:${epoch}`);
+      const screen = await render(tree(4));
+      try {
+        await waitFor(() => expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1));
+        expect(mockCreateVideoPlayer).not.toHaveBeenCalled();
+        if (action === 'unmount') await screen.unmount();
+        else await screen.rerender(tree(5));
+        await act(() => resolveUserAgent?.('resolved-browser-identity'));
+        if (action === 'unmount') {
+          expectNoCalls({ mockCreateVideoPlayer, mockReplaceMediaSource });
+          await waitFor(() => expect(mockReleaseReadNetworkGeneration).toHaveBeenCalledTimes(1));
+        } else {
+          await waitForSources();
+          expectLastMediaSource({
+            uri: mediaUrl,
+            headers: { 'User-Agent': 'resolved-browser-identity', 'X-WZ-Forum-Media-Identity': 'player-v2:nodeseek:5' }
+          });
+        }
+      } finally {
+        if (action !== 'unmount') await screen.unmount();
+        await act(() => resolveUserAgent?.('resolved-browser-identity'));
+      }
+    }
+  );
+
+  it.each(playerKinds)(
     'settles a rejected $kind browser identity and prepares it again on explicit retry',
-    async ({ kind, rendererKey, retryLabel }) => {
+    async ({ extension, rendererKey, retryLabel }) => {
       mockGetDefaultUserAgent.mockRejectedValueOnce(new Error('native provider unavailable'));
-      const mediaUrl = `https://cdn.example.com/retry-identity.${kind === 'audio' ? 'mp3' : 'mp4'}`;
-      const screen = await renderMediaRow(
-        'media-row',
-        <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
-      );
+      const mediaUrl = `https://cdn.example.com/retry-identity.${extension}`;
+      const screen = await render(playerRow(rendererKey, { src: mediaUrl }));
       await waitFor(() => expect(screen.getByLabelText(retryLabel)).toBeTruthy());
       expectNoCalls({ mockCreateVideoPlayer, mockReplaceMediaSource });
       expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1);
       await fireEvent.press(screen.getByLabelText(retryLabel));
-      await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+      await waitForSources();
       expectLastMediaSource({ uri: mediaUrl, headers: { 'User-Agent': 'native-provider-user-agent' } });
       expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(2);
     }
@@ -2020,7 +1987,7 @@ describe('topic block image loading', () => {
         await act(() => resolveUserAgent?.('late-browser-identity'));
         expectNoCalls({ mockCreateVideoPlayer, mockReplaceMediaSource });
         await fireEvent.press(screen.getByLabelText('音频加载失败，点按重试'));
-        await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+        await waitForSources();
         await screen.unmount();
       } finally {
         await act(() => resolveUserAgent?.('late-browser-identity'));
@@ -2031,12 +1998,12 @@ describe('topic block image loading', () => {
     const generation = getReadNetworkRuntimeSnapshot().generation;
     mockVideoStatus = 'loading';
     const video = await render(<TopicVideo id="coalesced-video" src="https://cdn.example.com/coalesced-video.mp4" />);
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     await act(() => {
       publishReadNetworkRuntimeRotation(generation + 1, 'nodeseek');
       publishReadNetworkRuntimeRotation(generation + 2, 'linuxdo');
     });
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
+    await waitForSources(2);
     expect(mockRetainReadNetworkGeneration).toHaveBeenLastCalledWith(generation + 2);
     await video.unmount();
   });
@@ -2053,45 +2020,35 @@ describe('topic block image loading', () => {
 
     await act(() => publishReadNetworkRuntimeRotation(leasedGeneration + 1, 'linuxdo'));
     await act(() => resolveRetain({ generation: leasedGeneration, retained: true }));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     expectLastMediaSource({ headers: { 'X-WZ-Read-Network-Generation': String(leasedGeneration) } });
     await video.unmount();
   });
 
-  it('reacquires the native current generation when the JS snapshot is stale', async () => {
-    const staleGeneration = getReadNetworkRuntimeSnapshot().generation;
-    const nativeCurrentGeneration = staleGeneration + 1;
-    mockRetainReadNetworkGeneration.mockResolvedValueOnce({ generation: nativeCurrentGeneration, retained: false });
-
-    const video = await render(
-      <TopicVideo source="yaohuo" id="native-publish-window" src="https://cdn.example.com/native-publish-window.mp4" />
-    );
-
-    await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(1, staleGeneration));
-    await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(2, nativeCurrentGeneration));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
-    expectLastMediaSource({ headers: { 'X-WZ-Read-Network-Generation': String(nativeCurrentGeneration) } });
-    await video.unmount();
-  });
-
-  it('reacquires the native current generation for managed video before JS applies publish', async () => {
-    const staleGeneration = getReadNetworkRuntimeSnapshot().generation;
-    const nativeCurrentGeneration = staleGeneration + 1;
-    mockRetainReadNetworkGeneration.mockResolvedValueOnce({ generation: nativeCurrentGeneration, retained: false });
-
-    const video = await renderMediaRow(
-      'video-row',
-      <CoordinatedVideoHarness src="https://cdn.example.com/managed-native-publish-window.mp4" />,
-      { diagnosticSession: nodeSeekMediaSession('topic-managed-native-publish-window') }
-    );
-
-    await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(1, staleGeneration));
-    await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(2, nativeCurrentGeneration));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
-    expectLastMediaSource({ headers: { 'X-WZ-Read-Network-Generation': String(nativeCurrentGeneration) } });
-    expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(2);
-    await video.unmount();
-  });
+  it.each(['managed', 'standalone'])(
+    'reacquires the current native generation for %s video while JS is stale',
+    async (kind) => {
+      const staleGeneration = getReadNetworkRuntimeSnapshot().generation;
+      const nativeCurrentGeneration = staleGeneration + 1;
+      mockRetainReadNetworkGeneration.mockResolvedValueOnce({ generation: nativeCurrentGeneration, retained: false });
+      const video =
+        kind === 'managed'
+          ? await renderManagedVideo('managed-native-publish-window')
+          : await render(
+              <TopicVideo
+                source="yaohuo"
+                id="native-publish-window"
+                src="https://cdn.example.com/native-publish-window.mp4"
+              />
+            );
+      await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(1, staleGeneration));
+      await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(2, nativeCurrentGeneration));
+      await waitForSources();
+      expectLastMediaSource({ headers: { 'X-WZ-Read-Network-Generation': String(nativeCurrentGeneration) } });
+      expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(2);
+      await video.unmount();
+    }
+  );
 
   it('settles a managed video lease rejected at the same native generation without looping', async () => {
     const generation = getReadNetworkRuntimeSnapshot().generation;
@@ -2099,11 +2056,7 @@ describe('topic block image loading', () => {
       .mockResolvedValueOnce({ generation, retained: false })
       .mockResolvedValueOnce({ generation, retained: false });
 
-    const video = await renderMediaRow(
-      'video-row',
-      <CoordinatedVideoHarness src="https://cdn.example.com/managed-native-lease-failure.mp4" />,
-      { diagnosticSession: nodeSeekMediaSession('topic-managed-native-lease-failure') }
-    );
+    const video = await renderManagedVideo('managed-native-lease-failure');
 
     await waitFor(() => expect(video.getByLabelText('视频加载失败，点按重试')).toBeTruthy());
     expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(1);
@@ -2128,6 +2081,198 @@ describe('topic block image loading', () => {
     expect(imageWasRendered('https://img.example.com/original-2000.png')).toBe(false);
   });
 
+  it('hands the original slot to the next image as soon as a restored upgrade exhausts its retry', async () => {
+    const first = 'https://img.example.com/restored-preview.png';
+    const firstFull = 'https://img.example.com/restored-original.png';
+    const next = 'https://img.example.com/queued-preview.png';
+    const nextFull = 'https://img.example.com/queued-original.png';
+    const diagnostics = mediaDiagnostics('yaohuo', 'topic-original-slot', 4);
+    const firstImage = <TopicImageHarness attributes={{ src: first, 'data-original': firstFull }} />;
+    const nextImage = <TopicImageHarness attributes={{ src: next, 'data-original': nextFull }} />;
+    const tree = (enabled: boolean) => (
+      <MediaViewportRow rowKey="original-slot" {...diagnostics}>
+        <OriginalImageUpgradeBoundary enabled={enabled}>{firstImage}</OriginalImageUpgradeBoundary>
+        {nextImage}
+      </MediaViewportRow>
+    );
+    const view = await render(tree(true));
+    await loadAndDisplayImage(latestImageProps(first));
+    await displayImage(firstFull);
+    await view.rerender(tree(false));
+    expect(view.getAllByTestId('expo-image')).toHaveLength(2);
+    expect(view.queryByTestId('topic-image-original')).toBeNull();
+    await view.rerender(tree(true));
+    expect(view.getByTestId('topic-image-original')).toBeTruthy();
+    await loadAndDisplayImage(latestImageProps(next));
+    expect(imageWasRendered(nextFull)).toBe(false);
+
+    await failImage(firstFull, 'restore failed');
+    await failImage(firstFull, 'restore retry failed');
+    expect(imageWasRendered(nextFull)).toBe(true);
+    expect(view.getAllByTestId('expo-image')).toHaveLength(2);
+    await displayImage(nextFull);
+    await view.unmount();
+    expectDiagnosticFinish(diagnostics.onDiagnosticFinish, { errorCount: 2, retryCount: 1, timeoutCount: 0 });
+  });
+
+  it.each(['block', 'mixed', 'emoji'])(
+    'shows a static image failure after the reader uses the available %s manual retry',
+    async (kind) =>
+      withFakeMediaTimers(async () => {
+        const src = `https://img.example.com/${kind}-retry-exhausted.png`;
+        const view = await renderImageInRow('manual-retry-exhausted', {
+          attributes: kind === 'emoji' ? emojiAttributes(src) : { src },
+          rendererKey: kind === 'mixed' ? INLINE_FORUM_IMAGE_TAG : 'img'
+        });
+        await advanceMediaTimers(60_000);
+        await fireEvent.press(view.getByRole('button', { name: '图片加载失败，点按重试' }));
+        expect(view.getByTestId(kind === 'block' ? 'expo-image' : 'topic-inline-image')).toBeTruthy();
+        await advanceMediaTimers(30_000);
+
+        expect(view.getByLabelText('图片加载失败')).toBeTruthy();
+        if (kind !== 'emoji') expect(view.getByText('图片加载失败')).toBeTruthy();
+        expect(view.queryByRole('button')).toBeNull();
+      })
+  );
+
+  it.each([
+    ['img', 'times out'],
+    [INLINE_FORUM_IMAGE_TAG, 'times out'],
+    ['img', 'fails to decode'],
+    [INLINE_FORUM_IMAGE_TAG, 'fails to decode']
+  ])('keeps a displayed %s original visible and openable when its thumbnail later %s', async (rendererKey, outcome) =>
+    withFakeMediaTimers(async () => {
+      const src = `https://img.example.com/${rendererKey}-slow-preview.png`;
+      const full = `https://img.example.com/${rendererKey}-fast-original.png`;
+      const open = jest.fn<OpenImagePreview>();
+      const view = await renderImageInRow('fast-original', {
+        rendererKey,
+        attributes: { alt: '测试图片', src, 'data-original': full },
+        onOpenImagePreview: open
+      });
+      await fireEvent.press(view.getByLabelText('测试图片'));
+      await displayImage(full);
+      const original = view.getByTestId('topic-image-original');
+      const frame = rendererKey === 'img' ? 'topic-image-frame' : 'topic-inline-image-attachment';
+      const geometry = frameStyle(view, frame);
+      if (outcome === 'times out') {
+        await advanceMediaTimers(60_000);
+      } else {
+        await withMockFetch(async (spy) => {
+          spy.mockImplementation(async () => new Response('not svg', { headers: { 'content-type': 'image/png' } }));
+          const fail = () => {
+            if (rendererKey === 'img') return act(() => latestImageProps(src).onError?.({ error: 'decode failed' }));
+            const { props } = view.getByTestId('topic-inline-image');
+            return act(() => props.onError({ nativeEvent: { requestGeneration: props.internal_analyticTag } }));
+          };
+          const thumbnail = rendererKey === 'img' ? 'expo-image' : 'topic-inline-image';
+          const attempt = () => (rendererKey === 'img' ? latestImageProps(src).source : view.getByTestId(thumbnail));
+          const first = attempt();
+          await fail();
+          await waitFor(() => expect(attempt()).not.toBe(first));
+          await fail();
+          await waitFor(() => expect(view.queryByTestId(thumbnail)).toBeNull());
+        });
+      }
+
+      expect(view.getByTestId('topic-image-original')).toBe(original);
+      expect(frameStyle(view, frame)).toEqual(geometry);
+      await fireEvent.press(view.getByLabelText('测试图片'));
+      expect(open.mock.calls[1]?.[4]).toBe(full);
+    })
+  );
+
+  it.each(['first display', 'after eviction'])(
+    'restores a recycled original only after a new successful preview (%s)',
+    async (history) => {
+      const id = history === 'first display' ? 'first' : 'evicted';
+      const src = `https://img.example.com/recycled-${id}-thumbnail.png`;
+      const full = `https://img.example.com/recycled-${id}-original.png`;
+      const tree = (visible: boolean) => (
+        <MediaViewportRow rowKey="recycled-original">
+          {visible && <TopicImageHarness attributes={{ src, 'data-original': full }} />}
+        </MediaViewportRow>
+      );
+      const view = await render(tree(true));
+      await loadAndDisplayImage(latestImageProps(src));
+      const identity = originalImageDisplayIdentity(latestImageProps(full).source!);
+      if (history === 'after eviction') await act(() => markOriginalImageDisplayed(identity));
+      await failImage(full, 'decode failed');
+      await failImage(full, 'retry failed');
+      await view.rerender(tree(false));
+      await view.rerender(tree(true));
+      await loadAndDisplayImage(latestImageProps(src));
+      expect(view.queryByTestId('topic-image-original')).toBeNull();
+
+      await view.rerender(tree(false));
+      if (history === 'after eviction') {
+        // Once the bounded history has cycled, a fresh display can have the same counter value as an old one.
+        for (let index = 0; index < 512; index++) markOriginalImageDisplayed(`other-preview-${index}`);
+        expect(originalImageDisplayRevision(identity)).toBe(0);
+      }
+      await act(() => markOriginalImageDisplayed(identity));
+      const revision = originalImageDisplayRevision(identity);
+      await view.rerender(tree(true));
+      await loadAndDisplayImage(latestImageProps(src));
+      expect(view.getByTestId('topic-image-original')).toBeTruthy();
+      await displayImage(full);
+      expect(originalImageDisplayRevision(identity)).toBe(revision + 1);
+    }
+  );
+
+  it('shares one automatic original retry across a successful upgrade and its later restoration', async () => {
+    const src = 'https://img.example.com/retry-budget-thumbnail.png';
+    const full = 'https://img.example.com/retry-budget-original.png';
+    const diagnostics = mediaDiagnostics('yaohuo', 'topic-original-budget', 2);
+    const image = <TopicImageHarness attributes={{ src, 'data-original': full }} />;
+    const tree = (enabled: boolean) => (
+      <MediaViewportRow rowKey="original-budget" {...diagnostics}>
+        <OriginalImageUpgradeBoundary enabled={enabled}>{image}</OriginalImageUpgradeBoundary>
+      </MediaViewportRow>
+    );
+    const view = await render(tree(true));
+    await loadAndDisplayImage(latestImageProps(src));
+    const first = latestImageProps(full);
+    await failImage(first, 'first attempt failed');
+    const retry = expectImageRetry(full, first);
+    await displayImage(retry);
+    await view.rerender(tree(false));
+    await view.rerender(tree(true));
+    expect(view.getByTestId('topic-image-original')).toBeTruthy();
+    await failImage(full, 'restore failed');
+
+    expect(view.getByTestId('expo-image')).toBeTruthy();
+    expect(view.queryByTestId('topic-image-original')).toBeNull();
+    await view.unmount();
+    expectDiagnosticFinish(diagnostics.onDiagnosticFinish, { errorCount: 2, retryCount: 1, timeoutCount: 0 });
+  });
+
+  it('accepts only the current original layer after a gate closes and reopens for the same image', async () => {
+    const src = 'https://img.example.com/gate-thumbnail.png';
+    const full = 'https://img.example.com/gate-original.png';
+    const image = <TopicImageHarness attributes={{ src, 'data-original': full }} />;
+    const tree = (enabled: boolean) => (
+      <MediaViewportRow rowKey="reopened-original">
+        <OriginalImageUpgradeBoundary enabled={enabled}>{image}</OriginalImageUpgradeBoundary>
+      </MediaViewportRow>
+    );
+    const view = await render(tree(true));
+    await loadAndDisplayImage(latestImageProps(src));
+    const retired = latestImageProps(full);
+    const identity = originalImageDisplayIdentity(retired.source!);
+    const revision = originalImageDisplayRevision(identity);
+    await view.rerender(tree(false));
+    await view.rerender(tree(true));
+    const current = latestImageProps(full);
+
+    await displayImage(retired);
+    expect(originalImageDisplayRevision(identity)).toBe(revision);
+    await displayImage(current);
+    expect(originalImageDisplayRevision(identity)).toBe(revision + 1);
+    await fireEvent.press(view.getByLabelText('测试图片'));
+    expect(latestImageProps(full).source).toBe(current.source);
+  });
+
   it('starts the low-priority original only after the display image is shown', async () => {
     const displayUrl = 'https://img.example.com/progressive-display.png';
     const originalUrl = 'https://img.example.com/progressive-original.png';
@@ -2141,7 +2286,7 @@ describe('topic block image loading', () => {
     await act(() => displayProps.onLoad?.(pngLoadEvent(displayUrl, 'none', { height: 600, width: 400 })));
     expect(imageWasRendered(originalUrl)).toBe(false);
 
-    await act(() => displayProps.onDisplay?.());
+    await displayImage(displayProps);
     const originalProps = latestImageProps(originalUrl);
     expect(originalProps).toMatchObject({
       priority: 'low',
@@ -2154,7 +2299,7 @@ describe('topic block image loading', () => {
     expect(progressBarCount(screen)).toBe(0);
     const dimensionsBeforeUpgrade = frameStyle(screen);
 
-    await act(() => originalProps.onDisplay?.());
+    await displayImage(originalProps);
 
     expect(frameStyle(screen)).toMatchObject(dimensionsBeforeUpgrade);
     expect(screen.getByTestId('expo-image')).toBeTruthy();
@@ -2173,7 +2318,7 @@ describe('topic block image loading', () => {
     const recyclingKey = firstOriginal.recyclingKey;
     const requestSource = firstOriginal.source;
 
-    await act(() => firstOriginal.onDisplay?.());
+    await displayImage(firstOriginal);
     await waitFor(() => expect(screen.getByTestId('topic-image-original')).toBeTruthy());
     expect(latestImageProps(originalUrl)).toMatchObject({ recyclingKey, source: requestSource });
     expect(latestImageProps(originalUrl).source).toBe(requestSource);
@@ -2234,8 +2379,8 @@ describe('topic block image loading', () => {
           <TopicImageHarness
             attributes={attributes}
             key={attributes.alt}
-            onOpenImagePreview={(url, size, _poster, policy, original) => {
-              const preview = imagePreviewListFromCatalog(catalog, url, 'linuxdo', size, policy, original);
+            onOpenImagePreview={(...tap) => {
+              const preview = imagePreviewListFromCatalog(catalog, 'linuxdo', ...tap);
               selected = imagePreviewItemAt(preview, preview.index);
             }}
             topicSource="linuxdo"
@@ -2268,7 +2413,7 @@ describe('topic block image loading', () => {
     expect(latestImageProps(originalUrl).priority).toBe('high');
     expect(onOpenImagePreview).toHaveBeenCalledWith(displayUrl, undefined, undefined, undefined, originalUrl);
     await loadAndDisplayImage(latestImageProps(displayUrl));
-    await act(() => latestImageProps(originalUrl).onError?.({ error: 'background failed' }));
+    await failImage(originalUrl, 'background failed');
 
     expect(screen.queryByTestId('topic-image-original')).toBeNull();
     expect(screen.queryByText('测试图片')).toBeNull();
@@ -2277,6 +2422,37 @@ describe('topic block image loading', () => {
     await act(() => markOriginalImageDisplayed(yaohuoImageIdentity(originalUrl, 2)));
     await waitFor(() => expect(screen.getByTestId('topic-image-original')).toBeTruthy());
   });
+
+  it.each(['img', INLINE_FORUM_IMAGE_TAG])(
+    'keeps an exhausted %s original separate from a later successful preview',
+    async (rendererKey) => {
+      const src = `https://img.example.com/${rendererKey}-tap.png`;
+      const url = `https://img.example.com/${rendererKey}-full.png`;
+      const open = jest.fn<OpenImagePreview>();
+      const screen = await renderImageHarness({
+        rendererKey,
+        attributes: { alt: '测试图片', 'data-original': url, src },
+        mediaSessionIdentity: 'yaohuo:2',
+        originalImageUpgradeEnabled: false,
+        onOpenImagePreview: open
+      });
+      await fireEvent.press(screen.getByLabelText('测试图片'));
+      expect(open.mock.calls[0]?.[4]).toBe(url);
+      const failed = latestImageProps(url);
+      const identity = originalImageDisplayIdentity(failed.source!);
+      await failImage(failed, 'original rejected');
+      expect(screen.queryByTestId('topic-image-original')).toBeNull();
+      await act(() => markOriginalImageDisplayed(identity));
+      await waitFor(() => expect(screen.getByTestId('topic-image-original')).toBeTruthy());
+      const recovered = latestImageProps(url);
+      const revision = originalImageDisplayRevision(identity);
+      await displayImage(failed);
+      expect(originalImageDisplayRevision(identity)).toBe(revision);
+      await displayImage(recovered);
+      await displayImage(recovered);
+      expect(originalImageDisplayRevision(identity)).toBe(revision + 1);
+    }
+  );
 
   it('accepts a displayed image with zero size and updates its layout when the decoder supplies dimensions', async () => {
     const src = 'https://img.example.com/late-dimensions.png';
@@ -2342,7 +2518,7 @@ describe('topic block image loading', () => {
     await act(() => imageProps.onLoad?.(pngLoadEvent(imageUrl, 'none', { height: 600, width: 400 })));
     expect(frameStyle(screen)).toMatchObject({ height: 480, width: 320 });
     expect(progressBarCount(screen)).toBe(1);
-    await act(() => imageProps.onDisplay?.());
+    await displayImage(imageProps);
     expect(progressBarCount(screen)).toBe(0);
   });
 
@@ -2384,9 +2560,7 @@ describe('topic block image loading', () => {
         </MediaViewportRow>
       );
       const view = await render(tree());
-      await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
-      const player = firstCreatedPlayer();
-      await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+      const player = await preparedPlayer();
       const frame = view.getByTestId(testID);
       player.currentTime = 17;
       await act(() => player.play());
@@ -2541,7 +2715,7 @@ describe('topic block image loading', () => {
     const screen = await renderImageHarness({ attributes: { alt: 'Android 事件顺序图片', src: lateImageUrl } });
     const firstImageProps = latestImageProps(lateImageUrl);
 
-    await act(() => firstImageProps.onDisplay?.());
+    await displayImage(firstImageProps);
     expect(frameStyle(screen)).toMatchObject({ height: 48, width: 320 });
     expect(progressBarCount(screen)).toBe(1);
     await act(() => firstImageProps.onLoad?.(pngLoadEvent(lateImageUrl, 'memory', { height: 600, width: 400 })));
@@ -2600,7 +2774,7 @@ describe('topic block image loading', () => {
       jest.setSystemTime(1_020);
       await act(() => imageProps.onLoad?.(pngLoadEvent(imageUrl, 'disk', { height: 600, width: 400 })));
       jest.setSystemTime(1_030);
-      await act(() => imageProps.onDisplay?.());
+      await displayImage(imageProps);
 
       expect(events.map((event) => event.phase)).toEqual(['intent', 'parse', 'finish']);
       expect(new Set(events.map((event) => event.traceId)).size).toBe(1);
@@ -2793,8 +2967,7 @@ describe('topic block image loading', () => {
   });
 
   it('keeps pause and seek available while an already loaded audio buffers', async () => {
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 90;
+    readyMedia(90);
     const screen = await render(audioRow('https://cdn.example.com/buffer.mp3'));
     await waitFor(() => expect(screen.getByLabelText('播放音频')).toBeTruthy());
     await fireEvent.press(screen.getByLabelText('播放音频'));
@@ -2818,20 +2991,23 @@ describe('topic block image loading', () => {
   });
 
   it('pauses audio when native video controls request playback and pauses video when audio starts', async () => {
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 90;
+    readyMedia(90);
     const screen = await renderMediaRow(
       'mixed',
       <>
         <NodeSeekAudio src="https://cdn.example.com/mutual.mp3" />
         <ManagedTopicContentVideo
           src="https://cdn.example.com/mutual.mp4"
-          mediaContext={{ contentSource: 'nodeseek', sessionIdentity: 'nodeseek:mutual' }}
+          mediaContext={{
+            contentSource: 'nodeseek',
+            readLane: 'authenticated' as const,
+            sessionIdentity: 'nodeseek:mutual'
+          }}
           theme={theme}
         />
       </>
     );
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
+    await waitForSources(2);
     await fireEvent.press(screen.getByLabelText('播放音频'));
     const audio = firstCreatedPlayer();
     const video = mockCreateVideoPlayer.mock.results
@@ -2848,8 +3024,7 @@ describe('topic block image loading', () => {
 
   it('times out post-ready audio buffering but never counts paused time as a stall', async () =>
     withFakeMediaTimers(async () => {
-      mockVideoStatus = 'readyToPlay';
-      mockVideoDuration = 90;
+      readyMedia(90);
       const screen = await render(audioRow('https://cdn.example.com/stall.mp3', 'audio'));
       await waitFor(() => expect(screen.getByLabelText('播放音频')).toBeTruthy());
       const player = firstCreatedPlayer();
@@ -2867,7 +3042,7 @@ describe('topic block image loading', () => {
       expect(screen.getByLabelText('音频加载失败，点按重试')).toBeTruthy();
       expect(player.play).toHaveBeenCalledTimes(plays);
       await fireEvent.press(screen.getByLabelText('音频加载失败，点按重试'));
-      await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+      await waitForSources(2, player);
       expect(player.currentTime).toBe(17);
     }));
 
@@ -2875,7 +3050,7 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'readyToPlay';
     const tree = recycledVideoTree('yaohuo:fullscreen', 'https://cdn.example.com/full.mp4');
     const screen = await render(tree(true));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const video = replacedPlayer(0);
     await act(() => video.emit('fullscreenChange', { fullscreen: true }));
     await screen.rerender(tree(false));
@@ -2888,14 +3063,14 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'readyToPlay';
     const tree = recycledVideoTree('yaohuo:position', 'https://cdn.example.com/position.mp4');
     const screen = await render(tree(true));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const video = replacedPlayer(0);
     video.currentTime = 23;
     await screen.rerender(tree(false));
     expect(video.pause).toHaveBeenCalled();
     expect(video.release).toHaveBeenCalledTimes(1);
     await screen.rerender(tree(true));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
+    await waitForSources(2);
     const restored = replacedPlayer(1);
     expect(restored.currentTime).toBe(23);
     expect(restored.play).not.toHaveBeenCalled();
@@ -2903,8 +3078,7 @@ describe('topic block image loading', () => {
 
   it('routes canonical audio through the shared native Topic media renderer', async () => {
     const audioUrl = 'https://cdn.example.com/topic-audio.mp3';
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 12;
+    readyMedia(12);
 
     const screen = await renderMediaRow(
       'audio-row',
@@ -2930,21 +3104,14 @@ describe('topic block image loading', () => {
 
   it('keeps settled audio alive outside visible rows and pauses it without releasing on an inactive route', async () => {
     const audioUrl = 'https://cdn.example.com/recycled-topic-audio.mp3';
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 20;
+    readyMedia(20);
     const tree = (active: boolean, mounted: boolean, visible: boolean) => (
-      <TopicBodyMediaCoordinatorProvider
+      <MediaCoordinatorRows
         active={active}
-        paused={false}
         visibleRowKeys={visible ? ['audio-row'] : []}
         viewportRowKeys={['audio-row']}
-      >
-        {mounted ? (
-          <TopicBodyMediaRowBoundary rowKey="audio-row">
-            <NodeSeekAudio src={audioUrl} />
-          </TopicBodyMediaRowBoundary>
-        ) : null}
-      </TopicBodyMediaCoordinatorProvider>
+        rows={mounted ? [{ rowKey: 'audio-row', content: <NodeSeekAudio src={audioUrl} /> }] : []}
+      />
     );
     const screen = await render(tree(true, true, true));
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
@@ -2975,8 +3142,7 @@ describe('topic block image loading', () => {
   });
 
   it('replays a finished Topic audio with the native player operation', async () => {
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 20;
+    readyMedia(20);
     const screen = await render(audioRow('https://cdn.example.com/finished-topic-audio.mp3'));
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
     const player = firstCreatedPlayer();
@@ -2994,8 +3160,7 @@ describe('topic block image loading', () => {
   });
 
   it('starts a finished audio at zero after playing another source', async () => {
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 20;
+    readyMedia(20);
     const screen = await render(
       <MediaCoordinatorRows
         rows={['finished-A', 'next-B'].map((rowKey) => ({
@@ -3004,21 +3169,25 @@ describe('topic block image loading', () => {
         }))}
       />
     );
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const player = firstCreatedPlayer();
     await fireEvent.press(screen.getAllByLabelText('播放音频')[0]);
     player.currentTime = 20;
     await act(() => player.emit('playToEnd'));
     await fireEvent.press(screen.getAllByLabelText('播放音频')[1]);
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+    await waitForSources(2, player);
     await fireEvent.press(screen.getByLabelText('播放音频'));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(3));
+    await waitForSources(3, player);
     expect(player.currentTime).toBe(0);
     expect(screen.getByLabelText('暂停音频')).toBeTruthy();
   });
 
   it('replaces the still-loading audio when the body budget expires first and the reader retries', async () => {
-    const mediaContext = { contentSource: 'nodeseek' as const, sessionIdentity: 'body-timeout' };
+    const mediaContext = {
+      contentSource: 'nodeseek' as const,
+      readLane: 'authenticated' as const,
+      sessionIdentity: 'body-timeout'
+    };
     const admission = createTestAdmission({ attachmentKey: 'body', attemptId: 'initial' });
     function Probe({ lease }: { lease: typeof admission }) {
       const audio = useTopicAudioControl({
@@ -3036,7 +3205,7 @@ describe('topic block image loading', () => {
     );
     mockVideoStatus = 'loading';
     const screen = await render(tree(admission));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     await screen.rerender(tree({ ...admission, admitted: false, failure: 'timeout' }));
     await fireEvent.press(screen.getByLabelText('音频加载失败，点按重试'));
     await fireEvent.press(screen.getByLabelText('音频加载失败，点按重试'));
@@ -3051,39 +3220,29 @@ describe('topic block image loading', () => {
     const secondAudioUrl = 'https://cdn.example.com/second-topic-audio.mp3';
     const firstRenders = jest.fn();
     const secondRenders = jest.fn();
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 60;
+    readyMedia(60);
     const screen = await render(
       <MediaCoordinatorRows
         rows={[
-          {
-            rowKey: 'first-audio-row',
-            content: (
-              <React.Profiler id="first-audio" onRender={firstRenders}>
-                <NodeSeekAudio src={firstAudioUrl} />
-              </React.Profiler>
-            )
-          },
-          {
-            rowKey: 'second-audio-row',
-            content: (
-              <React.Profiler id="second-audio" onRender={secondRenders}>
-                <NodeSeekAudio src={secondAudioUrl} />
-              </React.Profiler>
-            )
-          }
-        ]}
+          { id: 'first-audio', url: firstAudioUrl, onRender: firstRenders },
+          { id: 'second-audio', url: secondAudioUrl, onRender: secondRenders }
+        ].map(({ id, url, onRender }) => ({
+          rowKey: id + '-row',
+          content: (
+            <React.Profiler id={id} onRender={onRender}>
+              <NodeSeekAudio src={url} />
+            </React.Profiler>
+          )
+        }))}
       />
     );
-    await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
-    const player = firstCreatedPlayer();
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+    const player = await preparedPlayer();
     expect(player.replaceAsync.mock.calls[0]?.[0]).toMatchObject({ uri: firstAudioUrl });
 
     await fireEvent.press(screen.getAllByLabelText('播放音频')[0]);
     player.currentTime = 31;
     await fireEvent.press(screen.getByLabelText('播放音频'));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+    await waitForSources(2, player);
     expect(player.replaceAsync.mock.calls[1]?.[0]).toMatchObject({ uri: secondAudioUrl });
     expect(player.pause).toHaveBeenCalled();
 
@@ -3094,58 +3253,64 @@ describe('topic block image loading', () => {
     expect(secondRenders).toHaveBeenCalled();
 
     await fireEvent.press(screen.getByLabelText('播放音频'));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(3));
+    await waitForSources(3, player);
     expect(player.replaceAsync.mock.calls[2]?.[0]).toMatchObject({ uri: firstAudioUrl });
     expect(player.currentTime).toBe(31);
     expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps progress with its actual source when switching back while another audio is preparing', async () => {
+  async function playWhilePreparingNext(
+    position: number,
+    diagnosticSession?: React.ComponentProps<typeof MediaViewportRow>['diagnosticSession']
+  ) {
     const firstAudioUrl = 'https://cdn.example.com/current.mp3';
     const secondAudioUrl = 'https://cdn.example.com/preparing.mp3';
     const preparing = Promise.withResolvers<string>();
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 60;
-    const screen = await render(
+    const tree = (active: boolean) => (
       <MediaCoordinatorRows
+        active={active}
+        diagnosticSession={diagnosticSession}
         rows={[
           { rowKey: 'first-audio-row', content: <NodeSeekAudio src={firstAudioUrl} /> },
           { rowKey: 'second-audio-row', content: <NodeSeekAudio src={secondAudioUrl} /> }
         ]}
       />
     );
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    const screen = await render(tree(true));
+    await waitForSources();
     const player = firstCreatedPlayer();
     await fireEvent.press(screen.getAllByLabelText('播放音频')[0]);
-    player.currentTime = 47;
-
+    player.currentTime = position;
+    player.play.mockClear();
     mockGetDefaultUserAgent.mockImplementationOnce(() => preparing.promise);
     await fireEvent.press(screen.getByLabelText('播放音频'));
     await waitFor(() => expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(2));
     expect(player.replaceAsync).toHaveBeenCalledTimes(1);
+    return { screen, player, secondAudioUrl, tree, preparing };
+  }
+  it('keeps progress with its actual source when switching back while another audio is preparing', async () => {
+    readyMedia(60);
+    const { screen, player, secondAudioUrl, preparing } = await playWhilePreparingNext(47);
     await fireEvent.press(screen.getByLabelText('播放音频'));
     await act(() => preparing.resolve('native-provider-user-agent'));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+    await waitForSources(2, player);
     expect(player.currentTime).toBe(47);
 
     const secondPlay = screen.getByLabelText('播放音频');
     expect(secondPlay).toBeEnabled();
     await fireEvent.press(secondPlay);
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(3));
+    await waitForSources(3, player);
     expect(player.replaceAsync.mock.calls[2][0]).toMatchObject({ uri: secondAudioUrl });
     expect(player.currentTime).toBe(0);
   });
 
   it('keeps a healthy Topic audio on its retained generation', async () => {
     const audioUrl = 'https://cdn.example.com/rotated-topic-audio.mp3';
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 90;
+    readyMedia(90);
     await renderMediaRow('audio-row', <NodeSeekAudio src={audioUrl} />, {
       diagnosticSession: nodeSeekMediaSession('topic-audio')
     });
-    await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
-    const player = firstCreatedPlayer();
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+    const player = await preparedPlayer();
     const retainedGeneration = mockRetainReadNetworkGeneration.mock.calls[0]?.[0];
     player.currentTime = 17;
     await rotateNodeSeekRuntime();
@@ -3157,37 +3322,20 @@ describe('topic block image loading', () => {
   });
 
   it.each([true, false])('preserves a pending explicit audio play through rotation when active=%s', async (active) => {
-    const firstAudioUrl = 'https://cdn.example.com/current.mp3';
-    const secondAudioUrl = 'https://cdn.example.com/preparing.mp3';
-    const preparing = Promise.withResolvers<string>();
-    mockVideoStatus = 'readyToPlay';
-    const tree = (routeActive: boolean) => (
-      <MediaCoordinatorRows
-        active={routeActive}
-        diagnosticSession={{ networkMediaCount: 2, plannedRowCount: 2, source: 'nodeseek', topicRef: 'audio-rotate' }}
-        rows={[
-          { rowKey: 'first-audio-row', content: <NodeSeekAudio src={firstAudioUrl} /> },
-          { rowKey: 'second-audio-row', content: <NodeSeekAudio src={secondAudioUrl} /> }
-        ]}
-      />
-    );
-    const screen = await render(tree(true));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
-    const player = firstCreatedPlayer();
-    await fireEvent.press(screen.getAllByLabelText('播放音频')[0]);
-    player.play.mockClear();
-
-    mockGetDefaultUserAgent.mockImplementationOnce(() => preparing.promise);
-    await fireEvent.press(screen.getByLabelText('播放音频'));
-    await waitFor(() => expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(2));
-    expect(player.replaceAsync).toHaveBeenCalledTimes(1);
+    readyMedia(0);
+    const { screen, player, tree, preparing, secondAudioUrl } = await playWhilePreparingNext(0, {
+      networkMediaCount: 2,
+      plannedRowCount: 2,
+      source: 'nodeseek',
+      topicRef: 'audio-rotate'
+    });
 
     if (!active) await screen.rerender(tree(false));
     await rotateNodeSeekRuntime();
     if (!active) await screen.rerender(tree(true));
     await act(() => preparing.resolve('native-provider-user-agent'));
 
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+    await waitForSources(2, player);
     expect(player.replaceAsync.mock.calls[1][0]).toMatchObject({ uri: secondAudioUrl });
     expect(player.play).toHaveBeenCalledTimes(active ? 1 : 0);
   });
@@ -3197,16 +3345,14 @@ describe('topic block image loading', () => {
     const audioUrl = 'https://cdn.example.com/retry-topic-audio.mp3';
     mockVideoStatus = 'error';
     const screen = await render(audioRow(audioUrl));
-    await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
-    const player = firstCreatedPlayer();
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+    const player = await preparedPlayer();
 
     await waitFor(() => expect(screen.getByLabelText('音频加载失败，点按重试')).toBeTruthy());
     expect(player.replaceAsync).toHaveBeenCalledTimes(1);
 
     mockVideoStatus = 'readyToPlay';
     await fireEvent.press(screen.getByLabelText('音频加载失败，点按重试'));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(2));
+    await waitForSources(2, player);
     expect(recordedEvents).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ operation: 'player-load', mediaKind: 'audio', phase: 'finish', outcome: 'failure' }),
@@ -3219,7 +3365,7 @@ describe('topic block image loading', () => {
   it('follows intrinsic video ratio within its parent width', async () => {
     const tree = () => <TopicVideo source="yaohuo" id="portrait" src="https://cdn.example.com/portrait-topic.mp4" />;
     const screen = await render(tree());
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const initialFrameStyle = frameStyle(screen, 'forum-content-video-frame');
     expect(initialFrameStyle).toMatchObject({ alignSelf: 'stretch', aspectRatio: 16 / 9 });
     expect(initialFrameStyle).not.toHaveProperty('width');
@@ -3253,7 +3399,7 @@ describe('topic block image loading', () => {
     await act(() => latestVideoViewProps().onLayout?.({ nativeEvent: { layout: { width: 320, height: 180 } } }));
     expect(player.replaceAsync).not.toHaveBeenCalled();
     await act(() => latestVideoViewProps().onVideoSurfaceReady?.());
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+    await waitForSources(1, player);
     await screen.rerender(tree());
     await act(() => latestVideoViewProps().onVideoSurfaceReady?.());
     await act(() => player.emit('fullscreenChange', { fullscreen: true }));
@@ -3275,7 +3421,7 @@ describe('topic block image loading', () => {
     );
     const screen = await render(tree());
     expect(screen.getByTestId('video-cover-probe')).toBeTruthy();
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
 
     expect(progressBarCount(screen)).toBe(1);
     expect(screen.queryByLabelText('播放视频')).toBeNull();
@@ -3324,7 +3470,7 @@ describe('topic block image loading', () => {
     expect(imageWasRendered(posterUrl)).toBe(true);
     expect(videoCalls(videoUrl)).toHaveLength(1);
 
-    await act(() => latestImageProps(posterUrl).onError?.({ error: 'poster unavailable' }));
+    await failImage(posterUrl, 'poster unavailable');
     expect(latestVideoViewProps()).toMatchObject({ nativeControls: true });
     expect(screen.queryByLabelText('播放视频')).toBeNull();
     expect(videoCalls(videoUrl)).toHaveLength(1);
@@ -3340,7 +3486,7 @@ describe('topic block image loading', () => {
     );
     mockVideoStatus = 'loading';
     const screen = await render(tree('first'));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
+    await waitForSources();
     const oldView = latestVideoViewProps();
     mockVideoStatus = 'error';
     await screen.rerender(tree('first'));
@@ -3356,7 +3502,7 @@ describe('topic block image loading', () => {
     expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('cover-second')).toBeTruthy();
     await act(() => latestVideoViewProps().onVideoSurfaceReady?.());
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
+    await waitForSources(2);
     await act(() => oldView.onFirstFrameRender?.());
     expect(screen.getByTestId('cover-second')).toBeTruthy();
     await act(() => latestVideoViewProps().onFirstFrameRender?.());
@@ -3439,6 +3585,7 @@ describe('topic block image loading', () => {
     const videoUrl = 'https://cdn.example.com/shared-policy-video.mp4';
     const mediaContext = {
       contentSource: 'v2ex' as const,
+      readLane: 'public' as const,
       sessionIdentity: 'public:referrer-policy',
       referrer: { documentUrl: 'https://www.v2ex.com/t/1233346' }
     };
@@ -3500,36 +3647,75 @@ describe('topic block image loading', () => {
     expect(mockReleasedVideoPlayerAccesses).toBe(0);
   });
 
-  it('prepares a nearby native sticker but starts playback only once the visible row stops moving', async () =>
-    withFakeMediaTimers(async () => {
-      const available = jest
-        .spyOn(UIManager, 'hasViewManagerConfig')
-        .mockImplementation((name) => name === 'WzWebmSticker');
-      try {
-        const row = (visible: boolean, paused = false) => (
-          <MediaViewportRow rowKey="reply" visibleRowKeys={visible ? ['reply'] : []} paused={paused}>
-            <MediaScrollProbe />
+  const browserSticker = 'https://www.nodeseek.com/static/image/sticker/other/13.webm';
+  const stickerStops = [
+    { reason: 'moving into the prefetch area', gate: { visibleRowKeys: [] } },
+    { reason: 'leaving the media window', gate: { visibleRowKeys: [], viewportRowKeys: [] } },
+    { reason: 'opening the image preview', gate: { paused: true } },
+    { reason: 'leaving the active route', gate: { active: false } }
+  ] as const;
+
+  describe('native WebM stickers', () => {
+    let available: jest.SpiedFunction<typeof UIManager.hasViewManagerConfig>;
+    beforeEach(() => {
+      available = jest.spyOn(UIManager, 'hasViewManagerConfig').mockImplementation((name) => name === 'WzWebmSticker');
+    });
+    afterEach(() => available.mockRestore());
+    it.each(stickerStops)('plays a native sticker only while eligible, including after $reason', async ({ gate }) => {
+      const row = (stopped: boolean) => (
+        <MediaViewportRow rowKey="reply" {...(stopped ? gate : {})}>
+          <View testID="retained-sticker-row">
             <NodeSeekVideoStickerHarness />
-            <NodeSeekVideoStickerHarness src="https://www.nodeseek.com/static/image/sticker/other/13.webm" />
-          </MediaViewportRow>
+          </View>
+        </MediaViewportRow>
+      );
+      const view = await render(row(false));
+      const retainedRow = view.getByTestId('retained-sticker-row');
+      const sticker = () => view.getByTestId(/^topic-native-sticker-/);
+      await displayImage(videoStickerFallbackUrl);
+      await fireEvent(sticker(), 'stickerReady');
+      expect(sticker().props.playing).toBe(true);
+      const oldReady = sticker().props.onStickerReady;
+      const oldUnsupported = sticker().props.onStickerUnsupported;
+
+      await view.rerender(row(true));
+      expect(view.getByTestId('retained-sticker-row')).toBe(retainedRow);
+      const held = view.queryAllByTestId(/^topic-native-sticker-/);
+      expect(held.filter((item) => item.props.playing)).toHaveLength(0);
+      if ('viewportRowKeys' in gate) expect(held).toHaveLength(0);
+
+      await view.rerender(row(false));
+      if ('viewportRowKeys' in gate) {
+        await act(() => {
+          oldReady();
+          oldUnsupported();
+        });
+        expect(sticker().props.playing).toBe(false);
+      }
+      await fireEvent(sticker(), 'stickerReady');
+      expect(sticker().props.playing).toBe(true);
+      await view.unmount();
+    });
+    it('prepares a nearby native sticker but starts playback only once the visible row stops moving', async () =>
+      withFakeMediaTimers(async () => {
+        const { view, move, show } = await renderScrollingStickers(
+          <NodeSeekVideoStickerHarness src={browserSticker} />
         );
-        const view = await render(row(false));
         const native = view.getByTestId(/^topic-native-sticker-/);
-        const move = () => fireEvent(view.getByTestId('media-scroll'), 'touchMove');
         await fireEvent(native, 'stickerReady');
         await advanceMediaTimers(400);
         expect(native.props.playing).toBe(false);
         await move();
-        await view.rerender(row(true));
+        await show('visible');
         await advanceMediaTimers(45);
         await move();
         await advanceMediaTimers(45);
         expect(native.props.playing).toBe(false);
-        await view.rerender(row(true, true));
+        await show('paused');
         await advanceMediaTimers(100);
         expect(native.props.playing).toBe(false);
         await move();
-        await view.rerender(row(true));
+        await show('visible');
         await advanceMediaTimers(90);
         expect(native.props.playing).toBe(true);
         await move();
@@ -3539,58 +3725,73 @@ describe('topic block image loading', () => {
         await advanceMediaTimers(320);
         expect(videoStickerWebViews()).toHaveLength(1);
         await view.unmount();
-      } finally {
-        available.mockRestore();
-      }
-    }));
+      }));
 
-  it('drops a prepared sticker outside the window and defers browser fallback until a real stop', async () =>
-    withFakeMediaTimers(async () => {
-      const available = jest
-        .spyOn(UIManager, 'hasViewManagerConfig')
-        .mockImplementation((name) => name === 'WzWebmSticker');
-      try {
-        const row = (visible: boolean, nearby = true) => (
-          <MediaViewportRow
-            rowKey="reply"
-            viewportRowKeys={nearby ? ['reply'] : []}
-            visibleRowKeys={visible ? ['reply'] : []}
-          >
-            <MediaScrollProbe />
-            <NodeSeekVideoStickerHarness />
-          </MediaViewportRow>
-        );
-        const view = await render(row(false));
+    it('drops a prepared sticker outside the window and defers browser fallback until a real stop', async () =>
+      withFakeMediaTimers(async () => {
+        const { view, move, show } = await renderScrollingStickers();
         const first = view.getByTestId(/^topic-native-sticker-/);
         const stale = first.props.onStickerUnsupported;
         await fireEvent(first, 'stickerReady');
-        await view.rerender(row(false, false));
+        await show('outside');
         expect(view.queryByTestId(/^topic-native-sticker-/)).toBeNull();
         await act(() => stale());
-        await view.rerender(row(false));
+        await show('nearby');
         const next = view.getByTestId(/^topic-native-sticker-/);
         await act(() => stale());
         expect(view.getByTestId(/^topic-native-sticker-/)).toBe(next);
         await fireEvent(next, 'stickerUnsupported');
         await advanceMediaTimers(320);
         expect(videoStickerWebViews()).toHaveLength(0);
-        await fireEvent(view.getByTestId('media-scroll'), 'touchMove');
-        await view.rerender(row(true));
+        await move();
+        await show('visible');
         await advanceMediaTimers(200);
         expect(videoStickerWebViews()).toHaveLength(0);
         await advanceMediaTimers(120);
         expect(videoStickerWebViews()).toHaveLength(1);
         await view.unmount();
-      } finally {
-        available.mockRestore();
-      }
-    }));
+      }));
 
-  it('reuses the same native sticker source while each reply has its own playback and lifetime', async () => {
-    const available = jest
-      .spyOn(UIManager, 'hasViewManagerConfig')
-      .mockImplementation((name) => name === 'WzWebmSticker');
-    try {
+    it('bounds prepared sticker views and makes room for a newly visible image', async () => {
+      const nearby = ['next', 'farther', 'behind'];
+      const rows = [
+        ...nearby.map((rowKey) => ({
+          rowKey,
+          content: [0, 1, 2].map((index) => <NodeSeekVideoStickerHarness key={index} />)
+        })),
+        { rowKey: 'incoming', content: <NodeSeekImageStickerHarness src={trailingStickerUrl} /> }
+      ];
+      const tree = (visible: string[], viewport = visible) => (
+        <MediaCoordinatorRows rows={rows} visibleRowKeys={visible} viewportRowKeys={viewport} />
+      );
+      const view = await render(tree([], nearby));
+      const stickers = () => view.queryAllByTestId(/^topic-native-sticker-/);
+      // All nine copies share one preview URL and one clip URL. Each can prepare only after its predecessor.
+      for (let i = 0; i < 9; i++) await displayImage(videoStickerFallbackUrl);
+      expect(view.getAllByTestId('expo-image')).toHaveLength(9);
+      for (let i = 0; i < 8; i++) {
+        expect(stickers()).toHaveLength(i + 1);
+        await fireEvent(stickers()[i]!, 'stickerReady');
+      }
+      expect(stickers()).toHaveLength(8);
+      expect(stickers().every((item) => !item.props.playing)).toBe(true);
+      const first = stickers()[0];
+      expect(imageWasRendered(trailingStickerUrl)).toBe(false);
+
+      await view.rerender(tree(['incoming'], ['incoming', ...nearby]));
+      expect(view.getAllByTestId('expo-image')).toHaveLength(10);
+      expect(stickers()).toHaveLength(7);
+      await displayImage(trailingStickerUrl);
+      expect(stickers()).toHaveLength(8);
+
+      await view.rerender(tree(['next']));
+      expect(stickers()).toHaveLength(3);
+      expect(stickers()[0]).toBe(first);
+      expect(stickers().every((item) => item.props.playing)).toBe(true);
+      await view.unmount();
+    });
+
+    it('reuses the same native sticker source while each reply has its own playback and lifetime', async () => {
       const rows = (keys: string[], visible: string[]) => (
         <MediaCoordinatorRows
           rows={keys.map((rowKey) => ({ rowKey, content: <NodeSeekVideoStickerHarness /> }))}
@@ -3614,25 +3815,11 @@ describe('topic block image loading', () => {
       expect(animations().map((row) => row.props.playing)).toEqual([true, true]);
       expect(videoStickerWebViews()).toHaveLength(0);
       await view.unmount();
-    } finally {
-      available.mockRestore();
-    }
-  });
+    });
 
-  it('plays a supported transparent sticker natively and releases its media slot on the first frame', async () => {
-    const available = jest
-      .spyOn(UIManager, 'hasViewManagerConfig')
-      .mockImplementation((name) => name === 'WzWebmSticker');
-    try {
-      const view = await renderMediaRow(
-        'native-sticker',
-        <>
-          <MediaLeaseBlockers count={3} />
-          <NodeSeekVideoStickerHarness />
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-        </>
-      );
-      await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+    it('plays a supported transparent sticker natively and releases its media slot on the first frame', async () => {
+      const view = await renderBeforeTrailingSticker(<NodeSeekVideoStickerHarness />, 'native-sticker');
+      await displayImage(videoStickerFallbackUrl);
       const animation = view.getByTestId(/^topic-native-sticker-/);
       expect(animation.props.source.uri).toBe('https://www.nodeseek.com/static/image/sticker/emoji/13.webm');
       expect(animation.props.source.headers.Accept).toContain('video/webm');
@@ -3641,31 +3828,15 @@ describe('topic block image loading', () => {
       await waitFor(() => expect(imageWasRendered(trailingStickerUrl)).toBe(true));
       expect(view.getByTestId(/^topic-native-sticker-/)).toBe(animation);
       expectNoCalls({ mockWebView, mockReplaceMediaSource });
-    } finally {
-      available.mockRestore();
-    }
-  });
+    });
 
-  it('sends other sticker paths directly to Chromium even when the native decoder is available', async () => {
-    const available = jest
-      .spyOn(UIManager, 'hasViewManagerConfig')
-      .mockImplementation((name) => name === 'WzWebmSticker');
-    try {
-      const view = await render(
-        <NodeSeekVideoStickerHarness src="https://www.nodeseek.com/static/image/sticker/other/13.webm" />
-      );
+    it('sends other sticker paths directly to Chromium even when the native decoder is available', async () => {
+      const view = await render(<NodeSeekVideoStickerHarness src={browserSticker} />);
       expect(view.queryByTestId(/^topic-native-sticker-/)).toBeNull();
       expect(videoStickerWebViews()).toHaveLength(1);
-    } finally {
-      available.mockRestore();
-    }
-  });
+    });
 
-  it('keeps the preview and switches to Chromium if the native sticker decoder declines the clip', async () => {
-    const available = jest
-      .spyOn(UIManager, 'hasViewManagerConfig')
-      .mockImplementation((name) => name === 'WzWebmSticker');
-    try {
+    it('keeps the preview and switches to Chromium if the native sticker decoder declines the clip', async () => {
       const view = await render(<NodeSeekVideoStickerHarness />);
       const preview = latestImageProps(videoStickerFallbackUrl);
       const native = view.getByTestId(/^topic-native-sticker-/);
@@ -3681,10 +3852,55 @@ describe('topic block image loading', () => {
           .onMessage?.({ nativeEvent: { data: 'wz-video-sticker-ready' } })
       );
       expect(flatStyle(videoStickerWebViews().at(-1)!)).toMatchObject({ opacity: 1 });
-    } finally {
-      available.mockRestore();
-    }
+    });
   });
+  it.each(stickerStops)('restores the browser sticker from a fresh first frame after $reason', async ({ gate }) =>
+    withMockWebView(async () => {
+      const row = (stopped: boolean) => (
+        <MediaViewportRow rowKey="reply" {...(stopped ? gate : {})}>
+          <View testID="retained-sticker-row">
+            <NodeSeekVideoStickerHarness src={browserSticker} />
+          </View>
+        </MediaViewportRow>
+      );
+      const view = await render(row(false));
+      const retainedRow = view.getByTestId('retained-sticker-row');
+      const sticker = () => view.getByTestId(/^topic-video-sticker-/);
+      const ready = { nativeEvent: { data: 'wz-video-sticker-ready' } };
+      await displayImage(videoStickerFallbackUrl);
+      await fireEvent(sticker(), 'message', ready);
+      expect(flatStyle(sticker()).opacity).toBe(1);
+      const oldMessage = sticker().props.onMessage;
+
+      await view.rerender(row(true));
+      expect(view.getByTestId('retained-sticker-row')).toBe(retainedRow);
+      expect(view.queryAllByTestId(/^topic-video-sticker-/)).toHaveLength(0);
+
+      await view.rerender(row(false));
+      await act(() => oldMessage(ready));
+      expect(flatStyle(sticker()).opacity).toBe(0);
+      await fireEvent(sticker(), 'message', ready);
+      expect(flatStyle(sticker()).opacity).toBe(1);
+      await view.unmount();
+    })
+  );
+
+  it('releases a browser-only sticker without a poster outside the media window', async () =>
+    withMockWebView(async () => {
+      const row = (inside: boolean) => (
+        <MediaViewportRow rowKey="reply" visibleRowKeys={[]} viewportRowKeys={inside ? ['reply'] : []}>
+          <NodeSeekVideoStickerHarness preview={false} />
+        </MediaViewportRow>
+      );
+      const view = await render(row(true));
+      const sticker = () => view.getByTestId(/^topic-video-sticker-/);
+      await fireEvent(sticker(), 'message', { nativeEvent: { data: 'wz-video-sticker-ready' } });
+      expect(flatStyle(sticker()).opacity).toBe(1);
+      await view.rerender(row(false));
+      expect(view.queryAllByTestId(/^topic-video-sticker-/)).toHaveLength(0);
+      await view.rerender(row(true));
+      expect(flatStyle(sticker()).opacity).toBe(0);
+    }));
 
   it.each(['', '微笑'])('exposes the video sticker label to screen readers with title "%s"', async (title) => {
     const screen = await render(
@@ -3779,7 +3995,7 @@ describe('topic block image loading', () => {
     const controller = await renderHook(
       (props: { mediaSessionIdentity: string }) =>
         useHtmlRenderingController(htmlRenderingControllerProps(props.mediaSessionIdentity)),
-      { initialProps: { mediaSessionIdentity: 'yaohuo:1' } }
+      { initialProps: { mediaSessionIdentity: 'yaohuo:1' }, wrapper: AuthenticatedMedia }
     );
     const videoProps = { tnode: { attributes: { src: videoUrl } } };
     const getRenderer = () =>
@@ -3789,10 +4005,12 @@ describe('topic block image loading', () => {
     const firstRenderer = getRenderer();
 
     const video = await render(React.createElement(firstRenderer, videoProps));
-    expectLastMediaSource({
-      headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'player-v2:yaohuo:1' },
-      uri: videoUrl
-    });
+    const expectSource = (identity: string) =>
+      expectLastMediaSource({
+        headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': identity },
+        uri: videoUrl
+      });
+    expectSource('player-v2:yaohuo:1');
     expect(mockReplaceMediaSource.mock.calls.at(-1)?.[0]).not.toEqual(
       expect.objectContaining({ headers: expect.objectContaining({ Cookie: expect.any(String) }) })
     );
@@ -3801,12 +4019,7 @@ describe('topic block image loading', () => {
     const secondRenderer = getRenderer();
     expect(secondRenderer).not.toBe(firstRenderer);
     await video.rerender(React.createElement(secondRenderer, videoProps));
-    await waitFor(() =>
-      expectLastMediaSource({
-        headers: { 'X-WZ-Forum-Media-Source': 'yaohuo', 'X-WZ-Forum-Media-Identity': 'player-v2:yaohuo:2' },
-        uri: videoUrl
-      })
-    );
+    await waitFor(() => expectSource('player-v2:yaohuo:2'));
   });
 
   it('ignores a stale image failure after the request headers change', async () =>
@@ -3818,7 +4031,7 @@ describe('topic block image loading', () => {
       mockSourceHeaders = { Cookie: 'session=two' };
       await screen.rerender(<TopicImageHarness />);
       const currentImageProps = latestImageProps(imageUrl);
-      await act(() => staleImageProps.onError?.({ error: 'old request failed' }));
+      await failImage(staleImageProps, 'old request failed');
 
       expect(progressBarCount(screen)).toBe(1);
       expect(screen.queryByText('测试图片')).toBeNull();
@@ -3906,14 +4119,10 @@ describe('topic block image loading', () => {
     const screen = await renderImageHarness({ attributes: { src } });
     const initial = latestImageProps(src);
     const headers = initial.source?.headers;
-    const sessionId = headers?.['X-WZ-Image-Session'];
-    const traceId = headers?.['X-WZ-Image-Trace'];
-    const emit = (session: string | undefined, width: number, height: number) =>
-      act(() => DeviceEventEmitter.emit('forumImageDimensions', { sessionId: session, traceId, width, height }));
-    await emit('other-session', 20, 80);
-    await emit(sessionId, 0, 8);
+    await reportImageDimensions(headers, 20, 80, 'other-session');
+    await reportImageDimensions(headers, 0, 8);
     expect(mockFlashListLayout).not.toHaveBeenCalled();
-    await emit(sessionId, 1000, 5000);
+    await reportImageDimensions(headers, 1000, 5000);
     expect(frameStyle(screen)).toMatchObject(longImage.expected);
     expect(progressBarCount(screen)).toBe(1);
     expect(cachedImageDisplayDimensions(String(initial.source?.cacheKey))).toBeUndefined();
@@ -3922,7 +4131,7 @@ describe('topic block image loading', () => {
     expect(pending.source).toBe(initial.source);
     expect(pending.recyclingKey).toBe(initial.recyclingKey);
     await loadAndDisplayImage(pending, longImage.dimensions);
-    await emit(sessionId, 200, 100);
+    await reportImageDimensions(headers, 200, 100);
     expect(frameStyle(screen)).toMatchObject(longImage.expected);
     expect(mockFlashListLayout).toHaveBeenCalledTimes(1);
     expect(progressBarCount(screen)).toBe(0);
@@ -3932,14 +4141,7 @@ describe('topic block image loading', () => {
     const src = 'https://img.example.com/rotated-header.jpg';
     const screen = await renderImageHarness({ attributes: { src } });
     const { headers } = latestImageProps(src).source!;
-    await act(() =>
-      DeviceEventEmitter.emit('forumImageDimensions', {
-        sessionId: headers?.['X-WZ-Image-Session'],
-        traceId: headers?.['X-WZ-Image-Trace'],
-        width: 600,
-        height: 400
-      })
-    );
+    await reportImageDimensions(headers, 600, 400);
     expect(frameStyle(screen).height).toBe(Math.round((320 * 400) / 600));
     await loadAndDisplayImage(latestImageProps(src), { width: 400, height: 600 });
     expect(frameStyle(screen)).toMatchObject({ height: 480, width: 320 });
@@ -4016,7 +4218,7 @@ describe('topic block image loading', () => {
       spy.mockResolvedValue({ headers: { get: () => 'image/png' }, ok: true } as unknown as Response);
       const recordedEvents = captureDiagnosticEvents();
       const screen = await renderImageHarness();
-      await act(() => latestImageProps(imageUrl).onError?.({ error: 'decode failed' }));
+      await failImage(imageUrl, 'decode failed');
 
       await waitFor(() => expect(screen.getByText('测试图片')).toBeTruthy());
       expect(progressBarCount(screen)).toBe(0);
@@ -4030,19 +4232,11 @@ describe('topic block image loading', () => {
     withFakeMediaTimers(async () => {
       const recordedEvents = captureDiagnosticEvents();
       const timeoutImageUrl = 'https://img.example.com/stalled-body-image.png';
-      const onDiagnosticFinish = jest.fn((_aggregate: unknown) => undefined);
+      const diagnostics = mediaDiagnostics('yaohuo', 'topic-timeout-test');
       const screen = await renderImageInRow(
         'timeout-row',
         { attributes: { alt: '超时图片', src: timeoutImageUrl } },
-        {
-          diagnosticSession: {
-            networkMediaCount: 1,
-            plannedRowCount: 1,
-            source: 'yaohuo',
-            topicRef: 'topic-timeout-test'
-          },
-          onDiagnosticFinish
-        }
+        diagnostics
       );
       const stalledImageProps = latestImageProps(timeoutImageUrl);
 
@@ -4058,7 +4252,7 @@ describe('topic block image loading', () => {
       expect(flatStyle(retry)).toMatchObject({ height: 48, width: 320 });
       expect(screen.getByText('图片加载失败，点按重试')).toBeTruthy();
       await screen.unmount();
-      expectDiagnosticFinish(onDiagnosticFinish, { retryCount: 1, timeoutCount: 2, timerHighWater: 1 });
+      expectDiagnosticFinish(diagnostics.onDiagnosticFinish, { retryCount: 1, timeoutCount: 2, timerHighWater: 1 });
       const budgetEvents = recordedEvents.filter((event) => event.operation === 'image-budget');
       expect(budgetEvents).toHaveLength(2);
       expect(budgetEvents.every((event) => event.imageFailure === 'timeout' && event.timeoutMs === 30_000)).toBe(true);
@@ -4078,7 +4272,7 @@ describe('topic block image loading', () => {
         onOpenImagePreview
       });
 
-      await act(() => latestImageProps(svgImageUrl).onError?.({ error: 'Cannot load SVG from stream' }));
+      await failImage(svgImageUrl, 'Cannot load SVG from stream');
 
       await waitFor(() => expect(latestImageProps(svgPosterUrl)).toBeTruthy());
       expect(progressBarCount(screen)).toBe(1);
@@ -4099,7 +4293,7 @@ describe('topic block image loading', () => {
       const recordedEvents = captureDiagnosticEvents();
       const svgImageUrl = 'https://img.example.com/pending-complex.svg';
       const screen = await renderImageHarness({ attributes: { alt: '测试图片', src: svgImageUrl } });
-      await act(() => latestImageProps(svgImageUrl).onError?.({ error: 'native SVG failure' }));
+      await failImage(svgImageUrl, 'native SVG failure');
       await screen.unmount();
 
       const terminalEvents = () => recordedEvents.filter((event) => event.phase === 'finish');
@@ -4118,7 +4312,7 @@ describe('topic block image loading', () => {
         </MediaViewportRow>
       );
       const screen = await render(renderBody(true));
-      await act(() => latestImageProps(svgImageUrl).onError?.({ error: 'native SVG failure' }));
+      await failImage(svgImageUrl, 'native SVG failure');
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
 
       await screen.rerender(renderBody(false));
@@ -4141,7 +4335,7 @@ describe('topic block image loading', () => {
         { diagnosticSession: nodeSeekMediaSession('topic-svg-attempt-owner') }
       );
       const oldAttempt = latestImageProps(svgImageUrl);
-      await act(() => oldAttempt.onError?.({ error: 'native SVG failure' }));
+      await failImage(oldAttempt, 'native SVG failure');
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
       await rotateNodeSeekRuntime();
       expectImageRetry(svgImageUrl, oldAttempt);
@@ -4181,18 +4375,18 @@ describe('topic block image loading', () => {
       const svgImageUrl = 'https://img.example.com/evicted-complex-report.svg';
       const screen = await renderImageHarness({ attributes: { alt: '测试图片', src: svgImageUrl } });
 
-      await act(() => latestImageProps(svgImageUrl).onError?.({ error: 'native SVG failure' }));
+      await failImage(svgImageUrl, 'native SVG failure');
       await waitFor(() => expect(mockRenderSvgPoster).toHaveBeenCalledTimes(1));
       const firstPosterProps = latestImageProps(svgPosterUrl);
 
-      await act(() => firstPosterProps.onError?.({ error: 'poster file was evicted' }));
+      await failImage(firstPosterProps, 'poster file was evicted');
       await waitFor(() => expect(mockRenderSvgPoster).toHaveBeenCalledTimes(2));
       const secondPosterProps = latestImageProps(svgPosterUrl);
       expect(firstPosterProps.source?.cacheKey).not.toBe(secondPosterProps.source?.cacheKey);
       expect(firstPosterProps.recyclingKey).not.toBe(secondPosterProps.recyclingKey);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-      await act(() => secondPosterProps.onError?.({ error: 'rebuilt poster still unreadable' }));
+      await failImage(secondPosterProps, 'rebuilt poster still unreadable');
       await waitFor(() => expect(screen.getByText('测试图片')).toBeTruthy());
       expect(mockRenderSvgPoster).toHaveBeenCalledTimes(2);
       expect(progressBarCount(screen)).toBe(0);
@@ -4208,14 +4402,14 @@ describe('topic block image loading', () => {
         mediaSessionIdentity: 'yaohuo:1'
       });
       const oldImageProps = latestImageProps(svgImageUrl);
-      await act(() => oldImageProps.onError?.({ error: 'old native SVG failure' }));
+      await failImage(oldImageProps, 'old native SVG failure');
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
 
       await screen.rerender(
         <TopicImageHarness attributes={{ alt: '测试图片', src: svgImageUrl }} mediaSessionIdentity="yaohuo:2" />
       );
       const currentImageProps = latestImageProps(svgImageUrl);
-      await act(() => currentImageProps.onError?.({ error: 'current native SVG failure' }));
+      await failImage(currentImageProps, 'current native SVG failure');
       await waitFor(() => expect(mockRenderSvgPoster).toHaveBeenCalledTimes(1));
       const hasPosterForEpoch = (epoch: string) =>
         mockExpoImageProps.mock.calls.some(
@@ -4319,7 +4513,7 @@ describe('topic block image loading', () => {
         cachePolicy: 'disk',
         contentFit: 'contain'
       });
-      await act(() => latestImageProps(svgImageUrl).onError?.({ error: 'native rejected SVG' }));
+      await failImage(svgImageUrl, 'native rejected SVG');
       await waitFor(() => expect(latestImageProps().source?.uri).toBe(svgPosterUrl));
       await loadAndDisplayImage(latestImageProps(svgPosterUrl), reportSize);
       await fireEvent.press(view.getByLabelText('测试图片'));
@@ -4343,8 +4537,8 @@ describe('topic block image loading', () => {
 
     await waitFor(() => expect(view.getByTestId('topic-image-original')).toBeTruthy());
     expect(latestImageProps(originalUrl).priority).toBe('low');
-    await act(() => latestImageProps(originalUrl).onError?.({ error: 'original failed' }));
-    await act(() => latestImageProps(originalUrl).onError?.({ error: 'original failed again' }));
+    await failImage(originalUrl, 'original failed');
+    await failImage(originalUrl, 'original failed again');
     expect(view.getByTestId('topic-image-frame')).toBeTruthy();
   });
 
@@ -4374,14 +4568,7 @@ describe('topic block image loading', () => {
       const failure = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
       expect(flatStyle(failure).height).toBeGreaterThanOrEqual(48);
       await fireEvent.press(failure);
-      await act(() =>
-        DeviceEventEmitter.emit('forumImageDimensions', {
-          sessionId: headers['X-WZ-Image-Session'],
-          traceId: headers['X-WZ-Image-Trace'],
-          width: 600,
-          height: 700
-        })
-      );
+      await reportImageDimensions(headers, 600, 700);
       await act(() => stale({ nativeEvent: { requestGeneration, source: { width: 10, height: 10, uri: src } } }));
       expect(frame().height).toBe(20);
       await fireInlineLoad(view.getByTestId('topic-inline-image'), { width: 800, height: 400 }, src);
@@ -4397,9 +4584,9 @@ describe('topic block image loading', () => {
         contentWidth: 320
       });
       const firstAttempt = latestImageProps(failedUrl);
-      await act(() => firstAttempt.onError?.({ error: 'first attempt failed' }));
+      await failImage(firstAttempt, 'first attempt failed');
       await waitFor(() => expect(latestImageProps(failedUrl)).not.toBe(firstAttempt));
-      await act(() => latestImageProps(failedUrl).onError?.({ error: 'automatic retry failed' }));
+      await failImage(failedUrl, 'automatic retry failed');
       const errorFrame = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
       expect(flatStyle(errorFrame.parent!)).toMatchObject({ marginBottom: 8, marginTop: 6 });
       expect(flatStyle(errorFrame)).toMatchObject({ borderRadius: readerRadii.content, height: 48, width: 320 });
@@ -4446,14 +4633,7 @@ describe('topic block image loading', () => {
     });
     const image = view.getByTestId('topic-inline-image');
     const { headers } = image.props.source;
-    await act(() =>
-      DeviceEventEmitter.emit('forumImageDimensions', {
-        sessionId: headers['X-WZ-Image-Session'],
-        traceId: headers['X-WZ-Image-Trace'],
-        width: 70,
-        height: 92
-      })
-    );
+    await reportImageDimensions(headers, 70, 92);
     expect(frameStyle(view, 'topic-inline-image-attachment')).toMatchObject({ width: 74, height: 92 });
     await fireInlineLoad(image, { width: 70, height: 92 }, src);
     expect(frameStyle(view, 'topic-inline-image-attachment')).toMatchObject({ width: 74, height: 92 });
@@ -4643,36 +4823,30 @@ describe('topic block image loading', () => {
   });
 
   it('keeps a retired sticker document from marking its replacement ready', async () =>
-    withMockWebView(
-      (props) => {
-        if (!props || typeof props !== 'object') throw new Error('Expected WebView props');
-        return <View {...props} />;
-      },
-      async () => {
-        const view = await renderMediaRow('sticker-owner-row', <NodeSeekVideoStickerHarness />, {
-          diagnosticSession: nodeSeekMediaSession('topic-sticker-owner', 2)
-        });
-        await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
-        await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
-        const sticker = () => view.getByTestId(/^topic-video-sticker-/);
-        await waitFor(() => expect(sticker()).toBeTruthy());
-        const retired = sticker().props.onMessage;
-        const retiredId = sticker().props.testID;
-        await rotateNodeSeekRuntime();
-        await waitFor(() => expect(sticker().props.testID).not.toBe(retiredId));
-        expect(flatStyle(sticker()).opacity).toBe(0);
-        await act(() => retired({ nativeEvent: { data: 'wz-video-sticker-ready' } }));
-        expect(flatStyle(sticker()).opacity).toBe(0);
-        await fireEvent(sticker(), 'message', { nativeEvent: { data: 'wz-video-sticker-ready' } });
-        expect(flatStyle(sticker()).opacity).toBe(1);
-        await view.unmount();
-      }
-    ));
+    withMockWebView(async () => {
+      const view = await renderMediaRow('sticker-owner-row', <NodeSeekVideoStickerHarness />, {
+        diagnosticSession: nodeSeekMediaSession('topic-sticker-owner', 2)
+      });
+      await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
+      await displayImage(videoStickerFallbackUrl);
+      const sticker = () => view.getByTestId(/^topic-video-sticker-/);
+      await waitFor(() => expect(sticker()).toBeTruthy());
+      const retired = sticker().props.onMessage;
+      const retiredId = sticker().props.testID;
+      await rotateNodeSeekRuntime();
+      await waitFor(() => expect(sticker().props.testID).not.toBe(retiredId));
+      expect(flatStyle(sticker()).opacity).toBe(0);
+      await act(() => retired({ nativeEvent: { data: 'wz-video-sticker-ready' } }));
+      expect(flatStyle(sticker()).opacity).toBe(0);
+      await fireEvent(sticker(), 'message', { nativeEvent: { data: 'wz-video-sticker-ready' } });
+      expect(flatStyle(sticker()).opacity).toBe(1);
+      await view.unmount();
+    }));
 
   it('takes playback permission from the replacement route session without rebuilding the native video', async () => {
     mockVideoStatus = 'readyToPlay';
     mockVideoSurfaceReady = true;
-    const player = createMockManualVideoPlayer(null);
+    const player = createMockManualVideoPlayer();
     mockCreateVideoPlayer.mockReturnValueOnce(player);
     const first = new MediaPlaybackSession();
     const replacement = new MediaPlaybackSession();
@@ -4684,7 +4858,7 @@ describe('topic block image loading', () => {
     );
     const view = await render(tree(first));
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
+    await waitForSources(1, player);
     await view.rerender(tree(replacement));
     player.pause.mockClear();
     await act(() => player.emit('playWhenReadyChange', { playWhenReady: true }));
@@ -4693,14 +4867,17 @@ describe('topic block image loading', () => {
   });
 
   it.each([false, true])('prepares the current standalone audio after effect setup strict=%s', async (strict) => {
-    mockVideoStatus = 'readyToPlay';
-    mockVideoDuration = 20;
+    readyMedia(20);
     let setups = 0;
     const admission = createTestAdmission({
       attachmentKey: 'current-audio-attachment',
       attemptId: 'current-audio-attempt'
     });
-    const mediaContext = { contentSource: 'nodeseek' as const, sessionIdentity: 'current-audio:0' };
+    const mediaContext = {
+      contentSource: 'nodeseek' as const,
+      readLane: 'authenticated' as const,
+      sessionIdentity: 'current-audio:0'
+    };
     function Probe() {
       const audio = useTopicAudioControl({
         admission,

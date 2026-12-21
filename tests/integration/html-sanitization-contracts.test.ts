@@ -160,9 +160,11 @@ describe('Android local HTML helpers', () => {
     expect(textContentFromHtml('<p>正文<img alt="1 > 0" src="photo.png"></p><p>结尾</p>')).toBe('正文 结尾');
   });
 
-  it('removes unsafe link and media protocols from sanitized content', () => {
-    const result = sanitizeContentHtml(
-      `
+  for (const { name, baseUrl, html, includes, excludes } of [
+    {
+      name: 'removes unsafe link and media protocols from sanitized content',
+      baseUrl: 'https://example.com/base/',
+      html: `
       <a href="javascript:alert(1)">js</a>
       <a href="data:text/html,<script>alert(1)</script>">data</a>
       <a href="vbscript:msgbox(1)">vb</a>
@@ -170,28 +172,210 @@ describe('Android local HTML helpers', () => {
       <img src="vbscript:msgbox(1)">
       <forum-video-sticker src="javascript:alert(1)" data-fallback-src="vbscript:msgbox(1)"></forum-video-sticker>
     `,
-      'https://example.com/base/'
-    );
-
-    expectExcludes(result, 'javascript:', 'data:text/html', 'vbscript:', 'href=', 'src=', 'data-fallback-src=');
-  });
-
-  it('keeps allowed sanitized links and converts relative URLs', () => {
-    const result = sanitizeContentHtml(
-      `
+      includes: [],
+      excludes: ['javascript:', 'data:text/html', 'vbscript:', 'href=', 'src=', 'data-fallback-src=']
+    },
+    {
+      name: 'keeps allowed sanitized links and converts relative URLs',
+      baseUrl: 'https://example.com/base/',
+      html: `
       <a href="/topic/1">topic</a>
       <a href="mailto:user@example.com">mail</a>
       <img src="images/a.png">
       <img src="//cdn.example.com/a.png">
     `,
-      'https://example.com/base/'
-    );
-
-    expect(result).toContain('href="https://example.com/topic/1"');
-    expect(result).toContain('href="mailto:user@example.com"');
-    expect(result).toContain('src="https://example.com/base/images/a.png"');
-    expect(result).toContain('src="https://cdn.example.com/a.png"');
-  });
+      includes: [
+        'href="https://example.com/topic/1"',
+        'href="mailto:user@example.com"',
+        'src="https://example.com/base/images/a.png"',
+        'src="https://cdn.example.com/a.png"'
+      ],
+      excludes: []
+    },
+    {
+      name: 'preserves plain code blocks for the semantic compiler',
+      baseUrl: 'https://example.com/base/',
+      html: `
+      <p>before</p>
+      <pre><code>one two
+three &lt; four</code></pre>
+      <p>after</p>
+    `,
+      includes: ['<pre><code>one two\nthree &lt; four</code></pre>', '<p>before</p>', '<p>after</p>'],
+      excludes: ['forum-terminal-code']
+    },
+    {
+      name: 'keeps Bilibili player iframes while sanitizing their attributes',
+      baseUrl: 'https://www.nodeseek.com/post-1-1',
+      html: `
+      <iframe
+        src="//player.bilibili.com/player.html?isOutside=true&bvid=BV1GUdgBdESz&p=1"
+        onload="alert(1)"
+        style="width:100%"
+        allowfullscreen="true"
+      ></iframe>
+    `,
+      includes: [
+        '<iframe',
+        'src="https://player.bilibili.com/player.html?isOutside=true&amp;bvid=BV1GUdgBdESz&amp;p=1"'
+      ],
+      excludes: ['onload=', 'style=']
+    },
+    {
+      name: 'keeps safe source text color while removing other inline styles',
+      baseUrl: 'https://example.com/base/',
+      html: `
+      <p style="color: #e00; background: #fff; border-color: red" onclick="alert(1)">red</p>
+      <span style="color: rgb(1, 2, 3)">rgb</span>
+      <strong style="color: rebeccapurple">keyword</strong>
+      <em style="color: url(javascript:alert(1)); font-weight: bold">bad</em>
+      <i style="color: not-a-color">invalid</i>
+    `,
+      includes: ['style="color: #e00"', 'style="color: rgb(1, 2, 3)"', 'style="color: rebeccapurple"'],
+      excludes: ['background', 'border-color', 'onclick', 'javascript:', 'font-weight', 'not-a-color']
+    },
+    {
+      name: 'turns Bilibili video image syntax output into a player iframe',
+      baseUrl: 'https://www.nodeseek.com/post-1-1',
+      html: `
+      <p><img src="https://www.bilibili.com/video/BV1GUdgBdESz/?p=2" alt="image"></p>
+    `,
+      includes: ['<iframe', 'src="https://player.bilibili.com/player.html?bvid=BV1GUdgBdESz&amp;p=2"'],
+      excludes: ['<img']
+    },
+    {
+      name: 'keeps NodeSeek video stickers as playable sticker elements',
+      baseUrl: 'https://www.nodeseek.com/post-797740-1',
+      html: `
+      <p>
+        <video autoplay="" loop="" muted="" playsinline="" class="sticker" width="100" height="100">
+          <source src="/static/image/sticker/emoji/35.webm" type="video/webm">
+          <source src="/static/image/sticker/emoji/35.mov" type="video/mp4">
+        </video>
+      </p>
+    `,
+      includes: [
+        '<forum-video-sticker',
+        'class="sticker"',
+        'src="https://www.nodeseek.com/static/image/sticker/emoji/35.webm"',
+        'data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/35.png"',
+        'width="100"',
+        'height="100"'
+      ],
+      excludes: ['<video', '<source']
+    },
+    {
+      name: 'keeps ordinary safe videos as playable content blocks',
+      baseUrl: 'https://yaohuo.me/bbs-1560017.html',
+      html: `
+      <video controls onplay="alert(1)" poster="/cover.jpg">
+        <source src="/uploads/demo.mp4" type="video/mp4">
+      </video>
+    `,
+      includes: ['<forum-video', 'src="https://yaohuo.me/uploads/demo.mp4"', 'poster="https://yaohuo.me/cover.jpg"'],
+      excludes: ['<video', '<source', 'onplay']
+    },
+    {
+      name: 'drops ordinary videos without a safe http source',
+      baseUrl: 'https://yaohuo.me/bbs-1560017.html',
+      html: `
+      <video src="javascript:alert(1)"></video>
+      <video><source src="data:text/html,hello"></video>
+    `,
+      includes: [],
+      excludes: ['<forum-video', 'javascript:', 'data:text/html']
+    },
+    {
+      name: 'turns untrusted iframes into openable link blocks instead of inline playback',
+      baseUrl: 'https://www.nodeseek.com/post-1-1',
+      html: `
+      <iframe src="https://www.youtube.com/embed/demo" onload="alert(1)"></iframe>
+    `,
+      includes: ['<a', 'href="https://www.youtube.com/embed/demo"', '嵌入内容 · www.youtube.com'],
+      excludes: ['<iframe', 'onload=']
+    },
+    {
+      name: 'keeps data image sources without allowing data links or non-image data media',
+      baseUrl: 'https://example.com/base/',
+      html: `
+      <a href="data:image/png;base64,abc123">image link</a>
+      <img src="data:image/png;base64,abc123">
+      <img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">
+      <img src="data:text/html,hello">
+    `,
+      includes: ['src="data:image/png;base64,abc123"'],
+      excludes: ['data:image/svg+xml', 'href=', 'data:text/html']
+    },
+    {
+      name: 'removes forum image dimension and file size metadata without stripping ordinary metadata',
+      baseUrl: 'https://linux.do',
+      html: `
+      <p>
+        <a class="lightbox" href="/uploads/default/original/1x/asset-123.png">
+          <img src="/uploads/default/original/1x/asset-123.png" alt="photo">
+          <div class="meta">
+            <span class="filename">camera-shot.png</span>
+            <span class="informations">1920×1080 210 KB</span>
+          </div>
+        </a>
+      </p>
+      <div class="meta">附件大小 300 KB</div>
+      <div>
+        <a href="/uploads/default/original/1x/asset-123.png">
+          <img src="/uploads/default/original/1x/asset-123.png" alt="photo">
+          <div>图片1468×946 116 KB</div>
+        </a>
+      </div>
+    `,
+      includes: ['<img', '附件大小 300 KB'],
+      excludes: ['camera-shot.png', '1920×1080', '210 KB', '图片1468×946 116 KB']
+    },
+    {
+      name: 'removes image metadata text that uses the original image label',
+      baseUrl: 'https://linux.do',
+      html: `
+      <a href="/uploads/default/original/1x/asset-123.png">
+        <img src="/uploads/default/original/1x/asset-123.png" alt="image">
+        <div>image1244×152 8.4 KB</div>
+      </a>
+    `,
+      includes: ['<img'],
+      excludes: ['image1244×152 8.4 KB']
+    },
+    {
+      name: 'turns Discourse oneboxes into safe link cards',
+      baseUrl: 'https://linux.do',
+      html: `
+      <aside class="onebox allowlistedgeneric" data-onebox-src="https://bincheck.io/zh" onclick="alert(1)">
+        <header class="source">
+          <img src="https://cdn3.ldstatic.com/original/site.svg" class="site-icon" alt="">
+          <a href="https://bincheck.io/zh" target="_blank">bincheck.io</a>
+        </header>
+        <article class="onebox-body">
+          <div class="aspect-image"><img src="https://cdn3.ldstatic.com/optimized/thumb.png" class="thumbnail" alt=""></div>
+          <h3><a href="https://bincheck.io/zh">检查、验证和验证 BIN - 银行识别号 - BIN Check</a></h3>
+          <p>免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息</p>
+        </article>
+      </aside>
+    `,
+      includes: [
+        '<forum-link-card',
+        'href="https://bincheck.io/zh"',
+        'site="bincheck.io"',
+        'title="检查、验证和验证 BIN - 银行识别号 - BIN Check"',
+        'description="免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息"',
+        'image-src="https://cdn3.ldstatic.com/optimized/thumb.png"',
+        'icon-src="https://cdn3.ldstatic.com/original/site.svg"'
+      ],
+      excludes: ['<aside', '<img', 'onclick']
+    }
+  ]) {
+    it(name, () => {
+      const result = sanitizeContentHtml(html, baseUrl);
+      expectIncludes(result, ...includes);
+      expectExcludes(result, ...excludes);
+    });
+  }
 
   it('restores protected email text and mail links while preserving their labels', () => {
     const encoded = '4230272326273002273a232f322e276c212d2f';
@@ -359,115 +543,6 @@ describe('Android local HTML helpers', () => {
     }
   });
 
-  it('preserves plain code blocks for the semantic compiler', () => {
-    const result = sanitizeContentHtml(
-      `
-      <p>before</p>
-      <pre><code>one two
-three &lt; four</code></pre>
-      <p>after</p>
-    `,
-      'https://example.com/base/'
-    );
-
-    expect(result).toContain('<pre><code>one two\nthree &lt; four</code></pre>');
-    expect(result).toContain('<p>before</p>');
-    expect(result).toContain('<p>after</p>');
-    expect(result).not.toContain('forum-terminal-code');
-  });
-
-  it('keeps Bilibili player iframes while sanitizing their attributes', () => {
-    const result = sanitizeContentHtml(
-      `
-      <iframe
-        src="//player.bilibili.com/player.html?isOutside=true&bvid=BV1GUdgBdESz&p=1"
-        onload="alert(1)"
-        style="width:100%"
-        allowfullscreen="true"
-      ></iframe>
-    `,
-      'https://www.nodeseek.com/post-1-1'
-    );
-
-    expect(result).toContain('<iframe');
-    expect(result).toContain(
-      'src="https://player.bilibili.com/player.html?isOutside=true&amp;bvid=BV1GUdgBdESz&amp;p=1"'
-    );
-    expectExcludes(result, 'onload=', 'style=');
-  });
-
-  it('keeps safe source text color while removing other inline styles', () => {
-    const result = sanitizeContentHtml(
-      `
-      <p style="color: #e00; background: #fff; border-color: red" onclick="alert(1)">red</p>
-      <span style="color: rgb(1, 2, 3)">rgb</span>
-      <strong style="color: rebeccapurple">keyword</strong>
-      <em style="color: url(javascript:alert(1)); font-weight: bold">bad</em>
-      <i style="color: not-a-color">invalid</i>
-    `,
-      'https://example.com/base/'
-    );
-
-    expect(result).toContain('style="color: #e00"');
-    expect(result).toContain('style="color: rgb(1, 2, 3)"');
-    expect(result).toContain('style="color: rebeccapurple"');
-    expectExcludes(result, 'background', 'border-color', 'onclick', 'javascript:', 'font-weight', 'not-a-color');
-  });
-
-  it('turns Bilibili video image syntax output into a player iframe', () => {
-    const result = sanitizeContentHtml(
-      `
-      <p><img src="https://www.bilibili.com/video/BV1GUdgBdESz/?p=2" alt="image"></p>
-    `,
-      'https://www.nodeseek.com/post-1-1'
-    );
-
-    expect(result).toContain('<iframe');
-    expect(result).toContain('src="https://player.bilibili.com/player.html?bvid=BV1GUdgBdESz&amp;p=2"');
-    expect(result).not.toContain('<img');
-  });
-
-  it('keeps NodeSeek video stickers as playable sticker elements', () => {
-    const result = sanitizeContentHtml(
-      `
-      <p>
-        <video autoplay="" loop="" muted="" playsinline="" class="sticker" width="100" height="100">
-          <source src="/static/image/sticker/emoji/35.webm" type="video/webm">
-          <source src="/static/image/sticker/emoji/35.mov" type="video/mp4">
-        </video>
-      </p>
-    `,
-      'https://www.nodeseek.com/post-797740-1'
-    );
-
-    expectIncludes(
-      result,
-      '<forum-video-sticker',
-      'class="sticker"',
-      'src="https://www.nodeseek.com/static/image/sticker/emoji/35.webm"',
-      'data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/35.png"',
-      'width="100"',
-      'height="100"'
-    );
-    expectExcludes(result, '<video', '<source');
-  });
-
-  it('keeps ordinary safe videos as playable content blocks', () => {
-    const result = sanitizeContentHtml(
-      `
-      <video controls onplay="alert(1)" poster="/cover.jpg">
-        <source src="/uploads/demo.mp4" type="video/mp4">
-      </video>
-    `,
-      'https://yaohuo.me/bbs-1560017.html'
-    );
-
-    expect(result).toContain('<forum-video');
-    expect(result).toContain('src="https://yaohuo.me/uploads/demo.mp4"');
-    expect(result).toContain('poster="https://yaohuo.me/cover.jpg"');
-    expectExcludes(result, '<video', '<source', 'onplay');
-  });
-
   it('normalizes the linux.do audio source shape without losing its fallback link', () => {
     const result = sanitizeLinuxDoContentHtml(
       `
@@ -510,119 +585,6 @@ three &lt; four</code></pre>
     expect(result).toContain('fallback');
     expect(result).not.toContain('<forum-audio');
     expect(result).not.toMatch(/javascript:|data:text\/html|href=/i);
-  });
-
-  it('drops ordinary videos without a safe http source', () => {
-    const result = sanitizeContentHtml(
-      `
-      <video src="javascript:alert(1)"></video>
-      <video><source src="data:text/html,hello"></video>
-    `,
-      'https://yaohuo.me/bbs-1560017.html'
-    );
-
-    expectExcludes(result, '<forum-video', 'javascript:', 'data:text/html');
-  });
-
-  it('turns untrusted iframes into openable link blocks instead of inline playback', () => {
-    const result = sanitizeContentHtml(
-      `
-      <iframe src="https://www.youtube.com/embed/demo" onload="alert(1)"></iframe>
-    `,
-      'https://www.nodeseek.com/post-1-1'
-    );
-
-    expect(result).not.toContain('<iframe');
-    expectIncludes(result, '<a', 'href="https://www.youtube.com/embed/demo"', '嵌入内容 · www.youtube.com');
-    expect(result).not.toContain('onload=');
-  });
-
-  it('keeps data image sources without allowing data links or non-image data media', () => {
-    const result = sanitizeContentHtml(
-      `
-      <a href="data:image/png;base64,abc123">image link</a>
-      <img src="data:image/png;base64,abc123">
-      <img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">
-      <img src="data:text/html,hello">
-    `,
-      'https://example.com/base/'
-    );
-
-    expect(result).toContain('src="data:image/png;base64,abc123"');
-    expectExcludes(result, 'data:image/svg+xml', 'href=', 'data:text/html');
-  });
-
-  it('removes forum image dimension and file size metadata without stripping ordinary metadata', () => {
-    const result = sanitizeContentHtml(
-      `
-      <p>
-        <a class="lightbox" href="/uploads/default/original/1x/asset-123.png">
-          <img src="/uploads/default/original/1x/asset-123.png" alt="photo">
-          <div class="meta">
-            <span class="filename">camera-shot.png</span>
-            <span class="informations">1920×1080 210 KB</span>
-          </div>
-        </a>
-      </p>
-      <div class="meta">附件大小 300 KB</div>
-      <div>
-        <a href="/uploads/default/original/1x/asset-123.png">
-          <img src="/uploads/default/original/1x/asset-123.png" alt="photo">
-          <div>图片1468×946 116 KB</div>
-        </a>
-      </div>
-    `,
-      'https://linux.do'
-    );
-
-    expectIncludes(result, '<img', '附件大小 300 KB');
-    expectExcludes(result, 'camera-shot.png', '1920×1080', '210 KB', '图片1468×946 116 KB');
-  });
-
-  it('removes image metadata text that uses the original image label', () => {
-    const result = sanitizeContentHtml(
-      `
-      <a href="/uploads/default/original/1x/asset-123.png">
-        <img src="/uploads/default/original/1x/asset-123.png" alt="image">
-        <div>image1244×152 8.4 KB</div>
-      </a>
-    `,
-      'https://linux.do'
-    );
-
-    expect(result).toContain('<img');
-    expect(result).not.toContain('image1244×152 8.4 KB');
-  });
-
-  it('turns Discourse oneboxes into safe link cards', () => {
-    const result = sanitizeContentHtml(
-      `
-      <aside class="onebox allowlistedgeneric" data-onebox-src="https://bincheck.io/zh" onclick="alert(1)">
-        <header class="source">
-          <img src="https://cdn3.ldstatic.com/original/site.svg" class="site-icon" alt="">
-          <a href="https://bincheck.io/zh" target="_blank">bincheck.io</a>
-        </header>
-        <article class="onebox-body">
-          <div class="aspect-image"><img src="https://cdn3.ldstatic.com/optimized/thumb.png" class="thumbnail" alt=""></div>
-          <h3><a href="https://bincheck.io/zh">检查、验证和验证 BIN - 银行识别号 - BIN Check</a></h3>
-          <p>免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息</p>
-        </article>
-      </aside>
-    `,
-      'https://linux.do'
-    );
-
-    expectIncludes(
-      result,
-      '<forum-link-card',
-      'href="https://bincheck.io/zh"',
-      'site="bincheck.io"',
-      'title="检查、验证和验证 BIN - 银行识别号 - BIN Check"',
-      'description="免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息"',
-      'image-src="https://cdn3.ldstatic.com/optimized/thumb.png"',
-      'icon-src="https://cdn3.ldstatic.com/original/site.svg"'
-    );
-    expectExcludes(result, '<aside', '<img', 'onclick');
   });
 
   it('decodes apostrophe entities', () => {

@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { DefaultTheme } from '@react-navigation/native';
 import { Text, View } from 'react-native';
 
+import { placeholderRoutes } from '../../../app/placeholderRoutes';
 import { AppNavigator } from '@/app/AppNavigator';
 import { AppExitHint } from '@/app/AppComposition';
 import { createAppStyles } from '@/app/styles';
@@ -73,20 +74,12 @@ function NavShellScenario({ exitHint = false }: { exitHint?: boolean }) {
         moreBadgeState="messages"
         navigationTheme={navigationTheme}
         FeedRouteComponent={FeedTabSurface}
-        getTopicComposerRoute={() => PlaceholderRoute}
-        getLibraryRoute={() => LibraryRoute}
-        getMoreRoute={() => MoreRoute}
-        getNotificationDetailRoute={() => PlaceholderRoute}
-        getNotificationSettingsRoute={() => PlaceholderRoute}
-        getNotificationsRoute={() => PlaceholderRoute}
-        getReadingSettingsRoute={() => PlaceholderRoute}
-        getNetworkSettingsRoute={() => PlaceholderRoute}
-        getNodeSeekCreditsRoute={() => PlaceholderRoute}
-        getLinuxDoStoreRoute={() => PlaceholderRoute}
-        getLinuxDoCreditRoute={() => PlaceholderRoute}
-        getSearchRoute={() => SearchTabSurface}
-        getTopicRoute={() => PlaceholderRoute}
-        getUserRoute={() => PlaceholderRoute}
+        loaders={{
+          ...placeholderRoutes(PlaceholderRoute),
+          Library: () => LibraryRoute,
+          more: () => MoreRoute,
+          search: () => SearchTabSurface
+        }}
         styles={styles}
         theme={theme}
         onReady={noop}

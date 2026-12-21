@@ -36,11 +36,20 @@ const added: ReaderChange = {
   counts: { favorites: 1 },
   changed: ['favorites']
 };
+function freezeStorage(reason: string) {
+  return async () => {
+    for (const listener of mockFreezeListeners) listener();
+    throw new AggregateError([], reason);
+  };
+}
+
 async function setup() {
   const notify = jest.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const wrapper = createQueryTestWrapper(client);
-  const hook = await renderHook(() => useReaderRuntime({ notify }), { wrapper });
+  const hook = await renderHook(useReaderRuntime, {
+    initialProps: { notify },
+    wrapper: createQueryTestWrapper(client)
+  });
   await waitFor(() => expect(hook.result.current.readerDataLoaded).toBe(true));
   return { hook, notify, client };
 }
@@ -121,9 +130,7 @@ describe('reader command optimistic persistence', () => {
     mockCommit.mockReturnValueOnce(pending.promise);
     const { hook, notify, client } = await setup();
     const invalidate = jest.spyOn(client, 'invalidateQueries');
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     await hook.unmount();
     await act(async () => pending.resolve(added));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['reader-library', 'favorites'] });
@@ -177,9 +184,7 @@ describe('reader command optimistic persistence', () => {
     const pending = Promise.withResolvers<ReaderChange>();
     mockCommit.mockReturnValueOnce(pending.promise);
     const { hook, notify } = await setup();
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     expect(mockCommit).toHaveBeenCalledTimes(1);
     await hook.unmount();
     await act(async () => pending.reject(new Error('retired reader failure')));
@@ -189,20 +194,9 @@ describe('reader command optimistic persistence', () => {
   it('keeps a held reader command and uses the latest notice without reloading for callback changes', async () => {
     const pending = Promise.withResolvers<ReaderChange>();
     mockCommit.mockReturnValueOnce(pending.promise);
-    const firstNotify = jest.fn();
+    const { hook, notify: firstNotify } = await setup();
     const latestNotify = jest.fn();
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const hook = await renderHook(
-      ({ notify }: Parameters<typeof useReaderRuntime>[0]) => useReaderRuntime({ notify }),
-      {
-        initialProps: { notify: firstNotify },
-        wrapper: createQueryTestWrapper(client)
-      }
-    );
-    await waitFor(() => expect(hook.result.current.readerDataLoaded).toBe(true));
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     await hook.rerender({ notify: latestNotify });
     expect(mockLoad).toHaveBeenCalledTimes(1);
     await act(async () => pending.reject(new Error('current reader failure')));
@@ -214,9 +208,7 @@ describe('reader command optimistic persistence', () => {
     const save = Promise.withResolvers<ReaderChange>();
     mockCommit.mockReturnValueOnce(save.promise);
     const { hook, notify } = await setup();
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     expect(hook.result.current.readerData.counts.favorites).toBe(1);
     await act(async () => save.reject(new Error('write failed')));
     await waitFor(() => expect(hook.result.current.readerData.counts.favorites).toBe(0));
@@ -288,41 +280,27 @@ describe('reader command optimistic persistence', () => {
     mockImport.mockRejectedValueOnce(new Error('invalid backup'));
     await actAndWait(() => expect(hook.result.current.importBackup('bad')).rejects.toThrow('invalid backup'));
     expect(hook.result.current.readerStatus).toBe('recovery');
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     expect(mockCommit).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('先导入备份'));
     await actAndWait(() => hook.result.current.importBackup('{"version":2}'));
     expect(mockImport).toHaveBeenCalledWith('{"version":2}', true);
     expect(hook.result.current.readerStatus).toBe('ready');
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
     expect(mockCommit).toHaveBeenCalledTimes(1);
   });
   it('blocks later mutations when rollback cannot establish committed state', async () => {
-    mockCommit.mockImplementationOnce(async () => {
-      for (const listener of mockFreezeListeners) listener();
-      throw new AggregateError([], 'rollback failed');
-    });
+    mockCommit.mockImplementationOnce(freezeStorage('rollback failed'));
     const { hook } = await setup();
     expect(hook.result.current.readerStatus).toBe('ready');
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
-    await act(async () => {
-      hook.result.current.commitReaderData(favorite);
-    });
+    await act(async () => hook.result.current.commitReaderData(favorite));
+    await act(async () => hook.result.current.commitReaderData(favorite));
     expect(mockCommit).toHaveBeenCalledTimes(1);
     expect(hook.result.current.readerStatus).toBe('restart-required');
   });
   it('protects settings when backup import rollback fails after a ready startup', async () => {
     const { hook } = await setup();
-    mockImport.mockImplementationOnce(async () => {
-      for (const listener of mockFreezeListeners) listener();
-      throw new AggregateError([], 'import rollback failed');
-    });
+    mockImport.mockImplementationOnce(freezeStorage('import rollback failed'));
     await act(async () => {
       await expect(hook.result.current.importBackup('backup')).rejects.toThrow('import rollback failed');
       hook.result.current.commitReaderData(favorite);
@@ -335,10 +313,7 @@ describe('reader command optimistic persistence', () => {
     const { hook } = await setup();
     await act(async () => hook.result.current.commitReaderData(favorite));
     const trusted = hook.result.current.readerData;
-    mockExport.mockImplementationOnce(async () => {
-      for (const listener of mockFreezeListeners) listener();
-      throw new AggregateError([], 'export rollback failed');
-    });
+    mockExport.mockImplementationOnce(freezeStorage('export rollback failed'));
 
     await act(async () => {
       await expect(hook.result.current.exportBackup()).rejects.toThrow('export rollback failed');

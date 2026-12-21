@@ -8,7 +8,7 @@ test('reuses an existing original WebView without opening an account panel', () 
     actions.push(args);
     return JSON.stringify({ success: true, data: { pass: true } });
   });
-  assert.deepEqual(actions, [['is', 'visible', 'id="unified-login-legacy-webview"', '--json']]);
+  assert.deepEqual(actions, [['is', 'visible', 'id="unified-login-site-webview"', '--json']]);
 });
 
 for (const [primary, initiallyExpanded] of [
@@ -35,8 +35,8 @@ for (const [primary, initiallyExpanded] of [
                 ...(settingsExpanded && primary === '查看主页' ? ['role=button label="重新登录"'] : [])
               ]
             : page === 'form'
-              ? ['id="login-method-legacy-webview"']
-              : ['id="unified-login-legacy-webview"'];
+              ? ['id="login-method-site-webview"']
+              : ['id="unified-login-site-webview"'];
       return selector.split(' || ').some((choice) => controls.includes(choice));
     }
     openOriginalWebView('nodeseek', (action, selector, expr) => {
@@ -48,7 +48,7 @@ for (const [primary, initiallyExpanded] of [
       else if (selector === 'role=button label="站点设置"') {
         settingsExpanded = !settingsExpanded;
         toggles++;
-      } else if (selector === 'id="login-method-legacy-webview"') page = 'webview';
+      } else if (selector === 'id="login-method-site-webview"') page = 'webview';
       else if (selector !== 'id="account-site-nodeseek"') page = 'form';
     });
     assert.equal(page, 'webview');

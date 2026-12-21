@@ -25,6 +25,12 @@ import {
   TopicDraft,
   TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
+import {
+  draftDisposition,
+  isCompletedSubmission,
+  isUnresolvedSubmission,
+  sameTopicSubmission
+} from '@/domain/forum/topicDraftState';
 
 const targetTables = ['topic_drafts', 'topic_submission_attempts', 'discarded_topic_drafts'] as const;
 const preferencesSchema = 'CREATE TABLE topic_creation_preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);';
@@ -130,7 +136,9 @@ function recordReader<T>(
 }
 
 const readDraft = recordReader('topic_drafts', decodeStoredDraft);
-const readStoredAttempt = recordReader<TopicSubmissionAttempt>(
+// The v2 on-disk continuation grant never travels with an editor's submission.
+type StoredAttempt = TopicSubmissionAttempt & { canResumeRemovedDraft?: true };
+const readStoredAttempt = recordReader<StoredAttempt>(
   'topic_submission_attempts',
   (payload, source, identityKey, target) => {
     try {
@@ -149,7 +157,7 @@ const readStoredAttempt = recordReader<TopicSubmissionAttempt>(
   }
 );
 
-function updateAttempt(db: SQLiteDatabase, attempt: TopicSubmissionAttempt) {
+function updateAttempt(db: SQLiteDatabase, attempt: StoredAttempt) {
   return db.runAsync(
     'UPDATE topic_submission_attempts SET payload=? WHERE source=? AND identity_key=? AND target=?',
     JSON.stringify(attempt),
@@ -159,7 +167,7 @@ function updateAttempt(db: SQLiteDatabase, attempt: TopicSubmissionAttempt) {
   );
 }
 
-async function removeDraft(db: SQLiteDatabase, draft: TopicDraft) {
+async function closeRevision(db: SQLiteDatabase, draft: TopicDraft) {
   await db.runAsync(
     'INSERT OR IGNORE INTO discarded_topic_drafts VALUES (?, ?, ?, ?)',
     draft.source,
@@ -185,7 +193,9 @@ async function readCurrentAttempt(
   identityKey: string,
   target: string
 ) {
-  const attempt = await readStoredAttempt(db, source, identityKey, target);
+  const stored = await readStoredAttempt(db, source, identityKey, target);
+  if (!stored) return null;
+  const { canResumeRemovedDraft: _grant, ...attempt } = stored;
   if (attempt?.status !== 'sending' || activeAttempts.has(attemptKey(attempt))) return attempt;
   return topicSubmissionWithReceipt(attempt, {
     status: 'unknown',
@@ -238,33 +248,32 @@ export function saveTopicDraft(
       target,
       saved.id
     );
-    const receipt = !previous ? await readStoredAttempt(db, saved.source, saved.identityKey, target) : null;
-    if (discarded) {
-      if (previous || !completedSubmissionId || expectedRevision === null || saved.revision <= expectedRevision)
-        return false;
-      if (
-        !receipt ||
-        !submissionCompleted(receipt.status) ||
-        !receipt.canResumeRemovedDraft ||
-        receipt.id !== completedSubmissionId ||
-        receipt.draftId !== saved.id ||
-        receipt.revision !== expectedRevision
-      )
-        return false;
-      await db.runAsync(
-        'DELETE FROM discarded_topic_drafts WHERE source=? AND identity_key=? AND target=? AND draft_id=?',
-        saved.source,
-        saved.identityKey,
-        target,
-        saved.id
-      );
+    if (previous) {
+      if (discarded || previous.id !== saved.id || previous.revision > saved.revision) return false;
+      if (previous.revision === saved.revision) return previous === saved || JSON.stringify(previous) === json;
+      if (previous.revision !== expectedRevision) return false;
     } else {
-      if (previous && (previous.id !== saved.id || previous.revision > saved.revision)) return false;
-      if (previous?.revision === saved.revision) return previous === saved || JSON.stringify(previous) === json;
-      if ((previous?.revision ?? null) !== expectedRevision) return false;
+      // A closed id is final unless this exact submission left the next revision to its editor.
+      const receipt = await readStoredAttempt(db, saved.source, saved.identityKey, target);
+      if (discarded) {
+        if (
+          !receipt?.canResumeRemovedDraft ||
+          receipt.id !== completedSubmissionId ||
+          receipt.revision !== expectedRevision ||
+          draftDisposition(saved, receipt) !== 'continue'
+        )
+          return false;
+        await db.runAsync(
+          'DELETE FROM discarded_topic_drafts WHERE source=? AND identity_key=? AND target=? AND draft_id=?',
+          saved.source,
+          saved.identityKey,
+          target,
+          saved.id
+        );
+      } else if (expectedRevision !== null) return false;
+      // Either a new draft or the continuation claims the empty target exactly once.
+      if (receipt?.canResumeRemovedDraft) await updateAttempt(db, { ...receipt, canResumeRemovedDraft: undefined });
     }
-    // Once a writer claims the empty target, an old receipt cannot restore it after a later discard.
-    if (receipt?.canResumeRemovedDraft) await updateAttempt(db, { ...receipt, canResumeRemovedDraft: undefined });
     await db.runAsync(
       'INSERT INTO topic_drafts VALUES (?, ?, ?, ?) ON CONFLICT(source, identity_key, target) DO UPDATE SET payload=excluded.payload',
       saved.source,
@@ -286,7 +295,7 @@ export function discardTopicDraft(
   return draftTransaction(true, async (db) => {
     const draft = await readDraft(db, source, identityKey, target);
     if (!draft || draft.id !== draftId || (revision !== undefined && revision !== draft.revision)) return false;
-    await removeDraft(db, draft);
+    await closeRevision(db, draft);
     return true;
   });
 }
@@ -298,12 +307,13 @@ export function readTopicSubmissionAttempt(source: TopicCreationSource, identity
 export function beginTopicSubmissionAttempt(attempt: TopicSubmissionAttempt) {
   const saved = topicSubmissionAttemptSchema.parse(attempt);
   account(saved.source, saved.identityKey);
-  if (saved.status !== 'sending' || saved.result) throw new Error('发布必须从待确认状态开始');
+  if (saved.status !== 'sending' || saved.result || saved.canResumeRemovedDraft)
+    throw new Error('发布必须从待确认状态开始');
   return enqueue(async () => {
     const db = await database();
     await transaction(db, true, async () => {
       const previous = await readStoredAttempt(db, saved.source, saved.identityKey, saved.target || 'create');
-      if (previous && (previous.id === saved.id || previous.status === 'sending' || previous.status === 'unknown'))
+      if (previous && (previous.id === saved.id || isUnresolvedSubmission(previous)))
         throw new Error('上次发布结果尚未确认，请先到原站核实，勿重复发送。');
       const draft = await readDraft(db, saved.source, saved.identityKey, saved.target || 'create');
       if (!draft || draft.id !== saved.draftId || draft.revision !== saved.revision)
@@ -322,10 +332,6 @@ export function beginTopicSubmissionAttempt(attempt: TopicSubmissionAttempt) {
   });
 }
 
-function submissionCompleted(status: TopicSubmissionAttempt['status']) {
-  return status === 'posted' || status === 'enqueued' || status === 'saved';
-}
-
 export function settleTopicSubmissionAttempt(
   attempt: TopicSubmissionAttempt,
   result: CreateTopicResult | TopicEditResult
@@ -337,34 +343,22 @@ export function settleTopicSubmissionAttempt(
     const db = await database();
     return transaction(db, true, async () => {
       const previous = await readStoredAttempt(db, attempt.source, attempt.identityKey, attempt.target || 'create');
+      if (!previous || !sameTopicSubmission(previous, attempt)) return false;
       if (
-        !previous ||
-        previous.id !== attempt.id ||
-        previous.draftId !== attempt.draftId ||
-        previous.revision !== attempt.revision
+        isCompletedSubmission(previous.status) ||
+        (previous.status !== 'sending' && !isCompletedSubmission(savedResult.status))
       )
         return false;
-      if (
-        submissionCompleted(previous.status) ||
-        (previous.status !== 'sending' && !submissionCompleted(savedResult.status))
-      )
-        return false;
-      const updated = topicSubmissionWithReceipt(
+      const updated: StoredAttempt = topicSubmissionWithReceipt(
         { ...previous, ...(attempt.normalizedFrom ? { normalizedFrom: attempt.normalizedFrom } : {}) },
         savedResult
       );
-      if (submissionCompleted(savedResult.status)) {
-        const draft = await readDraft(db, attempt.source, attempt.identityKey, attempt.target || 'create');
-        if (
-          draft?.id === attempt.draftId &&
-          draft.revision === attempt.revision &&
-          !draft.attachments.some(
-            (file) => file.status === 'unknown' || (savedResult.status === 'saved' && file.status !== 'uploaded')
-          )
-        ) {
-          await removeDraft(db, draft);
-          updated.canResumeRemovedDraft = true;
-        }
+      const draft = isCompletedSubmission(updated.status)
+        ? await readDraft(db, attempt.source, attempt.identityKey, attempt.target || 'create')
+        : null;
+      if (draft && draftDisposition(draft, updated) === 'consume') {
+        await closeRevision(db, draft);
+        updated.canResumeRemovedDraft = true;
       }
       await updateAttempt(db, updated);
       return true;
@@ -386,7 +380,7 @@ export function acknowledgeTopicSubmissionAttempt(
     const attempt = await readStoredAttempt(db, source, identityKey, target);
     if (!attempt || attempt.id !== attemptId) return false;
     if (activeAttempts.has(attemptKey(attempt))) throw new Error('发布仍在进行中，请等待结果。');
-    if (submissionCompleted(attempt.status)) return false;
+    if (isCompletedSubmission(attempt.status)) return false;
     await db.runAsync(
       'DELETE FROM topic_submission_attempts WHERE source=? AND identity_key=? AND target=?',
       source,
@@ -405,7 +399,7 @@ export function checkpointTopicEdit(
   const fields = editableTopicFieldsSchema.partial().parse(confirmed);
   return draftTransaction(true, async (db) => {
     const current = await readStoredAttempt(db, attempt.source, attempt.identityKey, attempt.target);
-    if (!current || current.id !== attempt.id || current.status !== 'sending')
+    if (!current || !sameTopicSubmission(current, attempt) || current.status !== 'sending')
       throw new Error('保存记录已变化，请先核对原站');
     await updateAttempt(db, { ...current, confirmed: fields, normalizedFrom });
   });

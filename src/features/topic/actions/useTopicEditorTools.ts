@@ -16,35 +16,37 @@ import {
   recordLinuxDoTemplateUse
 } from '@/sources/composerGateway';
 import { useCallback } from 'react';
-import { isRawUnauthorized } from '@/platform/network/writeOutcome';
 import { isLoginRequiredError } from './topicActionDelivery';
-import type { TopicActionContext } from './topicActionRuntime';
+import type { TopicActionsRuntime, TopicWriteControls, TopicActionScope } from './topicActionRuntime';
+import { linuxDoComposerServices } from '@/ui/composer/linuxDoComposerServices';
 
-export function useTopicEditorTools({
-  fetcher,
-  ensureWritableSession,
-  onSessionExpired,
-  linuxDoUserAgent,
-  openLogin,
-  assertWritableTicket,
-  authenticatedFetcher,
-  ownsActionVisit,
-  currentWritableTicket,
-  reportAccountError,
-  currentViewRef,
-  actionTopic
-}: TopicActionContext) {
+export function useTopicEditorTools(
+  {
+    fetcher,
+    ensureWritableSession,
+    linuxDoUserAgent,
+    openLogin,
+    assertWritableTicket,
+    reject401Fetcher,
+    ownsActionVisit,
+    reportAccountError,
+    actionTopic
+  }: Pick<TopicActionsRuntime, 'linuxDoUserAgent' | 'openLogin' | 'ensureWritableSession' | 'fetcher'> &
+    Pick<TopicWriteControls, 'assertWritableTicket' | 'reject401Fetcher' | 'ownsActionVisit' | 'reportAccountError'> &
+    Pick<TopicActionScope, 'actionTopic'>,
+  editor: Pick<Parameters<typeof linuxDoComposerServices>[0], 'queryClient' | 'getSignal' | 'pollQuery' | 'onError'>
+) {
   const actionSource = actionTopic?.source;
-  const loadReplyEmoji = useCallback(
+  const onLoadYaohuoEmoji = useCallback(
     (category: string, signal?: AbortSignal) => loadYaohuoEmoji(category, fetcher, signal),
     [fetcher]
   );
 
-  const searchReplyMentions = useCallback(
+  const onLoadYaohuoMentions = useCallback(
     async (query: string, signal?: AbortSignal) => {
       const ticket = await ensureWritableSession('yaohuo');
       const mentionFetcher =
-        actionSource === 'yaohuo' ? authenticatedFetcher : rejectUnauthorizedResponse('yaohuo', fetcher);
+        actionSource === 'yaohuo' ? reject401Fetcher : rejectUnauthorizedResponse('yaohuo', fetcher);
       try {
         const result = await loadYaohuoMentions(
           query,
@@ -54,27 +56,11 @@ export function useTopicEditorTools({
         assertWritableTicket(ticket);
         return result;
       } catch (error) {
-        if (
-          !signal?.aborted &&
-          isRawUnauthorized(error) &&
-          currentViewRef.current.active &&
-          currentWritableTicket(ticket)
-        ) {
-          onSessionExpired('yaohuo', ticket.sessionEpoch);
-        }
+        reportAccountError(error, ticket);
         throw error;
       }
     },
-    [
-      actionSource,
-      currentViewRef,
-      assertWritableTicket,
-      authenticatedFetcher,
-      ensureWritableSession,
-      fetcher,
-      onSessionExpired,
-      currentWritableTicket
-    ]
+    [actionSource, assertWritableTicket, reject401Fetcher, ensureWritableSession, fetcher, reportAccountError]
   );
 
   const runDiscourseEditorRequest = useCallback(
@@ -97,7 +83,7 @@ export function useTopicEditorTools({
         ticket = owner;
         const assertOwner = () => assertWritableTicket(owner);
         assertOwner();
-        const transport = withDiagnosticFetcher(trace, authenticatedFetcher);
+        const transport = withDiagnosticFetcher(trace, reject401Fetcher);
         const result = await request({
           fetcher: write ? withRequestBeforeSend(transport, assertOwner) : withFetchGuard(transport, assertOwner),
           userAgent: linuxDoUserAgent()
@@ -116,7 +102,7 @@ export function useTopicEditorTools({
         );
         return result;
       } catch (error) {
-        reportAccountError(error, ticket, trace, ownsActionVisit);
+        reportAccountError(error, ticket, trace);
         if (!image && isLoginRequiredError(error) && ownsActionVisit()) openLogin('linuxdo', errorMessage(error));
         finishDiagnosticTrace(trace, 'failure', {
           ...(image ? {} : { source: 'linuxdo' }),
@@ -128,7 +114,7 @@ export function useTopicEditorTools({
     [
       actionSource,
       assertWritableTicket,
-      authenticatedFetcher,
+      reject401Fetcher,
       ownsActionVisit,
       ensureWritableSession,
       linuxDoUserAgent,
@@ -137,19 +123,21 @@ export function useTopicEditorTools({
     ]
   );
 
-  const resolveLinuxDoUpload = useCallback(
-    (shortUrl: string) =>
-      runDiscourseEditorRequest('image-load', (options) => fetchLinuxDoUploadUrl({ ...options, shortUrl })),
-    [runDiscourseEditorRequest]
-  );
-  const loadLinuxDoTemplates = useCallback(
-    () => runDiscourseEditorRequest('load-templates', fetchLinuxDoTemplates, (items) => items.length),
-    [runDiscourseEditorRequest]
-  );
-  const useLinuxDoTemplate = useCallback(
-    (id: string) =>
-      runDiscourseEditorRequest('use-template', (options) => recordLinuxDoTemplateUse({ ...options, id })),
-    [runDiscourseEditorRequest]
-  );
-  return { loadReplyEmoji, searchReplyMentions, resolveLinuxDoUpload, loadLinuxDoTemplates, useLinuxDoTemplate };
+  return {
+    linuxDoEditor: linuxDoComposerServices({
+      ...editor,
+      isCurrent: ownsActionVisit,
+      resolveUpload: (shortUrl, signal) =>
+        runDiscourseEditorRequest('image-load', (options) => fetchLinuxDoUploadUrl({ ...options, signal, shortUrl })),
+      loadTemplates: (signal) =>
+        runDiscourseEditorRequest(
+          'load-templates',
+          (options) => fetchLinuxDoTemplates({ ...options, signal }),
+          (items) => items.length
+        ),
+      useTemplate: (id, signal) =>
+        runDiscourseEditorRequest('use-template', (options) => recordLinuxDoTemplateUse({ ...options, signal, id }))
+    }),
+    yaohuoEditor: { onLoadYaohuoEmoji, onLoadYaohuoMentions }
+  };
 }

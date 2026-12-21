@@ -1,0 +1,32 @@
+// These suites run inside the dependency that owns the patched classes, including ReactAndroid's included build.
+def suites = initscript.sourceFile.parentFile
+beforeProject { p ->
+    def name = p.name == 'ReactAndroid' ? 'react-native' : p.name
+    def suite = new File(suites, name)
+    if (!suite.isDirectory()) return
+    p.plugins.withId('com.android.library') {
+        def android = p.extensions.getByName('android')
+        def test = android.sourceSets.getByName('test')
+        // ReactAndroid resolves Kotlin roots separately from Java. No installed test copy may satisfy this suite.
+        [test.java, test.kotlin].each { sources ->
+            sources.directories.clear()
+            sources.directories.add(suite.absolutePath)
+        }
+        p.tasks.matching { it.name == 'testDebugUnitTest' }.configureEach {
+            def compiler = p.tasks.named('compileDebugUnitTestKotlin')
+            def expected = p.fileTree(suite).matching { include '**/*.kt' }
+            doFirst {
+                def compiled = compiler.get().inputs.files.files.findAll { it.name.endsWith('.kt') } as Set
+                if (compiled != expected.files) throw new GradleException("Unexpected Kotlin test sources for ${name}")
+            }
+        }
+        if (name == 'expo-blur') {
+            android.testOptions.unitTests.includeAndroidResources = true
+            p.dependencies.add('testImplementation', 'junit:junit:4.13.2')
+            p.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.16')
+        }
+        if (name == 'expo-blur' || name == 'expo-image') {
+            p.dependencies.add('testImplementation', 'org.mockito:mockito-inline:3.12.4')
+        }
+    }
+}

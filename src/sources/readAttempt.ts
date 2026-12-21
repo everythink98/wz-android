@@ -1,5 +1,5 @@
 import type { ForumReadOperation } from '@/domain/forum/readPlan';
-import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import {
   browserFetchIntentFromInit,
   withBrowserFetchIntent,
@@ -66,7 +66,7 @@ export function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOper
         request === 'foreground-read' &&
         error instanceof Error &&
         (error.name === 'AbortError' ||
-          error.message === REQUEST_CANCELED_MESSAGE ||
+          error instanceof RequestCanceledError ||
           (error instanceof TypeError && error.message === 'Network request failed'))
       )
         attempt.interruptedRequests.add(error);

@@ -7,10 +7,75 @@
 #include <reanimated/Fabric/updates/AnimatedPropsRegistry.h>
 #include <reanimated/Fabric/updates/UpdatesRegistryManager.h>
 #include <reanimated/Tools/FeatureFlags.h>
+#include <worklets/WorkletRuntime/WorkletRuntime.h>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
+
+// Execute the same host callbacks as runOnUISync and Reanimated events on
+// a real UI Hermes runtime. No event loop or frame can drain jobs for us.
+static void checkUIMicrotasks() {
+  using namespace facebook;
+  auto ui = std::make_shared<worklets::WorkletRuntime>(
+      worklets::RuntimeData::uiRuntimeId, worklets::RuntimeData::RuntimeKind::UI, "UI", nullptr, false);
+  auto &rt = ui->getJSIRuntime();
+  try {
+    std::string order;
+    auto callback = [&](auto body) {
+      return jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "proof"), 0,
+          [body](jsi::Runtime &runtime, const jsi::Value &, const jsi::Value *, size_t) {
+            body(runtime);
+            return jsi::Value::undefined();
+          });
+    };
+    auto tail = callback([&](jsi::Runtime &) { order += "tail "; });
+    auto job = callback([&](jsi::Runtime &runtime) {
+      order += "job ";
+      runtime.queueMicrotask(tail);
+    });
+    auto event = callback([&](jsi::Runtime &runtime) {
+      order += "event ";
+      runtime.queueMicrotask(job);
+    });
+
+    ui->runSyncSerialized(event);
+    if (order != "event job tail ") throw std::runtime_error("CASE_UI_SYNC_MICROTASKS");
+
+    order.clear();
+    ui->runSync([&](jsi::Runtime &) {
+      worklets::runSyncOnRuntime(ui, event);
+      order += "return ";
+    });
+    if (order != "event return job tail ") throw std::runtime_error("CASE_UI_NESTED_EVENT_ORDER");
+
+    order.clear();
+    auto reenter = callback([&](jsi::Runtime &) {
+      worklets::runSyncOnRuntime(ui, event);
+      order += "resume ";
+    });
+    auto outer = callback([&](jsi::Runtime &runtime) { runtime.queueMicrotask(reenter); });
+    worklets::runSyncOnRuntime(ui, outer);
+    if (order != "event resume job tail ") throw std::runtime_error("CASE_UI_REENTRANT_JOB_ORDER");
+
+#ifdef NDEBUG
+    // Release propagates JS exceptions. The next caller must still own its checkpoint.
+    auto fail = callback([](jsi::Runtime &runtime) { throw jsi::JSError(runtime, "expected"); });
+    auto enqueueFailure = callback([&](jsi::Runtime &runtime) { runtime.queueMicrotask(fail); });
+    try {
+      worklets::runSyncOnRuntime(ui, enqueueFailure);
+      throw std::runtime_error("CASE_UI_MICROTASK_MUST_THROW");
+    } catch (const jsi::JSError &) {
+    }
+    order.clear();
+    worklets::runSyncOnRuntime(ui, event);
+    if (order != "event job tail ") throw std::runtime_error("CASE_UI_RECOVER_AFTER_THROW");
+#endif
+  } catch (const jsi::JSError &error) {
+    // Release JS exceptions before destroying their runtime.
+    throw std::runtime_error(error.what());
+  }
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_wz_reader_RegistrySettlementProof_run(JNIEnv *env, jclass) {
@@ -20,6 +85,7 @@ Java_com_wz_reader_RegistrySettlementProof_run(JNIEnv *env, jclass) {
     auto require = [](bool ok, const char *caseName) {
       if (!ok) throw std::runtime_error(caseName); // Release defines NDEBUG: never use assert().
     };
+    checkUIMicrotasks();
     auto context = std::make_shared<const ContextContainer>();
     ViewComponentDescriptor descriptor({.eventDispatcher = {}, .contextContainer = context, .flavor = nullptr});
     auto runtime = facebook::hermes::makeHermesRuntime();

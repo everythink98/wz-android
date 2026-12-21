@@ -1,9 +1,10 @@
 // @vitest-environment node
-import { readFileSync, readdirSync, writeFileSync, utimesSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { expectProofCauses } from './proofErrors';
 
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   androidInstrumentationCases,
   beginNativeTestReportRun,
@@ -20,6 +21,12 @@ const hostInstrumentation = [
   ...androidInstrumentationCases(join(process.cwd(), 'tests/native/reanimated-settlement/androidTest'))
 ];
 
+const instrumentationFailures = new Map([
+  ['assumption', -4],
+  ['skipped', -3],
+  ['failed', -2]
+]);
+
 function instrumentationReceipt(selectors: string, failure?: string) {
   const selected = selectors.split(',');
   const methods = hostInstrumentation.filter((id) => selected.includes(id) || selected.includes(id.split('#')[0]));
@@ -34,31 +41,19 @@ function instrumentationReceipt(selectors: string, failure?: string) {
           .map((id, i) => {
             const [owner, method] = id.split('#');
             const fields = `INSTRUMENTATION_STATUS: class=${owner}\r\nINSTRUMENTATION_STATUS: test=${method}\r\n`;
-            const start = fields + 'INSTRUMENTATION_STATUS_CODE: 1\r\n';
-            const progress = [
-              'INSTRUMENTATION_STATUS: stream=\r\nfixture progress\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n',
-              'INSTRUMENTATION_STATUS: cookieProofCurrentPid=11\r\nINSTRUMENTATION_STATUS: cookieProofPreviousPid=10\r\nINSTRUMENTATION_STATUS: sessionCookieRetained=true\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n'
-            ].join('');
-            if (failure === 'started' && i === methods.length - 1) return start + progress;
-            if (failure === 'partial-identity' && i === methods.length - 1)
-              return (
-                start +
-                progress +
-                'INSTRUMENTATION_STATUS: id=AndroidJUnitRunner\r\nINSTRUMENTATION_STATUS: current=1\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n' +
-                fields +
-                'INSTRUMENTATION_STATUS_CODE: 0\r\n'
-              );
-            const status =
-              i !== methods.length - 1
-                ? 0
-                : failure === 'assumption'
-                  ? -4
-                  : failure === 'skipped'
-                    ? -3
-                    : failure === 'failed'
-                      ? -2
-                      : 0;
-            return start + progress + fields + `INSTRUMENTATION_STATUS_CODE: ${status}\r\n`;
+            const progress =
+              fields +
+              'INSTRUMENTATION_STATUS_CODE: 1\r\n' +
+              'INSTRUMENTATION_STATUS: stream=\r\nfixture progress\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n' +
+              'INSTRUMENTATION_STATUS: cookieProofCurrentPid=11\r\nINSTRUMENTATION_STATUS: cookieProofPreviousPid=10\r\nINSTRUMENTATION_STATUS: sessionCookieRetained=true\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n';
+            const defect = i === methods.length - 1 ? failure : undefined;
+            if (defect === 'started') return progress;
+            const partial =
+              defect === 'partial-identity'
+                ? 'INSTRUMENTATION_STATUS: id=AndroidJUnitRunner\r\nINSTRUMENTATION_STATUS: current=1\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n'
+                : '';
+            const status = instrumentationFailures.get(defect ?? '') ?? 0;
+            return progress + partial + fields + `INSTRUMENTATION_STATUS_CODE: ${status}\r\n`;
           })
           .join('');
   const final =
@@ -169,6 +164,18 @@ describe('Native behavior test selection', () => {
       ])
     );
   });
+  it('schedules the platform, app and file system suites for the APK download implementation', () => {
+    const file = 'src/platform/update/appUpdateDownload.ts';
+    expect(statSync(file).isFile()).toBe(true);
+    expect(relatedNativeTasks([file])).toEqual(
+      expect.arrayContaining([
+        ':forum-platform:testDebugUnitTest',
+        ':app:testReleaseUnitTest',
+        ':expo-file-system:testDebugUnitTest'
+      ])
+    );
+  });
+
   function taskCases(task: string, ...paths: string[]) {
     return paths.map((file): [string, string] => [file, task]);
   }
@@ -196,7 +203,6 @@ describe('Native behavior test selection', () => {
     ...taskCases(
       ':forum-platform:testDebugUnitTest',
       'plugins/withForumPlatform.js',
-      'src/platform/update/appUpdateDownload.ts',
       'src/platform/android/forumSearchCustomTab.ts',
       'src/platform/android/secureRandom.ts',
       'src/platform/storage/readerFonts.ts',
@@ -225,7 +231,6 @@ describe('Native behavior test selection', () => {
       'src/ui/composer/useComposerHostActionBridge.ts'
     ),
     ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
-    ['src/platform/update/download.ts', ':expo-file-system:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':expo-image:testDebugUnitTest'],
     ['patches/expo-blur+58.0.6.patch', ':expo-blur:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':forum-platform:testDebugUnitTest'],
@@ -255,39 +260,43 @@ describe('Native behavior test selection', () => {
     const root = temporaryDirectory('native-owner-');
     const run = beginNativeTestReportRun(root);
     writeFileSync(join(root, 'TEST.xml'), xml);
-    expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow();
+    expect(() => verifyNativeTestReports(root, run, ['Owner#success'])).toThrow();
   });
   it('accepts fresh XML when the wall clock leads the filesystem and rejects missing, empty and stale reports', () => {
     const root = temporaryDirectory('native-reports-');
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-    try {
-      const run = beginNativeTestReportRun(root);
-      expect(() => verifyNativeTestReports(root, run)).toThrow();
-      const file = join(root, 'TEST-owner.xml');
-      writeFileSync(file, '<testsuite tests="0"/>');
-      expect(() => verifyNativeTestReports(root, run)).toThrow();
-      writeFileSync(
-        file,
-        '<testsuite tests="2"><testcase classname="Owner" name="first"/><testcase classname="Owner" name="second"/></testsuite>'
-      );
-      expect(verifyNativeTestReports(root, run)).toBe(2);
-      utimesSync(file, new Date(0), new Date(0));
-      expect(() => verifyNativeTestReports(root, run)).toThrow();
-      writeFileSync(
-        join(root, 'TEST-neighbor.xml'),
-        '<testsuite name="Neighbor" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>'
-      );
-      expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow('Owner');
-      writeFileSync(
-        file,
-        '<testsuite name="Combined" tests="3" skipped="1"><testcase classname="Owner" name="ran"/><testcase classname="Second" name="alsoRan"/><testcase classname="Owner" name="omitted"><skipped/></testcase></testsuite>'
-      );
-      expect(verifyNativeTestReports(root, run, ['Owner', 'Second#alsoRan'])).toBe(3);
-      expect(() => verifyNativeTestReports(root, run, ['Owner#omitted'])).toThrow('Owner#omitted');
-      expect(() => verifyNativeTestReports(root, run, ['Owner#missing'])).toThrow('Owner#missing');
-    } finally {
+    onTestFinished(() => {
       clock.mockRestore();
-    }
+    });
+    const run = beginNativeTestReportRun(root);
+    const methods = ['Owner#first', 'Owner#second'];
+    expect(() => verifyNativeTestReports(root, run, methods)).toThrow();
+    const file = join(root, 'TEST-owner.xml');
+    writeFileSync(file, '<testsuite tests="0"/>');
+    expect(() => verifyNativeTestReports(root, run, methods)).toThrow();
+    writeFileSync(
+      file,
+      '<testsuite tests="2"><testcase classname="Owner" name="first"/><testcase classname="Owner" name="second"/></testsuite>'
+    );
+    expect(verifyNativeTestReports(root, run, methods)).toBe(2);
+    expect(() => verifyNativeTestReports(root, run, [])).toThrow();
+    expect(() => verifyNativeTestReports(root, run, [...methods, 'Owner#first'])).toThrow();
+    expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow('Owner');
+    utimesSync(file, new Date(0), new Date(0));
+    expect(() => verifyNativeTestReports(root, run, methods)).toThrow();
+    writeFileSync(
+      join(root, 'TEST-neighbor.xml'),
+      '<testsuite name="Neighbor" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>'
+    );
+    expect(() => verifyNativeTestReports(root, run, methods)).toThrow('Owner#first');
+    writeFileSync(
+      file,
+      '<testsuite name="Combined" tests="3" skipped="1"><testcase classname="Owner" name="ran"/><testcase classname="Second" name="alsoRan"/><testcase classname="Owner" name="omitted"><skipped/></testcase></testsuite>'
+    );
+    const executed = ['Neighbor#success', 'Owner#ran', 'Second#alsoRan'];
+    expect(() => verifyNativeTestReports(root, run, executed)).toThrow('Owner#omitted');
+    expect(() => verifyNativeTestReports(root, run, [...executed, 'Owner#omitted'])).toThrow('Owner#omitted');
+    expect(() => verifyNativeTestReports(root, run, ['Owner#missing'])).toThrow('Owner#missing');
   });
   it.each([-400, 5000])('does not reuse an unchanged XML whose timestamp is offset by %i ms', (offset) => {
     const root = temporaryDirectory('native-previous-run-');
@@ -298,12 +307,77 @@ describe('Native behavior test selection', () => {
     utimesSync(old, stamp, stamp);
     const started = beginNativeTestReportRun(root);
     writeFileSync(join(root, 'TEST-new.xml'), xml('current'));
-    expect(() =>
-      verifyNativeTestReports(root, started, ['Owner#earlier', 'Owner#current'], { exactCases: true })
-    ).toThrow('Owner#earlier');
-    expect(verifyNativeTestReports(root, started, ['Owner#current'], { exactCases: true })).toBe(1);
+    expect(() => verifyNativeTestReports(root, started, ['Owner#earlier', 'Owner#current'])).toThrow('Owner#earlier');
+    expect(verifyNativeTestReports(root, started, ['Owner#current'])).toBe(1);
   });
 });
+
+type InstrumentationFailures = {
+  instrument?: { error: unknown };
+  grant?: { error: unknown };
+  revoke?: { error: unknown };
+  fixture?: { error: unknown };
+  permissionGranted?: boolean;
+};
+
+function runInstrumentation(mode: string, receipt?: string, failures: InstrumentationFailures = {}) {
+  const originalArgv = process.argv;
+  const registry = mode === '--registry-settlement';
+  const installTransport = instrumentationInstallTransport(failures.permissionGranted);
+  const exec = vi.fn(
+    (command: string, args: readonly string[], _options?: { timeout?: number; env?: NodeJS.ProcessEnv }) => {
+      const installation = installTransport(command, args);
+      if (installation !== undefined) return installation;
+      if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
+      if (args.includes('emu'))
+        return registry ? 'WZ_Performance_Isolated_20261201\nOK\n' : 'WZ_ImageRuntime_Test_API35\nOK\n';
+      if (args.includes('getprop')) return receipt === 'wrong-sdk' ? '34' : '35';
+      if (args.includes('grant') && failures.grant) throw failures.grant.error;
+      if (args.includes('revoke') && failures.revoke) throw failures.revoke.error;
+      if (args.includes('instrument')) {
+        if (failures.instrument) throw failures.instrument.error;
+        return instrumentationReceipt(args[args.indexOf('class') + 1], receipt);
+      }
+      return '';
+    }
+  );
+  const spawn = vi.fn((_command: string, _args: readonly string[], _options: { env: NodeJS.ProcessEnv }) => ({
+    status: 0
+  }));
+  const write = vi.fn<(file: string, contents: string) => void>();
+  const remove = vi.fn(() => {
+    if (failures.fixture) throw failures.fixture.error;
+  });
+  vi.resetModules();
+  vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: spawn }));
+  vi.doMock('node:crypto', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('node:crypto')>()),
+    randomUUID: () => 'fixture-build-id'
+  }));
+  vi.doMock('node:fs', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('node:fs')>()),
+    existsSync: () => true,
+    mkdirSync: vi.fn(),
+    mkdtempSync: (prefix: string) => `${prefix}fixture`,
+    ...sourceReads,
+    rmSync: remove,
+    writeFileSync: write
+  }));
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  onTestFinished(() => {
+    process.argv = originalArgv;
+    log.mockRestore();
+    output.mockRestore();
+    vi.doUnmock('node:child_process');
+    vi.doUnmock('node:crypto');
+    vi.doUnmock('node:fs');
+    vi.resetModules();
+  });
+  process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...(mode ? [mode] : [])];
+  const running = import('../../scripts/run-network-image-instrumented-tests.mjs');
+  return { running, registry, exec, spawn, remove, write };
+}
 
 describe('image instrumentation runner mode isolation', () => {
   const fileFaultOwners = [
@@ -373,135 +447,87 @@ describe('image instrumentation runner mode isolation', () => {
   ] satisfies [string, readonly string[], number, string?][])(
     'keeps %s restricted to completed owners with %s at timeout %s and failure %s',
     async (mode, owners, timeout, failure?: string) => {
-      const originalArgv = process.argv;
-      const registry = mode === '--registry-settlement';
-      const installTransport = instrumentationInstallTransport();
-      const exec = vi.fn(
-        (command: string, args: readonly string[], _options?: { timeout?: number; env?: NodeJS.ProcessEnv }) => {
-          const installation = installTransport(command, args);
-          if (installation !== undefined) return installation;
-          if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
-          if (args.includes('emu'))
-            return registry ? 'WZ_Performance_Isolated_20261201\nOK\n' : 'WZ_ImageRuntime_Test_API35\nOK\n';
-          if (args.includes('getprop')) return failure === 'wrong-sdk' ? '34' : '35';
-          if (args.includes('instrument')) return instrumentationReceipt(args[args.indexOf('class') + 1], failure);
-          return '';
-        }
-      );
-      const spawn = vi.fn((_command: string, _args: readonly string[], _options: { env: NodeJS.ProcessEnv }) => ({
-        status: 0
-      }));
-      const write = vi.fn<(file: string, contents: string) => void>();
-      vi.resetModules();
-      vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: spawn }));
-      vi.doMock('node:crypto', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('node:crypto')>()),
-        randomUUID: () => 'fixture-build-id'
-      }));
-      vi.doMock('node:fs', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('node:fs')>()),
-        existsSync: () => true,
-        mkdirSync: vi.fn(),
-        mkdtempSync: (prefix: string) => `${prefix}fixture`,
-        ...sourceReads,
-        rmSync: vi.fn(),
-        writeFileSync: write
-      }));
-      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-      const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-      try {
-        vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
-        vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
-        vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS', 'fixture');
-        vi.stubEnv('GRADLE_OPTS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
-        process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...(mode ? [mode] : [])];
-        const running = import('../../scripts/run-network-image-instrumented-tests.mjs');
-        if (failure === 'wrong-sdk') {
-          await expect(running).rejects.toThrow('Expected Android API 35');
-          expect(spawn).not.toHaveBeenCalled();
-          expect(exec.mock.calls.some(([, args]) => args.includes('install'))).toBe(false);
-          return;
-        }
-        if (failure) await expect(running).rejects.toThrow('instrumentation');
-        else await running;
-        const instruments = exec.mock.calls.filter(([, args]) => args.includes('instrument'));
-        if (!mode && !failure) {
-          expect(
-            instruments.slice(1, -1).map(([, args]) => {
-              const i = args.indexOf('cookieProofStage');
-              const j = i < 0 ? args.indexOf('webViewCookieMode') : i;
-              return args.slice(j, j + 2);
-            })
-          ).toEqual([
-            ['cookieProofStage', 'write'],
-            ['cookieProofStage', 'read'],
-            ['webViewCookieMode', 'complete'],
-            ['webViewCookieMode', 'complete'],
-            ['webViewCookieMode', 'error'],
-            ['webViewCookieMode', 'error'],
-            ['webViewCookieMode', 'cancel'],
-            ['webViewCookieMode', 'cancel']
-          ]);
-        }
-        expect(instruments.map(([, args]) => args[args.indexOf('class') + 1])).toEqual(
-          owners.map((owner) => (owner.startsWith('com.wz.reader.') ? owner : `com.wz.reader.${owner}`))
-        );
-        expect(instruments[0][2]?.timeout).toBe(timeout);
-        const initWrite = write.mock.calls.find(([file]) => file.endsWith('init.gradle'));
-        if (!initWrite) throw new Error('Expected generated instrumentation init script');
-        const [initFile, init] = initWrite;
-        if (registry) {
-          expectIncludes(
-            init,
-            'tests/native/reanimated-settlement/registry-proof.cmake',
-            'CMAKE_PROJECT_Reanimated_INCLUDE=',
-            "p.dependencies.add('implementation', 'com.facebook.react:hermes-android')",
-            "getByName('release').java.srcDir(new File(registry, 'java'))",
-            "getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))"
-          );
-          expect(init).not.toMatch(/entryFile|manifest\.srcFile|res\.srcDir/);
-          expect(
-            exec.mock.calls.some(([, args]) =>
-              args.some((arg) => ['force-stop', 'cookieProofStage', 'grant', 'revoke'].includes(arg))
-            )
-          ).toBe(false);
-          expect(instruments[0][1]).toEqual(expect.arrayContaining(['proofBuildId', 'fixturebuildid']));
-        } else {
-          expect(init).not.toMatch(/reanimated-settlement|CMAKE_PROJECT_Reanimated_INCLUDE|hermes-android/);
-        }
-        expect(spawn.mock.calls[0][1].some((arg) => arg.includes(initFile))).toBe(true);
-        expect(spawn.mock.calls.at(-1)?.[1]).toContain(':app:assembleRelease');
-        expect(spawn.mock.calls.at(-1)?.[1].some((arg) => arg.includes(initFile))).toBe(false);
-        const childEnvironments = [
-          ...spawn.mock.calls.map(([, , options]) => options.env),
-          ...exec.mock.calls
-            .filter(([command]) => command === 'adb')
-            .map(([, , options]) => options?.env ?? process.env)
-        ];
-        for (const env of childEnvironments) {
-          expect(env.NODE_ENV).toBe('production');
-          expect(env.EXPO_OVERRIDE_METRO_CONFIG).toBeUndefined();
-          expect(env.ENTRY_FILE).toBeUndefined();
-          expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS).toBeUndefined();
-          expect(env.GRADLE_OPTS).toBeUndefined();
-        }
-        if (mode === '--hardware-pressure') {
-          const forceStop = exec.mock.calls.findIndex(([, args]) => args.includes('force-stop'));
-          expect(forceStop).toBeGreaterThan(-1);
-          expect(forceStop).toBeLessThan(exec.mock.calls.findIndex(([, args]) => args.includes('instrument')));
-          expect(instruments[0][1]).toEqual(expect.arrayContaining(['proofBuildId', 'fixturebuildid']));
-        }
-        expect(spawn).toHaveBeenCalledTimes(2);
-      } finally {
-        vi.unstubAllEnvs();
-        process.argv = originalArgv;
-        log.mockRestore();
-        output.mockRestore();
-        vi.doUnmock('node:child_process');
-        vi.doUnmock('node:crypto');
-        vi.doUnmock('node:fs');
-        vi.resetModules();
+      vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'private-storage.cjs');
+      vi.stubEnv('ENTRY_FILE', 'private-entry.ts');
+      vi.stubEnv('ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS', 'fixture');
+      vi.stubEnv('GRADLE_OPTS', '-Dorg.gradle.project.WZ_ANDROID_KEY_ALIAS=fixture');
+      const { running, registry, exec, spawn, write } = runInstrumentation(mode, failure);
+      if (failure === 'wrong-sdk') {
+        await expect(running).rejects.toThrow('Expected Android API 35');
+        expect(spawn).not.toHaveBeenCalled();
+        expect(exec.mock.calls.some(([, args]) => args.includes('install'))).toBe(false);
+        return;
       }
+      if (failure) await expect(running).rejects.toThrow('instrumentation');
+      else await running;
+      const instruments = exec.mock.calls.filter(([, args]) => args.includes('instrument'));
+      if (!mode && !failure) {
+        expect(
+          instruments.slice(1, -1).map(([, args]) => {
+            const i = args.indexOf('cookieProofStage');
+            const j = i < 0 ? args.indexOf('webViewCookieMode') : i;
+            return args.slice(j, j + 2);
+          })
+        ).toEqual([
+          ['cookieProofStage', 'write'],
+          ['cookieProofStage', 'read'],
+          ['webViewCookieMode', 'complete'],
+          ['webViewCookieMode', 'complete'],
+          ['webViewCookieMode', 'error'],
+          ['webViewCookieMode', 'error'],
+          ['webViewCookieMode', 'cancel'],
+          ['webViewCookieMode', 'cancel']
+        ]);
+      }
+      expect(instruments.map(([, args]) => args[args.indexOf('class') + 1])).toEqual(
+        owners.map((owner) => (owner.startsWith('com.wz.reader.') ? owner : `com.wz.reader.${owner}`))
+      );
+      expect(instruments[0][2]?.timeout).toBe(timeout);
+      const initWrite = write.mock.calls.find(([file]) => file.endsWith('init.gradle'));
+      if (!initWrite) throw new Error('Expected generated instrumentation init script');
+      const [initFile, init] = initWrite;
+      if (registry) {
+        expectIncludes(
+          init,
+          'tests/native/reanimated-settlement/registry-proof.cmake',
+          'CMAKE_PROJECT_Reanimated_INCLUDE=',
+          "p.dependencies.add('implementation', 'com.facebook.react:hermes-android')",
+          "getByName('release').java.srcDir(new File(registry, 'java'))",
+          "getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))"
+        );
+        expect(init).not.toMatch(/entryFile|manifest\.srcFile|res\.srcDir/);
+        expect(
+          exec.mock.calls.some(([, args]) =>
+            args.some((arg) => ['force-stop', 'cookieProofStage', 'grant', 'revoke'].includes(arg))
+          )
+        ).toBe(false);
+        expect(instruments[0][1]).toEqual(expect.arrayContaining(['proofBuildId', 'fixturebuildid']));
+      } else {
+        expect(init).not.toMatch(/reanimated-settlement|CMAKE_PROJECT_Reanimated_INCLUDE|hermes-android/);
+      }
+      expect(spawn.mock.calls[0][1].some((arg) => arg.includes(initFile))).toBe(true);
+      const build = spawn.mock.calls[0][1];
+      expect(build).toContain(':app:assembleRelease');
+      expect(build).toContain('../scripts/android-test-build.gradle');
+      expect(build.some((arg) => arg.includes('wzProofBuildDir=') && arg.includes(dirname(initFile)))).toBe(true);
+      const childEnvironments = [
+        ...spawn.mock.calls.map(([, , options]) => options.env),
+        ...exec.mock.calls.filter(([command]) => command === 'adb').map(([, , options]) => options?.env ?? process.env)
+      ];
+      for (const env of childEnvironments) {
+        expect(env.NODE_ENV).toBe('production');
+        expect(env.EXPO_OVERRIDE_METRO_CONFIG).toBeUndefined();
+        expect(env.ENTRY_FILE).toBeUndefined();
+        expect(env.ORG_GRADLE_PROJECT_WZ_ANDROID_KEY_ALIAS).toBeUndefined();
+        expect(env.GRADLE_OPTS).toBeUndefined();
+      }
+      if (mode === '--hardware-pressure') {
+        const forceStop = exec.mock.calls.findIndex(([, args]) => args.includes('force-stop'));
+        expect(forceStop).toBeGreaterThan(-1);
+        expect(forceStop).toBeLessThan(exec.mock.calls.findIndex(([, args]) => args.includes('instrument')));
+        expect(instruments[0][1]).toEqual(expect.arrayContaining(['proofBuildId', 'fixturebuildid']));
+      }
+      expect(spawn).toHaveBeenCalledTimes(1);
     }
   );
   it('keeps the registry oracle in a stable deferred CMake asset', () => {
@@ -517,73 +543,15 @@ describe('image instrumentation runner mode isolation', () => {
 });
 
 describe('image instrumentation permission lease cleanup', () => {
-  async function runFixture(
-    failures: {
-      instrument?: { error: unknown };
-      grant?: { error: unknown };
-      revoke?: { error: unknown };
-      fixture?: { error: unknown };
-      restoreBuild?: { error: unknown };
-      permissionGranted?: boolean;
-    } = {}
-  ) {
-    const originalArgv = process.argv;
-    const installTransport = instrumentationInstallTransport(failures.permissionGranted);
-    const exec = vi.fn((command: string, args: readonly string[]) => {
-      const installation = installTransport(command, args);
-      if (installation !== undefined) return installation;
-      if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
-      if (args.includes('emu')) return 'WZ_ImageRuntime_Test_API35\nOK\n';
-      if (args.includes('grant') && failures.grant) throw failures.grant.error;
-      if (args.includes('instrument')) {
-        if (failures.instrument) throw failures.instrument.error;
-        return instrumentationReceipt(args[args.indexOf('class') + 1]);
-      }
-      if (args.includes('getprop')) return '35';
-      if (args.includes('revoke') && failures.revoke) throw failures.revoke.error;
-      return '';
-    });
-    const spawn = vi.fn((): { status: number | null; error?: unknown } =>
-      spawn.mock.calls.length === 2 && failures.restoreBuild
-        ? { error: failures.restoreBuild.error, status: null }
-        : { status: 0 }
+  async function runFixture(failures: InstrumentationFailures) {
+    const { running, exec, spawn, remove } = runInstrumentation('--platform-exports', undefined, failures);
+    const outcome = await running.then(
+      () => ({ kind: 'passed' as const }),
+      (error: unknown) => ({ kind: 'failed' as const, error })
     );
-    const remove = vi.fn(() => {
-      if (failures.fixture) throw failures.fixture.error;
-    });
-    vi.resetModules();
-    vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: spawn }));
-    vi.doMock('node:crypto', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('node:crypto')>()),
-      randomUUID: () => 'fixture-build-id'
-    }));
-    vi.doMock('node:fs', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('node:fs')>()),
-      existsSync: () => true,
-      mkdirSync: vi.fn(),
-      mkdtempSync: (prefix: string) => `${prefix}fixture`,
-      ...sourceReads,
-      rmSync: remove,
-      writeFileSync: vi.fn()
-    }));
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
-    try {
-      process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', '--platform-exports'];
-      await import('../../scripts/run-network-image-instrumented-tests.mjs');
-    } catch (error) {
-      outcome = { kind: 'failed', error };
-    } finally {
-      process.argv = originalArgv;
-      log.mockRestore();
-      output.mockRestore();
-      vi.doUnmock('node:child_process');
-      vi.doUnmock('node:crypto');
-      vi.doUnmock('node:fs');
-      vi.resetModules();
-    }
-    return { outcome, exec, spawn, remove };
+    expect(remove).toHaveBeenCalledOnce();
+    expect(spawn).toHaveBeenCalledTimes(1);
+    return { outcome, exec };
   }
 
   it('retains permission restoration responsibility when the temporary grant fails', async () => {
@@ -598,42 +566,30 @@ describe('image instrumentation permission lease cleanup', () => {
       ['shell', 'pm', 'revoke', 'com.wz.reader', 'android.permission.READ_MEDIA_IMAGES']
     ]);
     expect(result.exec.mock.calls.some(([, args]) => args.includes('instrument'))).toBe(false);
-    expect(result.remove).toHaveBeenCalledOnce();
-    expect(result.spawn).toHaveBeenCalledTimes(2);
     if (result.outcome.kind !== 'failed') throw new Error('Expected grant failure');
     expect(result.outcome.error).toBe(failure);
   });
 
-  it('restores the normal build and releases the fixture even when permission restoration fails', async () => {
+  it('releases the isolated build even when permission restoration fails', async () => {
     const failure = new Error('permission restore');
     const result = await runFixture({ revoke: { error: failure } });
-    expect(result.remove).toHaveBeenCalledOnce();
-    expect(result.spawn).toHaveBeenCalledTimes(2);
     expect(result.outcome).toEqual({ kind: 'failed', error: failure });
   });
 
   it('preserves the body and every cleanup failure, including falsy thrown values', async () => {
     const business = new Error('instrumentation');
     const permission = new Error('permission restore');
-    const restoreBuild = new Error('normal build restore');
     const result = await runFixture({
       instrument: { error: business },
       revoke: { error: permission },
-      fixture: { error: false },
-      restoreBuild: { error: restoreBuild }
+      fixture: { error: false }
     });
-    expect(result.remove).toHaveBeenCalledOnce();
-    expect(result.spawn).toHaveBeenCalledTimes(2);
-    if (result.outcome.kind !== 'failed') throw new Error('Expected all causes');
-    if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected compound failure');
-    expect(result.outcome.error.errors).toEqual([business, permission, false, restoreBuild]);
+    expectProofCauses(result.outcome, business, permission, false);
   });
 
   it('preserves an existing image permission and still releases every local resource', async () => {
     const result = await runFixture({ permissionGranted: true });
     expect(result.outcome).toEqual({ kind: 'passed' });
     expect(result.exec.mock.calls.some(([, args]) => args.includes('grant') || args.includes('revoke'))).toBe(false);
-    expect(result.remove).toHaveBeenCalledOnce();
-    expect(result.spawn).toHaveBeenCalledTimes(2);
   });
 });

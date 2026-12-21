@@ -28,7 +28,7 @@ type TwoFactorStepViewProps = {
   onCodeChange: (value: string) => void;
   onSelectMethod?: (method: DiscourseSecondFactorMethod) => void;
   onSubmit: () => void;
-  onFallbackLegacy: () => void;
+  onOpenSiteLogin: () => void;
 };
 
 export function TwoFactorStepView({
@@ -40,7 +40,7 @@ export function TwoFactorStepView({
   onCodeChange,
   onSelectMethod,
   onSubmit,
-  onFallbackLegacy
+  onOpenSiteLogin
 }: TwoFactorStepViewProps) {
   const { styles } = useReaderThemeStyles(createTwoFactorStepViewStyles);
   const [countdownSeconds, setCountdownSeconds] = useState(nodeSeekCountdown);
@@ -162,13 +162,13 @@ export function TwoFactorStepView({
           其他验证方式
         </Text>
         <MenuButton
-          testID="two-factor-fallback-legacy"
+          testID="two-factor-site-login"
           icon={Globe}
           label="改用原站网页登录"
           valueBelow
           value="支持安全密钥或其他二步验证方式"
           disabled={submitting}
-          onPress={onFallbackLegacy}
+          onPress={onOpenSiteLogin}
         />
       </View>
     </View>

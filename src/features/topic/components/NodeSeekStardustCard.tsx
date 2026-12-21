@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useRecyclingState } from '@shopify/flash-list';
 import { Text, View } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import { normalizeNodeSeekStardustRefId, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import { nodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { topicActionDecisionMessage } from '../actions/topicActionDecision';
-import { stardustPaymentKey, stardustRecordsKey, UNKNOWN_STARDUST_PAYMENT } from '../actions/stardustPayments';
+import { stardustTransfer, UNKNOWN_STARDUST_PAYMENT } from '../actions/stardustPayments';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { NODESEEK_URL as NODESEEK_BASE_URL } from '@/domain/forum/sourceUrls';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { formatStardustPaymentSummary, NodeSeekStardustPaymentsSheet } from './NodeSeekStardustPaymentsSheet';
 import { createNodeSeekStardustCardStyles } from '../postStyles';
 
@@ -44,41 +44,39 @@ export function NodeSeekStardustCard({
     stardustReadScope
   } = actions;
   const { receiverMemberId, amount, refId, description, oneTime } = receive;
-  const paymentKey = stardustPaymentKey(stardustPayer, receive);
-  const recordsKey = stardustRecordsKey(stardustReadScope, paymentKey);
-  const binding = useMemo(
-    () => ({ receive: { receiverMemberId, amount, refId, description, oneTime }, recordsKey }),
-    [amount, description, oneTime, receiverMemberId, recordsKey, refId]
+  const transfer = stardustTransfer(stardustPayer, stardustReadScope, receive);
+  const { paymentKey, recordsKey } = transfer;
+  const visit = useScopedVisit(
+    recordsKey && JSON.stringify([recordsKey, receiverMemberId, amount, description, oneTime])
   );
-  const currentBinding = useCommittedRef(binding);
-  const reads = useCommittedRef({ loadNodeSeekStardustStatus, stardustPayments });
+  const reads = useCommittedRef({ recordsKey, receive, visit, loadNodeSeekStardustStatus, stardustPayments });
   const subscribe = useCallback(
     (notify: () => void) =>
       stardustPayments.subscribe(paymentKey, () => {
-        if (currentBinding.current.recordsKey === recordsKey) notify();
+        if (reads.current.recordsKey === recordsKey && reads.current.visit.isCurrent()) notify();
       }),
-    [currentBinding, paymentKey, recordsKey, stardustPayments]
+    [reads, paymentKey, recordsKey, stardustPayments]
   );
   const payment = useSyncExternalStore(subscribe, () => stardustPayments.snapshot(paymentKey));
   const subscribeRecords = useCallback(
     (notify: () => void) =>
       stardustPayments.subscribeRecords(recordsKey, paymentKey, {
-        current: () => currentBinding.current.recordsKey === recordsKey,
+        current: () => reads.current.recordsKey === recordsKey && reads.current.visit.isCurrent(),
         notify,
-        read: (signal) => reads.current.loadNodeSeekStardustStatus(currentBinding.current.receive, signal)
+        read: (signal) => reads.current.loadNodeSeekStardustStatus(reads.current.receive, signal)
       }),
-    [currentBinding, paymentKey, reads, recordsKey, stardustPayments]
+    [paymentKey, reads, recordsKey, stardustPayments]
   );
   const { status, pending } = useSyncExternalStore(subscribeRecords, () => stardustPayments.records(recordsKey));
   const refreshingStatus = Boolean(pending);
   const paying = payment?.phase === 'paying';
   const review = payment?.phase === 'unknown' ? payment.review : undefined;
   const paymentUnknown = Boolean(review);
-  const [detailsOpen, setDetailsOpen] = useRecyclingState(false, [binding, review]);
+  const [detailsOpen, setDetailsOpen] = useRecyclingState(false, [visit, review]);
 
   useEffect(() => {
-    void reads.current.stardustPayments.loadStatus(binding.recordsKey, 'initial', binding.receive.oneTime);
-  }, [binding, reads]);
+    if (visit.isCurrent()) void reads.current.stardustPayments.loadStatus(recordsKey, 'initial', oneTime);
+  }, [oneTime, recordsKey, reads, visit]);
 
   const validRef = normalizeNodeSeekStardustRefId(refId) !== null;
   const oneTimeClosed = Boolean(payment?.closed) || (oneTime && Boolean(status?.closed));
@@ -89,7 +87,7 @@ export function NodeSeekStardustCard({
   });
   const canPay = validRef && !oneTimeClosed && !paymentUnknown && decision.allowed;
   const pay = () => {
-    if (canPay) void stardustPayments.pay(paymentKey, oneTime, () => payNodeSeekStardust(binding.receive), recordsKey);
+    if (canPay && visit.isCurrent()) void payNodeSeekStardust(receive);
   };
 
   const statusText = oneTimeClosed ? (paymentUnknown ? '该收款已关闭' : '') : status?.paid ? '当前账号已付款' : '';
@@ -145,7 +143,14 @@ export function NodeSeekStardustCard({
       ) : null}
       <View style={styles.actions}>
         {stardustReadScope ? (
-          <AppButton compact variant="ghost" label="付款记录" onPress={() => setDetailsOpen(true)} />
+          <AppButton
+            compact
+            variant="ghost"
+            label="付款记录"
+            onPress={() => {
+              if (visit.isCurrent()) setDetailsOpen(true);
+            }}
+          />
         ) : null}
         {paymentUnknown ? (
           <AppButton
@@ -153,7 +158,9 @@ export function NodeSeekStardustCard({
             icon={RefreshCw}
             label="刷新状态"
             loading={refreshingStatus}
-            onPress={() => void stardustPayments.loadStatus(recordsKey, 'refresh')}
+            onPress={() => {
+              if (visit.isCurrent()) void stardustPayments.loadStatus(recordsKey, 'refresh');
+            }}
           />
         ) : null}
         <AppButton
@@ -170,21 +177,17 @@ export function NodeSeekStardustCard({
           pages={review ? undefined : status?.pages}
           waitingForStatus={!review && refreshingStatus && !status?.pages}
           readPage={(beforeId, operation) => {
-            if (!review) stardustPayments.beginPage(recordsKey, operation, beforeId);
-            return loadNodeSeekStardustPaymentPage(binding.receive, beforeId, operation.signal);
+            if (!visit.isCurrent()) operation.abort();
+            else if (!review) stardustPayments.beginPage(recordsKey, operation, beforeId);
+            return loadNodeSeekStardustPaymentPage(receive, beforeId, operation.signal);
           }}
           requiresReview={paymentUnknown}
           onRecords={(pages) => {
-            if (currentBinding.current !== binding) return;
-            const next = nodeSeekStardustStatus({
-              pages,
-              currentMemberId: stardustPayer,
-              oneTime: review?.oneTime ?? oneTime
-            });
-            if (review) stardustPayments.reviewed(paymentKey, review, next, recordsKey);
-            else stardustPayments.sharePages(recordsKey, next);
+            if (visit.isCurrent()) stardustPayments.acceptPages(transfer, pages, review);
           }}
-          onClose={() => setDetailsOpen(false)}
+          onClose={() => {
+            if (visit.isCurrent()) setDetailsOpen(false);
+          }}
         />
       ) : null}
     </View>

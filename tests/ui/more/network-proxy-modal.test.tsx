@@ -6,10 +6,9 @@ import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import * as KeyboardController from 'react-native-keyboard-controller';
 import { createEmptyNetworkProxyState, type NetworkProxyProfile } from '@/platform/network/networkProxy';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { morePanelFixture } from './morePanelFixture';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
-import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
-import { createMoreScreenStyles } from '@/features/more/styles';
+import { createTheme } from '@/ui/theme/tokens';
 import { expectTexts } from '../checks';
 
 let mockBottomInset = 0;
@@ -18,9 +17,7 @@ jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: mockBottomInset, left: 0 })
 }));
 
-const readerData = createEmptyReaderData();
-const theme = createTheme(readerData.settings);
-const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
+const { styles, theme } = morePanelFixture();
 const primaryProfile: NetworkProxyProfile = {
   id: 'proxy-primary',
   name: '公司代理',
@@ -53,6 +50,13 @@ function proxyScreen(overrides: Partial<React.ComponentProps<typeof NetworkProxy
     ...overrides
   };
   return <NetworkProxyScreen {...props} />;
+}
+
+async function enterProxy(view: Awaited<ReturnType<typeof render>>, name: string, host = '127.0.0.1', port = '1080') {
+  await fireEvent.press(view.getByText('添加代理'));
+  await fireEvent.changeText(view.getByLabelText('名称'), name);
+  await fireEvent.changeText(view.getByLabelText('服务器'), host);
+  await fireEvent.changeText(view.getByLabelText('端口'), port);
 }
 
 afterEach(() => {
@@ -137,10 +141,7 @@ describe('Network proxy settings', () => {
     );
     const view = await render(tree(true));
 
-    await fireEvent.press(view.getByText('添加代理'));
-    await fireEvent.changeText(view.getByLabelText('名称'), '公司代理');
-    await fireEvent.changeText(view.getByLabelText('服务器'), '127.0.0.1');
-    await fireEvent.changeText(view.getByLabelText('端口'), '1080');
+    await enterProxy(view, '公司代理');
     await fireEvent.changeText(view.getByLabelText('密码'), ' ');
     await fireEvent.press(view.getByLabelText('确定'));
 
@@ -178,10 +179,7 @@ describe('Network proxy settings', () => {
       const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const view = await render(proxyScreen({ onUpsertProfile }));
 
-      await fireEvent.press(view.getByText('添加代理'));
-      await fireEvent.changeText(view.getByLabelText('名称'), '旧表单');
-      await fireEvent.changeText(view.getByLabelText('服务器'), '127.0.0.1');
-      await fireEvent.changeText(view.getByLabelText('端口'), '1080');
+      await enterProxy(view, '旧表单');
       await fireEvent.press(view.getByLabelText('确定'));
       expect(onUpsertProfile).toHaveBeenCalledTimes(1);
 
@@ -211,18 +209,12 @@ describe('Network proxy settings', () => {
       .mockImplementation(() => currentSave.promise);
     const view = await render(proxyScreen({ onUpsertProfile }));
     try {
-      await fireEvent.press(view.getByText('添加代理'));
-      await fireEvent.changeText(view.getByLabelText('名称'), '旧表单');
-      await fireEvent.changeText(view.getByLabelText('服务器'), '127.0.0.1');
-      await fireEvent.changeText(view.getByLabelText('端口'), '1080');
+      await enterProxy(view, '旧表单');
       await fireEvent.press(view.getByLabelText('确定'));
 
       await view.rerender(proxyScreen({ active: false, onUpsertProfile }));
       await view.rerender(proxyScreen({ active: true, onUpsertProfile }));
-      await fireEvent.press(view.getByText('添加代理'));
-      await fireEvent.changeText(view.getByLabelText('名称'), '本次表单');
-      await fireEvent.changeText(view.getByLabelText('服务器'), '127.0.0.2');
-      await fireEvent.changeText(view.getByLabelText('端口'), '8080');
+      await enterProxy(view, '本次表单', '127.0.0.2', '8080');
       await fireEvent.press(view.getByLabelText('确定'));
       expect(onUpsertProfile).toHaveBeenCalledTimes(2);
 

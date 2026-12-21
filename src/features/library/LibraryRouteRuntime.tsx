@@ -5,7 +5,7 @@ import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState
 import type { ReadGateway } from '@/sources/readGateway';
 
 export type LibraryRouteRuntimeValue = {
-  readingGateway?: Pick<ReadGateway, 'getReadingBatch' | 'reading'>;
+  readingGateway: Pick<ReadGateway, 'getReadingBatch' | 'reading'>;
   enabledSources: readonly Source[];
   notify: (message: string) => void;
   topicStateIndex: TopicListItemStateSource;

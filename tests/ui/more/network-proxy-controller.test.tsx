@@ -155,18 +155,18 @@ async function withActiveAppState<T>(run: () => Promise<T>): Promise<T> {
 }
 
 function trackOutcome(promise: Promise<unknown>) {
-  const state: { outcome: 'pending' | 'resolved' | 'rejected'; settled: boolean } = {
-    outcome: 'pending',
-    settled: false
+  const state = {
+    outcome: 'pending' as 'pending' | 'resolved' | 'rejected',
+    get settled() {
+      return this.outcome !== 'pending';
+    }
   };
   const tracked = promise.then(
     () => {
       state.outcome = 'resolved';
-      state.settled = true;
     },
     () => {
       state.outcome = 'rejected';
-      state.settled = true;
     }
   );
   return { state, tracked };
@@ -250,6 +250,10 @@ describe('network proxy controller', () => {
       const gateway = createNotificationGateway({
         sourceAllowed: () => sourceEnabled,
         privateAccessAllowed: (source) => !hasAuthSurfaceBarrierForSource(authSurfaces, source),
+        privateWriteAllowed: (source) => !hasAuthSurfaceBarrierForSource(authSurfaces, source),
+        requestSessionEpoch: () => 1,
+        onSessionExpired: jest.fn(),
+        requestAccountRecheck: () => undefined,
         readAccess: async (source) => ({
           identityKey: `${source}:7`,
           userId: '7',
@@ -267,7 +271,12 @@ describe('network proxy controller', () => {
         unread: false
       });
       try {
-        const request = gateway.replyToConversation(item, 'fixture', 'nodeseek:7', controller.signal);
+        const request = gateway.replyToConversation(item, 'fixture', {
+          expectedIdentityKey: 'nodeseek:7',
+          expectedSessionEpoch: 1,
+          signal: controller.signal,
+          dispatchState: { mayHaveSent: false }
+        });
         const rejected = expect(request).rejects.toThrow(blockedBy === 'account' ? '账号状态已变化' : '内容源已停用');
         await enteredProxy.promise;
         if (blockedBy === 'account')
@@ -662,79 +671,53 @@ describe('network proxy controller', () => {
     }
   });
 
-  it('releases an already-waiting request fail-closed when the saved proxy read times out', async () => {
-    jest.useFakeTimers();
+  it.each([
+    ['releases an already-waiting request fail-closed when the saved proxy read times out', 'timeout'],
+    ['releases a waiting request when its proxy runtime unmounts before storage settles', 'unmount'],
+    ['rejects a waiting request when storage resolves after its proxy runtime unmounts', 'late read']
+  ] as const)('%s', async (_title, outcome) => {
+    const useDeadline = outcome !== 'late read';
+    if (useDeadline) jest.useFakeTimers();
     const load = deferred<NetworkProxyState>();
-    mockLoadNetworkProxyState.mockImplementationOnce(() => load.promise);
+    mockLoadNetworkProxyState.mockReturnValueOnce(load.promise);
     const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
-    const hook = await renderProxyRuntime();
+    const { result, unmount } = await renderProxyRuntime();
+    const reachDeadline = () => actAndWait(() => jest.advanceTimersByTimeAsync(3_000));
 
     try {
-      const request = expect(hook.result.current.networkProxyFetcher('https://example.com/private')).rejects.toThrow(
-        '超时'
-      );
-      expect(hook.result.current.loaded).toBe(false);
+      const request = result.current.networkProxyFetcher('https://example.com/private');
+      if (outcome === 'unmount') {
+        const { state } = trackOutcome(request);
+        await unmount();
+        await reachDeadline();
+        expect(state.settled).toBe(true);
+      } else if (outcome === 'late read') {
+        const rejection = expect(request).rejects.toThrow('代理运行时已结束');
+        await unmount();
+        load.resolve(EMPTY_PROXY_STATE);
+        await rejection;
+      } else {
+        const rejection = expect(request).rejects.toThrow('超时');
+        expect(result.current.loaded).toBe(false);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        await reachDeadline();
+        await rejection;
+        expect(result.current.loaded).toBe(true);
+        expect(result.current.applyStatus).toBe('failed');
+      }
       expect(fetchSpy).not.toHaveBeenCalled();
+      if (outcome !== 'timeout') return;
 
-      await actAndWait(() => jest.advanceTimersByTimeAsync(3_000));
-
-      await request;
-      expect(hook.result.current.loaded).toBe(true);
-      expect(hook.result.current.applyStatus).toBe('failed');
-      expect(fetchSpy).not.toHaveBeenCalled();
-
-      await actAndWait(() => hook.result.current.setNetworkMode('system'));
-      expect(hook.result.current.applyStatus).toBe('disabled');
-
+      await actAndWait(() => result.current.setNetworkMode('system'));
+      expect(result.current.applyStatus).toBe('disabled');
       load.resolve(proxyState(profileA));
       await actAndWait(() => Promise.resolve());
-      expect(hook.result.current.proxyState).toEqual(EMPTY_PROXY_STATE);
-      expect(hook.result.current.applyStatus).toBe('disabled');
+      expect(result.current.proxyState).toEqual(EMPTY_PROXY_STATE);
+      expect(result.current.applyStatus).toBe('disabled');
     } finally {
       load.resolve(EMPTY_PROXY_STATE);
       fetchSpy.mockRestore();
-      jest.useRealTimers();
-    }
-  });
-
-  it('releases a waiting request when its proxy runtime unmounts before storage settles', async () => {
-    jest.useFakeTimers();
-    const load = deferred<NetworkProxyState>();
-    mockLoadNetworkProxyState.mockImplementationOnce(() => load.promise);
-    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
-    const hook = await renderProxyRuntime();
-
-    try {
-      const { state } = trackOutcome(hook.result.current.networkProxyFetcher('https://example.com/private'));
-      await hook.unmount();
-      await actAndWait(() => jest.advanceTimersByTimeAsync(3_000));
-
-      expect(state.settled).toBe(true);
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      load.resolve(EMPTY_PROXY_STATE);
-      fetchSpy.mockRestore();
-      jest.useRealTimers();
-    }
-  });
-
-  it('rejects a waiting request when storage resolves after its proxy runtime unmounts', async () => {
-    const load = deferred<NetworkProxyState>();
-    mockLoadNetworkProxyState.mockImplementationOnce(() => load.promise);
-    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
-    const hook = await renderProxyRuntime();
-    const request = hook.result.current.networkProxyFetcher('https://example.com/private');
-    const rejection = expect(request).rejects.toThrow('代理运行时已结束');
-
-    try {
-      await hook.unmount();
-      load.resolve(EMPTY_PROXY_STATE);
-
-      await rejection;
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      load.resolve(EMPTY_PROXY_STATE);
-      fetchSpy.mockRestore();
+      if (useDeadline) jest.useRealTimers();
     }
   });
 
@@ -883,17 +866,21 @@ describe('network proxy controller', () => {
         .mockImplementationOnce(() => firstApply.promise)
         .mockImplementationOnce(() => secondApply.promise);
       const notify = jest.fn();
-      const hook = await renderProxyRuntime({ notify });
+      const baseFetcher = jsonFetcher();
+      const hook = await renderProxyRuntime({ notify, baseFetcher });
       let editing: Promise<unknown> | undefined;
       let selection: Promise<void> | undefined;
+      let request: Promise<unknown> | undefined;
       try {
         await waitForProxyRuntime(hook, 'applied');
+        const readStatus = hook.result.current.readCurrentNetworkProxyStatus;
         await act(async () => {
           editing = hook.result.current
             .upsertProxyProfile({ ...profileA, host: 'older.proxy.example' })
             .catch((error: unknown) => error);
         });
         await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(2));
+        request = hook.result.current.networkProxyFetcher('https://example.invalid/changing-profile');
         await act(async () => {
           selection = hook.result.current.selectProxyProfile(profileB.id);
         });
@@ -912,15 +899,24 @@ describe('network proxy controller', () => {
           loaded: hook.result.current.loaded
         };
 
-        await actResolveAndWait(secondApply, () => selection, { ok: true });
+        expect(readStatus()).toEqual({
+          mode: 'proxy',
+          applyKind: 'applying',
+          blockMessage: hook.result.current.webViewBlockMessage
+        });
+        expect(readStatus().blockMessage).not.toBe('');
+        expect(baseFetcher).not.toHaveBeenCalled();
+        await actResolveAndWait(secondApply, () => Promise.all([selection, request]), { ok: true });
         expect(pendingApply).toEqual({ status: 'applying', error: '', loaded: true });
         await waitForProxyRuntime(hook, 'applied');
+        expect(readStatus()).toEqual({ mode: 'proxy', applyKind: 'applied', blockMessage: '' });
+        expect(baseFetcher).toHaveBeenCalledTimes(1);
         expect(notify).not.toHaveBeenCalled();
       } finally {
         await act(async () => {
           firstApply.resolve({ ok: true });
           secondApply.resolve({ ok: true });
-          await Promise.allSettled([editing, selection]);
+          await Promise.allSettled([editing, selection, request]);
         });
         await hook.unmount();
       }
@@ -1196,6 +1192,55 @@ describe('network proxy controller', () => {
   );
 });
 
+function pendingBootstrap() {
+  const loading = deferred<NetworkProxyState>();
+  const applying = deferred<unknown>();
+  mockLoadNetworkProxyState.mockReturnValue(loading.promise);
+  mockApplyNetworkProxy.mockReturnValue(applying.promise);
+  return { loading, applying };
+}
+
+function replayedRequest() {
+  const { loading, applying } = pendingBootstrap();
+  const notify = jest.fn();
+  const baseFetcher = jsonFetcher();
+  const trackedStates: { outcome: string }[] = [];
+  const requests: Promise<unknown>[] = [];
+  function useTrackedRequest(fetcher: Fetcher) {
+    useEffect(() => {
+      const { state, tracked } = trackOutcome(fetcher('https://example.invalid/owned'));
+      trackedStates.push(state);
+      requests.push(tracked);
+    }, [fetcher]);
+  }
+  function Owner() {
+    const runtime = useNetworkProxyRuntime({ notify, baseFetcher });
+    useTrackedRequest(runtime.networkProxyFetcher);
+    return null;
+  }
+  function Consumer({ fetcher }: { fetcher: Fetcher }) {
+    useTrackedRequest(fetcher);
+    return null;
+  }
+  function Parent() {
+    const runtime = useNetworkProxyRuntime({ notify, baseFetcher });
+    return <Consumer fetcher={runtime.networkProxyFetcher} />;
+  }
+  const root = createRoot({ isStrictMode: true });
+  async function dispose() {
+    await act(async () => {
+      loading.resolve(EMPTY_PROXY_STATE);
+      applying.resolve({ ok: true });
+      await Promise.allSettled(requests);
+    });
+    await act(() => root.unmount());
+  }
+  function applyAndFinish() {
+    return actResolveAndWait(applying, () => requests[1], { ok: true });
+  }
+  return { loading, baseFetcher, trackedStates, root, Owner, Parent, applyAndFinish, dispose };
+}
+
 describe('network proxy lifetime ownership', () => {
   beforeEach(resetProxyMocks);
 
@@ -1307,26 +1352,9 @@ describe('network proxy lifetime ownership', () => {
   });
 
   it('binds the replayed effect waiter to its new storage and apply lifetime', async () => {
-    const loading = deferred<NetworkProxyState>();
-    const applying = deferred<unknown>();
-    mockLoadNetworkProxyState.mockReturnValue(loading.promise);
-    mockApplyNetworkProxy.mockReturnValue(applying.promise);
-    const notify = jest.fn();
-    const baseFetcher = jsonFetcher();
-    const trackedStates: { outcome: string }[] = [];
-    const requests: Promise<unknown>[] = [];
-    function Harness() {
-      const runtime = useNetworkProxyRuntime({ notify, baseFetcher });
-      useEffect(() => {
-        const { state, tracked } = trackOutcome(runtime.networkProxyFetcher('https://example.invalid/owned'));
-        trackedStates.push(state);
-        requests.push(tracked);
-      }, [runtime.networkProxyFetcher]);
-      return null;
-    }
-    const root = createRoot({ isStrictMode: true });
+    const { loading, baseFetcher, trackedStates, root, Owner, applyAndFinish, dispose } = replayedRequest();
     try {
-      await act(() => root.render(<Harness />));
+      await act(() => root.render(<Owner />));
       expect(trackedStates).toHaveLength(2);
       await act(flushMicrotasks);
       expect(trackedStates.map((item) => item.outcome)).toEqual(['rejected', 'pending']);
@@ -1335,44 +1363,47 @@ describe('network proxy lifetime ownership', () => {
       await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1));
       expect(trackedStates.map((item) => item.outcome)).toEqual(['rejected', 'pending']);
       expect(baseFetcher).not.toHaveBeenCalled();
-      await actResolveAndWait(applying, () => requests[1], { ok: true });
+      await applyAndFinish();
       expect(trackedStates.map((item) => item.outcome)).toEqual(['rejected', 'resolved']);
       expect(baseFetcher).toHaveBeenCalledTimes(1);
     } finally {
-      await act(async () => {
-        loading.resolve(EMPTY_PROXY_STATE);
-        applying.resolve({ ok: true });
-        await Promise.allSettled(requests);
-      });
-      await act(() => root.unmount());
+      await dispose();
     }
   });
 
-  it('does not enqueue native work from a durable save after its runtime is retired', async () => {
+  async function retireDuringSave(queuedEdit?: NetworkProxyProfile) {
     const saving = deferred<NetworkProxyState>();
     const notify = jest.fn();
-    const hook = await renderProxyRuntime({ notify });
-    let task: Promise<void> | undefined;
-    let savedState: NetworkProxyState | undefined;
+    const hook = await renderProxyRuntime(queuedEdit ? {} : { notify });
+    const tasks: Promise<void>[] = [];
+    const edit = (profile: NetworkProxyProfile) =>
+      act(async () => {
+        tasks.push(hook.result.current.upsertProxyProfile(profile));
+      });
+    let persisted: NetworkProxyState | undefined;
+    const finishSave = (state: NetworkProxyState) => actResolveAndWait(saving, () => Promise.allSettled(tasks), state);
     try {
       await waitForProxyRuntime(hook, 'disabled');
       mockSaveNetworkProxyState.mockReturnValueOnce(saving.promise);
-      await act(async () => {
-        task = hook.result.current.upsertProxyProfile(profileA);
-      });
+      await edit(profileA);
       await waitFor(() => expect(mockSaveNetworkProxyState).toHaveBeenCalledTimes(1));
-      const persisted = mockSaveNetworkProxyState.mock.calls[0][0];
-      savedState = persisted;
+      persisted = mockSaveNetworkProxyState.mock.calls[0][0];
+      if (queuedEdit) await edit(queuedEdit);
       const appliedBeforeRetirement = mockApplyNetworkProxy.mock.calls.length;
       await hook.unmount();
-      await actResolveAndWait(saving, () => Promise.allSettled([task]), persisted);
-      expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(appliedBeforeRetirement);
-      expect(notify).not.toHaveBeenCalled();
+      await finishSave(persisted);
+      if (queuedEdit) expectCalledOnce({ mockSaveNetworkProxyState, mockApplyNetworkProxy });
+      else {
+        expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(appliedBeforeRetirement);
+        expect(notify).not.toHaveBeenCalled();
+      }
     } finally {
-      await actResolveAndWait(saving, () => Promise.allSettled([task]), savedState ?? EMPTY_PROXY_STATE);
+      await finishSave(persisted ?? EMPTY_PROXY_STATE);
       await hook.unmount();
     }
-  });
+  }
+
+  it('does not enqueue native work from a durable save after its runtime is retired', () => retireDuringSave());
 
   it.each(['success', 'failure'] as const)(
     'waits for an older runtime durable %s before authorizing its replacement',
@@ -1425,31 +1456,8 @@ describe('network proxy lifetime ownership', () => {
     }
   );
 
-  it('does not dispatch a queued edit after its runtime retires during the preceding durable save', async () => {
-    const saving = deferred<NetworkProxyState>();
-    const hook = await renderProxyRuntime();
-    const tasks: Promise<void>[] = [];
-    let persisted: NetworkProxyState | undefined;
-    try {
-      await waitForProxyRuntime(hook, 'disabled');
-      mockSaveNetworkProxyState.mockReturnValueOnce(saving.promise);
-      await act(async () => {
-        tasks.push(hook.result.current.upsertProxyProfile(profileA));
-      });
-      await waitFor(() => expect(mockSaveNetworkProxyState).toHaveBeenCalledTimes(1));
-      persisted = mockSaveNetworkProxyState.mock.calls[0][0];
-      await act(async () => {
-        tasks.push(hook.result.current.upsertProxyProfile(profileB));
-      });
-      await hook.unmount();
-      const committed = persisted;
-      await actResolveAndWait(saving, () => Promise.allSettled(tasks), committed);
-      expectCalledOnce({ mockSaveNetworkProxyState, mockApplyNetworkProxy });
-    } finally {
-      await actResolveAndWait(saving, () => Promise.allSettled(tasks), persisted ?? EMPTY_PROXY_STATE);
-      await hook.unmount();
-    }
-  });
+  it('does not dispatch a queued edit after its runtime retires during the preceding durable save', () =>
+    retireDuringSave(profileB));
 
   it('keeps a replacement gated behind an already dispatched native apply authority', async () => {
     const oldApply = deferred<unknown>();
@@ -1496,10 +1504,7 @@ describe('network proxy child observer ownership', () => {
   beforeEach(resetProxyMocks);
 
   it('rebinds a child Query observer without retrying a retired proxy request', async () => {
-    const loading = deferred<NetworkProxyState>();
-    const applying = deferred<unknown>();
-    mockLoadNetworkProxyState.mockReturnValue(loading.promise);
-    mockApplyNetworkProxy.mockReturnValue(applying.promise);
+    const { loading, applying } = pendingBootstrap();
     const client = createAppQueryClient();
     const notify = jest.fn();
     const baseFetcher = jsonFetcher('ready');
@@ -1556,42 +1561,17 @@ describe('network proxy child observer ownership', () => {
   });
 
   it('lets a replayed child await the parent runtime bootstrap', async () => {
-    const loading = deferred<NetworkProxyState>();
-    const applying = deferred<unknown>();
-    mockLoadNetworkProxyState.mockReturnValue(loading.promise);
-    mockApplyNetworkProxy.mockReturnValue(applying.promise);
-    const notify = jest.fn();
-    const baseFetcher = jsonFetcher();
-    const trackedStates: { outcome: string }[] = [];
-    const requests: Promise<unknown>[] = [];
-    function Consumer({ fetcher }: { fetcher: Fetcher }) {
-      useEffect(() => {
-        const { state, tracked } = trackOutcome(fetcher('https://example.invalid/owned'));
-        trackedStates.push(state);
-        requests.push(tracked);
-      }, [fetcher]);
-      return null;
-    }
-    function Parent() {
-      const runtime = useNetworkProxyRuntime({ notify, baseFetcher });
-      return <Consumer fetcher={runtime.networkProxyFetcher} />;
-    }
-    const root = createRoot({ isStrictMode: true });
+    const { loading, baseFetcher, trackedStates, root, Parent, applyAndFinish, dispose } = replayedRequest();
     try {
       await act(() => root.render(<Parent />));
       expect(trackedStates.map((item) => item.outcome)).toEqual(['rejected', 'pending']);
       await act(async () => loading.resolve(EMPTY_PROXY_STATE));
       expect(baseFetcher).not.toHaveBeenCalled();
-      await actResolveAndWait(applying, () => requests[1], { ok: true });
+      await applyAndFinish();
       expect(trackedStates.map((item) => item.outcome)).toEqual(['rejected', 'resolved']);
       expect(baseFetcher).toHaveBeenCalledTimes(1);
     } finally {
-      await act(async () => {
-        loading.resolve(EMPTY_PROXY_STATE);
-        applying.resolve({ ok: true });
-        await Promise.allSettled(requests);
-      });
-      await act(() => root.unmount());
+      await dispose();
     }
   });
 });
@@ -1603,6 +1583,20 @@ describe('network proxy upload transport handoff', () => {
     setDiagnosticWriter(null);
     jest.useRealTimers();
   });
+
+  function sendWhileWaitingForProxy(fetcher: Fetcher, timeoutMs: number) {
+    return sendUpload('third-party', { fetcher, body: 'fixture', upload: { stallTimeoutMs: 10_000 }, timeoutMs });
+  }
+
+  function onSending(run: () => void) {
+    return {
+      onProgress: (event: UploadProgressEvent) => {
+        if (event.phase === 'sending') run();
+      },
+      stallTimeoutMs: 4_000,
+      responseTimeoutMs: 4_000
+    };
+  }
 
   it('hands off outer timeout to XHR on default transport, preserves credentials, and applies decorateTransport on linux.do uploads', async () => {
     jest.useFakeTimers();
@@ -1674,11 +1668,7 @@ describe('network proxy upload transport handoff', () => {
   it('keeps custom mock baseFetcher isolated from XHR, single-shot header, upload symbol, and timeout handoff', async () => {
     jest.useFakeTimers();
     const fakeXhr = installFakeXhr();
-    const observedCalls: { url: string; init?: RequestInit }[] = [];
-    const customBaseFetcher = jest.fn<Fetcher>((url, init) => {
-      observedCalls.push({ url, init });
-      return new Promise<Response>(() => {});
-    });
+    const customBaseFetcher = jest.fn<Fetcher>(() => new Promise<Response>(() => {}));
 
     const hook = await renderProxyRuntime({
       baseFetcher: customBaseFetcher,
@@ -1700,7 +1690,7 @@ describe('network proxy upload transport handoff', () => {
       expect(customBaseFetcher).toHaveBeenCalledTimes(1);
       expect(fakeXhr.ctor).not.toHaveBeenCalled();
 
-      const receivedInit = observedCalls[0]?.init;
+      const receivedInit = customBaseFetcher.mock.calls[0]?.[1];
       expect(Object.getOwnPropertySymbols(receivedInit ?? {}).map(String)).not.toContain('Symbol(wz.uploadTransport)');
       const headers = new Headers(receivedInit?.headers);
       expect(headers.has(UPLOAD_SINGLE_SHOT_HEADER)).toBe(false);
@@ -1723,12 +1713,7 @@ describe('network proxy upload transport handoff', () => {
     const hook = await renderProxyRuntime();
     try {
       const { dispatchState, fetcher } = guardedRuntimeFetcher(hook);
-      const request = sendUpload('third-party', {
-        fetcher,
-        body: 'fixture',
-        upload: { stallTimeoutMs: 10_000 },
-        timeoutMs: 1_000
-      });
+      const request = sendWhileWaitingForProxy(fetcher, 1_000);
       const assertion = expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
 
       await actAndWait(() => jest.advanceTimersByTimeAsync(1_000));
@@ -1754,14 +1739,7 @@ describe('network proxy upload transport handoff', () => {
     try {
       await waitForProxyRuntime(hook, 'failed');
       const { dispatchState, fetcher } = guardedRuntimeFetcher(hook);
-      await expect(
-        sendUpload('third-party', {
-          fetcher,
-          body: 'fixture',
-          upload: { stallTimeoutMs: 10_000 },
-          timeoutMs: 5_000
-        })
-      ).rejects.toThrow('代理配置读取失败');
+      await expect(sendWhileWaitingForProxy(fetcher, 5_000)).rejects.toThrow('代理配置读取失败');
       expect(dispatchState.mayHaveSent).toBe(false);
       expect(fakeXhr.ctor).not.toHaveBeenCalled();
     } finally {
@@ -1787,13 +1765,7 @@ describe('network proxy upload transport handoff', () => {
           const request = sendUpload('linuxdo', {
             fetcher,
             signal: controller.signal,
-            upload: {
-              onProgress: (event) => {
-                if (event.phase === 'sending') controller.abort();
-              },
-              stallTimeoutMs: 4_000,
-              responseTimeoutMs: 4_000
-            }
+            upload: onSending(() => controller.abort())
           });
           await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
           expect(fakeXhr.xhrs).toHaveLength(1);
@@ -1811,13 +1783,9 @@ describe('network proxy upload transport handoff', () => {
           });
           const request = sendUpload('linuxdo', {
             fetcher,
-            upload: {
-              onProgress: (event) => {
-                if (event.phase === 'sending') currentIdentity = 'bob';
-              },
-              stallTimeoutMs: 4_000,
-              responseTimeoutMs: 4_000
-            }
+            upload: onSending(() => {
+              currentIdentity = 'bob';
+            })
           });
           await expect(request).rejects.toBe(identityError);
           expect(fakeXhr.xhrs).toHaveLength(2);

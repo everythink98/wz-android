@@ -4,7 +4,7 @@ import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { AppState, Platform, Share, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useQueryClient } from '@tanstack/react-query';
-import { removeDeletedYaohuoTopic } from '@/platform/query/topicWriteCache';
+import { removeDeletedYaohuoTopic } from '@/platform/query/topicViews';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
 import type { YaohuoManagementAction } from '@/domain/forum/yaohuoTopicManagement';
@@ -23,13 +23,14 @@ import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoad
 
 import { topicKey, topicSummary } from '@/domain/reader/readerData';
 import type { TopicLocationTarget, Topic, TopicDetail, UserReference } from '@/domain/forum/models';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { confirmedAccountIdentityKey } from '@/domain/session/siteSessionState';
 
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { dispatchTopicRoute, goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { ContentSourceDisabledState } from '@/ui/controls/FeedbackStates';
+import { topicOwnerActions } from './actions/topicActionDecision';
 import { useTopicActionsController } from './actions/useTopicActionsController';
 import { useImagePreviewController } from './media/useImagePreviewController';
 import { useHtmlRenderingController } from './rendering/useHtmlRenderingController';
@@ -39,7 +40,7 @@ import { TopicShareSheet } from './components/TopicShareSheet';
 import { TopicShareOptions, type TopicShareCopyResult } from './components/TopicShareOptions';
 import type { TopicListItem } from './model/topicListModel';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
-import { readerTopicForEntry } from './model/topicEntryVisit';
+import { topicEntryVisibility } from './model/topicEntryVisit';
 import { hasSameYaohuoTopicLayout } from './model/topicContentIdentity';
 import { useTopicController } from './useTopicController';
 import { useTopicSessionController } from './useTopicSessionController';
@@ -118,15 +119,14 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     topic.source === 'v2ex'
       ? ''
       : JSON.stringify([
-          runtime.account.sessionViewModels[topic.source].currentUser?.id,
+          runtime.account.sessionViewModels[topic.source].currentUser?.id?.trim(),
           runtime.account.sessionEpochs[topic.source]
         ]);
   const privateOwner = topic.privateMessageScope;
   const canReadPrivateTopic =
     !privateOwner ||
     (topic.source === 'linuxdo' &&
-      runtime.account.sessionViewModels.linuxdo.identityTrust === 'confirmed' &&
-      privateOwner.identityKey === `linuxdo:${runtime.account.sessionViewModels.linuxdo.currentUser?.id}`);
+      privateOwner.identityKey === confirmedAccountIdentityKey(runtime.account.sessionViewModels.linuxdo));
   const displayedTopic = canReadPrivateTopic
     ? privateOwner && privateOwner.sessionEpoch !== runtime.account.sessionEpochs.linuxdo
       ? { ...topic, privateMessageScope: { ...privateOwner, sessionEpoch: runtime.account.sessionEpochs.linuxdo } }
@@ -191,11 +191,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     isSoleTopicRoute,
     appActive: runtime.appActive,
     commitReaderData: runtime.reader.commit,
-    sessionEpochs: runtime.account.sessionEpochs,
-    linuxDoIdentityKey:
-      linuxDoSession?.identityTrust === 'confirmed' && linuxDoSession.isLoggedIn
-        ? siteSessionIdentityKey(linuxDoSession)
-        : undefined,
+    linuxDoIdentityKey: confirmedAccountIdentityKey(linuxDoSession),
     notify: runtime.notify,
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     onNodeSeekTopicVerificationRequired: runtime.account.requestNodeSeekVerification,
@@ -203,6 +199,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     onReplyLocationResolved: requestTopicLocation,
     readerData: runtime.reader.data,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
+    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     location: route.params.location,
@@ -215,7 +212,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     refreshTopicReplies,
     refreshWholeTopic,
     verifyNodeSeek,
-    isReadRecoveryCurrent,
+    verifyLinuxDo,
     topicBusy,
     topicDetail,
     topicError,
@@ -283,13 +280,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   );
   const currentDetail = topicDetail?.id === topic.id && topicDetail.source === topic.source ? topicDetail : null;
   const authorId = currentDetail?.authorId;
-  const management =
-    currentDetail?.source === 'yaohuo' &&
-    authorId &&
-    runtime.account.sessionViewModels.yaohuo.canWrite &&
-    runtime.account.sessionViewModels.yaohuo.currentUser?.id === authorId
-      ? currentDetail.yaohuoManagement
-      : undefined;
+  const { edit, management } = topicOwnerActions(currentDetail, runtime.account.sessionViewModels);
   const managementScope = focused && management ? JSON.stringify([accountScope, management]) : null;
   const [openManagement, setOpenManagement] = useState<{ scope: string; action: YaohuoManagementAction } | null>(null);
   const selectionExpired =
@@ -339,7 +330,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     shareSelection?.scope === shareScope && (shareSelection.kind === 'options' || canShareImage)
       ? shareSelection
       : null;
-  const canFavoriteLocally = Boolean(readerTopicForEntry(topic, currentDetail));
+  const canFavoriteLocally = topicEntryVisibility(topic, currentDetail).kind === 'public';
   const toggleTopicFavorite = useCallback(() => {
     if (!navigation.isFocused() || !canFavoriteLocally) return;
     runtime.reader.commit({
@@ -405,14 +396,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     if (request) request();
     else topicComposer.toggle(false);
   }, [topicComposer]);
-  const verifyLinuxDo = useCallback(() => {
-    if (topic.source !== 'linuxdo') return;
-    return runtime.account.showLinuxDoVerification(topicError?.message, {
-      queryKey: [...topicQueryKey, 'manual-verification'],
-      isCurrent: isReadRecoveryCurrent,
-      resume: refreshWholeTopic
-    });
-  }, [isReadRecoveryCurrent, refreshWholeTopic, runtime.account, topic.source, topicError?.message, topicQueryKey]);
   const copyLink = useCallback(
     async (current: Topic): Promise<TopicShareCopyResult> => {
       if (!navigation.isFocused()) return 'skipped';
@@ -487,7 +470,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                         yaohuo: {
                           page: management,
                           authorId,
-                          closed: currentDetail.closed,
+                          closed: currentDetail?.closed,
                           load: runtime.account.readGateway.getYaohuoTopicManagement,
                           onSelect: (action: YaohuoManagementAction) => {
                             if (navigation.isFocused()) setOpenManagement({ scope: managementScope, action });
@@ -495,21 +478,10 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                         }
                       }
                     : {}),
-                  ...(topicDetail &&
-                  topicDetail.source !== 'v2ex' &&
-                  !(topicDetail.source === 'linuxdo' && topicDetail.isPrivateMessage) &&
-                  topicDetail.canEdit &&
-                  topicDetail.authorId &&
-                  runtime.account.sessionViewModels[topicDetail.source].canWrite &&
-                  String(runtime.account.sessionViewModels[topicDetail.source].currentUser?.id) === topicDetail.authorId
+                  ...(edit
                     ? {
                         editTopic: () => {
-                          if (navigation.isFocused() && topicDetail.source !== 'v2ex')
-                            navigation.push('TopicComposer', {
-                              kind: 'edit',
-                              source: topicDetail.source,
-                              topicId: topicDetail.id
-                            });
+                          if (navigation.isFocused()) navigation.push('TopicComposer', edit);
                         }
                       }
                     : {}),
@@ -529,15 +501,12 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   verifyLinuxDo,
                   verifyNodeSeek
                 }}
-                currentNodeSeekUser={runtime.account.sessionViewModels.nodeseek.currentUser}
                 bodyMediaPaused={Boolean(imagePreviewController.imagePreview || sharingTopic)}
                 html={{ ...html, contentWidth: runtime.contentWidth, mediaSessionIdentity }}
                 nodeSeekUserId={runtime.account.nodeSeekUserId}
                 onImagePreviewDescriptors={imagePreviewController.registerImagePreviewDescriptors}
                 read={topicController}
                 session={topicSession}
-                location={topicController.readingEntry.location}
-                locationRequestId={route.params.locationRequestId}
                 topicScrollRef={topicScrollRef}
               />
               <ImagePreviewModal
@@ -566,25 +535,21 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                 <YaohuoTopicOperationSheet
                   key={managementScope}
                   target={operation}
-                  title={currentDetail.title}
-                  onSubmit={yaohuoTopicOperationHandler(operation, authorId, runtime.account, runtime)}
+                  title={currentDetail?.title}
+                  onSubmit={yaohuoTopicOperationHandler(operation, authorId, runtime.account, runtime, (receipt) =>
+                    removeDeletedYaohuoTopic(queryClient, receipt)
+                  )}
                   onClose={(uncertain) => {
                     setOpenManagement(null);
                     if (uncertain && navigation.isFocused()) void stableRefreshWholeTopic();
                   }}
                   onComplete={(result) => {
                     setOpenManagement(null);
-                    if (!navigation.isFocused()) return;
                     if (result === 'deleted') {
-                      removeDeletedYaohuoTopic(
-                        queryClient,
-                        runtime.account.sessionEpochs,
-                        operation.page.topicId,
-                        authorId
-                      );
+                      if (!navigation.isFocused()) return;
                       runtime.notify('帖子已删除');
                       goBackFromFocusedRoute(navigation);
-                    } else if (result === 'ended') {
+                    } else if (result === 'ended' && navigation.isFocused()) {
                       runtime.notify('帖子已结束');
                       void stableRefreshWholeTopic();
                     }

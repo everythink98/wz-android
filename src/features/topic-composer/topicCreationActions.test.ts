@@ -5,6 +5,7 @@ vi.mock('expo-file-system', async () =>
   (await import('../../../tests/helpers/expoFileSystemMock')).createHeaderExpoFileSystemMock(nativeFiles)
 );
 import type { TopicCreationContext, TopicDraftAttachment } from '@/domain/forum/topicComposer';
+import type { Fetcher } from '@/platform/network/request';
 import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
 import { uploadTopicAttachment, validateTopicAttachment } from './topicCreationActions';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../../tests/helpers/uploadReceipt';
@@ -34,6 +35,20 @@ function file(patch: Partial<TopicDraftAttachment> = {}): TopicDraftAttachment {
     ...patch
   };
 }
+const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
+const heifContext: TopicCreationContext = { ...linuxdo, allowedExtensions: ['heif'] };
+
+function upload(file: TopicDraftAttachment, context: TopicCreationContext, fetcher: Fetcher) {
+  return uploadTopicAttachment({
+    source: context.source,
+    file,
+    context,
+    fetcher,
+    userAgent: 'fixture',
+    signal: new AbortController().signal
+  });
+}
+
 describe('创建主题附件边界', () => {
   beforeEach(() => {
     nativeFiles.clear();
@@ -54,16 +69,7 @@ describe('创建主题附件边界', () => {
       allowedFileExtensions: ['pdf', 'png']
     };
     const fetcher = vi.fn();
-    await expect(
-      uploadTopicAttachment({
-        source: 'yaohuo',
-        file: file({ kind: 'yaohuo-file' }),
-        context,
-        fetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow('最终发布');
+    await expect(upload(file({ kind: 'yaohuo-file' }), context, fetcher)).rejects.toThrow('最终发布');
     expect(fetcher).not.toHaveBeenCalled();
     expect(() => validateTopicAttachment(file({ kind: 'yaohuo-file', size: 1024 * 1024 + 1 }), context)).toThrow(
       '1 MiB'
@@ -76,24 +82,14 @@ describe('创建主题附件边界', () => {
       kinds: ['files'],
       allowedFileExtensions: ['webp', 'png', 'gif']
     };
-    expect(() =>
+    const validate = (ext: string, size: number) =>
       validateTopicAttachment(
-        file({ name: 'large.webp', mimeType: 'image/webp', kind: 'yaohuo-file', size: 10 * 1024 * 1024 }),
+        file({ name: `large.${ext}`, mimeType: `image/${ext}`, kind: 'yaohuo-file', size }),
         context
-      )
-    ).not.toThrow();
-    expect(() =>
-      validateTopicAttachment(
-        file({ name: 'large.png', mimeType: 'image/png', kind: 'yaohuo-file', size: 10 * 1024 * 1024 + 1 }),
-        context
-      )
-    ).toThrow('10 MiB');
-    expect(() =>
-      validateTopicAttachment(
-        file({ name: 'large.gif', mimeType: 'image/gif', kind: 'yaohuo-file', size: 1024 * 1024 + 1 }),
-        context
-      )
-    ).toThrow('1 MiB');
+      );
+    expect(() => validate('webp', 10 * 1024 * 1024)).not.toThrow();
+    expect(() => validate('png', 10 * 1024 * 1024 + 1)).toThrow('10 MiB');
+    expect(() => validate('gif', 1024 * 1024 + 1)).toThrow('1 MiB');
   });
   it('妖火正文图片复用已验证的图床协议并返回 UBB，不触发文件帖发布', async () => {
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
@@ -104,20 +100,16 @@ describe('创建主题附件边界', () => {
       return mockUploadReceipt(Response.json({ code: 200, data: { url: 'https://cdn.example.com/topic.png' } }), url);
     });
     await expect(
-      uploadTopicAttachment({
-        source: 'yaohuo',
-        file: file({ uri: 'file:///private/draft/photo.png', name: 'photo.png', mimeType: 'image/png', kind: 'image' }),
-        context: { source: 'yaohuo', categories: [], kinds: ['normal'], allowedFileExtensions: [] },
-        fetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
+      upload(
+        file({ uri: 'file:///private/draft/photo.png', name: 'photo.png', mimeType: 'image/png', kind: 'image' }),
+        { source: 'yaohuo', categories: [], kinds: ['normal'], allowedFileExtensions: [] },
+        fetcher
+      )
     ).resolves.toBe('[img]https://cdn.example.com/topic.png[/img]');
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
   });
 
   it('linux.do 重传旧草稿中的 HEIF（mif1+heic）图片时兼容 image/heif 并真实完成上传', async () => {
-    const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
     const draftAttachment = file({
       uri: 'file:///private/draft/old.heif',
       name: 'old.heif',
@@ -139,17 +131,7 @@ describe('创建主题附件边界', () => {
       return mockUploadReceipt(Response.json({ short_url: 'upload://saved-heif.heif' }), url);
     });
 
-    const context: TopicCreationContext = { ...linuxdo, allowedExtensions: ['heif'] };
-    await expect(
-      uploadTopicAttachment({
-        source: 'linuxdo',
-        file: draftAttachment,
-        context,
-        fetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).resolves.toBe('![old.heif](upload://saved-heif.heif)');
+    await expect(upload(draftAttachment, heifContext, fetcher)).resolves.toBe('![old.heif](upload://saved-heif.heif)');
     expect(fetcher.mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${url}`)).toEqual([
       'GET https://linux.do/session/csrf',
       'POST https://linux.do/uploads.json'
@@ -157,81 +139,38 @@ describe('创建主题附件边界', () => {
   });
 
   it('linux.do 预处理并重传 HEIF（mif1+heic）时保留兼容 MIME，并对伪造类型、扩展名或超限零请求拒绝', async () => {
-    const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
-    const heifContext: TopicCreationContext = { ...linuxdo, allowedExtensions: ['heif'] };
     const uri = 'file:///private/draft/prepared.heif';
     nativeFiles.set(uri, { size: 128 * 1024, header: mif1Heic });
 
-    const prepared = await prepareLinuxDoUploadImage(
-      { uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024 },
-      heifContext
-    );
+    const original = { uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024 };
+    const prepared = await prepareLinuxDoUploadImage({ ...original }, heifContext);
     try {
-      expect(prepared.file).toMatchObject({ uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024 });
+      expect(prepared.file).toMatchObject(original);
       const uploadFetcher = vi.fn(async (url: string) => {
         if (url.endsWith('/session/csrf')) return mockUploadReceipt(Response.json({ csrf: 'csrf-token' }), url);
         return mockUploadReceipt(Response.json({ short_url: 'upload://prepared-heif.heif' }), url);
       });
-      await expect(
-        uploadTopicAttachment({
-          source: 'linuxdo',
-          file: file({ ...prepared.file, size: prepared.file.size ?? 128 * 1024, kind: 'image' }),
-          context: heifContext,
-          fetcher: uploadFetcher,
-          userAgent: 'fixture',
-          signal: new AbortController().signal
-        })
-      ).resolves.toBe('![prepared.heif](upload://prepared-heif.heif)');
+      const retry = file({ ...prepared.file, size: prepared.file.size ?? original.size, kind: 'image' });
+      await expect(upload(retry, heifContext, uploadFetcher)).resolves.toBe(
+        '![prepared.heif](upload://prepared-heif.heif)'
+      );
       expect(uploadFetcher).toHaveBeenCalledTimes(2);
     } finally {
       prepared.cleanup();
     }
 
     const blockedFetcher = vi.fn();
-    await expect(
-      uploadTopicAttachment({
-        source: 'linuxdo',
-        file: file({ uri, name: 'prepared.heif', mimeType: 'image/jpeg', size: 128 * 1024, kind: 'image' }),
-        context: { ...linuxdo, allowedExtensions: ['heif', 'jpg'] },
-        fetcher: blockedFetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow('图片类型与文件内容不一致');
-
-    await expect(
-      uploadTopicAttachment({
-        source: 'linuxdo',
-        file: file({ uri, name: 'spoof.png', mimeType: 'image/png', size: 128 * 1024, kind: 'image' }),
-        context: { ...linuxdo, allowedExtensions: ['png', 'heif'] },
-        fetcher: blockedFetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow('图片格式与文件名不一致');
-
-    await expect(
-      uploadTopicAttachment({
-        source: 'linuxdo',
-        file: file({ uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024, kind: 'image' }),
-        context: { ...linuxdo, allowedExtensions: ['heic'] },
-        fetcher: blockedFetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow('文件类型');
-
+    for (const [overrides, allowedExtensions, error] of [
+      [{ mimeType: 'image/jpeg' }, ['heif', 'jpg'], '图片类型与文件内容不一致'],
+      [{ name: 'spoof.png', mimeType: 'image/png' }, ['png', 'heif'], '图片格式与文件名不一致'],
+      [{}, ['heic'], '文件类型']
+    ] as const) {
+      const candidate = file({ ...original, kind: 'image', ...overrides });
+      const context = { ...linuxdo, allowedExtensions: [...allowedExtensions] };
+      await expect(upload(candidate, context, blockedFetcher)).rejects.toThrow(error);
+    }
     nativeFiles.set(uri, { size: 5 * 1024 * 1024, header: mif1Heic });
-    await expect(
-      uploadTopicAttachment({
-        source: 'linuxdo',
-        file: file({ uri, name: 'prepared.heif', mimeType: 'image/heif', size: 128 * 1024, kind: 'image' }),
-        context: heifContext,
-        fetcher: blockedFetcher,
-        userAgent: 'fixture',
-        signal: new AbortController().signal
-      })
-    ).rejects.toThrow('4.0 MiB');
+    await expect(upload(file({ ...original, kind: 'image' }), heifContext, blockedFetcher)).rejects.toThrow('4.0 MiB');
     expect(blockedFetcher).not.toHaveBeenCalled();
   });
 });

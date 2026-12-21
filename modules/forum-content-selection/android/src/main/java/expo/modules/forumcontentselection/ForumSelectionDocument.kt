@@ -71,20 +71,15 @@ private data class OwnerToken(
   val tape: List<CopyInsertion>,
   val trailing: String
 ) {
-  fun appendSlice(
-    output: StringBuilder,
-    start: Int = 0,
-    end: Int = text.length,
-    includeInsertionsAtStart: Boolean = true,
-    includeInsertionsAtEnd: Boolean = true
-  ) {
-    if (start > end) return
+  fun appendSlice(output: StringBuilder, slice: ForumOwnerSelectionSlice? = null) {
+    val start = slice?.startOffset ?: 0
+    val end = slice?.endOffset ?: text.length
     var cursor = start
     for (insertion in tape) {
       if (insertion.at > end) break
       if (insertion.at < start) continue
-      if (insertion.at == start && !includeInsertionsAtStart) continue
-      if (insertion.at == end && !includeInsertionsAtEnd) continue
+      if (insertion.at == start && slice?.startAffinity == ForumSelectionAffinity.Downstream) continue
+      if (insertion.at == end && slice?.endAffinity == ForumSelectionAffinity.Upstream) continue
       output.append(text, cursor, insertion.at)
       output.append(insertion.text)
       cursor = insertion.at
@@ -159,12 +154,20 @@ internal class ForumSelectionDocument {
       }
     }
 
-    fun includes(row: Int, owner: Int): Boolean =
-      (row > firstRow || row == firstRow && owner >= range.start.ownerOrdinal) &&
-        (row < lastRow || row == lastRow && owner <= range.end.ownerOrdinal)
+    fun endsIn(row: Int, owner: Int) = row == lastRow && owner == range.end.ownerOrdinal
 
-    fun startIn(row: Int, owner: Int) = range.start.takeIf { row == firstRow && owner == it.ownerOrdinal }
-    fun endIn(row: Int, owner: Int) = range.end.takeIf { row == lastRow && owner == it.ownerOrdinal }
+    fun slice(row: Int, owner: Int, length: Int): ForumOwnerSelectionSlice? {
+      if (row < firstRow || row == firstRow && owner < range.start.ownerOrdinal) return null
+      if (row > lastRow || row == lastRow && owner > range.end.ownerOrdinal) return null
+      val start = range.start.takeIf { row == firstRow && owner == it.ownerOrdinal }
+      val end = range.end.takeIf { endsIn(row, owner) }
+      return ForumOwnerSelectionSlice(
+        start?.utf16Offset ?: 0,
+        start?.affinity ?: ForumSelectionAffinity.Upstream,
+        end?.utf16Offset ?: length,
+        end?.affinity ?: ForumSelectionAffinity.Downstream
+      )
+    }
   }
 
   private sealed interface DocumentState {
@@ -293,18 +296,12 @@ internal class ForumSelectionDocument {
     val bounds = current.bounds ?: return null
     if (bounds.range.start.documentId != documentId) return null
     val index = current.document.rowIndexesByKey[rowKey] ?: return null
-    if (!bounds.includes(index, ownerOrdinal)) return null
     val row = current.document.rows[index]
     if (row.definition.documentId != documentId) return null
     val owner = row.token.owners.getOrNull(ownerOrdinal) ?: return null
-    val start = bounds.startIn(index, ownerOrdinal)
-    val end = bounds.endIn(index, ownerOrdinal)
-    val startOffset = start?.utf16Offset ?: 0
-    val endOffset = end?.utf16Offset ?: owner.text.length
-    val startAffinity = start?.affinity ?: ForumSelectionAffinity.Upstream
-    val endAffinity = end?.affinity ?: ForumSelectionAffinity.Downstream
-    if (startOffset == endOffset && startAffinity >= endAffinity) return null
-    return ForumOwnerSelectionSlice(startOffset, startAffinity, endOffset, endAffinity)
+    return bounds.slice(index, ownerOrdinal, owner.text.length)?.takeUnless {
+      it.startOffset == it.endOffset && it.startAffinity >= it.endAffinity
+    }
   }
 
   fun normalizedSelection(): ForumSelectionRange? = (state as? DocumentState.Ready)?.bounds?.range
@@ -329,22 +326,18 @@ internal class ForumSelectionDocument {
       for (rowIndex in bounds.firstRow..bounds.lastRow) {
         val row = rows[rowIndex]
         if (row.definition.documentId != range.start.documentId) return null
+        if (rowIndex != bounds.firstRow && rowIndex != bounds.lastRow) {
+          row.token.appendTo(this)
+          continue
+        }
         if (rowIndex != bounds.firstRow || (range.start.ownerOrdinal == 0 && range.start.utf16Offset == 0 &&
             range.start.affinity == ForumSelectionAffinity.Upstream)) {
           append(row.token.prefix)
         }
         row.token.owners.forEachIndexed { ownerIndex, owner ->
-          if (!bounds.includes(rowIndex, ownerIndex)) return@forEachIndexed
-          val start = bounds.startIn(rowIndex, ownerIndex)
-          val end = bounds.endIn(rowIndex, ownerIndex)
-          owner.appendSlice(
-            this,
-            start = start?.utf16Offset ?: 0,
-            end = end?.utf16Offset ?: owner.text.length,
-            includeInsertionsAtStart = start?.affinity != ForumSelectionAffinity.Downstream,
-            includeInsertionsAtEnd = end?.affinity != ForumSelectionAffinity.Upstream
-          )
-          if (end == null) append(owner.trailing)
+          val slice = bounds.slice(rowIndex, ownerIndex, owner.text.length) ?: return@forEachIndexed
+          owner.appendSlice(this, slice)
+          if (!bounds.endsIn(rowIndex, ownerIndex)) append(owner.trailing)
         }
       }
     }

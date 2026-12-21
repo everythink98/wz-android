@@ -12,7 +12,7 @@ import type {
 } from '@/domain/forum/topicComposer';
 import type { Fetcher } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { isLinuxDoActionRejection, runLinuxDoAction } from './actionClient';
+import { LinuxDoActionProtocolError, isLinuxDoActionRejection, runLinuxDoAction } from './actionClient';
 import { linuxDoUploadByteLimit, linuxDoUploadExtensions, loadLinuxDoComposerRules } from './pollCapabilities';
 import { LINUXDO_BASE_URL } from './protocol';
 
@@ -180,18 +180,14 @@ export async function createLinuxDoTopic({
         verificationRequired: true
       };
     }
-    if (
-      !postStarted &&
-      error instanceof Error &&
-      (error.message === 'linux.do 返回内容格式不正确' || error.message === 'linux.do CSRF 信息不完整')
-    )
+    if (!postStarted && error instanceof LinuxDoActionProtocolError)
       return { status: 'rejected', message: 'linux.do 发帖预检失败，请刷新后重试' };
     if (isRecord(error) && typeof error.status === 'number' && error.status >= 400 && error.status < 500) {
       if (postStarted && !isLinuxDoActionRejection(error))
         return { status: 'unknown', message: 'linux.do 未确认是否已发布，请到原站核对，勿直接重发' };
       return { status: 'rejected', message: error instanceof Error ? error.message : 'linux.do 拒绝了发帖请求' };
     }
-    if (error instanceof Error && error.message === 'linux.do 返回内容格式不正确')
+    if (error instanceof LinuxDoActionProtocolError)
       return { status: 'unknown', message: 'linux.do 返回了无法确认的结果，请到原站核对' };
     throw error;
   }

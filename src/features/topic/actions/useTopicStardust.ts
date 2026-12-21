@@ -1,9 +1,8 @@
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import { nodeSeekUserIdForSession } from '@/domain/session/siteSessionState';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import { RequestCanceledError, type RequestDispatchState, withRequestBeforeSend } from '@/platform/network/request';
+import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
 import {
   fetchNodeSeekStardustPaymentPage,
   fetchNodeSeekStardustStatus,
@@ -12,42 +11,37 @@ import {
 } from '@/sources/stardustPayments';
 import { type NodeSeekTopicAction, nodeSeekTopicActions } from '@/sources/topicActionGateway';
 import { isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { useCallback } from 'react';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
+import { useCallback, useMemo } from 'react';
 import {
   createStardustPayments,
   type PaymentOutcome,
-  stardustPaymentKey,
-  stardustRecordsKey,
+  stardustTransfer,
   UNKNOWN_STARDUST_PAYMENT
 } from './stardustPayments';
 import { confirmNodeSeekStardustPayment } from './topicActionConfirmation';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
-import { HandledMutationError, writeDeliveryOutcome } from './topicActionDelivery';
-import type { TopicWriteContext } from './useTopicSiteRequests';
+import { HandledMutationError, TopicWriteFailure, writeDeliveryOutcome } from './topicActionDelivery';
+import type { TopicActionsRuntime, TopicWriteControls, TopicActionScope } from './topicActionRuntime';
+import type { TopicSiteRequests } from './useTopicSiteRequests';
 
 // A transfer belongs to the payer, receiver and reference, independently of which topic displayed it.
-const stardustPayments = createStardustPayments();
+const { paymentCommand, ...stardustPayments } = createStardustPayments();
 
-export function useTopicStardust({
-  siteSessionViewModels,
-  active,
-  sessionEpochs,
-  isRouteFocused,
-  getNodeSeekUserAgent,
-  notify,
-  authenticatedFetcher,
-  actionDialogSignal,
-  ownsActionVisit,
-  executeMutation,
-  runNodeSeekRequest,
-  actionTopic
-}: TopicWriteContext) {
-  const nodeSeekUserId = nodeSeekUserIdForSession(siteSessionViewModels.nodeseek);
-  const stardustPayer = nodeSeekUserId ? String(nodeSeekUserId) : undefined;
-  const stardustReadScope =
-    active && actionTopic?.source === 'nodeseek' ? JSON.stringify([stardustPayer, sessionEpochs.nodeseek]) : null;
-  const stardustScopeRef = useCommittedRef(stardustReadScope);
+type StardustReadContext = Pick<TopicActionsRuntime, 'isRouteFocused' | 'getNodeSeekUserAgent'> &
+  Pick<TopicWriteControls, 'reject401Fetcher'>;
+type StardustContext = StardustReadContext &
+  Pick<TopicActionsRuntime, 'active' | 'sessionEpochs' | 'notify'> &
+  Pick<TopicWriteControls, 'ownsActionVisit' | 'executeMutation'> &
+  Pick<TopicActionScope, 'actionTopic' | 'actionDialogSignal'> &
+  Pick<TopicSiteRequests, 'runNodeSeekRequest'>;
+
+export function useStardustReads(
+  { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused }: StardustReadContext,
+  stardustPayer: string | undefined,
+  stardustReadScope: string | null
+) {
+  const visit = useScopedVisit(stardustReadScope);
   const runStardustRead = useCallback(
     async <Result>(
       receive: NodeSeekStardustReceive,
@@ -57,26 +51,18 @@ export function useTopicStardust({
     ) => {
       const trace = beginDiagnosticTrace('topic', 'stardust-status', { source: 'nodeseek' });
       const assertCurrent = () => {
-        if (
-          !stardustReadScope ||
-          stardustScopeRef.current !== stardustReadScope ||
-          signal?.aborted ||
-          isRouteFocused?.() === false
-        )
-          throw new RequestCanceledError();
+        if (!visit.isCurrent() || signal?.aborted || !isRouteFocused()) throw new RequestCanceledError();
       };
       try {
         assertCurrent();
         const result = await read({
-          fetcher: withRequestBeforeSend(withDiagnosticFetcher(trace, authenticatedFetcher), assertCurrent),
+          fetcher: withRequestBeforeSend(withDiagnosticFetcher(trace, reject401Fetcher), assertCurrent),
           receive,
           signal,
           userAgent: getNodeSeekUserAgent(),
           onPayment: () => {
             assertCurrent();
-            stardustPayments.observePayment(
-              stardustRecordsKey(stardustReadScope, stardustPaymentKey(stardustPayer, receive))
-            );
+            stardustPayments.observePayment(stardustTransfer(stardustPayer, stardustReadScope, receive).recordsKey);
           }
         });
         assertCurrent();
@@ -94,7 +80,7 @@ export function useTopicStardust({
         throw error;
       }
     },
-    [authenticatedFetcher, getNodeSeekUserAgent, isRouteFocused, stardustPayer, stardustReadScope, stardustScopeRef]
+    [reject401Fetcher, getNodeSeekUserAgent, isRouteFocused, stardustPayer, stardustReadScope, visit]
   );
   const loadNodeSeekStardustStatus = useCallback(
     (receive: NodeSeekStardustReceive, signal?: AbortSignal) =>
@@ -116,7 +102,30 @@ export function useTopicStardust({
       ),
     [runStardustRead]
   );
-  const payNodeSeekStardust = useCallback(
+  return { loadNodeSeekStardustPaymentPage, loadNodeSeekStardustStatus };
+}
+
+export function useTopicStardust(context: StardustContext, nodeSeekUserId: number | null) {
+  const {
+    active,
+    sessionEpochs,
+    notify,
+    actionDialogSignal,
+    ownsActionVisit,
+    executeMutation,
+    runNodeSeekRequest,
+    actionTopic
+  } = context;
+  const stardustPayer = nodeSeekUserId ? String(nodeSeekUserId) : undefined;
+  const stardustReadScope =
+    active && actionTopic?.source === 'nodeseek' ? JSON.stringify([stardustPayer, sessionEpochs.nodeseek]) : null;
+  const { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused } = context;
+  const reads = useStardustReads(
+    { reject401Fetcher, getNodeSeekUserAgent, isRouteFocused },
+    stardustPayer,
+    stardustReadScope
+  );
+  const sendPayment = useCallback(
     async (receive: NodeSeekStardustReceive): Promise<PaymentOutcome> => {
       const trace = beginDiagnosticTrace('topic', 'stardust-payment', {
         ...(actionTopic ? { source: actionTopic.source } : {})
@@ -126,7 +135,7 @@ export function useTopicStardust({
         notify('当前主题不支持 Stardust');
         return 'failed';
       }
-      let sendRequest: NodeSeekTopicAction;
+      let sendRequest: NodeSeekTopicAction<'send-stardust'>;
       try {
         sendRequest = nodeSeekTopicActions.sendStardust({ receive });
       } catch (error) {
@@ -135,10 +144,8 @@ export function useTopicStardust({
         notify(message);
         return 'failed';
       }
-      let outcome: PaymentOutcome = 'failed';
-      const paymentKey = stardustPaymentKey(stardustPayer, receive);
+      const { paymentKey } = stardustTransfer(stardustPayer, stardustReadScope, receive);
       const cancelPayment = () => {
-        outcome = 'canceled';
         throw new HandledMutationError('已取消付款', 'canceled', 'canceled');
       };
       const beforeSend = () => {
@@ -147,12 +154,13 @@ export function useTopicStardust({
         notify('该收款已关闭');
         cancelPayment();
       };
-      await executeMutation(actionTopic, {
+      const result = await executeMutation(actionTopic, {
+        intent: 'write',
         actionKey: 'stardust-payment',
         busy: true,
         decision: { action: 'pay' },
         trace,
-        task: async (ticket) => {
+        task: async (ticket, { dispatchState }) => {
           const prepareResult = await runNodeSeekRequest(
             nodeSeekTopicActions.prepareStardust({ receiverId: receive.receiverMemberId }),
             trace,
@@ -170,7 +178,6 @@ export function useTopicStardust({
           }
           if (!(await confirmNodeSeekStardustPayment(actionDialogSignal(), receive, receiverName))) cancelPayment();
           beforeSend();
-          const dispatchState: RequestDispatchState = { mayHaveSent: false };
           try {
             const sendResult = await runNodeSeekRequest(sendRequest, trace, ticket, {
               beforeSend,
@@ -183,33 +190,46 @@ export function useTopicStardust({
           } catch (error) {
             if (error instanceof HandledMutationError && error.outcome === 'canceled') throw error;
             const delivery = writeDeliveryOutcome({ dispatchState }, error);
-            if (delivery === 'uncertain') outcome = 'unknown';
-            if (isRawUnauthorized(error)) throw error;
-            if (delivery === 'confirmed') {
-              outcome = 'submitted';
-              throw error;
-            }
-            if (delivery === 'failed') {
+            if (isRawUnauthorized(error)) throw new TopicWriteFailure(delivery, error);
+            if (delivery === 'confirmed') throw new TopicWriteFailure(delivery, error);
+            if (delivery === 'not-sent' || delivery === 'rejected') {
               if (!(error instanceof HandledMutationError) || error.outcome === 'failure') notify(errorMessage(error));
-              throw error;
+              throw new TopicWriteFailure(delivery, error);
             }
             notify(UNKNOWN_STARDUST_PAYMENT);
-            throw new HandledMutationError(UNKNOWN_STARDUST_PAYMENT, 'failure', 'invalid_response');
+            throw new TopicWriteFailure(
+              delivery,
+              new HandledMutationError(UNKNOWN_STARDUST_PAYMENT, 'failure', 'invalid_response')
+            );
           }
-          outcome = 'submitted';
-          return { successMessage: '付款已由 NodeSeek 确认' };
+          return { receipt: 'confirmed', successMessage: '付款已由 NodeSeek 确认' };
         }
       });
-      return outcome;
+      if (result.receipt === 'confirmed') return 'submitted';
+      if (result.receipt === 'uncertain') return 'unknown';
+      if (result.receipt === 'not-sent' && result.reason === 'canceled') return 'canceled';
+      return 'failed';
     },
-    [actionDialogSignal, ownsActionVisit, executeMutation, notify, runNodeSeekRequest, actionTopic, stardustPayer]
+    [
+      actionDialogSignal,
+      ownsActionVisit,
+      executeMutation,
+      notify,
+      runNodeSeekRequest,
+      actionTopic,
+      stardustPayer,
+      stardustReadScope
+    ]
+  );
+  const payNodeSeekStardust = useMemo(
+    () => paymentCommand(stardustPayer, stardustReadScope, sendPayment),
+    [stardustPayer, stardustReadScope, sendPayment]
   );
   return {
     stardustPayments,
     stardustPayer,
     stardustReadScope,
-    loadNodeSeekStardustPaymentPage,
-    loadNodeSeekStardustStatus,
+    ...reads,
     payNodeSeekStardust
   };
 }

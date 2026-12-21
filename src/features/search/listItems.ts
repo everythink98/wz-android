@@ -1,39 +1,7 @@
 import { createListOccurrenceCounter } from '@/domain/forum/feed';
-import { nextPagePosition } from '@/domain/forum/pagination';
-import type { LinuxDoSearchContinuation, SearchTopic, Source, SourceErrorKind } from '@/domain/forum/models';
+import type { SearchTopic, Source } from '@/domain/forum/models';
 import { topicKey } from '@/domain/reader/readerData';
-import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
-
-export type SearchGroup = {
-  source: Source;
-  label: string;
-  items: SearchTopic[];
-  noMatches?: true;
-  externalSearchUrl?: string;
-  error?: string;
-  errorKind?: SourceErrorKind | 'invalid-query';
-  authNotice?: AuthNotice;
-  loading?: boolean;
-  loadingMore?: boolean;
-  retainedResults?: { retryPage: number | null };
-  settled?: boolean;
-  hasMore?: boolean;
-  nextPage?: number | null;
-  nextCursor?: string | null;
-  timedOut?: true;
-  continuation?: LinuxDoSearchContinuation;
-};
-
-type RemoteSearchAction =
-  | { type: 'yaohuo-login'; message: string }
-  | { type: 'yaohuo-verification'; message: string }
-  | { type: 'nodeseek-verification'; message: string }
-  | { type: 'linuxdo-verification'; message: string };
-
-export type RemoteSearchSourceResult =
-  | { kind: 'success'; group: SearchGroup }
-  | { kind: 'failed'; group: SearchGroup }
-  | { kind: 'action-required'; group: SearchGroup; action: RemoteSearchAction };
+import type { SearchGroup } from '@/platform/query/searchPages';
 
 export type SearchListItem =
   | { type: 'recentHeader' }
@@ -70,10 +38,6 @@ function searchGroupMeta(group: SearchGroup, paginationError: boolean) {
 
 export function searchGroupEmptyText(group: SearchGroup) {
   return `${group.label} 没有匹配结果`;
-}
-
-export function nextSearchPage(response: Pick<SearchGroup, 'hasMore' | 'nextPage'>, page: number) {
-  return nextPagePosition(response, { page })?.page;
 }
 
 export function buildSearchListItems({

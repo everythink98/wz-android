@@ -4,7 +4,14 @@ import { createUserStyles, type UserStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Platform, Pressable, Text, View, useWindowDimensions, type ListRenderItem } from 'react-native';
 import { ChevronLeft, ExternalLink, RefreshCw } from 'lucide-react-native';
-import type { SourceErrorInfo, Topic, UserActivityTab, UserReference, UserReplyActivity } from '@/domain/forum/models';
+import type {
+  SourceErrorInfo,
+  Topic,
+  UserDetails,
+  UserActivityTab,
+  UserReference,
+  UserReplyActivity
+} from '@/domain/forum/models';
 import { formatDateTime, sourceLabel } from '@/domain/forum/presentation';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -18,7 +25,7 @@ import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navig
 import { Avatar } from '@/ui/avatar/Avatar';
 import { TopicListCard, TopicListPlaceholder } from '@/ui/topic/TopicCard';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import { createUserListItems, userListItemKey, type UserListItem, type UserProfileView } from './userScreenItems';
+import { createUserListItems, userListItemKey, type UserListItem, type UserActivityView } from './userScreenItems';
 
 // The profile is child 0. Keep the activity rail itself mounted and translated
 // by the native scroll animation, without handing off to a JS-selected copy.
@@ -127,19 +134,12 @@ export const UserScreen = memo(function UserScreen({
   initialTab = 'topics',
   busy,
   error,
-  topicsError,
-  repliesError,
-  topicsBusy = false,
-  repliesBusy = false,
-  onRetryTopics,
-  onRetryReplies,
+  activity,
   onRetryProfile,
   followed,
   profile,
   requestedUser,
   topicStateIndex,
-  loadingMoreReplies,
-  loadingMoreTopics,
   onBack,
   onLoadMoreActivity,
   onOpenOriginal,
@@ -152,40 +152,36 @@ export const UserScreen = memo(function UserScreen({
   initialTab?: UserActivityTab;
   busy: boolean;
   error: SourceErrorInfo | null;
-  topicsError?: SourceErrorInfo | null;
-  repliesError?: SourceErrorInfo | null;
-  topicsBusy?: boolean;
-  repliesBusy?: boolean;
-  onRetryTopics?: () => void;
-  onRetryReplies?: () => void;
+  activity: { topics: UserActivityView<Topic>; replies: UserActivityView<UserReplyActivity> };
   onRetryProfile?: () => void;
   followed: boolean;
-  profile: UserProfileView | null;
+  profile: UserDetails | null;
   requestedUser: UserReference | null;
   topicStateIndex: TopicListItemStateSource;
-  loadingMoreReplies: boolean;
-  loadingMoreTopics: boolean;
   onBack: () => void;
   onLoadMoreActivity: (tab: UserActivityTab) => void;
   onOpenOriginal: (url: string) => void;
   onOpenTopic: (topic: Topic) => void;
   onPrivateMessage?: () => void;
   onRefresh: () => void;
-  onToggleFollow: (user: UserProfileView) => void;
+  onToggleFollow: (user: UserDetails) => void;
 }) {
   const onPageLayout = useStartupPageLayout();
   const { styles, theme, settings } = useReaderThemeStyles(createUserStyles);
   const { fontScale } = useWindowDimensions();
   const user = profile || requestedUser;
-  const topics = profile?.topics || EMPTY_TOPICS;
-  const replies = profile?.replies || EMPTY_REPLIES;
+  const topics = activity.topics.items || EMPTY_TOPICS;
+  const replies = activity.replies.items || EMPTY_REPLIES;
   const [userTab, setUserTab] = useState<UserActivityTab>(initialTab);
-  const activityError = userTab === 'topics' ? topicsError : repliesError;
-  const activityBusy = userTab === 'topics' ? topicsBusy : repliesBusy;
-  const activityData = userTab === 'topics' ? profile?.topics : profile?.replies;
-  const activityHasMore = userTab === 'topics' ? profile?.hasMoreTopics : profile?.hasMoreReplies;
-  const loadingMoreActivity = userTab === 'topics' ? loadingMoreTopics : loadingMoreReplies;
-  const retryActivity = userTab === 'topics' ? onRetryTopics : onRetryReplies;
+  const {
+    items: activityData,
+    error: activityError,
+    busy: activityBusy,
+    nextCursor,
+    loadingMore: loadingMoreActivity,
+    retry: retryActivity
+  } = activity[userTab];
+  const activityHasMore = Boolean(nextCursor);
   const [topBarHeight, setTopBarHeight] = useState(56);
   const routeUser = requestedUser || profile;
   const userIdentity = routeUser ? `${routeUser.source}:${routeUser.id || routeUser.username}` : '';
@@ -491,14 +487,12 @@ export const UserScreen = memo(function UserScreen({
                 {profile && activityError && !loadingMoreActivity ? (
                   <View style={styles.errorBox}>
                     <Text style={styles.errorText}>{activityError.message}</Text>
-                    {retryActivity ? (
-                      <AppButton
-                        label={userTab === 'topics' ? '重试主题' : '重试回复'}
-                        disabled={activityBusy}
-                        loading={activityBusy}
-                        onPress={retryActivity}
-                      />
-                    ) : null}
+                    <AppButton
+                      label={userTab === 'topics' ? '重试主题' : '重试回复'}
+                      disabled={activityBusy}
+                      loading={activityBusy}
+                      onPress={retryActivity}
+                    />
                   </View>
                 ) : profile && activityBusy && !activityData ? (
                   userTab === 'topics' ? (

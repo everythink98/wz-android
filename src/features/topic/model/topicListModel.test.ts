@@ -15,6 +15,18 @@ import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
 const selectionToken = '{"owners":[],"prefix":[],"version":1}';
 
+function contentRow(networkMediaCount = 0) {
+  return {
+    ancestorFrames: [],
+    keySuffix: 'node-0:0',
+    networkMediaCount,
+    part: 'only' as const,
+    segmentIndex: 0,
+    selectionToken,
+    semanticId: 'node-0'
+  };
+}
+
 const reply: Reply = createTestReply(2, 'alice', '<p>reply</p>', { createdAt: '2026-08-09T00:00:00.000Z' });
 
 function acceptedAnswerItem(
@@ -25,6 +37,7 @@ function acceptedAnswerItem(
   return {
     type: 'topicAcceptedAnswer',
     key: 'accepted-answer',
+    readingFloor: 2,
     content: buildAcceptedAnswerContentItems({
       floor: 2,
       reply: prepareReplyContent({ ...reply, contentHtml: html, polls }, 'linuxdo', 'accepted-answer'),
@@ -59,26 +72,22 @@ describe('topic list model', () => {
 
     expect(projection.items).toEqual([item]);
     expect(projection.selectionItems).toEqual([]);
-    expect([...projection.selectionRowKeys]).toEqual([]);
     expect(projection.mediaPlanStats).toEqual({ networkMediaCount: 5, plannedRowCount: item.content.length });
     expect(topicListItemType(item)).toBe('topicAcceptedAnswer');
   });
 
   it('reports accepted-answer reading only for the full card with actual content', () => {
     const full = acceptedAnswerItem('<p>answer</p>');
-    expect(topicListReadingFloor(full, 2)).toBe(2);
-    expect(topicListReadingFloor({ ...full, preview: true }, 2)).toBeUndefined();
-    expect(topicListReadingFloor({ ...full, content: [] }, 2)).toBeUndefined();
+    expect(topicListReadingFloor(full)).toBe(2);
+    expect(topicListReadingFloor({ ...full, preview: true })).toBeUndefined();
+    expect(topicListReadingFloor({ ...full, content: [] })).toBeUndefined();
     expect(
-      topicListReadingFloor(
-        {
-          ...full,
-          content: [{ type: 'accessNotice', key: 'notice', label: 'restricted', detail: 'restricted' }]
-        },
-        2
-      )
+      topicListReadingFloor({
+        ...full,
+        content: [{ type: 'accessNotice', key: 'notice', label: 'restricted', detail: 'restricted' }]
+      })
     ).toBeUndefined();
-    expect(topicListReadingFloor(full)).toBeUndefined();
+    expect(topicListReadingFloor({ ...full, readingFloor: undefined })).toBeUndefined();
   });
 
   it('keeps a poll-only accepted answer eligible for full-card reading', () => {
@@ -86,8 +95,8 @@ describe('topic list model', () => {
       { name: 'choice', options: [{ id: 'a', label: 'A' }] }
     ]);
     expect(item.content.map((content) => content.type)).toEqual(['poll']);
-    expect(topicListReadingFloor(item, 2)).toBe(2);
-    expect(topicListReadingFloor({ ...item, preview: true }, 2)).toBeUndefined();
+    expect(topicListReadingFloor(item)).toBe(2);
+    expect(topicListReadingFloor({ ...item, preview: true })).toBeUndefined();
     expect(projectTopicListItems([item], () => true).mediaPlanStats.plannedRowCount).toBe(1);
   });
 
@@ -119,14 +128,8 @@ describe('topic list model', () => {
 
   it('gives terminal headers a stable FlashList item type', () => {
     const row = {
+      ...contentRow(),
       defaultTabId: 'node-0-tab-0',
-      ancestorFrames: [],
-      keySuffix: 'node-0:0',
-      networkMediaCount: 0,
-      part: 'only' as const,
-      segmentIndex: 0,
-      selectionToken,
-      semanticId: 'node-0',
       tabs: [{ id: 'node-0-tab-0', title: 'Overview' }],
       type: 'terminalReportHeader' as const
     };
@@ -151,14 +154,8 @@ describe('topic list model', () => {
     expect(
       topicListItemType({
         bodyContent: {
-          ancestorFrames: [],
-          keySuffix: 'node-0:0',
-          networkMediaCount: 0,
-          part: 'only',
+          ...contentRow(),
           runs: [{ text: 'code' }],
-          segmentIndex: 0,
-          selectionToken,
-          semanticId: 'node-0',
           text: 'code',
           type: 'codeBlock'
         },
@@ -180,14 +177,8 @@ describe('topic list model', () => {
           key: 'content-1',
           row: {
             type: 'richText',
-            ancestorFrames: [],
-            html: '<p><img src="https://secret.example/1.jpg"></p>',
-            keySuffix: 'node-0:0',
-            networkMediaCount: 4,
-            part: 'only',
-            segmentIndex: 0,
-            selectionToken,
-            semanticId: 'node-0'
+            ...contentRow(4),
+            html: '<p><img src="https://secret.example/1.jpg"></p>'
           }
         }
       },
@@ -199,14 +190,8 @@ describe('topic list model', () => {
         replyFloor: 2,
         content: {
           type: 'richText',
-          ancestorFrames: [],
-          html: '<img src="https://secret.example/2.jpg">',
-          keySuffix: 'node-0:0',
-          networkMediaCount: 1,
-          part: 'only',
-          segmentIndex: 0,
-          selectionToken,
-          semanticId: 'node-0'
+          ...contentRow(1),
+          html: '<img src="https://secret.example/2.jpg">'
         },
         first: true,
         last: true
@@ -218,14 +203,8 @@ describe('topic list model', () => {
         replyFloor: 2,
         content: {
           type: 'richText',
-          ancestorFrames: [],
-          html: '<img src="https://secret.example/3.jpg">',
-          keySuffix: 'node-0:0',
-          networkMediaCount: 1,
-          part: 'only',
-          segmentIndex: 0,
-          selectionToken,
-          semanticId: 'node-0'
+          ...contentRow(1),
+          html: '<img src="https://secret.example/3.jpg">'
         },
         first: true,
         last: true
@@ -239,7 +218,6 @@ describe('topic list model', () => {
     expect(JSON.stringify(projection.mediaPlanStats)).not.toContain('secret.example');
     expect(projection.items).toEqual(items);
     expect(projection.selectionItems).toEqual([{ documentId: 'opening', rowKey: 'opening-1', selectionToken }]);
-    expect([...projection.selectionRowKeys]).toEqual(['opening-1']);
     expect(visible).toHaveBeenCalledTimes(items.length);
     const hiddenOpening = projectTopicListItems(items, (item) => item.key !== 'opening-1');
     expect(hiddenOpening.mediaPlanStats).toEqual({ networkMediaCount: 2, plannedRowCount: 2 });

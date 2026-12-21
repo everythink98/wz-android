@@ -39,15 +39,13 @@ export function useAccountCredentialController({
   canPrepareCredentialFill,
   notify,
   openCustomLogin,
-  refreshAccountStatus,
   webViewBlockMessage
 }: {
   changeLinuxDoPanel: (visible: boolean, startAtChallenge?: boolean) => boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
-  canPrepareCredentialFill?: (site: CredentialSite) => boolean;
+  canPrepareCredentialFill: (site: CredentialSite) => boolean;
   notify: (message: string) => void;
   openCustomLogin: (site: SessionSite, fill: boolean, message?: string) => boolean;
-  refreshAccountStatus: (onSiteChecked?: (site: SessionSite) => void | Promise<unknown>) => Promise<unknown>;
   webViewBlockMessage: string;
 }) {
   const [credentialSummaries, setCredentialSummaries] = useState<CredentialSummaries>(emptyCredentialSummaries);
@@ -166,7 +164,7 @@ export function useAccountCredentialController({
       isCurrent?: () => boolean
     ): Promise<boolean> => {
       const owner = lifetimeRef.current.signal;
-      if (owner.aborted || canPrepareCredentialFillRef.current?.(site) === false) return false;
+      if (owner.aborted || !canPrepareCredentialFillRef.current(site)) return false;
       const generation = ++nativeFillGenerationRef.current;
       nativeFillSiteRef.current = site;
       setNativeFillPendingSite(site);
@@ -254,7 +252,7 @@ export function useAccountCredentialController({
     (site: CredentialSite) => {
       const owner = lifetimeRef.current.signal;
       if (owner.aborted) return null;
-      if (canPrepareCredentialFillRef.current?.(site) === false) {
+      if (!canPrepareCredentialFillRef.current(site)) {
         clearCredentialLoginIntent(site);
         return null;
       }
@@ -433,36 +431,25 @@ export function useAccountCredentialController({
     ]
   );
 
-  const handleAccountCenterCommand = useCallback(
-    async (command: Exclude<AccountCenterCommand, { type: 'open-user' | 'check-site' }>) => {
+  const openLoginWithFill = useCallback(
+    (site: CredentialSite) => {
       if (lifetimeRef.current.signal.aborted) return;
-      if (command.type === 'refresh') {
-        await refreshAccountStatus(command.onSiteChecked);
+      if (!canPrepareCredentialFillRef.current(site)) {
+        openCustomLoginRef.current(site, false);
         return;
       }
-      if (command.type === 'open-linuxdo-verification') {
-        openAccountLogin('linuxdo', false, true);
-        return;
-      }
-      if (command.type === 'open-login' || command.type === 'open-login-with-fill') {
-        const fill = command.type === 'open-login-with-fill';
-        if (fill) {
-          if (canPrepareCredentialFillRef.current?.(command.site) === false) {
-            openCustomLoginRef.current(command.site, false);
-            return;
-          }
-          const armedGeneration = ++nativeFillGenerationRef.current;
-          nativeFillSiteRef.current = command.site;
-          setNativeFillPendingSite(command.site);
-          if (!openCustomLoginRef.current(command.site, true)) {
-            clearNativeFillIfCurrent(command.site, armedGeneration);
-          }
-          return;
-        }
-        openCustomLoginRef.current(command.site, false, command.message);
-        return;
-      }
+      const armedGeneration = ++nativeFillGenerationRef.current;
+      nativeFillSiteRef.current = site;
+      setNativeFillPendingSite(site);
+      if (!openCustomLoginRef.current(site, true)) clearNativeFillIfCurrent(site, armedGeneration);
+    },
+    [canPrepareCredentialFillRef, clearNativeFillIfCurrent, openCustomLoginRef]
+  );
 
+  const writeCredential = useCallback(
+    async (command: Extract<AccountCenterCommand, { type: 'save-credential' | 'delete-credential' }>) => {
+      if (lifetimeRef.current.signal.aborted) return;
+      if (command.type !== 'save-credential' && command.type !== 'delete-credential') return;
       const { site } = command;
       const generation = ++summaryRevisionRef.current[site];
       const write = { owner: lifetimeRef.current.signal };
@@ -544,16 +531,7 @@ export function useAccountCredentialController({
         summaryRevisionRef.current[site] += 1;
       }
     },
-    [
-      canPrepareCredentialFillRef,
-      clearNativeFillIfCurrent,
-      isOwnerCurrent,
-      notifyRef,
-      openAccountLogin,
-      openCustomLoginRef,
-      pendingWrites,
-      refreshAccountStatus
-    ]
+    [isOwnerCurrent, notifyRef, pendingWrites]
   );
 
   return {
@@ -563,7 +541,8 @@ export function useAccountCredentialController({
     credentialSummaries,
     fillNativeForm,
     finishCredentialFillForLoginFailure,
-    handleAccountCenterCommand,
+    openLoginWithFill,
+    writeCredential,
     handleCredentialLoginFormMessage,
     isNativeFillPending,
     nativeFillPendingSite,

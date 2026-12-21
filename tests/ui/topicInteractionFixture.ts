@@ -2,6 +2,7 @@ import { queryOptions } from '@tanstack/react-query';
 import type { DiscourseInteractionConfig } from '@/domain/forum/discourseInteractions';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
+import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 
 export const testLinuxDoInteractionConfig: DiscourseInteractionConfig = {
   reactionsEnabled: true,
@@ -10,16 +11,57 @@ export const testLinuxDoInteractionConfig: DiscourseInteractionConfig = {
   boostsEnabled: true,
   maxBoostsPerPost: 50
 };
-export function inactivePostInteractionActions() {
+function unexpectedAction(): never {
+  throw new Error('Unexpected action in a read-only topic fixture');
+}
+
+export function inactiveTopicActions(
+  stardustPayments: TopicActionsController['stardustPayments'],
+  decisionFor: TopicActionsController['decisionFor']
+): TopicActionsController {
   return {
+    actionBusy: false,
+    replyImageUploading: false,
+    replyUploadProgress: undefined,
+    replyUploadUncertain: false,
+    onReplyMediaInserted: () => undefined,
+    uploadReplyVideoMarkup: unexpectedAction,
+    pickReplyFiles: unexpectedAction,
+    yaohuoEditor: { onLoadYaohuoEmoji: async () => [], onLoadYaohuoMentions: async () => [] },
+    cancelReplyUpload: unexpectedAction,
+    decisionFor,
+    bookmarkOnDiscourseSite: unexpectedAction,
+    collectOnNodeSeekSite: unexpectedAction,
+    deleteReply: unexpectedAction,
+    editReply: unexpectedAction,
+    favoriteOnYaohuoSite: unexpectedAction,
+    interactOnNodeSeek: unexpectedAction,
+    linuxDoEditor: {
+      onLoadLinuxDoPollCapabilities: unexpectedAction,
+      onLoadLinuxDoTemplates: unexpectedAction,
+      onResolveLinuxDoUpload: unexpectedAction,
+      onUseLinuxDoTemplate: unexpectedAction
+    },
+    loadNodeSeekStardustStatus: unexpectedAction,
+    loadNodeSeekStardustPaymentPage: unexpectedAction,
+    lockNodeSeekPoll: unexpectedAction,
+    payNodeSeekStardust: unexpectedAction,
+    stardustPayments,
+    stardustPayer: 'nodeseek:fixture',
+    stardustReadScope: null,
+    submitReply: unexpectedAction,
+    uploadReplyImageMarkup: unexpectedAction,
+    policySubmissions: {},
+    setPolicyAcceptance: unexpectedAction,
+    votePoll: unexpectedAction,
     boostComposer: null,
-    openBoostComposer: (_postId: number) => {},
-    closeBoostComposer: () => {},
-    changeBoostContent: (_content: string) => {},
-    submitBoost: async () => false,
-    deleteBoost: (_postId: number, _boostId: number) => {},
-    reactToPost: async (_postId: number, _reactionId?: string) => false,
-    recheckLinuxDoPost: async (_postId: number) => false,
+    openBoostComposer: unexpectedAction,
+    closeBoostComposer: unexpectedAction,
+    changeBoostContent: unexpectedAction,
+    submitBoost: unexpectedAction,
+    deleteBoost: unexpectedAction,
+    reactToPost: unexpectedAction,
+    recheckLinuxDoPost: unexpectedAction,
     verifyLinuxDoInteractionConfig: () => true,
     linuxDoInteractionConfigQuery: queryOptions({
       queryKey: forumQueryKeys.interactionConfig(0),

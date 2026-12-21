@@ -98,16 +98,17 @@ function runInstrumentation(classes, args, timeout) {
   process.stdout.write(output);
   verifyAndroidInstrumentation(output, expected);
 }
-const packages = [
-  { pkg: 'com.wz.reader', apk: path.join(android, 'app/build/outputs/apk/release/app-release.apk') },
-  {
-    pkg: 'com.wz.reader.test',
-    apk: path.join(android, 'app/build/outputs/apk/androidTest/release/app-release-androidTest.apk')
-  }
-].map((artifact) => ({ ...artifact, expected: readIsolatedDeviceApk(adb, artifact.pkg) }));
 const scratchRoot = path.join(root, '.codex-tmp');
 mkdirSync(scratchRoot, { recursive: true });
 const fixture = mkdtempSync(path.join(scratchRoot, 'network-image-test-'));
+const buildDir = path.join(fixture, 'build');
+const packages = [
+  { pkg: 'com.wz.reader', apk: path.join(buildDir, 'outputs/apk/release/app-release.apk') },
+  {
+    pkg: 'com.wz.reader.test',
+    apk: path.join(buildDir, 'outputs/apk/androidTest/release/app-release-androidTest.apk')
+  }
+].map((artifact) => ({ ...artifact, expected: readIsolatedDeviceApk(adb, artifact.pkg) }));
 const proofBuildId = randomUUID().replaceAll('-', '');
 const initScript = path.join(fixture, 'init.gradle');
 /** @type {'unchanged' | 'revoke-required'} */
@@ -121,6 +122,9 @@ function gradle(args) {
     wrapper,
     [
       ...args,
+      process.platform === 'win32' ? `"-PwzProofBuildDir=${buildDir}"` : `-PwzProofBuildDir=${buildDir}`,
+      '-I',
+      '../scripts/android-test-build.gradle',
       '-I',
       '../tests/native/forum-platform.gradle',
       '-PreactNativeArchitectures=x86_64',
@@ -209,7 +213,7 @@ ${
   const builtApk = packages[0].apk;
   if (
     !readFileSync(
-      path.join(android, 'app/build/generated/source/buildConfig/release/com/wz/reader/BuildConfig.java'),
+      path.join(buildDir, 'generated/source/buildConfig/release/com/wz/reader/BuildConfig.java'),
       'utf8'
     ).includes(proofBuildId)
   )
@@ -310,8 +314,6 @@ ${
       if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))
         throw new Error('Invalid fixture cleanup path.');
       rmSync(fixture, { recursive: true, force: true });
-    },
-    // Never leave a loopback-enabled test APK in the normal release output location.
-    () => gradle([':app:assembleRelease'])
+    }
   ]);
 }

@@ -150,12 +150,14 @@ export function isForumResponseOrigin(source: Source, input: string, response: R
   }
 }
 
+type UnauthorizedReason = 'http-401' | 'verification-required';
+
 export async function classifyForumUnauthorizedResponse(
   source: Source,
   input: string,
   response: Response,
   signal?: AbortSignal | null
-): Promise<'http-401' | 'verification-required' | undefined> {
+): Promise<UnauthorizedReason | undefined> {
   if (response.status !== 401 || signal?.aborted || !isForumResponseOrigin(source, input, response)) return;
   const challenge = await isUnauthorizedChallenge(input, response, signal);
   if (!signal?.aborted) return challenge ? 'verification-required' : 'http-401';
@@ -170,24 +172,33 @@ export function unauthorizedResponse(error: unknown): Response | undefined {
     : undefined;
 }
 
+export function requireForumAuthorization(
+  source: Source,
+  response: Response,
+  method: string | undefined,
+  reason: UnauthorizedReason | undefined
+) {
+  if (reason === 'verification-required' && source === 'linuxdo') throw new LinuxDoCloudflareError(response);
+  if (reason !== 'http-401') return response;
+  const error = Object.assign(
+    new Error(source === 'linuxdo' ? 'linux.do 登录状态暂时无法确认，请稍后重试' : '登录状态已失效'),
+    {
+      status: 401,
+      reason,
+      ...(source === 'linuxdo' && { kind: 'ordinary' })
+    }
+  );
+  if (method && !['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase()))
+    Object.defineProperty(error, UNAUTHORIZED_RESPONSE, { value: response });
+  throw error;
+}
+
 export function rejectUnauthorizedResponse(source: Source, fetcher: Fetcher): Fetcher {
   return async (input, init) => {
     const response = await fetcher(input, init);
     if (response.status !== 401) return response;
     const reason = await classifyForumUnauthorizedResponse(source, input, response, init?.signal);
-    if (reason === 'verification-required' && source === 'linuxdo') throw new LinuxDoCloudflareError(response);
-    if (reason !== 'http-401') return response;
-    const error = Object.assign(
-      new Error(source === 'linuxdo' ? 'linux.do 登录状态暂时无法确认，请稍后重试' : '登录状态已失效'),
-      {
-        status: 401,
-        reason,
-        ...(source === 'linuxdo' && { kind: 'ordinary' })
-      }
-    );
-    if (init?.method && !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase()))
-      Object.defineProperty(error, UNAUTHORIZED_RESPONSE, { value: response });
-    throw error;
+    return requireForumAuthorization(source, response, init?.method, reason);
   };
 }
 
@@ -349,13 +360,13 @@ export function fetchWithTimeout<T>(
   input: string,
   init: RequestInit,
   options: RequestOptions,
-  consumeResponse: (response: Response) => Promise<T>
+  consumeResponse: (response: Response, signal: AbortSignal) => Promise<T>
 ): Promise<T>;
 export async function fetchWithTimeout(
   input: string,
   init: RequestInit = {},
   { fetcher = fetch, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: RequestOptions = {},
-  consumeResponse?: (response: Response) => Promise<unknown>
+  consumeResponse?: (response: Response, signal: AbortSignal) => Promise<unknown>
 ) {
   let bodyCleanups: (() => void)[] | undefined = consumeResponse ? [] : undefined;
   const race = createRequestTimeoutRace([init.signal, signal].filter(Boolean) as AbortSignal[], timeoutMs);
@@ -380,7 +391,7 @@ export async function fetchWithTimeout(
         };
         const response = await fetcher(input, requestInit);
         if (race.controller.signal.aborted) return race.abortPromise;
-        return consumeResponse ? consumeResponse(response) : response;
+        return consumeResponse ? consumeResponse(response, race.controller.signal) : response;
       })
       .catch((error) => {
         if (isAbortLikeError(error) || race.controller.signal.aborted) {

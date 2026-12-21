@@ -73,6 +73,96 @@ public class RetainedFeedStackTest {
     }
   }
 
+  @Test public void confirmedBackResumesTheMatchingFeedOnceBeforeFabricReleasesTheTag() {
+    try (ActivityController<FragmentActivity> controller = activity()) {
+      Fixture fixture = new Fixture(controller.get(), true);
+      Fragment home = fixture.tabs.getFragment();
+      View original = home.requireView();
+      fixture.push("Topic-first");
+      fixture.settle();
+      Screen topic = fixture.stack.getTopScreen();
+      assertEquals(0f, original.getAlpha(), 0f);
+      assertEquals(com.facebook.react.uimanager.PointerEvents.NONE,
+          ((com.facebook.react.uimanager.ReactPointerEventsView) original).getPointerEvents());
+      int[] resumes = {0};
+      controller.get().getSupportFragmentManager().registerFragmentLifecycleCallbacks(
+          new androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+            @Override public void onFragmentResumed(androidx.fragment.app.FragmentManager fm, Fragment f) {
+              if (f == home) resumes[0]++;
+            }
+          }, false);
+
+      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-other");
+      assertSame("The current topic still owns the screen", topic, fixture.stack.getTopScreen());
+      assertTrue(home.isHidden());
+
+      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      assertTrue(topic.isBeingRemoved());
+      assertSame(fixture.tabs, fixture.stack.getTopScreen());
+      assertSame("Fabric must still own its child tag until mount", topic, fixture.stack.getScreenAt(1));
+      assertEquals(1f, original.getAlpha(), 0f);
+      assertEquals(com.facebook.react.uimanager.PointerEvents.BOX_NONE,
+          ((com.facebook.react.uimanager.ReactPointerEventsView) original).getPointerEvents());
+      assertTrue(home.isResumed());
+      assertFalse(home.isHidden());
+      assertSame(original, home.requireView());
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, fixture.tabs.getImportantForAccessibility());
+
+      topic.markAsBeingRemoved();
+      topic.startRemovalTransition();
+      fixture.stack.onChildUpdate();
+      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      assertEquals(1, fixture.stack.getFragments().size());
+      fixture.stack.removeScreenAt(1);
+      fixture.stack.performUpdates();
+      fixture.settle();
+      assertEquals(1, resumes[0]);
+      assertEquals(1, fixture.stack.getScreenCount());
+      assertSame(original, home.requireView());
+      assertSame(fixture.tabs, fixture.stack.getTopScreen());
+    }
+  }
+
+  @Test public void interruptedPushLeavesOnlyTheChosenScreenInteractive() {
+    try (ActivityController<FragmentActivity> controller = activity()) {
+      Fixture fixture = new Fixture(controller.get(), true);
+      View home = fixture.tabs.getFragment().requireView();
+      fixture.push("Topic-first");
+      home.clearAnimation();
+      assertEquals(0f, home.getAlpha(), 0f);
+      assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, fixture.tabs.getDescendantFocusability());
+      fixture.stack.removeScreenAt(1);
+      fixture.stack.performUpdates();
+      fixture.settle();
+      home.clearAnimation();
+      assertSame(fixture.tabs, fixture.stack.getTopScreen());
+      assertSame(home, fixture.tabs.getFragment().requireView());
+      assertEquals(1f, home.getAlpha(), 0f);
+      assertEquals(View.VISIBLE, home.getVisibility());
+      assertEquals(ViewGroup.FOCUS_AFTER_DESCENDANTS, fixture.tabs.getDescendantFocusability());
+    }
+  }
+
+  @Test public void staleRemovalCannotDismissTheNextTopic() {
+    try (ActivityController<FragmentActivity> controller = activity()) {
+      Fixture fixture = new Fixture(controller.get(), true);
+      fixture.push("Topic-first");
+      fixture.settle();
+      Screen previous = fixture.stack.getTopScreen();
+      previous.markAsBeingRemoved();
+      previous.startRemovalTransition();
+      fixture.stack.removeScreenAt(1);
+      fixture.stack.performUpdates();
+      fixture.settle();
+      fixture.push("Topic-second");
+      fixture.settle();
+      Screen current = fixture.stack.getTopScreen();
+      fixture.stack.startRetainedFeedReturn(previous, "MainTabs-root");
+      assertSame(current, fixture.stack.getTopScreen());
+      assertTrue(fixture.tabs.getFragment().isHidden());
+    }
+  }
+
   private ActivityController<FragmentActivity> activity() {
     ReactNativeFeatureFlagsForTests.INSTANCE.setUp();
     ReactChoreographer.initialize(AndroidChoreographerProvider.getInstance());
@@ -109,6 +199,13 @@ public class RetainedFeedStackTest {
       screen.setActivityState(Screen.ActivityState.ON_TOP);
       screen.setStackAnimation(Screen.StackAnimation.SLIDE_FROM_RIGHT);
       return screen;
+    }
+
+    void settle() {
+      org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS);
+      stack.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+          View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY));
+      stack.layout(0, 0, 1080, 1920);
     }
 
     void push(String id) {

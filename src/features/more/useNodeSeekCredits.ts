@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useInfiniteQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type {
   NodeSeekCreditCurrency,
   NodeSeekCreditPage,
   NodeSeekStardustCreditPage
 } from '@/domain/forum/accountData';
 import type { ReadGateway } from '@/sources/readGateway';
-import { forumQueryKeys, keepFirstQueryPage } from '@/platform/query/serverState';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { useFirstPageInfiniteQuery } from '@/platform/query/useFirstPageInfiniteQuery';
+import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useVisitCallback, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { summarizeCredits } from './nodeSeekCredits';
 import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
@@ -17,54 +19,24 @@ export type NodeSeekCreditsGateway = Pick<
 >;
 
 type CreditPage = NodeSeekCreditPage | NodeSeekStardustCreditPage;
-type RefreshedPagination = { session: { firstRead: boolean; day: number }; day: number };
-type CreditRefreshState =
-  | { phase: 'idle' }
-  | { phase: 'refreshing'; pagination: RefreshedPagination | null }
-  | { phase: 'bookmarked'; pagination: RefreshedPagination };
+type CreditRefreshState = { visit: ScopedVisit; phase: 'idle' | 'refreshing'; autoPageDay: number | null };
 
 export function useNodeSeekCredits({
   active,
   gateway,
   userId,
-  sessionEpoch,
   currency = 'coin'
 }: {
   active: boolean;
   gateway: NodeSeekCreditsGateway;
   userId: string;
-  sessionEpoch: number;
   currency?: NodeSeekCreditCurrency;
 }) {
   const queryClient = useQueryClient();
   const plan = gateway.getReadPlan('nodeseek', 'account-data');
   const enabled = active && plan.state === 'ready';
-  const scope = plan.cacheScope;
-  const keys = useMemo(
-    () =>
-      [
-        forumQueryKeys.accountData({
-          source: 'nodeseek',
-          kind: currency === 'coin' ? 'credits' : 'stardust-credits',
-          userId,
-          sessionEpoch,
-          readPlanScope: scope
-        })
-      ] as const,
-    [currency, scope, sessionEpoch, userId]
-  );
-  const [key] = keys;
-  const owner = JSON.stringify(key);
-  const currentOwner = useCommittedRef({ owner, enabled });
-  const refreshStateRef = useRef<CreditRefreshState>({ phase: 'idle' });
-  const [refreshState, setRefreshState] = useState<CreditRefreshState>(refreshStateRef.current);
-  const refreshing = refreshState.phase === 'refreshing';
-  const paginationSession = useMemo(
-    () => ({ firstRead: enabled && !queryClient.getQueryData(key), day: new Date().setHours(0, 0, 0, 0) }),
-    [enabled, key, queryClient]
-  );
-  const refreshedPagination = refreshState.phase === 'idle' ? null : refreshState.pagination;
-  const ledger = useInfiniteQuery({
+  const key = forumQueryKeys.accountData({ plan, kind: currency === 'coin' ? 'credits' : 'stardust-credits', userId });
+  const [ledger, refreshFirstPage] = useFirstPageInfiniteQuery<CreditPage, number>({
     queryKey: key,
     queryFn: ({ signal, pageParam }): Promise<CreditPage> =>
       currency === 'coin'
@@ -79,11 +51,25 @@ export function useNodeSeekCredits({
     gcTime: Infinity,
     retry: false
   });
-  const { fetchNextPage, refetch: refetchLedger } = ledger;
+  const { fetchNextPage } = ledger;
+  const visit = useAccountQueryLifetime(queryClient, enabled, [key]);
   const todayTimestamp = new Date().setHours(0, 0, 0, 0);
-  const canAutomaticallyPaginate =
-    (paginationSession.firstRead && paginationSession.day === todayTimestamp) ||
-    (refreshedPagination?.session === paginationSession && refreshedPagination.day === todayTimestamp);
+  // A new read may fill in today's records. A cached partial ledger needs an explicit refresh.
+  const start = (): CreditRefreshState => ({
+    visit,
+    phase: 'idle',
+    autoPageDay: enabled && !ledger.data ? todayTimestamp : null
+  });
+  const [refreshState, setRefreshState] = useState(start);
+  if (refreshState.visit !== visit) setRefreshState(start());
+  const current = useRef(refreshState);
+  useCommitRefValue(current, refreshState);
+  function publish(next: CreditRefreshState) {
+    current.current = next;
+    setRefreshState(next);
+  }
+  const refreshing = refreshState.phase === 'refreshing';
+  const canAutomaticallyPaginate = refreshState.autoPageDay === todayTimestamp;
   const summary = useMemo(
     () =>
       summarizeCredits({
@@ -123,41 +109,25 @@ export function useNodeSeekCredits({
     summary.today.complete
   ]);
 
-  useAccountQueryLifetime(queryClient, enabled, keys);
-
-  const refresh = useCallback(async () => {
-    if (!enabled || refreshStateRef.current.phase === 'refreshing') return;
-    const current = refreshStateRef.current;
-    const refreshingState: CreditRefreshState = {
-      phase: 'refreshing',
-      pagination: current.phase === 'idle' ? null : current.pagination
-    };
-    refreshStateRef.current = refreshingState;
-    setRefreshState(refreshingState);
+  const refresh = useVisitCallback(visit, async () => {
+    if (current.current.phase === 'refreshing') return;
+    let { autoPageDay } = current.current;
+    publish({ visit, phase: 'refreshing', autoPageDay });
     try {
       await queryClient.cancelQueries({ queryKey: key, exact: true });
-      if (!currentOwner.current.enabled || currentOwner.current.owner !== owner) return;
-      const bookmarkedState: CreditRefreshState = {
-        phase: 'refreshing',
-        pagination: { session: paginationSession, day: new Date().setHours(0, 0, 0, 0) }
-      };
-      refreshStateRef.current = bookmarkedState;
-      setRefreshState(bookmarkedState);
-      queryClient.setQueryData<InfiniteData<CreditPage, number>>(key, keepFirstQueryPage);
-      await refetchLedger();
+      if (!visit.isCurrent()) return;
+      const result = await refreshFirstPage();
+      if (!result.isError) autoPageDay = new Date().setHours(0, 0, 0, 0);
     } finally {
-      const pagination = refreshStateRef.current.pagination;
-      const settledState: CreditRefreshState =
-        pagination === null ? { phase: 'idle' } : { phase: 'bookmarked', pagination };
-      refreshStateRef.current = settledState;
-      setRefreshState(settledState);
+      if (visit.isCurrent()) publish({ visit, phase: 'idle', autoPageDay });
     }
-  }, [currentOwner, enabled, key, refetchLedger, owner, paginationSession, queryClient]);
+  });
 
-  const loadMore = useCallback(() => {
-    if (!enabled || ledger.isFetching || !ledger.hasNextPage || refreshStateRef.current.phase === 'refreshing') return;
+  const loadMore = useVisitCallback(visit, () => {
+    if (ledger.isFetching || !ledger.hasNextPage || ledger.isRefetchError || current.current.phase === 'refreshing')
+      return;
     void fetchNextPage({ cancelRefetch: false });
-  }, [enabled, fetchNextPage, ledger.hasNextPage, ledger.isFetching]);
+  });
 
   return {
     currency,
@@ -167,6 +137,7 @@ export function useNodeSeekCredits({
     refreshing,
     loaded: Boolean(ledger.data),
     hasMore: Boolean(ledger.hasNextPage),
+    nextPageFailed: ledger.isFetchNextPageError,
     loadMore,
     refresh
   };

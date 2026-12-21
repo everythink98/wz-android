@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
@@ -18,14 +18,11 @@ vi.mock('../../scripts/agent-device-runtime.mjs', () => ({
   assertAgentDeviceVersion: vi.fn()
 }));
 const { PNG } = createRequire(import.meta.url)('pngjs');
-const directories: string[] = [];
 afterEach(() => {
   vi.resetAllMocks();
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 function images() {
-  const directory = mkdtempSync(path.join(os.tmpdir(), 'wz-visual-compare-'));
-  directories.push(directory);
+  const directory = temporaryDirectory('wz-visual-compare-');
   const baseline = path.join(directory, 'baseline.png');
   const current = path.join(directory, 'current.png');
   const png = new PNG({ width: 20, height: 20 });

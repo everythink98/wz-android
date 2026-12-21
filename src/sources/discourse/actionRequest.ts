@@ -33,7 +33,7 @@ export type DiscourseAction =
   | { type: 'get-post'; postId: string | number }
   | { type: 'toggle-reaction'; postId: string | number; reactionId: string }
   | { type: 'create-boost'; postId: string | number; content: string }
-  | { type: 'delete-boost'; boostId: string | number }
+  | { type: 'delete-boost'; boostId: number }
   | {
       type: 'reply';
       topicId: string | number;

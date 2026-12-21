@@ -10,7 +10,7 @@ type Terminal = { kind: 'open' } | { kind: 'failed'; requestId: number };
 export function createNodeSeekLoginPanelDiagnostics() {
   let traceSlot: TraceSlot = { kind: 'idle' };
   let terminal: Terminal = { kind: 'open' };
-  let wasVisible = false;
+  let visibleGeneration: number | undefined;
 
   const finish = (
     trace: DiagnosticTrace,
@@ -32,12 +32,12 @@ export function createNodeSeekLoginPanelDiagnostics() {
   return {
     finish,
     currentTrace,
-    observePanel(visible: boolean, requestId: number) {
-      if (visible && !wasVisible)
+    observePanel(requestId: number | undefined) {
+      if (requestId === visibleGeneration) return;
+      visibleGeneration = requestId;
+      if (requestId !== undefined)
         markDiagnosticStage(currentTrace(requestId, 'open'), 'guard', { source, state: 'open' });
-      else if (!visible && wasVisible && traceSlot.kind === 'active')
-        finish(traceSlot.trace, 'canceled', { reason: 'canceled' });
-      wasVisible = visible;
+      else if (traceSlot.kind === 'active') finish(traceSlot.trace, 'canceled', { reason: 'canceled' });
     },
     recordWebView(
       requestId: number,

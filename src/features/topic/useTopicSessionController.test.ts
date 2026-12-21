@@ -21,32 +21,42 @@ const topic: TopicDetail = {
 
 afterEach(() => vi.restoreAllMocks());
 
+function authorReplies(topicDetail: TopicDetail, topicReplies: Reply[], commentQuery = '') {
+  return filterTopicSessionReplies({
+    topicDetail,
+    topicReplies,
+    source: topicDetail.source,
+    replyFilter: 'author',
+    commentQuery
+  });
+}
+
+function replySearch() {
+  const normalize = vi.spyOn(forumText, 'stripHtml');
+  const cache = createReplySearchCache();
+  const run = (topicReplies: Reply[], commentQuery: string, replyFilter: 'all' | 'author' = 'all') =>
+    filterTopicSessionReplies({
+      topicReplies,
+      topicDetail: topic,
+      source: 'linuxdo',
+      commentQuery,
+      replyFilter,
+      searchCache: cache
+    });
+  return { normalize, cache, run };
+}
+
 describe('route-local reply search reuse', () => {
   it('matches the linux.do original poster by account when different people share a display name', () => {
     const owner = { author: '新昵称', authorId: 'alice', contentHtml: '', createdAt: '' };
     const other = { ...owner, author: '旧昵称', authorId: 'bob' };
-    expect(
-      filterTopicSessionReplies({
-        topicDetail: { ...topic, author: '旧昵称', authorId: 'alice' },
-        topicReplies: [other, owner],
-        source: 'linuxdo',
-        replyFilter: 'author',
-        commentQuery: ''
-      })
-    ).toEqual([owner]);
+    expect(authorReplies({ ...topic, author: '旧昵称', authorId: 'alice' }, [other, owner])).toEqual([owner]);
   });
   it('uses trusted profile usernames for older replies and never attributes a nickname alone to the original poster', () => {
     const sameName = { author: '同名', contentHtml: '', createdAt: '' };
     const owner = { ...sameName, author: '新昵称', authorUrl: 'https://linux.do/u/Alice' };
     const replies = [owner, { ...sameName, authorUrl: 'https://linux.do/u/bob' }, sameName];
-    const byAuthor = (detail: TopicDetail) =>
-      filterTopicSessionReplies({
-        topicDetail: detail,
-        topicReplies: replies,
-        source: 'linuxdo',
-        replyFilter: 'author',
-        commentQuery: ''
-      });
+    const byAuthor = (detail: TopicDetail) => authorReplies(detail, replies);
     expect(byAuthor({ ...topic, author: '同名', authorUrl: 'https://linux.do/u/alice' })).toEqual([owner]);
     expect(byAuthor({ ...topic, author: '同名' })).toEqual([]);
   });
@@ -54,15 +64,10 @@ describe('route-local reply search reuse', () => {
     const owner = { author: '新昵称', authorId: '1001', contentHtml: '', createdAt: '' };
     const other = { ...owner, author: '旧昵称', authorId: '2001' };
     const legacy = { author: '旧昵称', contentHtml: '', createdAt: '' };
-    expect(
-      filterTopicSessionReplies({
-        topicDetail: { ...topic, source, author: '旧昵称', authorId: '1001' },
-        topicReplies: [other, owner, legacy],
-        source,
-        replyFilter: 'author',
-        commentQuery: ''
-      })
-    ).toEqual([owner, legacy]);
+    expect(authorReplies({ ...topic, source, author: '旧昵称', authorId: '1001' }, [other, owner, legacy])).toEqual([
+      owner,
+      legacy
+    ]);
   });
   const reply = (contentHtml: string, floor = 1): Reply => ({ author: 'alice', contentHtml, createdAt: '', floor });
 
@@ -71,8 +76,7 @@ describe('route-local reply search reuse', () => {
     Object.freeze(replies);
     const queries = ['needle', 'vps', 'missing', 'needle vps', 'VPS', 'needle 9', 'vps 1', '2', 'needle 3'];
     const expected = queries.map((query) => filterRepliesByQuery(replies, query));
-    const normalize = vi.spyOn(forumText, 'stripHtml');
-    const cache = createReplySearchCache();
+    const { normalize, cache } = replySearch();
     for (let round = 0; round < 2; round++) {
       queries.forEach((query, index) => {
         const actual = filterRepliesByQuery(replies, query, cache);
@@ -90,17 +94,8 @@ describe('route-local reply search reuse', () => {
     { count: 3, html: '<p>Needle</p>' + 'x'.repeat(500 * 1024) }
   ])('keeps the working set across repeated searches over $count replies exceeding the cache', ({ count, html }) => {
     const replies = Array.from({ length: count }, (_, index) => reply(html + index, index + 1));
-    const normalize = vi.spyOn(forumText, 'stripHtml');
-    const searchCache = createReplySearchCache();
-    const search = (commentQuery: string) =>
-      filterTopicSessionReplies({
-        topicDetail: topic,
-        topicReplies: replies,
-        source: 'linuxdo',
-        commentQuery,
-        replyFilter: 'all',
-        searchCache
-      });
+    const { normalize, run } = replySearch();
+    const search = (commentQuery: string) => run(replies, commentQuery);
 
     expect(search('needle')).toEqual(replies);
     expect(normalize).toHaveBeenCalledTimes(count);
@@ -112,17 +107,7 @@ describe('route-local reply search reuse', () => {
   it('invalidates changed bodies and releases removed replies without caching visibility', () => {
     const first = reply('<p>Needle</p>');
     const removed = reply('<p>VPS</p>', 2);
-    const normalize = vi.spyOn(forumText, 'stripHtml');
-    const cache = createReplySearchCache();
-    const run = (replies: Reply[], query: string, replyFilter: 'all' | 'author' = 'all') =>
-      filterTopicSessionReplies({
-        topicReplies: replies,
-        topicDetail: topic,
-        source: 'linuxdo',
-        commentQuery: query,
-        replyFilter,
-        searchCache: cache
-      });
+    const { normalize, cache, run } = replySearch();
     expect(run([first, removed], 'needle')).toEqual([first]);
     expect(normalize).toHaveBeenCalledTimes(2);
     first.contentHtml = '<p>Changed &amp; 😀</p>';
@@ -143,8 +128,7 @@ describe('route-local reply search reuse', () => {
   });
 
   it('skips unchanged overflow misses only while narrowing a search', () => {
-    const normalize = vi.spyOn(forumText, 'stripHtml');
-    const cache = createReplySearchCache();
+    const { normalize, cache } = replySearch();
     const tail = reply('unmatched');
     const replies = [...Array.from({ length: 4096 }, () => reply('needle')), tail];
     expect(filterRepliesByQuery(replies, 'miss', cache)).toEqual([]);
@@ -156,8 +140,7 @@ describe('route-local reply search reuse', () => {
   });
 
   it('evicts the oldest of 4096 entries without promoting cache hits', () => {
-    const cache = createReplySearchCache();
-    const normalize = vi.spyOn(forumText, 'stripHtml');
+    const { normalize, cache } = replySearch();
     const replies = Array.from({ length: 4097 }, (_, index) => reply(`<p>${index}</p>`, index));
     replies.slice(0, 4096).forEach(cache.text);
     cache.text(replies[0]);
@@ -170,8 +153,7 @@ describe('route-local reply search reuse', () => {
   });
 
   it('bounds retained HTML plus text to UTF-16 units and bypasses oversized bodies', () => {
-    const cache = createReplySearchCache();
-    const normalize = vi.spyOn(forumText, 'stripHtml');
+    const { normalize, cache } = replySearch();
     const replies = [reply('a'.repeat(512 * 1024)), reply('b'.repeat(512 * 1024)), reply('c'.repeat(512 * 1024))];
     replies.forEach(cache.text);
     cache.text(replies[1]);
@@ -211,15 +193,7 @@ describe('topic local session helpers', () => {
       createdAt: '',
       floor: 2
     };
-    expect(
-      filterTopicSessionReplies({
-        commentQuery: 'NEEDLE vps',
-        replyFilter: 'author',
-        source: 'linuxdo',
-        topicDetail: { ...topic, authorId: 'alice' },
-        topicReplies: [included, excluded]
-      })
-    ).toEqual([included]);
+    expect(authorReplies({ ...topic, authorId: 'alice' }, [included, excluded], 'NEEDLE vps')).toEqual([included]);
     expect(excludedReads).toBe(0);
   });
 
@@ -254,7 +228,7 @@ describe('topic local session helpers', () => {
   };
 
   const initial = {
-    scope: 'linuxdo:1:alice',
+    owner: { scope: 'linuxdo:1:alice' },
     mode: { kind: 'reply', intent: { kind: 'closed' } },
     reply: { content: 'reply draft', face: 'face', polls: [], files: [] }
   } satisfies Parameters<typeof transitionReplyComposer>[0];
@@ -291,7 +265,8 @@ describe('topic local session helpers', () => {
     const editing = transitionReplyComposer(initial, { type: 'edit', target: editTarget });
     const updated = transitionReplyComposer(editing, {
       type: 'update',
-      owner: { scope: initial.scope, edit: editTarget },
+      owner: initial.owner,
+      edit: editTarget,
       update: (draft) => ({
         ...draft,
         polls: [

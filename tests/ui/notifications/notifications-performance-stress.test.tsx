@@ -84,6 +84,10 @@ function listResponse(url: string, id: number) {
   };
 }
 
+function sourceSelection(enabled: NotificationSource[]) {
+  return { visibleNotificationSources: enabled, persistedNotificationAccess: { enabled, disableCounts: {} } };
+}
+
 function optionsFor(
   fetcher: Fetcher,
   userId = '42',
@@ -103,8 +107,8 @@ function optionsFor(
   );
   return {
     appActive: true,
-    contentSourcesReady: true,
-    enabledNotificationSources: [source],
+    hasCommittedSourceSettings: true,
+    ...sourceSelection([source]),
     fetcher,
     getLinuxDoUserAgent: () => 'linux.do',
     getNodeSeekUserAgent: () => 'NodeSeek',
@@ -441,7 +445,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       });
       await waitFor(() => expect(pending).toHaveLength(cycle * 2));
       const disabledSource = pending.at(-1)!;
-      options = { ...options, enabledNotificationSources: [] };
+      options = { ...options, ...sourceSelection([]) };
       await act(async () => hook.rerender({}));
       await waitFor(() => expect(disabledSource.signal.aborted).toBe(true));
       await act(async () => {
@@ -453,7 +457,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect(hook.result.current.unreadTotal).toBe(0);
       expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual([]);
       holdSnapshots = false;
-      options = { ...options, enabledNotificationSources: ['nodeseek'] };
+      options = { ...options, ...sourceSelection(['nodeseek']) };
       await act(async () => hook.rerender({}));
       await waitFor(() => expect(hook.result.current.unreadTotal).toBe(total));
       await settleWorkers();
@@ -507,10 +511,10 @@ describe('notification runtime repeated lifecycle pressure', () => {
         options = optionsFor(fetcher, String(100 + cycle));
         await act(async () => hook.rerender({}));
       } else {
-        options = { ...options, enabledNotificationSources: [] };
+        options = { ...options, ...sourceSelection([]) };
         await act(async () => hook.rerender({}));
         await waitFor(() => expect(hook.result.current.state.sources.nodeseek.baselineReady).toBe(false));
-        options = { ...options, enabledNotificationSources: ['nodeseek'] };
+        options = { ...options, ...sourceSelection(['nodeseek']) };
         await act(async () => hook.rerender({}));
       }
       await waitFor(() => expect(hook.result.current.unreadTotal).toBe(id));

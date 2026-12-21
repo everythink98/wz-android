@@ -15,9 +15,9 @@ it('preserves undated activity order and counts dropped records for diagnostics 
   const topics = parseNodeSeekUserTopics(user, rows, 1);
   const replies = parseNodeSeekUserReplies(user, rows, 1);
 
-  expect(topics.topics?.map((topic) => topic.id)).toEqual(['2', '4', '1', '3']);
-  expect(replies.replies?.map((reply) => reply.topicId)).toEqual(['1', '2', '3', '4']);
-  expect([topics.nextTopicsCursor, replies.nextRepliesCursor]).toEqual(['2', '2']);
+  expect(topics.items?.map((topic) => topic.id)).toEqual(['2', '4', '1', '3']);
+  expect(replies.items?.map((reply) => reply.topicId)).toEqual(['1', '2', '3', '4']);
+  expect([topics.nextCursor, replies.nextCursor]).toEqual(['2', '2']);
   expect(sourceDiagnosticSummary(replies)).toMatchObject({
     candidateCount: 15,
     validCount: 4,

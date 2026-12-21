@@ -1,5 +1,6 @@
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
-import type { ReaderState, ReaderCommand } from '@/domain/reader/readerRecordState';
+import type { ReaderSettings } from '@/domain/reader/readerData';
+import type { ReaderSettingsUpdate, ReaderStatus } from '@/domain/reader/readerRecordState';
 import type { Screen } from '@/ui/navigation/types';
 import type { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
 import type { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
@@ -32,9 +33,9 @@ export type MoreRouteRuntimeValue = {
     | 'upsertProxyProfile'
   >;
   reader: {
-    status: import('@/domain/reader/readerRecordState').ReaderStatus;
-    commit: (command: ReaderCommand) => void;
-    data: ReaderState;
+    status: ReaderStatus;
+    settings: ReaderSettings;
+    updateSettings: (patch: ReaderSettingsUpdate) => void;
     importBackup: (json: string) => Promise<void>;
     exportBackup: () => Promise<string>;
   };

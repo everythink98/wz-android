@@ -3,11 +3,11 @@ import type { IdentityTrust, SessionSite } from './siteSessionState';
 export type SessionRuntimeSnapshot = {
   source: SessionSite;
   authenticated: boolean;
-  authSurfaceOpen: boolean;
+  sessionTransitionPending: boolean;
   identityKey: string;
   identityTrust: IdentityTrust;
   sessionEpoch: number;
-  sourceEnabled?: boolean;
+  sourceEnabled: boolean;
 };
 export type WritableSessionSnapshot = SessionRuntimeSnapshot;
 
@@ -35,8 +35,19 @@ function ticketFromSnapshot(snapshot: WritableSessionSnapshot): WritableSessionT
   };
 }
 
-function canIssueTicket(snapshot: WritableSessionSnapshot) {
-  return snapshot.sourceEnabled !== false && snapshot.authenticated && snapshot.identityTrust === 'confirmed';
+export function isConfirmedSession(snapshot: SessionRuntimeSnapshot) {
+  return snapshot.sourceEnabled === true && snapshot.authenticated && snapshot.identityTrust === 'confirmed';
+}
+
+export function isConfirmedWritableSnapshot(snapshot: SessionRuntimeSnapshot) {
+  return isConfirmedSession(snapshot) && !snapshot.sessionTransitionPending;
+}
+
+export function isSameSessionScope(
+  a: Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'>,
+  b: Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'>
+) {
+  return a.identityKey === b.identityKey && a.sessionEpoch === b.sessionEpoch;
 }
 
 export function assertWritableSessionReconciled(result: WritableSessionReconcileResult) {
@@ -64,13 +75,13 @@ export async function ensureWritableSessionTicket(
   reconcile: () => Promise<WritableSessionReconcileResult>
 ) {
   const before = readSnapshot();
-  if (before.sourceEnabled === false) {
+  if (before.sourceEnabled !== true) {
     throw new WritableSessionBlockedError('当前来源已停用', 'source-disabled');
   }
-  if (before.authSurfaceOpen) {
+  if (before.sessionTransitionPending) {
     throw new WritableSessionBlockedError('登录页面尚未完成，请关闭后重试', 'identity_pending');
   }
-  if (canIssueTicket(before)) {
+  if (isConfirmedSession(before)) {
     return ticketFromSnapshot(before);
   }
   if (!before.authenticated && before.identityTrust === 'none') {
@@ -79,24 +90,20 @@ export async function ensureWritableSessionTicket(
 
   const result = await reconcile();
   const after = readSnapshot();
-  if (after.sourceEnabled === false) {
+  if (after.sourceEnabled !== true) {
     throw new WritableSessionBlockedError('当前来源已停用', 'source-disabled');
   }
   assertWritableSessionReconciled(result);
   if (!after.authenticated && after.identityTrust === 'none') {
     throw new WritableSessionBlockedError('当前账号未登录', 'login_required');
   }
-  if (after.identityTrust !== 'confirmed' || after.authSurfaceOpen) {
+  if (!isConfirmedWritableSnapshot(after)) {
     throw new WritableSessionBlockedError(
       '登录状态暂时无法确认，请重试',
       after.identityTrust === 'unknown' ? 'identity_unavailable' : 'identity_pending'
     );
   }
-  if (
-    after.source !== before.source ||
-    after.identityKey !== before.identityKey ||
-    after.sessionEpoch !== before.sessionEpoch
-  ) {
+  if (after.source !== before.source || !isSameSessionScope(after, before)) {
     throw new WritableSessionBlockedError('登录状态已变化，请重试', 'identity_changed');
   }
   return ticketFromSnapshot(after);
@@ -104,12 +111,6 @@ export async function ensureWritableSessionTicket(
 
 export function validateWritableSessionTicket(ticket: WritableSessionTicket, snapshot: WritableSessionSnapshot) {
   return (
-    snapshot.authenticated &&
-    snapshot.sourceEnabled !== false &&
-    !snapshot.authSurfaceOpen &&
-    snapshot.identityTrust === 'confirmed' &&
-    snapshot.source === ticket.source &&
-    snapshot.identityKey === ticket.identityKey &&
-    snapshot.sessionEpoch === ticket.sessionEpoch
+    isConfirmedWritableSnapshot(snapshot) && snapshot.source === ticket.source && isSameSessionScope(ticket, snapshot)
   );
 }

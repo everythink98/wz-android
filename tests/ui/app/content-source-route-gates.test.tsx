@@ -1,3 +1,4 @@
+import { authenticatedMediaLanes } from '../../helpers/media';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { ComponentProps, ReactNode } from 'react';
 import { CommonActions, StackActions } from '@react-navigation/native';
@@ -20,7 +21,7 @@ import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/featur
 import { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
-import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
+import type { TopicScreen } from '@/features/topic/TopicScreen';
 import { useImagePreviewController } from '@/features/topic/media/useImagePreviewController';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
 import { HTML_ALLOWED_INLINE_STYLES } from '@/ui/content/forumHtmlStyles';
@@ -30,14 +31,21 @@ import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features
 import { useUserController } from '@/features/user/useUserController';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { createSiteSessionStates, projectTestAccountSessions } from '../../helpers/accountSessions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
 import { expectNoCalls, expectTexts } from '../checks';
-import { createTestTopic } from '../../helpers/topicFixtures';
+import {
+  disableYaohuo,
+  disabledTopic as topic,
+  moreAccountServices,
+  moreUtilityServices
+} from './sourceNavigationFixture';
 import { informationNotification } from '../../helpers/notificationFixtures';
 
-const mockTopicScreen = jest.fn<(_props: unknown) => ReactNode>(() => null);
+type TopicProps = ComponentProps<typeof TopicScreen>;
+const mockTopicScreen = jest.fn<(_props: TopicProps) => ReactNode>(() => null);
 const mockOpenNetworkSettings = jest.fn();
 const mockMoreNavigation = {
   replaceParams: jest.fn(),
@@ -72,7 +80,7 @@ jest.mock('@/features/topic/actions/useTopicActionsController', () => ({ useTopi
 jest.mock('@/features/topic/media/useImagePreviewController', () => ({ useImagePreviewController: jest.fn() }));
 jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: () => null }));
 jest.mock('@shopify/flash-list', () => ({ useRecyclingState: (initialValue: unknown) => [initialValue, jest.fn()] }));
-jest.mock('@/features/topic/TopicScreen', () => ({ TopicScreen: (props: unknown) => mockTopicScreen(props) }));
+jest.mock('@/features/topic/TopicScreen', () => ({ TopicScreen: (props: TopicProps) => mockTopicScreen(props) }));
 jest.mock('@/features/user/UserScreen', () => ({ UserScreen: () => null }));
 jest.mock('@/features/user/useUserController', () => ({ useUserController: jest.fn() }));
 jest.mock('@/features/notifications/NotificationScreens', () => ({ NotificationsScreen: () => null }));
@@ -108,11 +116,6 @@ jest.mock('react-native-gesture-handler', () => {
 });
 jest.mock('react-native-webview', () => ({ WebView: () => null }));
 
-const topic: Topic = createTestTopic('yaohuo', '42', {
-  title: '停用来源主题',
-  createdAt: '2026-01-01T00:00:00.000Z',
-  replyCount: 0
-});
 const user: UserReference = {
   source: 'yaohuo',
   id: '7',
@@ -142,27 +145,26 @@ beforeEach(() => {
   mockMoreNavigation.replaceParams.mockClear();
 });
 
-function disabledReaderData() {
-  const data = createEmptyReaderData();
-  return {
-    ...data,
-    settings: {
-      ...data.settings,
-      contentSources: data.settings.contentSources.map((preference) =>
-        preference.source === 'yaohuo' ? { ...preference, enabled: false } : preference
-      )
-    }
-  };
+function disabledNavigation<T extends 'Topic' | 'User' | 'NotificationDetail'>() {
+  const dispatch = jest.fn();
+  const navigation = { dispatch, isFocused: () => true } as unknown as NativeStackScreenProps<
+    RootStackParamList,
+    T
+  >['navigation'];
+  return { dispatch, navigation };
+}
+
+async function expectManageAndBack(view: Awaited<ReturnType<typeof render>>, dispatch: jest.Mock) {
+  await fireEvent.press(view.getByLabelText('管理内容源'));
+  expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
+  await fireEvent.press(view.getByLabelText('返回'));
+  expect(dispatch).toHaveBeenLastCalledWith(CommonActions.goBack());
 }
 
 describe('disabled content source route gates', () => {
   it('blocks a disabled Topic route before topic controllers mount', async () => {
-    const dispatch = jest.fn();
-    const data = disabledReaderData();
-    const navigation = { dispatch, isFocused: () => true } as unknown as NativeStackScreenProps<
-      RootStackParamList,
-      'Topic'
-    >['navigation'];
+    const { dispatch, navigation } = disabledNavigation<'Topic'>();
+    const data = disableYaohuo();
     const route = { key: 'topic', name: 'Topic', params: { topic } } as const;
 
     const view = await render(
@@ -174,19 +176,12 @@ describe('disabled content source route gates', () => {
     expectTexts(view, '妖火已停用', '该内容源已停用，启用后才能查看此内容。');
     expectNoCalls({ useTopicSessionController, useTopicController });
 
-    await fireEvent.press(view.getByLabelText('管理内容源'));
-    expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
-    await fireEvent.press(view.getByLabelText('返回'));
-    expect(dispatch).toHaveBeenLastCalledWith(CommonActions.goBack());
+    await expectManageAndBack(view, dispatch);
   });
 
   it('blocks a disabled User route before the user controller mounts', async () => {
-    const dispatch = jest.fn();
-    const data = disabledReaderData();
-    const navigation = { dispatch, isFocused: () => true } as unknown as NativeStackScreenProps<
-      RootStackParamList,
-      'User'
-    >['navigation'];
+    const { dispatch, navigation } = disabledNavigation<'User'>();
+    const data = disableYaohuo();
     const route = { key: 'user', name: 'User', params: { user } } as const;
 
     const view = await render(
@@ -198,18 +193,11 @@ describe('disabled content source route gates', () => {
     expectTexts(view, '妖火已停用', '该内容源已停用，启用后才能查看此内容。');
     expect(useUserController).not.toHaveBeenCalled();
 
-    await fireEvent.press(view.getByLabelText('管理内容源'));
-    expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
-    await fireEvent.press(view.getByLabelText('返回'));
-    expect(dispatch).toHaveBeenLastCalledWith(CommonActions.goBack());
+    await expectManageAndBack(view, dispatch);
   });
 
   it('routes a disabled NotificationDetail through the same content-source management intent', async () => {
-    const dispatch = jest.fn();
-    const navigation = { dispatch, isFocused: () => true } as unknown as NativeStackScreenProps<
-      RootStackParamList,
-      'NotificationDetail'
-    >['navigation'];
+    const { dispatch, navigation } = disabledNavigation<'NotificationDetail'>();
     const route = {
       key: 'notification',
       name: 'NotificationDetail',
@@ -218,128 +206,87 @@ describe('disabled content source route gates', () => {
 
     const view = await render(
       <NotificationRouteRuntimeProvider
-        value={{ enabledNotificationSources: [] } as unknown as NotificationRouteRuntimeValue}
+        value={{ visibleNotificationSources: [] } as unknown as NotificationRouteRuntimeValue}
       >
         <NotificationDetailRoute navigation={navigation} route={route} />
       </NotificationRouteRuntimeProvider>
     );
 
     expect(view.getByText('妖火已停用')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('管理内容源'));
-    expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
-    await fireEvent.press(view.getByLabelText('返回'));
-    expect(dispatch).toHaveBeenLastCalledWith(CommonActions.goBack());
+    await expectManageAndBack(view, dispatch);
   });
 
   const moreCenter = {
     openCredits: jest.fn(),
     openLinuxDoCredit: jest.fn(),
-    linuxDoCredit: {
-      open: jest.fn(async () => undefined),
-      connectSilently: jest.fn(async () => undefined),
-      busy: false
-    },
-    linuxDoLevel: { refresh: jest.fn(), profile: null, error: '', busy: false },
-    command: jest.fn<MoreRouteRuntimeValue['account']['center']['command']>(),
-    nodeImageKey: {
-      authorize: jest.fn(),
-      clear: jest.fn(),
-      save: jest.fn(async () => false),
-      authorized: false,
-      saved: false,
-      busy: false
-    },
-    nodeSeek: { checkIn: jest.fn(), observeBoard: jest.fn(), state: { kind: 'idle' }, busy: false }
+    ...moreAccountServices(),
+    command: jest.fn<MoreRouteRuntimeValue['account']['center']['command']>()
   } satisfies Pick<
     MoreRouteRuntimeValue['account']['center'],
     'openCredits' | 'openLinuxDoCredit' | 'linuxDoCredit' | 'linuxDoLevel' | 'command' | 'nodeImageKey' | 'nodeSeek'
   >;
 
-  it('expands only for the management intent and then preserves local panel state', async () => {
-    const data = createEmptyReaderData();
-    const runtime = {
-      account: { center: moreCenter, surfaces: { closeAll: jest.fn() } },
-      diagnostics: { getCurrentScreen: () => 'more', metadata: {} },
-      notify: jest.fn(),
-      notifications: {},
-      proxy: {},
-      reader: {
-        commit: jest.fn(),
-        data,
-        replace: jest.fn(async () => undefined),
-        waitForSave: jest.fn(async () => undefined)
-      },
-      update: {}
+  function moreRuntime(closeAll = jest.fn()) {
+    return {
+      account: { center: moreCenter, surfaces: { closeAll } },
+      ...moreUtilityServices(createEmptyReaderData().settings, 'ready')
     } as unknown as MoreRouteRuntimeValue;
-    const tree = () => (
+  }
+
+  function moreTree(runtime: MoreRouteRuntimeValue) {
+    return (
       <MoreRouteRuntimeProvider value={runtime}>
         <MoreRoute />
       </MoreRouteRuntimeProvider>
     );
+  }
+
+  it('expands only for the management intent and then preserves local panel state', async () => {
+    const runtime = moreRuntime();
     mockMoreNavigation.replaceParams.mockClear();
     mockMoreRouteParams = undefined;
 
-    const view = await render(tree());
+    const view = await render(moreTree(runtime));
 
     expect(view.getByLabelText('展开内容源').props.accessibilityState.expanded).toBe(false);
     mockMoreRouteParams = { intent: 'manage-content-sources' };
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     await waitFor(() => expect(view.getByLabelText('收起内容源').props.accessibilityState.expanded).toBe(true));
     expect(mockMoreNavigation.replaceParams).toHaveBeenCalledWith({});
 
     mockMoreRouteParams = undefined;
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expect(view.getByLabelText('收起内容源').props.accessibilityState.expanded).toBe(true);
     await fireEvent.press(view.getByLabelText('收起内容源'));
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expect(view.getByLabelText('展开内容源').props.accessibilityState.expanded).toBe(false);
   });
 
   it('closes global account surfaces on blur while preserving inline appearance', async () => {
-    const data = createEmptyReaderData();
     const firstCloseAll = jest.fn();
     const secondCloseAll = jest.fn();
     const latestCloseAll = jest.fn();
-    let runtime = {
-      account: { center: moreCenter, surfaces: { closeAll: firstCloseAll } },
-      diagnostics: { getCurrentScreen: () => 'more', metadata: {} },
-      notify: jest.fn(),
-      notifications: {},
-      proxy: {},
-      reader: {
-        commit: jest.fn(),
-        data,
-        replace: jest.fn(async () => undefined),
-        waitForSave: jest.fn(async () => undefined)
-      },
-      update: {}
-    } as unknown as MoreRouteRuntimeValue;
-    const tree = () => (
-      <MoreRouteRuntimeProvider value={runtime}>
-        <MoreRoute />
-      </MoreRouteRuntimeProvider>
-    );
-
+    let runtime = moreRuntime(firstCloseAll);
     mockMoreFocused = false;
-    const view = await render(tree());
+    const view = await render(moreTree(runtime));
     expect(firstCloseAll).not.toHaveBeenCalled();
 
     runtime = {
       ...runtime,
       account: { ...runtime.account, surfaces: { ...runtime.account.surfaces, closeAll: secondCloseAll } }
     };
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expectNoCalls({ firstCloseAll, secondCloseAll });
 
     mockMoreFocused = true;
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expect(secondCloseAll).not.toHaveBeenCalled();
 
     runtime = {
       ...runtime,
       account: { ...runtime.account, surfaces: { ...runtime.account.surfaces, closeAll: latestCloseAll } }
     };
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expectNoCalls({ secondCloseAll, latestCloseAll });
 
     await act(async () => {
@@ -350,7 +297,7 @@ describe('disabled content source route gates', () => {
     expect(mockMoreUtilities?.settings.visible).toBe(true);
 
     mockMoreFocused = false;
-    await view.rerender(tree());
+    await view.rerender(moreTree(runtime));
     expect(latestCloseAll).toHaveBeenCalledTimes(1);
     const opens = mockOpenNetworkSettings.mock.calls.length;
     mockMoreUtilities?.proxy.open();
@@ -373,13 +320,13 @@ describe('disabled content source route gates', () => {
         view: { clearReplyFilters }
       }
     } as never);
-    const locateReply = jest.fn();
+    const requestReplyLocation = jest.fn();
     jest.mocked(useTopicController).mockImplementation(
       ({ location }) =>
         ({
           readingEntry: { location },
           loadedQuotedReplies: {},
-          locateReply,
+          requestReplyLocation,
           openTopic: jest.fn(),
           refreshTopicReplies: jest.fn(),
           refreshWholeTopic: jest.fn(),
@@ -422,8 +369,9 @@ describe('disabled content source route gates', () => {
         reconcileAccountStatus: jest.fn(),
         requestNodeSeekVerification: jest.fn(),
         sessionEpochs: initialForumSessionEpochs,
-        sessionViewModels: { nodeseek: { currentUser: null } },
+        sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
         showLinuxDoVerification: jest.fn(),
+        requestYaohuoVerification: jest.fn(() => true),
         showYaohuoLogin: jest.fn()
       },
       appActive: true,
@@ -444,7 +392,11 @@ describe('disabled content source route gates', () => {
     }).rows[0];
     if (!floorLinkRow || floorLinkRow.type !== 'richText') throw new Error('Expected a floor-link rich-text row.');
     const tree = (transportIdentity: string) => (
-      <ForumSessionEpochProvider sessionEpochs={initialForumSessionEpochs} transportIdentity={transportIdentity}>
+      <ForumSessionEpochProvider
+        readLanes={authenticatedMediaLanes}
+        sessionEpochs={initialForumSessionEpochs}
+        transportIdentity={transportIdentity}
+      >
         <TopicRouteRuntimeProvider value={runtime}>
           <TopicRoute navigation={navigation} route={route} />
         </TopicRouteRuntimeProvider>
@@ -453,20 +405,15 @@ describe('disabled content source route gates', () => {
 
     mockTopicScreen.mockClear();
     const view = await render(tree('loading'), { wrapper: QueryTestWrapper });
-    const loadingIdentity = (mockTopicScreen.mock.calls.at(-1)?.[0] as { html: { mediaSessionIdentity: string } }).html
-      .mediaSessionIdentity;
+    const loadingIdentity = mockTopicScreen.mock.calls.at(-1)![0].html.mediaSessionIdentity;
     await view.rerender(tree('applied'));
-    const appliedIdentity = (mockTopicScreen.mock.calls.at(-1)?.[0] as { html: { mediaSessionIdentity: string } }).html
-      .mediaSessionIdentity;
+    const appliedIdentity = mockTopicScreen.mock.calls.at(-1)![0].html.mediaSessionIdentity;
 
-    expect(loadingIdentity).toMatch(/:loading$/);
-    expect(appliedIdentity).toMatch(/:applied$/);
+    expect(loadingIdentity).toMatch(/:loading:authenticated$/);
+    expect(appliedIdentity).toMatch(/:applied:authenticated$/);
     expect(appliedIdentity).not.toBe(loadingIdentity);
 
-    mockTopicScreen.mockImplementation((rawProps) => {
-      const screen = rawProps as {
-        html: ReturnType<typeof useHtmlRenderingController> & { contentWidth: number };
-      };
+    mockTopicScreen.mockImplementation((screen) => {
       return (
         <TRenderEngineProvider
           allowedStyles={HTML_ALLOWED_INLINE_STYLES}
@@ -507,6 +454,6 @@ describe('disabled content source route gates', () => {
       locationRequestId: 10
     });
     expect(clearReplyFilters).toHaveBeenCalledTimes(3);
-    expect(locateReply).not.toHaveBeenCalled();
+    expect(requestReplyLocation).not.toHaveBeenCalled();
   });
 });

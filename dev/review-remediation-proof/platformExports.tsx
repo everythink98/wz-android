@@ -105,7 +105,7 @@ export function PlatformExportsProof({ token }: { token: string }) {
         onPress={() =>
           run('image', async () => {
             await saveImageUriToLibrary('http://127.0.0.1:42189/asset.png', {
-              mediaContext: { contentSource: null, sessionIdentity: 'public:0' }
+              mediaContext: { contentSource: null, readLane: 'public' as const, sessionIdentity: 'public:0' }
             });
             return 'passed';
           })

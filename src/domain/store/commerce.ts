@@ -1,12 +1,16 @@
 import { normalizeStoreId } from './store';
 
-export interface StoreQuoteCoupon {
+interface StoreQuoteCoupon {
   claimId: string;
   name: string;
   eligible: boolean;
   reason?: string;
   payableAmount?: number;
   couponDiscountAmount?: number;
+}
+
+export function isUsableStoreCoupon(coupon: StoreQuoteCoupon) {
+  return coupon.eligible && isStoreAmount(coupon.payableAmount);
 }
 
 export interface StoreQuote {
@@ -25,8 +29,14 @@ export interface StoreOrderIntent {
   couponClaimId?: string;
 }
 
-export type StoreSubmission =
-  { state: 'created'; orderNo: string } | { state: 'missing' | 'unknown'; intent: StoreOrderIntent };
+export function sameStoreOrderIntent(a: StoreOrderIntent, b: StoreOrderIntent) {
+  return (
+    a.productId === b.productId &&
+    a.quantity === b.quantity &&
+    a.expectedAmount === b.expectedAmount &&
+    a.couponClaimId === b.couponClaimId
+  );
+}
 
 export interface StoreOrder {
   orderNo: string;

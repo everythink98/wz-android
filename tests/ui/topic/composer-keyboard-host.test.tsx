@@ -22,6 +22,20 @@ jest.mock('react-native/Libraries/ReactNative/requireNativeComponent', () => ({
   __esModule: true,
   default: (name: string) => name
 }));
+async function renderModal(testID?: string, defaultValue?: string) {
+  const ref = createRef<ComposerKeyboardHostHandle>();
+  const frame = (visible: boolean) => (
+    <ModalSheetFrame keyboardHostRef={ref} visible={visible} backdropLabel="关闭面板" onRequestClose={() => undefined}>
+      <ReactNative.TextInput testID={testID} defaultValue={defaultValue} />
+    </ModalSheetFrame>
+  );
+  const view = await render(frame(true));
+  return { ref, view, frame, host: view.getByTestId('composer-modal-keyboard-host') };
+}
+
+const modalPadding = () =>
+  [...mockInsetStyles].map((read) => read()).findLast((style) => typeof style.paddingBottom === 'number')
+    ?.paddingBottom;
 
 describe('Composer keyboard native host', () => {
   beforeEach(() => {
@@ -83,14 +97,8 @@ describe('Composer keyboard native host', () => {
     await second;
   });
   it('retains the controlled Modal input and pending host request when keyboardDidHide arrives early', async () => {
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const view = await render(
-      <ModalSheetFrame keyboardHostRef={ref} visible backdropLabel="关闭面板" onRequestClose={() => undefined}>
-        <ReactNative.TextInput testID="attachment-description" defaultValue="附件说明" />
-      </ModalSheetFrame>
-    );
+    const { ref, view, host } = await renderModal('attachment-description', '附件说明');
     const originalHandle = ref.current;
-    const host = view.getByTestId('composer-modal-keyboard-host');
     const input = view.getByTestId('attachment-description');
     const done = jest.fn();
     const waiting = ref.current!.hideKeyboard().then(done);
@@ -106,39 +114,25 @@ describe('Composer keyboard native host', () => {
   });
 
   it('keeps Modal avoidance on native animation frames despite an early keyboardDidHide', async () => {
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const view = await render(
-      <ModalSheetFrame keyboardHostRef={ref} visible backdropLabel="关闭面板" onRequestClose={() => undefined}>
-        <ReactNative.TextInput testID="description" defaultValue="保留说明" />
-      </ModalSheetFrame>
-    );
-    const host = view.getByTestId('composer-modal-keyboard-host');
+    const { view, host } = await renderModal('description', '保留说明');
     const input = view.getByTestId('description');
     expect(host.props.trackImeInsets).toBe(true);
     expect(host.props.children.props.behavior).toBeUndefined();
-    const padding = () =>
-      [...mockInsetStyles].map((read) => read()).findLast((style) => typeof style.paddingBottom === 'number')
-        ?.paddingBottom;
     await fireEvent(host, 'imeInsets', { nativeEvent: { bottom: 336 } });
-    expect(padding()).toBe(336);
+    expect(modalPadding()).toBe(336);
     await act(() => ReactNative.DeviceEventEmitter.emit('keyboardDidHide', {}));
-    expect(padding()).toBe(336);
+    expect(modalPadding()).toBe(336);
     expect(view.getByTestId('description')).toBe(input);
     await fireEvent(host, 'imeInsets', { nativeEvent: { bottom: 171 } });
-    expect(padding()).toBe(171);
+    expect(modalPadding()).toBe(171);
     await fireEvent(host, 'imeInsets', { nativeEvent: { bottom: 0 } });
-    expect(padding()).toBe(0);
+    expect(modalPadding()).toBe(0);
   });
 
   it('avoids the keyboard on legacy Android without local IME inset tracking', async () => {
     Object.defineProperty(ReactNative.Platform, 'Version', { configurable: true, value: 28 });
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const view = await render(
-      <ModalSheetFrame keyboardHostRef={ref} visible backdropLabel="关闭面板" onRequestClose={() => undefined}>
-        <ReactNative.TextInput />
-      </ModalSheetFrame>
-    );
-    expect(view.getByTestId('composer-modal-keyboard-host').props.trackImeInsets).not.toBe(true);
+    const { ref, view, host } = await renderModal();
+    expect(host.props.trackImeInsets).not.toBe(true);
     const root = view.getByTestId('modal-sheet').parent!;
     await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
     try {
@@ -153,24 +147,10 @@ describe('Composer keyboard native host', () => {
   });
 
   it('reopens without the height from an unsubscribed modal IME host', async () => {
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const frame = (visible: boolean) => (
-      <ModalSheetFrame
-        keyboardHostRef={ref}
-        visible={visible}
-        backdropLabel="关闭面板"
-        onRequestClose={() => undefined}
-      >
-        <ReactNative.TextInput />
-      </ModalSheetFrame>
-    );
-    const view = await render(frame(true));
-    await fireEvent(view.getByTestId('composer-modal-keyboard-host'), 'imeInsets', { nativeEvent: { bottom: 336 } });
+    const { view, host, frame } = await renderModal();
+    await fireEvent(host, 'imeInsets', { nativeEvent: { bottom: 336 } });
     await view.rerender(frame(false));
     await view.rerender(frame(true));
-    const padding = [...mockInsetStyles]
-      .map((read) => read())
-      .findLast((style) => typeof style.paddingBottom === 'number');
-    expect(padding?.paddingBottom).toBe(0);
+    expect(modalPadding()).toBe(0);
   });
 });

@@ -303,12 +303,16 @@ export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maxim
   return events;
 }
 
-export async function readNativeReadNetworkDiagnosticLines(
+export async function readNativeReadNetworkDiagnosticEvents(
   module: NativeReadNetworkModule | undefined = NativeModules.NetworkProxyModule as NativeReadNetworkModule | undefined
 ) {
   if (!module?.readNetworkDiagnosticEvents) return undefined;
   const raw = await module.readNetworkDiagnosticEvents();
   if (!Array.isArray(raw)) throw new Error('Native diagnostic collection unavailable');
-  const events = normalizeNativeReadNetworkDiagnosticEvents(raw);
+  return normalizeNativeReadNetworkDiagnosticEvents(raw);
+}
+export async function readNativeReadNetworkDiagnosticLines(module?: NativeReadNetworkModule) {
+  const events = await readNativeReadNetworkDiagnosticEvents(module);
+  if (!events) return undefined;
   return events.length ? `${events.map((event) => JSON.stringify(event)).join('\n')}\n` : '';
 }

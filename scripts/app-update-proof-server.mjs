@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import signing from './apk-signing.cjs';
+import { inspectDeviceApk } from './device-apk-install.mjs';
 
 // Local fixture/proxy only: this server never forwards a request to the Internet.
 export function createUpdateProofServer(apk, manifest, delayMs = 12) {
@@ -62,35 +61,30 @@ export function createUpdateProofServer(apk, manifest, delayMs = 12) {
   return server;
 }
 
+export function updateProofManifest(apk, inspected) {
+  if (!inspected.versionName || inspected.versionCode <= 0 || !inspected.certificate)
+    throw new Error('Fixture must be a versioned APK with one verified signer.');
+  if (createHash('sha256').update(apk).digest('hex') !== inspected.apkSha256)
+    throw new Error('Fixture APK changed during inspection.');
+  return {
+    version: inspected.versionName,
+    versionName: inspected.versionName,
+    versionCode: inspected.versionCode,
+    packageName: inspected.package,
+    signerSha256: inspected.certificate,
+    sha256: inspected.apkSha256,
+    apkUrl: 'http://update-proof.invalid/apk',
+    notes: 'Local test fixture',
+    size: apk.length
+  };
+}
+
 if (import.meta.main) {
   const [apkPath, buildTools] = process.argv.slice(2);
   if (!apkPath || !buildTools)
     throw new Error('Usage: node scripts/app-update-proof-server.mjs <fixture.apk> <Android build-tools directory>');
   const apk = readFileSync(apkPath);
-  const badging = execFileSync(
-    path.join(buildTools, process.platform === 'win32' ? 'aapt.exe' : 'aapt'),
-    ['dump', 'badging', apkPath],
-    { encoding: 'utf8' }
-  );
-  const pkg = badging.match(/package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'/u);
-  const signature = execFileSync(
-    'java',
-    ['-jar', path.join(buildTools, 'lib', 'apksigner.jar'), 'verify', '--print-certs', apkPath],
-    { encoding: 'utf8' }
-  );
-  const signerSha256 = signing.singleApkSignerSha256(signature);
-  if (!pkg || !signerSha256) throw new Error('Fixture must be an APK with one verified signer.');
-  const manifest = {
-    version: pkg[3],
-    versionName: pkg[3],
-    versionCode: Number(pkg[2]),
-    packageName: pkg[1],
-    signerSha256,
-    sha256: createHash('sha256').update(apk).digest('hex'),
-    apkUrl: 'http://update-proof.invalid/apk',
-    notes: 'Local test fixture',
-    size: apk.length
-  };
+  const manifest = updateProofManifest(apk, inspectDeviceApk(apkPath, path.join(buildTools, 'lib', 'apksigner.jar')));
   const server = createUpdateProofServer(apk, manifest);
   server.listen(39081, '127.0.0.1', () =>
     console.log(`Update proof fixture: ${apk.length} bytes; SHA-256 ${manifest.sha256}; localhost:39081`)

@@ -222,7 +222,7 @@ export async function getV2exUserReplies(profile: UserDetails, options: V2exOpti
     });
   }
   return annotateSourceDiagnosticSummary(
-    { replies: items, hasMoreReplies: Boolean(nextCursor), nextRepliesCursor: nextCursor },
+    { items, nextCursor },
     {
       parserVariant: 'html-user-replies',
       candidateCount: rows.size,
@@ -297,11 +297,10 @@ function memberTopicsPage(
       : items;
   return annotateSourceDiagnosticSummary(
     {
-      topics: profile.levelLabel
+      items: profile.levelLabel
         ? ordered.map((topic) => ({ ...topic, authorLevelLabel: topic.authorLevelLabel || profile.levelLabel }))
         : ordered,
-      hasMoreTopics: Boolean(nextCursor),
-      nextTopicsCursor: nextCursor
+      nextCursor
     },
     {
       parserVariant,
@@ -384,7 +383,7 @@ export async function getV2exUserTopics(profile: UserDetails, options: V2exOptio
     if (options.cursor) throw error;
     return fetchV2exMemberFeedTopics(profile, options, null);
   }
-  if (options.cursor || result.topics.length) return result;
+  if (options.cursor || result.items.length) return result;
   // An optional feed failure cannot erase a confirmed empty HTML result or its cursor.
-  return fetchV2exMemberFeedTopics(profile, options, result.nextTopicsCursor).catch(() => result);
+  return fetchV2exMemberFeedTopics(profile, options, result.nextCursor).catch(() => result);
 }

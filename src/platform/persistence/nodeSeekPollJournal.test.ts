@@ -1,35 +1,13 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
-const harness = vi.hoisted(() => ({
-  directory: '',
-  connections: [] as DatabaseSync[],
-  legacy: new Map<string, string>(),
-  queries: [] as string[],
-  fail: ''
-}));
-
-vi.mock('expo-sqlite', async () => {
-  const { openFileBackedSqlite } = await import('../../../tests/helpers/fileBackedSqlite');
-  return {
-    openDatabaseAsync: vi.fn(async (name: string) =>
-      openFileBackedSqlite(join(harness.directory, name), harness.connections, (sql) => {
-        harness.queries.push(sql);
-        if (harness.fail && sql.includes(harness.fail)) {
-          harness.fail = '';
-          throw new Error('injected storage failure');
-        }
-      })
-    )
-  };
-});
+const { composerStorage } = await vi.hoisted(() => import('../../../tests/helpers/composerStorage'));
+const harness = composerStorage('wz-poll-journal-', 'injected storage failure');
+const legacyStorage = new Map<string, string>();
+vi.mock('expo-sqlite', () => ({ openDatabaseAsync: vi.fn(harness.openDatabaseAsync) }));
 
 vi.mock('@react-native-async-storage/async-storage', async () =>
-  (await import('../../../tests/helpers/storageMocks')).createMemoryAsyncStorage(harness.legacy)
+  (await import('../../../tests/helpers/storageMocks')).createMemoryAsyncStorage(legacyStorage)
 );
 
 const identity = 'nodeseek:fixture';
@@ -37,26 +15,17 @@ const fingerprint = '0123456789abcdef';
 const entry = (localId: string, remoteId: string | null = '301') => ({ localId, fingerprint, remoteId });
 const legacyKey = (account = identity) => `wz:composer:nodeseek-polls:${encodeURIComponent(account)}`;
 const load = () => import('./nodeSeekPollJournal');
-const inspect = () => {
-  const db = new DatabaseSync(join(harness.directory, 'composer-journal.db'));
-  harness.connections.push(db);
-  return db;
-};
+const inspect = () => harness.inspect('composer-journal.db');
 
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
-  harness.legacy.clear();
-  harness.queries = [];
-  harness.fail = '';
-  harness.directory = mkdtempSync(join(tmpdir(), 'wz-poll-journal-'));
+  legacyStorage.clear();
+  harness.setup();
 });
-
 afterEach(() => {
   vi.unstubAllGlobals();
-  harness.connections.forEach((db) => db.close());
-  harness.connections.length = 0;
-  rmSync(harness.directory, { recursive: true, force: true });
+  harness.dispose();
 });
 
 describe('NodeSeek poll journal', () => {
@@ -81,8 +50,8 @@ describe('NodeSeek poll journal', () => {
   it('keeps the newer committed id when another connection finishes migration before a stale legacy read', async () => {
     const original = entry('poll_migration_race', null);
     const snapshot = JSON.stringify([original]);
-    harness.legacy.set(legacyKey(), snapshot);
-    harness.legacy.set(legacyKey('nodeseek:other'), '{broken');
+    legacyStorage.set(legacyKey(), snapshot);
+    legacyStorage.set(legacyKey('nodeseek:other'), '{broken');
     const storage = (await import('@react-native-async-storage/async-storage')).default;
     const delayed = Promise.withResolvers<string>();
     vi.mocked(storage.getItem).mockImplementationOnce(() => delayed.promise);
@@ -98,7 +67,7 @@ describe('NodeSeek poll journal', () => {
     await expect(pending).resolves.toEqual({ ...original, remoteId: '999' });
     expect(inspect().prepare('SELECT remote_id FROM nodeseek_poll_journal').all()).toEqual([{ remote_id: '999' }]);
     expect(storage.removeItem).toHaveBeenCalledExactlyOnceWith(legacyKey());
-    expect(harness.legacy.get(legacyKey('nodeseek:other'))).toBe('{broken');
+    expect(legacyStorage.get(legacyKey('nodeseek:other'))).toBe('{broken');
   });
 
   it('runs the Android proof through real action and dispatch seams and reopens the in-flight claim without transport', async () => {
@@ -205,14 +174,14 @@ describe('NodeSeek poll journal', () => {
 
   it('commits legacy known and unknown entries before deleting just that account key', async () => {
     const legacy = [entry('poll_legacy_001'), entry('poll_legacy_002', null)];
-    harness.legacy.set(legacyKey(), JSON.stringify(legacy));
-    harness.legacy.set(legacyKey('nodeseek:other'), '{broken');
+    legacyStorage.set(legacyKey(), JSON.stringify(legacy));
+    legacyStorage.set(legacyKey('nodeseek:other'), '{broken');
     const storage = (await import('@react-native-async-storage/async-storage')).default;
     vi.mocked(storage.removeItem).mockImplementationOnce(async (key) => {
       const db = inspect();
       expect(db.prepare('SELECT COUNT(*) AS count FROM nodeseek_poll_journal').get()).toEqual({ count: 2 });
       expect(db.prepare('SELECT status FROM nodeseek_poll_migration').get()).toEqual({ status: 'cleanup_pending' });
-      harness.legacy.delete(key);
+      legacyStorage.delete(key);
     });
     const store = await load();
     await expect(store.readNodeSeekPollJournalEntry(identity, legacy[0]!.localId)).resolves.toEqual(legacy[0]);
@@ -220,18 +189,18 @@ describe('NodeSeek poll journal', () => {
       claimed: false,
       entry: { remoteId: null }
     });
-    expect(harness.legacy.has(legacyKey())).toBe(false);
-    expect(harness.legacy.get(legacyKey('nodeseek:other'))).toBe('{broken');
+    expect(legacyStorage.has(legacyKey())).toBe(false);
+    expect(legacyStorage.get(legacyKey('nodeseek:other'))).toBe('{broken');
     expect(inspect().prepare('SELECT status FROM nodeseek_poll_migration').get()).toEqual({ status: 'ready' });
   });
 
   it.each(['{broken', '{}', '[{}]', JSON.stringify([entry('poll_dup_0001'), entry('poll_dup_0001')])])(
     'keeps corrupt legacy data and blocks account writes: %s',
     async (raw) => {
-      harness.legacy.set(legacyKey(), raw);
+      legacyStorage.set(legacyKey(), raw);
       const store = await load();
       await expect(store.claimNodeSeekPollJournalEntry(identity, entry('poll_blocked_001'))).rejects.toThrow();
-      expect(harness.legacy.get(legacyKey())).toBe(raw);
+      expect(legacyStorage.get(legacyKey())).toBe(raw);
       expect(inspect().prepare('SELECT COUNT(*) AS count FROM nodeseek_poll_journal').get()).toEqual({ count: 0 });
       await expect(
         store.claimNodeSeekPollJournalEntry('nodeseek:other', entry('poll_other_001'))
@@ -243,10 +212,10 @@ describe('NodeSeek poll journal', () => {
 
   it('rolls back failed legacy migration and retries the original data on a fresh connection', async () => {
     const original = JSON.stringify([entry('poll_migration_01')]);
-    harness.legacy.set(legacyKey(), original);
+    legacyStorage.set(legacyKey(), original);
     harness.fail = 'INSERT INTO nodeseek_poll_migration';
     await expect((await load()).readNodeSeekPollJournalEntry(identity, 'poll_migration_01')).rejects.toThrow();
-    expect(harness.legacy.get(legacyKey())).toBe(original);
+    expect(legacyStorage.get(legacyKey())).toBe(original);
     expect(inspect().prepare('SELECT COUNT(*) AS count FROM nodeseek_poll_journal').get()).toEqual({ count: 0 });
     vi.resetModules();
     await expect((await load()).readNodeSeekPollJournalEntry(identity, 'poll_migration_01')).resolves.toEqual(
@@ -255,30 +224,30 @@ describe('NodeSeek poll journal', () => {
   });
 
   it('keeps the committed journal authoritative after legacy cleanup fails and never reimports stale data', async () => {
-    harness.legacy.set(legacyKey(), JSON.stringify([entry('poll_cleanup_001', null)]));
+    legacyStorage.set(legacyKey(), JSON.stringify([entry('poll_cleanup_001', null)]));
     const storage = (await import('@react-native-async-storage/async-storage')).default;
     vi.mocked(storage.removeItem).mockRejectedValueOnce(new Error('cleanup unavailable'));
     const store = await load();
     await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_cleanup_001')).resolves.toEqual(
       entry('poll_cleanup_001', null)
     );
-    expect(harness.legacy.has(legacyKey())).toBe(true);
+    expect(legacyStorage.has(legacyKey())).toBe(true);
     await store.saveNodeSeekPollJournalEntry(identity, entry('poll_cleanup_001', '999'));
     vi.resetModules();
     await expect((await load()).readNodeSeekPollJournalEntry(identity, 'poll_cleanup_001')).resolves.toEqual(
       entry('poll_cleanup_001', '999')
     );
-    expect(harness.legacy.has(legacyKey())).toBe(false);
+    expect(legacyStorage.has(legacyKey())).toBe(false);
   });
 
   it('blocks the current read when cleanup commit and rollback fail and restores committed intents after reopening', async () => {
     const known = entry('poll_cleanup_known');
     const pending = entry('poll_cleanup_pending', null);
-    harness.legacy.set(legacyKey(), JSON.stringify([known, pending]));
+    legacyStorage.set(legacyKey(), JSON.stringify([known, pending]));
     const storage = (await import('@react-native-async-storage/async-storage')).default;
     const { openDatabaseAsync } = await import('expo-sqlite');
     vi.mocked(storage.removeItem).mockImplementationOnce(async (key) => {
-      harness.legacy.delete(key);
+      legacyStorage.delete(key);
       const db = await vi.mocked(openDatabaseAsync).mock.results[0]!.value;
       const exec = db.execAsync.bind(db);
       vi.spyOn(db, 'execAsync').mockImplementation(async (sql) => {
@@ -306,8 +275,7 @@ describe('NodeSeek poll journal', () => {
       { local_id: known.localId, remote_id: known.remoteId },
       { local_id: pending.localId, remote_id: null }
     ]);
-    harness.connections.forEach((db) => db.close());
-    harness.connections.length = 0;
+    harness.closeConnections();
     vi.resetModules();
     const reopened = await load();
     await expect(reopened.readNodeSeekPollJournalEntry(identity, known.localId)).resolves.toEqual(known);
@@ -320,7 +288,7 @@ describe('NodeSeek poll journal', () => {
 
   it('does not clear legacy storage when the independent committed-data verification fails', async () => {
     const original = JSON.stringify([entry('poll_verify_0001')]);
-    harness.legacy.set(legacyKey(), original);
+    legacyStorage.set(legacyKey(), original);
     const storage = (await import('@react-native-async-storage/async-storage')).default;
     const remove = vi.mocked(storage.removeItem);
     const store = await load();
@@ -329,18 +297,18 @@ describe('NodeSeek poll journal', () => {
     open.mockImplementationOnce(open.getMockImplementation()!).mockRejectedValueOnce(new Error('verification failed'));
     await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_verify_0001')).rejects.toThrow();
     expect(remove).not.toHaveBeenCalled();
-    expect(harness.legacy.get(legacyKey())).toBe(original);
+    expect(legacyStorage.get(legacyKey())).toBe(original);
   });
 
   it('blocks a corrupt committed intent without falling back to a legacy snapshot', async () => {
     const store = await load();
     await store.saveNodeSeekPollJournalEntry(identity, entry('poll_corrupt_001'));
-    harness.legacy.set(legacyKey(), JSON.stringify([entry('poll_corrupt_001')]));
+    legacyStorage.set(legacyKey(), JSON.stringify([entry('poll_corrupt_001')]));
     inspect().exec("UPDATE nodeseek_poll_journal SET remote_id='invalid'");
     await expect(store.claimNodeSeekPollJournalEntry(identity, entry('poll_corrupt_001'))).rejects.toThrow('损坏');
     await expect(store.readNodeSeekPollJournalEntry(identity, 'poll_corrupt_001')).rejects.toThrow('损坏');
     await expect(store.saveNodeSeekPollJournalEntry(identity, entry('poll_corrupt_001'))).rejects.toThrow('损坏');
-    expect(harness.legacy.has(legacyKey())).toBe(true);
+    expect(legacyStorage.has(legacyKey())).toBe(true);
   });
 
   it('retains pending and known entries when another module opens its own connection', async () => {

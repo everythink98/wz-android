@@ -2,7 +2,7 @@ import type { Source, SessionSource } from '@/domain/forum/sourceCatalog';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Fetcher } from '@/platform/network/request';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import type { ReadGateway } from '@/sources/readGateway';
+import type { TopicReadGateway } from '@/sources/readGateway';
 import type { ReaderView, ReaderCommand } from '@/domain/reader/readerRecordState';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { LinuxDoPacketAuthorization, RequestAccountRecheck } from '@/domain/session/sessionContracts';
@@ -27,7 +27,7 @@ export type TopicRouteRuntimeValue = {
     nodeSeekUserId: number | null;
     onSessionExpired: (source: SessionSource, requestSessionEpoch: number) => void;
     requestAccountRecheck: RequestAccountRecheck;
-    readGateway: ReadGateway;
+    readGateway: TopicReadGateway;
     reconcileAccountStatus: (source: SessionSource) => Promise<unknown>;
     openLogin: (site: SessionSource, message?: string) => void;
     requestNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
@@ -35,7 +35,8 @@ export type TopicRouteRuntimeValue = {
       message?: string,
       request?: LinuxDoVerificationRequest
     ) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
+    showYaohuoLogin: (message?: string) => void;
+    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   appActive: boolean;
   contentWidth: number;

@@ -1,3 +1,4 @@
+import { readyToolbar } from '../../helpers/composerToolbar';
 import '../nativeHostMocks';
 import { composerHostMessages } from '../composerHostMessages';
 import { AppDialog } from '@/ui/controls/appDialog';
@@ -6,6 +7,7 @@ import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals
 import * as DocumentPicker from 'expo-document-picker';
 import { cleanup, within } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
+import { webViewMessage } from '../../helpers/nativeEvents';
 import { pressLabels, pressTexts, act, fireEvent, render, waitFor } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -24,6 +26,7 @@ import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
 import { replyImageMarkupForSource } from '@/sources/imageUpload';
 import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import { nonEmptyRichSnapshot } from './replySnapshot';
+import { pressTogether, sendEditorMessage } from './composerEvents';
 
 jest.mock('react-native-reanimated', () => {
   const actual = jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated');
@@ -74,8 +77,9 @@ async function waitForEditorFocus(view: Rendered) {
 async function bridge(view: Rendered, type: string, payload: unknown) {
   const documentEpoch = composerHostMessages(view).findLast((message) => message.type === 'INIT')?.payload
     .documentEpoch;
-  await fireEvent(view.getByTestId('structured-composer-webview', { includeHiddenElements: true }), 'message', {
-    nativeEvent: { data: JSON.stringify({ type, payload: { documentEpoch, ...(payload as object) } }) }
+  await sendEditorMessage(view.getByTestId('structured-composer-webview', { includeHiddenElements: true }), type, {
+    documentEpoch,
+    ...(payload as object)
   });
 }
 async function ready(view: Rendered) {
@@ -83,6 +87,36 @@ async function ready(view: Rendered) {
   await waitFor(() => expect(composerHostMessages(view).some((message) => message.type === 'INIT')).toBe(true));
   await bridge(view, 'READY', { revision: 0 });
   await waitForEditorFocus(view);
+}
+function snapshotRequest(view: Rendered) {
+  const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
+  expect(request).toBeDefined();
+  return request!;
+}
+
+const failures = [
+  { outcome: 'network-error', error: 'Mock network offline' },
+  { outcome: 'rejected', error: 'Mock rejected' },
+  { outcome: 'unconfirmed', error: 'Mock unconfirmed' }
+] as const;
+const failureCases = (['nodeseek', 'linuxdo', 'yaohuo'] as const).flatMap((source) =>
+  failures.map((failure) => ({ source, ...failure }))
+);
+
+async function submitAndWaitForWrite(
+  view: Rendered,
+  transport: ComposerTransport,
+  markdown = COMPOSER_DRAFT,
+  label = '发送回复',
+  revision = 1
+) {
+  await submit(view, markdown, label, revision);
+  await waitFor(() => expect(transport.requests).toHaveLength(1));
+}
+
+async function releaseAndWaitForIdle(view: Rendered, transport: ComposerTransport) {
+  await act(async () => transport.release());
+  await waitFor(() => expect(composerProofState(view).busy).toBe(false));
 }
 async function submit(
   view: Rendered,
@@ -100,40 +134,15 @@ async function answerSubmissionSnapshot(
   revision = 1,
   validationIssues: { code: string; message: string }[] = []
 ) {
-  const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
-  expect(request).toBeDefined();
+  const request = snapshotRequest(view);
   await bridge(view, 'SNAPSHOT', {
-    requestId: request!.payload.requestId,
-    snapshot: {
-      revision,
-      markdown,
-      mode: 'rich',
-      isEmpty: !markdown.trim(),
-      validationIssues,
-      pendingNodeSeekPolls: []
-    }
+    requestId: request.payload.requestId,
+    snapshot: { ...nonEmptyRichSnapshot(revision, markdown), isEmpty: !markdown.trim(), validationIssues }
   });
 }
 async function showYaohuoReplyToolbar(view: Rendered) {
   await bridge(view, 'TOOLBAR_STATE', {
-    state: {
-      mode: 'rich',
-      builder: null,
-      heading: 0,
-      bold: false,
-      italic: false,
-      underline: false,
-      strike: false,
-      code: false,
-      codeBlock: false,
-      blockquote: false,
-      bulletList: false,
-      orderedList: false,
-      taskList: false,
-      table: false,
-      link: false,
-      imageBusy: false
-    }
+    state: readyToolbar
   });
 }
 function sheetOpen(view: Rendered) {
@@ -165,6 +174,17 @@ describe('composer submission through the production controller and sheet', () =
     await cleanup();
     await act(async () => transports.splice(0).forEach((transport) => transport.dispose()));
     jest.restoreAllMocks();
+  });
+  it('reports the draft to the device observer without laying it out again behind the editor', async () => {
+    const transport = createComposerTransport('success');
+    transports.push(transport);
+    const observe = jest.fn();
+    const view = await render(<TopicSubmissionFixture transport={transport} observe={observe} />, {
+      wrapper: QueryTestWrapper
+    });
+    await pressTexts(view, '填入测试草稿');
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ content: COMPOSER_DRAFT }));
+    expect(view.queryByText(/Local mock reply/)).toBeNull();
   });
   it('provides the real Yaohuo upload response through the isolated composer fixture', async () => {
     const transport = createComposerTransport('success', false, 0, true);
@@ -243,7 +263,7 @@ describe('composer submission through the production controller and sheet', () =
     const { view, transport } = await open('linuxdo', 'success', true, 'floor');
     const body = COMPOSER_DRAFT + '末字。';
     await fireEvent.press(view.getByLabelText('发送回复'));
-    const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
+    const request = snapshotRequest(view);
     expect(transport.requests).toHaveLength(0);
     expect(request.payload.submission).toEqual({
       documentEpoch: composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload.documentEpoch
@@ -266,19 +286,22 @@ describe('composer submission through the production controller and sheet', () =
       view.getByTestId('structured-composer-webview', { includeHiddenElements: true }).props.onMessage({
         nativeEvent: { data: JSON.stringify({ type: 'SNAPSHOT', payload }) }
       });
-      return true;
+      return 'completed';
     });
     await view.rerender(<TopicSubmissionFixture source="linuxdo" entry="floor" transport={transport} />);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     await act(async () => transport.release());
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false });
   });
   it.each(['nodeseek', 'linuxdo'] as const)(
-    '%s confirms through HTTP, clears the document and reopens empty',
+    '%s confirms through HTTP and isolates the next draft from the submitted document',
     async (source) => {
       const { view, transport } = await open(source);
+      const receive = view.getByTestId('structured-composer-webview').props.onMessage;
+      const documentEpoch = composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload
+        .documentEpoch;
+      const lateSnapshot = { documentEpoch, snapshot: nonEmptyRichSnapshot(3, '上次回复的延迟快照') };
       await submit(view);
       await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
       expect(transport.requests).toHaveLength(1);
@@ -290,6 +313,12 @@ describe('composer submission through the production controller and sheet', () =
       await ready(view);
       expect(composerProofState(view).content).toBe('');
       expect(composerProofState(view).visible).toBe(true);
+      await bridge(view, 'SNAPSHOT', { snapshot: nonEmptyRichSnapshot(1, '下一条草稿') });
+      expect(composerProofState(view).content).toBe('下一条草稿');
+      await act(() => receive(webViewMessage({ type: 'SNAPSHOT', payload: lateSnapshot })));
+      expect(composerProofState(view).content).toBe('下一条草稿');
+      await bridge(view, 'SNAPSHOT', lateSnapshot);
+      expect(composerProofState(view).content).toBe('下一条草稿');
     }
   );
   const justTyped = COMPOSER_DRAFT + ' 最新输入';
@@ -364,8 +393,7 @@ describe('composer submission through the production controller and sheet', () =
     async (source) => {
       const { view, transport } = await open(source, 'success', true, 'floor');
       const refresh = jest.spyOn(transport, 'refresh');
-      await submit(view, COMPOSER_DRAFT, '发送回复', 76);
-      await waitFor(() => expect(transport.requests).toHaveLength(1));
+      await submitAndWaitForWrite(view, transport, COMPOSER_DRAFT, '发送回复', 76);
       await bridge(view, 'STATE_CHANGED', {
         revision: 77,
         mode: 'rich',
@@ -392,11 +420,10 @@ describe('composer submission through the production controller and sheet', () =
     'closes a confirmed linux.do floor reply before refresh ends in %s',
     async (outcome) => {
       const { view, transport } = await open('linuxdo', 'success', true, 'floor');
-      const windowRead = Promise.withResolvers<boolean>();
+      const windowRead = Promise.withResolvers<'completed'>();
       const refresh = jest.spyOn(transport, 'refresh').mockReturnValue(windowRead.promise);
       await view.rerender(<TopicSubmissionFixture source="linuxdo" entry="floor" transport={transport} />);
-      await submit(view);
-      await waitFor(() => expect(transport.requests).toHaveLength(1));
+      await submitAndWaitForWrite(view, transport);
       expect(new URLSearchParams(transport.requests[0]!.body).get('reply_to_post_number')).toBe('2');
       expect(refresh).not.toHaveBeenCalled();
       await act(async () => transport.release());
@@ -407,7 +434,7 @@ describe('composer submission through the production controller and sheet', () =
       } finally {
         await act(async () => {
           if (outcome === 'failure') windowRead.reject(new Error('Window read failed'));
-          else windowRead.resolve(true);
+          else windowRead.resolve('completed');
         });
       }
       await waitFor(() => expect(composerProofState(view).busy).toBe(false));
@@ -423,9 +450,8 @@ describe('composer submission through the production controller and sheet', () =
     async ({ source, entry }) => {
       const { view, transport } = await open(source, 'rejected', true, entry);
       const label = entry === 'edit' ? '保存编辑' : '发送回复';
-      await submit(view, justTyped, label);
-      await waitFor(() => expect(transport.requests).toHaveLength(1));
-      const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
+      await submitAndWaitForWrite(view, transport, justTyped, label);
+      const request = snapshotRequest(view);
       expect(request.payload.submission).toBeDefined();
       expect(composerProofState(view)).toEqual({ visible: true, content: justTyped, busy: true });
       await fireEvent.press(view.getByLabelText(label));
@@ -439,22 +465,21 @@ describe('composer submission through the production controller and sheet', () =
       expect(transport.confirmations).toBe(0);
     }
   );
-  it.each(
-    (['nodeseek', 'linuxdo', 'yaohuo'] as const).flatMap((source) =>
-      (['network-error', 'rejected', 'unconfirmed'] as const).map((outcome) => ({ source, outcome }))
-    )
-  )('$source retains the draft after $outcome and permits an explicit retry', async ({ source, outcome }) => {
-    const { view, transport } = await open(source, outcome);
-    await submit(view);
-    await waitFor(() => expect(view.getByTestId('composer-proof-notice').props.children).not.toBe(''));
-    expect(composerProofState(view)).toEqual({ visible: true, content: COMPOSER_DRAFT, busy: false });
-    expect(transport.requests).toHaveLength(1);
-    transport.outcome = 'success';
-    await submit(view);
-    await waitFor(() => expect(composerProofState(view).visible).toBe(false));
-    if (source === 'yaohuo') await waitForSheetUnmount(view);
-    expect(transport.requests).toHaveLength(2);
-  });
+  it.each(failureCases)(
+    '$source retains the draft after $outcome and permits an explicit retry',
+    async ({ source, outcome }) => {
+      const { view, transport } = await open(source, outcome);
+      await submit(view);
+      await waitFor(() => expect(view.getByTestId('composer-proof-notice').props.children).not.toBe(''));
+      expect(composerProofState(view)).toEqual({ visible: true, content: COMPOSER_DRAFT, busy: false });
+      expect(transport.requests).toHaveLength(1);
+      transport.outcome = 'success';
+      await submit(view);
+      await waitFor(() => expect(composerProofState(view).visible).toBe(false));
+      if (source === 'yaohuo') await waitForSheetUnmount(view);
+      expect(transport.requests).toHaveLength(2);
+    }
+  );
   it('settles a confirmed reply even if the subsequent refresh fails', async () => {
     const { view, transport } = await open('nodeseek', 'refresh-error');
     await submit(view);
@@ -480,8 +505,7 @@ describe('composer submission through the production controller and sheet', () =
     });
     expect(view.getByRole('button', { name: '经典表情，已选淡定' })).toBeTruthy();
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     const body = new URLSearchParams(transport.requests[0].body);
     expect(body.get('face')).toBe('淡定.gif');
     expect(body.get('content')).toBe(COMPOSER_DRAFT);
@@ -529,13 +553,7 @@ describe('composer submission through the production controller and sheet', () =
       await fireEvent.press(within(view.getByTestId('composer-toolbar')).getByRole('button', { name: '添加附件' }));
       await waitFor(() => expect(view.getByText('本地附件.txt')).toBeTruthy());
       if (scenario === 'rapid removal') {
-        const removeFirst = view.getByLabelText('移除附件 附件一.txt').props.onClick;
-        const removeSecond = view.getByLabelText('移除附件 附件二.txt').props.onClick;
-        await act(() => {
-          const press = { target: 1, currentTarget: 1, nativeEvent: {} };
-          removeFirst(press);
-          removeSecond(press);
-        });
+        await pressTogether(view.getByLabelText('移除附件 附件一.txt'), view.getByLabelText('移除附件 附件二.txt'));
         expect(view.queryByText('附件一.txt')).toBeNull();
         expect(view.queryByText('附件二.txt')).toBeNull();
       }
@@ -543,13 +561,7 @@ describe('composer submission through the production controller and sheet', () =
       expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
       expect(transport.requests).toHaveLength(0);
       if (scenario === 'remove then submit') {
-        const remove = view.getByLabelText('移除附件 本地附件.txt').props.onClick;
-        const send = view.getByLabelText('发送回复').props.onClick;
-        await act(() => {
-          const press = { target: 1, currentTarget: 1, nativeEvent: {} };
-          remove(press);
-          send(press);
-        });
+        await pressTogether(view.getByLabelText('移除附件 本地附件.txt'), view.getByLabelText('发送回复'));
         expect(view.queryByText('本地附件.txt')).toBeNull();
       } else await fireEvent.press(view.getByLabelText('发送回复'));
       if (scenario === 'snapshot') {
@@ -596,13 +608,7 @@ describe('composer submission through the production controller and sheet', () =
   );
   it('submits the notification option toggled in the same frame as Send', async () => {
     const { view, transport } = await open('yaohuo');
-    const toggle = view.getByRole('checkbox', { name: '是否通知楼主' }).props.onClick;
-    const send = view.getByLabelText('发送回复').props.onClick;
-    await act(() => {
-      const press = { target: 1, currentTarget: 1, nativeEvent: {} };
-      toggle(press);
-      send(press);
-    });
+    await pressTogether(view.getByRole('checkbox', { name: '是否通知楼主' }), view.getByLabelText('发送回复'));
     expect(view.getByRole('checkbox', { name: '是否通知楼主' }).props.accessibilityState.checked).toBe(true);
     await answerSubmissionSnapshot(view);
     await waitFor(() => expect(transport.requests).toHaveLength(1));
@@ -699,8 +705,7 @@ describe('composer submission through the production controller and sheet', () =
   });
   it.each(['reply', 'edit'] as const)('does not settle a newer session after an old %s confirmation', async (entry) => {
     const { view, transport } = await open('nodeseek', 'success', true, entry);
-    await submit(view, COMPOSER_DRAFT, entry === 'edit' ? '保存编辑' : '发送回复');
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport, COMPOSER_DRAFT, entry === 'edit' ? '保存编辑' : '发送回复');
     await submit(view, COMPOSER_DRAFT, entry === 'edit' ? '取消编辑' : '收起回复', 2);
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
     await fireEvent.press(view.getByText('打开空白回复'));
@@ -708,18 +713,15 @@ describe('composer submission through the production controller and sheet', () =
     await bridge(view, 'SNAPSHOT', {
       snapshot: nonEmptyRichSnapshot(3, 'new draft')
     });
-    await act(async () => transport.release());
-    await waitFor(() => expect(composerProofState(view).busy).toBe(false));
+    await releaseAndWaitForIdle(view, transport);
     expect(composerProofState(view)).toEqual({ visible: true, content: 'new draft', busy: false });
     expect(transport.requests).toHaveLength(1);
   });
   it('settles the original draft after leaving its route without reopening the composer', async () => {
     const { view, transport } = await open('nodeseek', 'success', true);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     await view.rerender(<TopicSubmissionFixture transport={transport} active={false} />);
-    await act(async () => transport.release());
-    await waitFor(() => expect(composerProofState(view).busy).toBe(false));
+    await releaseAndWaitForIdle(view, transport);
     expect(composerProofState(view).content).toBe('');
     expect(composerProofState(view).visible).toBe(false);
   });
@@ -766,9 +768,8 @@ describe('composer submission through the production controller and sheet', () =
     'releases the original %s private-message draft after a failed send (NOTIFY-02)',
     async (source) => {
       const { view, transport } = await openMessage(source, 'rejected', true);
-      await submit(view, justTyped);
-      await waitFor(() => expect(transport.requests).toHaveLength(1));
-      const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
+      await submitAndWaitForWrite(view, transport, justTyped);
+      const request = snapshotRequest(view);
       expect(request.payload.submission).toBeDefined();
       expect(view.getByRole('tab', { name: '源码' }).props.accessibilityState.disabled).toBe(true);
       await act(async () => transport.release());
@@ -801,51 +802,41 @@ describe('composer submission through the production controller and sheet', () =
     await submit(view);
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
   });
-  it.each(
-    (['nodeseek', 'linuxdo', 'yaohuo'] as const).flatMap((source) =>
-      (['network-error', 'rejected', 'unconfirmed'] as const).map((outcome) => ({ source, outcome }))
-    )
-  )('$source private message preserves the draft after $outcome until explicit retry', async ({ source, outcome }) => {
-    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const { view, transport } = await openMessage(source, outcome);
-    if (source === 'yaohuo') {
-      await fireEvent.press(view.getByLabelText('发送回复'));
-    } else await submit(view);
-    const error =
-      outcome === 'network-error'
-        ? 'Mock network offline'
-        : outcome === 'rejected'
-          ? 'Mock rejected'
-          : 'Mock unconfirmed';
-    await waitFor(() => expect(view.getByText(error)).toBeTruthy());
-    expect(sheetOpen(view)).toBe(true);
-    expect(transport.requests).toHaveLength(1);
-    transport.outcome = 'success';
-    if (source === 'yaohuo') {
-      expect(view.getByLabelText('私信回复内容').props.value).toBe(COMPOSER_DRAFT);
-      await fireEvent.press(view.getByLabelText('发送回复'));
-    } else await submit(view);
-    if (outcome === 'unconfirmed') {
+  it.each(failureCases)(
+    '$source private message preserves the draft after $outcome until explicit retry',
+    async ({ source, outcome, error }) => {
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
+      const { view, transport } = await openMessage(source, outcome);
+      const send = () => (source === 'yaohuo' ? fireEvent.press(view.getByLabelText('发送回复')) : submit(view));
+      await send();
+      await waitFor(() => expect(view.getByText(error)).toBeTruthy());
       expect(sheetOpen(view)).toBe(true);
-      expect(transport.requests.map((request) => request.body)).toEqual([COMPOSER_DRAFT]);
-      expect(transport.confirmations).toBe(0);
-      expect(alert).toHaveBeenCalledWith(
-        '私信可能已发送',
-        expect.any(String),
-        expect.any(Array),
-        expect.objectContaining({ onDismiss: expect.any(Function) })
-      );
-      const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '仍要重发');
-      expect(confirm).toBeDefined();
-      await act(async () => confirm?.onPress?.());
-    } else {
-      // This fixture's network failure happens before transport dispatch; real dispatched failures have a Route owner.
-      expect(alert).not.toHaveBeenCalled();
+      expect(transport.requests).toHaveLength(1);
+      transport.outcome = 'success';
+      if (source === 'yaohuo') expect(view.getByLabelText('私信回复内容').props.value).toBe(COMPOSER_DRAFT);
+      await send();
+      if (outcome === 'unconfirmed') {
+        expect(sheetOpen(view)).toBe(true);
+        expect(transport.requests.map((request) => request.body)).toEqual([COMPOSER_DRAFT]);
+        expect(transport.confirmations).toBe(0);
+        expect(alert).toHaveBeenCalledWith(
+          '私信可能已发送',
+          expect.any(String),
+          expect.any(Array),
+          expect.objectContaining({ onDismiss: expect.any(Function) })
+        );
+        const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '仍要重发');
+        expect(confirm).toBeDefined();
+        await act(async () => confirm?.onPress?.());
+      } else {
+        // This fixture's network failure happens before transport dispatch; real dispatched failures have a Route owner.
+        expect(alert).not.toHaveBeenCalled();
+      }
+      await waitFor(() => expect(sheetOpen(view)).toBe(false));
+      expect(transport.requests.map((request) => request.body)).toEqual([COMPOSER_DRAFT, COMPOSER_DRAFT]);
+      expect(transport.confirmations).toBe(1);
     }
-    await waitFor(() => expect(sheetOpen(view)).toBe(false));
-    expect(transport.requests.map((request) => request.body)).toEqual([COMPOSER_DRAFT, COMPOSER_DRAFT]);
-    expect(transport.confirmations).toBe(1);
-  });
+  );
   it.each(['cancel', 'review', 'dismiss', 'focus', 'scope'] as const)(
     'settles a private-message resend confirmation after %s without dispatching stale actions',
     async (exit) => {
@@ -900,8 +891,7 @@ describe('composer submission through the production controller and sheet', () =
   );
   it('isolates a pending private message when its conversation changes', async () => {
     const { view, transport } = await openMessage('nodeseek', 'success', true);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     await view.rerender(<MessageSubmissionFixture transport={transport} conversationId="10" />);
     await waitFor(() => expect(view.getByLabelText('发私信')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('发私信'));
@@ -916,8 +906,7 @@ describe('composer submission through the production controller and sheet', () =
   });
   it('blocks reopening a private-message editor while its original submission is pending', async () => {
     const { view, transport } = await openMessage('nodeseek', 'success', true);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     await submit(view, COMPOSER_DRAFT, '取消', 1);
     await waitFor(() => expect(sheetOpen(view)).toBe(false));
     expect(view.getByLabelText('继续编辑私信草稿').props.accessibilityState.disabled).toBe(true);
@@ -933,35 +922,31 @@ describe('composer submission through the production controller and sheet', () =
   });
   it('does not close or clear a different topic after an old confirmation', async () => {
     const { view, transport } = await open('nodeseek', 'success', true);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    await submitAndWaitForWrite(view, transport);
     await view.rerender(<TopicSubmissionFixture transport={transport} topicId="43" />);
     await pressTexts(view, '填入测试草稿', '打开测试回复');
-    await act(async () => transport.release());
-    await waitFor(() => expect(composerProofState(view).busy).toBe(false));
+    await releaseAndWaitForIdle(view, transport);
     expect(composerProofState(view).visible).toBe(true);
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
     await ready(view);
   });
   it.each(['nodeseek', 'linuxdo'] as const)('rechecks %s identity before clearing the draft', async (source) => {
     const { view, transport } = await open(source, 'success', true);
-    await submit(view);
-    await waitFor(() => expect(transport.requests).toHaveLength(1));
-    const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
+    await submitAndWaitForWrite(view, transport);
+    const request = snapshotRequest(view);
     await view.rerender(<TopicSubmissionFixture source={source} transport={transport} epoch={1} />);
-    await act(async () => transport.release());
-    await waitFor(() => expect(composerProofState(view).busy).toBe(false));
+    await releaseAndWaitForIdle(view, transport);
     expect(composerProofState(view)).toEqual({ visible: true, content: COMPOSER_DRAFT, busy: false });
     expect(view.getByTestId('composer-proof-notice').props.children).toBe('');
     expectReleased(view, request.payload.requestId);
     expect(transport.requests).toHaveLength(1);
   });
   it.each(['reply', 'private-message'] as const)(
-    'does not send a stale $entry if the input did not settle and permits an explicit retry',
+    'does not send a stale %s if the input did not settle and permits an explicit retry',
     async (entry) => {
       const { view, transport } = entry === 'reply' ? await open('linuxdo') : await openMessage('linuxdo');
       await fireEvent.press(view.getByLabelText('发送回复'));
-      const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT')!;
+      const request = snapshotRequest(view);
       await bridge(view, 'ERROR', {
         requestId: request.payload.requestId,
         revision: 1,

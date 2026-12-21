@@ -40,6 +40,7 @@ import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/Fo
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { TopicImageGallery } from './TopicImageGallery';
 import { highlightedCodeRuns, NativeTerminalReportHeader, TerminalText } from '../rendering/TerminalText';
+import { isMediaGroupRow } from '../model/topicListModel';
 import type { TopicRenderableContentRow } from '../model/topicOpeningPresentation';
 
 type TopicContentBlockProps = {
@@ -491,6 +492,7 @@ function ContentLeaf({
 
   const rendered = (
     <TopicContentPresentationProvider
+      mediaGroup={isMediaGroupRow(row)}
       continuation={row.type === 'richText' && row.prosePart ? row.prosePart : 'only'}
       previousSiblingTag={row.type === 'richText' ? row.previousSiblingTag : undefined}
       trimTrailing={trimTrailingBlockSpacing}

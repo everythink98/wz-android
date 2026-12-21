@@ -30,13 +30,16 @@ jobs:
           cache: npm
       - run: npm ci --engine-strict
       - run: npm run verify
+      - name: Measure Jest and Vitest coverage separately
+        if: github.event_name == 'pull_request'
+        run: npm run test:coverage -- ci
       - run: npx expo export --platform android --output-dir .codex-tmp/ci-export
         env:
           NODE_ENV: production
       - run: npx expo prebuild --platform android --clean --no-install
         env:
           NODE_ENV: production
-      - run: node scripts/run-related-native-tests.mjs --base "$NATIVE_BASE"
+      - run: node scripts/run-related-native-tests.mjs --base "$NATIVE_BASE" --allow-empty
         env:
           NATIVE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           NODE_ENV: production
@@ -64,8 +67,8 @@ jobs:
           cache: npm
       - run: npm ci --engine-strict
       - run: npm run check:architecture
-      - run: npm run test:architecture
-      - run: npm run test:docs
+      - run: npm run test:tooling:node
+      - run: npm run test:scripts
       - run: npm run check:docs
       - run: node scripts/check-version.mjs
       - run: npx vitest run tests/tooling

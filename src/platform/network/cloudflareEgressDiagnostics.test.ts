@@ -1,3 +1,4 @@
+import { pendingFetch } from '../../../tests/helpers/pendingFetch';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { createContext, runInContext } from 'node:vm';
 import { createRequire } from 'node:module';
@@ -11,6 +12,9 @@ import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 const TRACE_URL = 'https://linux.do/cdn-cgi/trace';
 const DOCUMENT_KEY = 'https://linux.do/:123';
 const BODY = 'fl=PRIVATE_SERVER\nip=203.0.113.42\nhttp=http/2\nua=PRIVATE_UA\n';
+
+const receipt = { type: 'linuxdo-egress-probe', id: 7, documentKey: DOCUMENT_KEY };
+const success = { ...receipt, result: 'success', status: 200, ip: '203.0.113.42', protocol: 'http/2' };
 
 function response(body = BODY, status = 200, url = TRACE_URL) {
   const result = new Response(body, { status, headers: { 'content-type': 'text/plain' } });
@@ -95,7 +99,7 @@ describe('Cloudflare verification egress diagnostics', () => {
   it.each(['success', 'http-error', 'timeout', 'cancel'] as const)(
     'settles its completion signal without exposing samples on %s',
     async (outcome) => {
-      const pending = vi.fn<Fetcher>(() => new Promise(() => undefined));
+      const pending = pendingFetch(false);
       const test = setup(
         outcome === 'timeout' || outcome === 'cancel'
           ? { native: pending, browser: pending }
@@ -173,16 +177,7 @@ describe('Cloudflare verification egress diagnostics', () => {
         isSameEgress: true
       })
     ]);
-    expect(test.messages[0]).toEqual({
-      type: 'linuxdo-egress-probe',
-      id: 7,
-      documentKey: DOCUMENT_KEY,
-      result: 'success',
-      failure: 'none',
-      status: 200,
-      ip: '203.0.113.42',
-      protocol: 'http/2'
-    });
+    expect(test.messages[0]).toEqual({ ...success, failure: 'none' });
     expect(JSON.stringify(test.events)).not.toMatch(/203\.0\.113|PRIVATE|ip=|ua=/);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -228,37 +223,32 @@ describe('Cloudflare verification egress diagnostics', () => {
     expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|198\.51\.100/);
   });
 
-  it('rejects foreign documents, stale receipts and malformed success results', async () => {
-    const foreign = setup({ origin: 'https://challenges.cloudflare.com', href: 'https://challenges.cloudflare.com/' });
+  it.each([
+    { origin: 'https://challenges.cloudflare.com', href: 'https://challenges.cloudflare.com/' },
+    { documentKey: 'https://linux.do/:122' },
+    { iframe: true },
+    { origin: 'https://linux.do', href: 'https://linux.do/latest', documentKey: 'https://linux.do/latest:124' },
+    { origin: 'https://cdk.linux.do', href: 'https://cdk.linux.do/login', documentKey: 'https://linux.do/latest:123' }
+  ])('rejects a foreign frame, origin or new document %j', async (page) => {
+    const test = setup(page);
     await vi.advanceTimersByTimeAsync(0);
-    expect(foreign.browser).not.toHaveBeenCalled();
-    expect(foreign.finishes()[0]).toMatchObject({
+    expect(test.browser).not.toHaveBeenCalled();
+    expect(test.finishes()[0]).toMatchObject({
       probeWebViewResult: 'invalid-response',
       probeWebViewFailure: 'document-mismatch'
     });
-    const wrongDocument = setup({ documentKey: 'https://linux.do/:122' });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(wrongDocument.browser).not.toHaveBeenCalled();
-    expect(wrongDocument.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
-    const frame = setup({ iframe: true });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(frame.browser).not.toHaveBeenCalled();
-    expect(frame.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
-    const test = setup({ browser: vi.fn(() => new Promise<Response>(() => {})) });
-    expect(test.probe.receive({ type: 'linuxdo-egress-probe', id: 6, documentKey: DOCUMENT_KEY })).toBe(false);
-    expect(test.probe.receive({ type: 'linuxdo-egress-probe', id: 7, documentKey: 'other' })).toBe(false);
-    expect(
-      test.probe.receive({
-        type: 'linuxdo-egress-probe',
-        id: 7,
-        documentKey: DOCUMENT_KEY,
-        result: 'success',
-        status: 200,
-        ip: '999.1.2.3',
-        failure: 'PRIVATE_FAILURE',
-        protocol: 'PRIVATE_PROTOCOL'
-      })
-    ).toBe(true);
+  });
+
+  it.each([
+    { ip: '999.1.2.3', failure: 'PRIVATE_FAILURE', protocol: 'PRIVATE_PROTOCOL' },
+    { ip: '999.1.2.3' },
+    { protocol: 'PRIVATE_PROTOCOL' },
+    { status: 403 }
+  ])('ignores stale receipts and rejects a malformed success %j', async (invalid) => {
+    const test = setup({ browser: pendingFetch(false) });
+    expect(test.probe.receive({ ...receipt, id: 6 })).toBe(false);
+    expect(test.probe.receive({ ...receipt, documentKey: 'other' })).toBe(false);
+    expect(test.probe.receive({ ...success, ...invalid })).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(test.finishes()[0]).toMatchObject({
       probeWebViewResult: 'invalid-response',
@@ -293,15 +283,8 @@ describe('Cloudflare verification egress diagnostics', () => {
   });
 
   it('bounds both channels with one deadline, aborts pending IO and ignores late success', async () => {
-    let resolveNative!: (value: Response) => void;
-    const native = vi.fn(
-      (_url: string, _init?: RequestInit) =>
-        new Promise<Response>((resolve) => {
-          resolveNative = resolve;
-        })
-    );
-    const browser = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}));
-    const test = setup({ native, browser });
+    const native = Promise.withResolvers<Response>();
+    const test = setup({ native: vi.fn(() => native.promise), browser: pendingFetch(false) });
     await vi.advanceTimersByTimeAsync(5000);
     expect(test.finishes()[0]).toMatchObject({
       probeNativeResult: 'timeout',
@@ -311,18 +294,10 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeNativeDurationMs: 5000,
       probeWebViewDurationMs: 5000
     });
-    expect(native.mock.calls[0][1]?.signal?.aborted).toBe(true);
-    expect(browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
-    resolveNative(response());
-    test.probe.receive({
-      type: 'linuxdo-egress-probe',
-      id: 7,
-      documentKey: DOCUMENT_KEY,
-      result: 'success',
-      status: 200,
-      ip: '203.0.113.42',
-      protocol: 'http/2'
-    });
+    expect(test.native.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(test.browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    native.resolve(response());
+    test.probe.receive(success);
     await vi.advanceTimersByTimeAsync(0);
     expect(test.finishes()).toHaveLength(1);
     expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
@@ -330,8 +305,7 @@ describe('Cloudflare verification egress diagnostics', () => {
   });
 
   it('cancels a mounted probe without affecting already completed samples', async () => {
-    const browser = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}));
-    const test = setup({ browser });
+    const test = setup({ browser: pendingFetch(false) });
     await vi.advanceTimersByTimeAsync(0);
     test.probe.cancel('navigation');
     test.probe.cancel();
@@ -344,7 +318,7 @@ describe('Cloudflare verification egress diagnostics', () => {
         probeCancelReason: 'navigation'
       })
     ]);
-    expect(browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(test.browser.mock.calls[0][1]?.signal?.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -439,7 +413,7 @@ describe('Cloudflare verification egress diagnostics', () => {
     expect(test.probe.snapshot().fields).not.toHaveProperty('probeCancelReason');
   });
 
-  it('allows same-document SPA URL changes with matching timeOrigin while rejecting new timeOrigin or foreign origin', async () => {
+  it('allows same-document SPA URL changes with matching timeOrigin', async () => {
     const spa = setup({
       origin: 'https://linux.do',
       href: 'https://linux.do/',
@@ -458,21 +432,5 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeWebViewFailure: 'none',
       isSameEgress: true
     });
-    const reloaded = setup({
-      origin: 'https://linux.do',
-      href: 'https://linux.do/latest',
-      documentKey: 'https://linux.do/latest:124'
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(reloaded.browser).not.toHaveBeenCalled();
-    expect(reloaded.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
-    const foreign = setup({
-      origin: 'https://cdk.linux.do',
-      href: 'https://cdk.linux.do/login',
-      documentKey: 'https://linux.do/latest:123'
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(foreign.browser).not.toHaveBeenCalled();
-    expect(foreign.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
   });
 });

@@ -1,3 +1,4 @@
+import { unexpectedFetch } from '../helpers/unexpectedFetch';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -151,7 +152,7 @@ describe('production startup Metro transform', () => {
     const loads = new Set<string>();
     let task: (() => Promise<unknown>) | undefined;
     const settings = { contentSources: { nodeseek: true } };
-    const access = { identityKey: 'nodeseek:7', userId: '7' };
+    const access = { fetcher: unexpectedFetch, identityKey: 'nodeseek:7', userId: '7' };
     const snapshot: AccountSessionSnapshot = {
       site: 'nodeseek',
       status: 'logged-in',
@@ -241,7 +242,7 @@ describe('production startup Metro transform', () => {
     expect(deferred.every((name) => loads.has(name))).toBe(true);
   });
 
-  it('keeps diagnostic, task, notification and root registration ordered and configures Splash before rendering', async () => {
+  it('starts diagnostics before loading App and keeps the splash visible through root registration', async () => {
     const files = [
       'index.ts',
       'App.tsx',
@@ -274,7 +275,10 @@ describe('production startup Metro transform', () => {
         installMessageNotificationHandler: () => events.push('handler')
       },
       './diagnosticFileStore': { initializeDiagnosticFileLogging: () => events.push('diagnostics') },
-      './startupTiming': { setStartupTimingRecorder: vi.fn(), recordStartupPhase: vi.fn() },
+      './startupTiming': {
+        setStartupTimingRecorder: () => events.push('timing-installed'),
+        recordStartupPhase: (phase: string) => events.push(phase)
+      },
       './nativeDiagnosticJournal': { nativeDiagnosticJournal: () => null }
     };
     const cache = new Map<string, ModuleExports>();
@@ -286,26 +290,31 @@ describe('production startup Metro transform', () => {
           : name;
       const file = files.find((entry) => entry === `${relative}.ts` || entry === `${relative}.tsx`);
       if (file) {
-        if (!cache.has(file))
+        if (!cache.has(file)) {
+          if (file === 'App.tsx') events.push('app-import');
           cache.set(
             file,
             evaluate(modules.get(file)!, (dependency) => load(dependency, file))
           );
+        }
         return cache.get(file)!;
       }
       if (name.startsWith('@babel/runtime/')) return nativeRequire(name);
       return stubs[name] || {};
     };
     load('./index');
-    expect(events.filter((event) => !event.startsWith('splash-'))).toEqual([
+    expect(events).toEqual([
       'diagnostics',
+      'timing-installed',
+      'js-entry',
+      'app-import',
       'task',
+      'splash-prevent',
+      'splash-options',
       'NewTopicSubscription',
       'handler',
       'root'
     ]);
-    expect(events.filter((event) => event.startsWith('splash-'))).toEqual(['splash-prevent', 'splash-options']);
-    expect(events.indexOf('splash-options')).toBeLessThan(events.indexOf('root'));
     expect(hide).not.toHaveBeenCalled();
   });
 });

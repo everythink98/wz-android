@@ -12,10 +12,20 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { force: true, recursive: true })));
 });
 
+async function docsRoot(prefix) {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  temporaryDirectories.push(root);
+  await mkdir(path.join(root, 'docs'));
+  return root;
+}
+
+function assertOnlyError(errors, pattern) {
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], pattern);
+}
+
 async function createFixture(markdown) {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'wz-check-docs-'));
-  temporaryDirectories.push(rootDir);
-  await mkdir(path.join(rootDir, 'docs'));
+  const rootDir = await docsRoot('wz-check-docs-');
   await mkdir(path.join(rootDir, 'android'));
   await mkdir(path.join(rootDir, 'src'));
   await writeFile(path.join(rootDir, 'README.md'), '# fixture\n');
@@ -43,20 +53,14 @@ test('allows documented build output paths before generated files exist', async 
   await mkdir(path.join(rootDir, 'dist'));
   await mkdir(path.join(rootDir, 'node_modules'));
 
-  const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);
-
-  assert.deepEqual(errors, []);
+  assert.deepEqual(findBrokenDocReferences(rootDir, ['docs/guide.md']), []);
 });
 
 test('reports broken relative Markdown links', async () => {
   const rootDir = await createFixture(
     ['[existing](../README.md)', '[missing](missing.md)', '[external](https://example.com/docs)'].join('\n')
   );
-
-  const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:2.*missing\.md/);
+  assertOnlyError(findBrokenDocReferences(rootDir, ['docs/guide.md']), /docs\/guide\.md:2.*missing\.md/);
 });
 
 test('reports broken backticked repository paths without requiring local-only files', async () => {
@@ -72,36 +76,23 @@ test('reports broken backticked repository paths without requiring local-only fi
   );
 
   await mkdir(path.join(rootDir, '.codex-tmp'));
-  const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:2.*src\/missing\.ts/);
+  assertOnlyError(findBrokenDocReferences(rootDir, ['docs/guide.md']), /docs\/guide\.md:2.*src\/missing\.ts/);
 });
 
 test('reports a broken backticked repository file at the repository root', async () => {
   const rootDir = await createFixture('Missing root file: `MISSING.md`.\n');
-
-  const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*MISSING\.md/);
+  assertOnlyError(findBrokenDocReferences(rootDir, ['docs/guide.md']), /docs\/guide\.md:1.*MISSING\.md/);
 });
 
 test('reports a broken repository path inside a fenced test command', async () => {
   const rootDir = await createFixture(
     ['```powershell', 'npm test -- src/existing.ts src/missing.test.ts', '```'].join('\n')
   );
-
-  const errors = findBrokenDocReferences(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:2.*src\/missing\.test\.ts/);
+  assertOnlyError(findBrokenDocReferences(rootDir, ['docs/guide.md']), /docs\/guide\.md:2.*src\/missing\.test\.ts/);
 });
 
 test('discovers only existing markdown files dynamically both outside git and in git repos', async () => {
-  const nonGitRoot = await mkdtemp(path.join(os.tmpdir(), 'wz-discover-nongit-'));
-  temporaryDirectories.push(nonGitRoot);
-  await mkdir(path.join(nonGitRoot, 'docs'));
+  const nonGitRoot = await docsRoot('wz-discover-nongit-');
   await mkdir(path.join(nonGitRoot, 'node_modules', 'pkg'), { recursive: true });
   await mkdir(path.join(nonGitRoot, 'memory'));
   await writeFile(path.join(nonGitRoot, 'AGENTS.md'), '# Minimal rules\n');
@@ -111,9 +102,7 @@ test('discovers only existing markdown files dynamically both outside git and in
 
   assert.deepEqual(discoverMarkdownFiles(nonGitRoot), ['AGENTS.md', 'docs/domain-contracts.md']);
 
-  const gitRoot = await mkdtemp(path.join(os.tmpdir(), 'wz-discover-git-'));
-  temporaryDirectories.push(gitRoot);
-  await mkdir(path.join(gitRoot, 'docs'));
+  const gitRoot = await docsRoot('wz-discover-git-');
   await mkdir(path.join(gitRoot, 'memory'));
   await writeFile(path.join(gitRoot, '.gitignore'), 'docs/emulator-baseline.md\nmemory/\n');
   await writeFile(path.join(gitRoot, 'AGENTS.md'), '# Minimal root only\n');
@@ -129,9 +118,7 @@ test('discovers only existing markdown files dynamically both outside git and in
 });
 
 test('discovers and validates tracked Chinese markdown files under default git core.quotepath while excluding gitignored local docs', async () => {
-  const gitRoot = await mkdtemp(path.join(os.tmpdir(), 'wz-discover-git-cjk-'));
-  temporaryDirectories.push(gitRoot);
-  await mkdir(path.join(gitRoot, 'docs'));
+  const gitRoot = await docsRoot('wz-discover-git-cjk-');
   await mkdir(path.join(gitRoot, 'memory'));
   await writeFile(path.join(gitRoot, '.gitignore'), 'docs/emulator-baseline.md\nmemory/\n');
   await writeFile(path.join(gitRoot, 'AGENTS.md'), '# Rules\n');
@@ -146,23 +133,14 @@ test('discovers and validates tracked Chinese markdown files under default git c
   const discovered = discoverMarkdownFiles(gitRoot);
   assert.deepEqual(discovered, ['AGENTS.md', '发布指南.md']);
 
-  const errors = findBrokenDocReferences(gitRoot, discovered);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /^发布指南\.md:1 引用不存在：docs\/missing\.md$/);
+  assertOnlyError(findBrokenDocReferences(gitRoot, discovered), /^发布指南\.md:1 引用不存在：docs\/missing\.md$/);
 });
 
 async function createKnowledgeFixture({ productMap, markdown, cleanupMap, packageScripts }) {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'wz-knowledge-contract-'));
-  temporaryDirectories.push(rootDir);
-  await mkdir(path.join(rootDir, 'docs'));
-  if (productMap !== undefined) {
-    await writeFile(path.join(rootDir, 'docs', 'product-map.md'), productMap);
-  }
-  if (markdown !== undefined) {
-    await writeFile(path.join(rootDir, 'docs', 'guide.md'), markdown);
-  }
-  if (cleanupMap !== undefined) {
-    await writeFile(path.join(rootDir, 'docs', 'code-cleanup-map.md'), cleanupMap);
+  const rootDir = await docsRoot('wz-knowledge-contract-');
+  const files = { 'product-map.md': productMap, 'guide.md': markdown, 'code-cleanup-map.md': cleanupMap };
+  for (const [file, text] of Object.entries(files)) {
+    if (text !== undefined) await writeFile(path.join(rootDir, 'docs', file), text);
   }
   if (packageScripts !== undefined) {
     await writeFile(path.join(rootDir, 'package.json'), JSON.stringify({ scripts: packageScripts }));
@@ -174,11 +152,7 @@ test('validates capability references against the typed registry without requiri
   const rootDir = await createKnowledgeFixture({
     markdown: 'Valid: `FEED-01` `ACCOUNT-02/03` `RELEASE-01`. Invalid: `FEED-99`.\n'
   });
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*FEED-99.*不存在/);
+  assertOnlyError(findKnowledgeContractErrors(rootDir, ['docs/guide.md']), /docs\/guide\.md:1.*FEED-99.*不存在/);
 });
 
 test('reports duplicate capability definitions in docs/product-map.md when present', async () => {
@@ -190,9 +164,7 @@ test('reports duplicate capability definitions in docs/product-map.md when prese
 });
 
 test('reports duplicate capability definitions in the registry list', async () => {
-  const rootDir = await createKnowledgeFixture({
-    markdown: '`FEED-01`\n'
-  });
+  const rootDir = await createKnowledgeFixture({ markdown: '`FEED-01`\n' });
 
   assert.match(
     findKnowledgeContractErrors(rootDir, ['docs/guide.md'], { capabilityIds: ['FEED-01', 'FEED-01'] }).join('\n'),
@@ -205,46 +177,36 @@ test('reports tracked Markdown references to undefined npm scripts without produ
     markdown: ['Run npm run verify.', '运行 npm run missing。', '`npm run verify`'].join('\n'),
     packageScripts: { verify: 'echo ok' }
   });
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md']);
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:2.*npm script missing.*不存在/);
+  assertOnlyError(
+    findKnowledgeContractErrors(rootDir, ['docs/guide.md']),
+    /docs\/guide\.md:2.*npm script missing.*不存在/
+  );
 });
 
 test('reports unknown capability references including shorthand without parsing scenario or historical REG ids', async () => {
-  const rootDir = await createKnowledgeFixture({
-    markdown: '`ACCOUNT-01/99` `LIVE-ACCOUNT-99` `REG-ACCOUNT-001`\n'
-  });
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md'], { capabilityIds: ['ACCOUNT-01'] });
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*ACCOUNT-99.*不存在/);
+  const rootDir = await createKnowledgeFixture({ markdown: '`ACCOUNT-01/99` `LIVE-ACCOUNT-99` `REG-ACCOUNT-001`\n' });
+  assertOnlyError(
+    findKnowledgeContractErrors(rootDir, ['docs/guide.md'], { capabilityIds: ['ACCOUNT-01'] }),
+    /docs\/guide\.md:1.*ACCOUNT-99.*不存在/
+  );
 });
 
 test('reports unknown capability references in cross-family shorthand', async () => {
-  const rootDir = await createKnowledgeFixture({
-    markdown: '`ACCOUNT-01/FEED-99`\n'
-  });
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md'], {
-    capabilityIds: ['FEED-01', 'ACCOUNT-01']
-  });
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*FEED-99.*不存在/);
+  const rootDir = await createKnowledgeFixture({ markdown: '`ACCOUNT-01/FEED-99`\n' });
+  assertOnlyError(
+    findKnowledgeContractErrors(rootDir, ['docs/guide.md'], {
+      capabilityIds: ['FEED-01', 'ACCOUNT-01']
+    }),
+    /docs\/guide\.md:1.*FEED-99.*不存在/
+  );
 });
 
 test('ignores technical identifiers and validates capability numbers of any length', async () => {
-  const rootDir = await createKnowledgeFixture({
-    markdown: '`API-35` `UTF-16` `ACCOUNT-100` `ACCOUNT-999`\n'
-  });
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md'], { capabilityIds: ['ACCOUNT-100'] });
-
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*ACCOUNT-999.*不存在/);
+  const rootDir = await createKnowledgeFixture({ markdown: '`API-35` `UTF-16` `ACCOUNT-100` `ACCOUNT-999`\n' });
+  assertOnlyError(
+    findKnowledgeContractErrors(rootDir, ['docs/guide.md'], { capabilityIds: ['ACCOUNT-100'] }),
+    /docs\/guide\.md:1.*ACCOUNT-999.*不存在/
+  );
 });
 
 test('does not validate a local historical baseline as current documentation', async () => {
@@ -261,21 +223,7 @@ test('does not validate a local historical baseline as current documentation', a
 });
 
 test('does not parse a historical REG id in cleanup map as a product capability id', async () => {
-  const rootDir = await createKnowledgeFixture({
-    cleanupMap: '`REG-FEED-001` protects `FEED-01`.\n'
-  });
+  const rootDir = await createKnowledgeFixture({ cleanupMap: '`REG-FEED-001` protects `FEED-01`.\n' });
 
   assert.deepEqual(findKnowledgeContractErrors(rootDir, ['docs/code-cleanup-map.md']), []);
-});
-
-test('reports retired user-facing authentication terms in checked Markdown files without scanning src/', async () => {
-  const rootDir = await createKnowledgeFixture({
-    markdown: '禁止出现：生物认证。\n'
-  });
-  await mkdir(path.join(rootDir, 'src'));
-  await writeFile(path.join(rootDir, 'src', 'screen.tsx'), "export const label = '身份识别保护';\n");
-
-  const errors = findKnowledgeContractErrors(rootDir, ['docs/guide.md']);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /docs\/guide\.md:1.*生物认证/);
 });

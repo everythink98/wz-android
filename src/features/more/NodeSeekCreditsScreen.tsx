@@ -29,6 +29,7 @@ export function NodeSeekCreditsScreen({
   refreshing,
   loaded,
   hasMore,
+  nextPageFailed,
   loadMore,
   refresh
 }: ReturnType<typeof useNodeSeekCredits>) {
@@ -81,7 +82,7 @@ export function NodeSeekCreditsScreen({
           {error ? (
             <View style={styles.row}>
               <Text style={styles.error}>{errorMessage(error)}</Text>
-              {!loaded && !busy ? (
+              {!nextPageFailed && !busy ? (
                 <AppButton compact variant="ghost" label="重试读取" onPress={() => void refresh()} />
               ) : null}
             </View>
@@ -128,20 +129,22 @@ export function NodeSeekCreditsScreen({
         );
       }}
       ListFooterComponent={
-        <View style={styles.footer}>
-          {hasMore ? (
-            <AppButton
-              compact
-              variant="ghost"
-              label={busy || refreshing ? '读取中' : error ? '重试加载更多' : '加载更多流水'}
-              loading={busy || refreshing}
-              disabled={busy || refreshing}
-              onPress={loadMore}
-            />
-          ) : loaded ? (
-            <Text style={styles.meta}>没有更多了</Text>
-          ) : null}
-        </View>
+        error && !nextPageFailed ? undefined : (
+          <View style={styles.footer}>
+            {hasMore ? (
+              <AppButton
+                compact
+                variant="ghost"
+                label={busy || refreshing ? '读取中' : nextPageFailed ? '重试加载更多' : '加载更多流水'}
+                loading={busy || refreshing}
+                disabled={busy || refreshing}
+                onPress={loadMore}
+              />
+            ) : loaded ? (
+              <Text style={styles.meta}>没有更多了</Text>
+            ) : null}
+          </View>
+        )
       }
     />
   );

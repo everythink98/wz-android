@@ -19,6 +19,12 @@ describe('foreground notification access', () => {
     ).resolves.toMatchObject({ identityKey: 'nodeseek:42', userId: '42', username: 'alice', fetcher });
   });
 
+  it('rejects a confirmed identity from a different site', async () => {
+    await expect(
+      readForegroundNotificationAccess({ source: 'nodeseek', session: session('linuxdo'), fetcher: vi.fn() })
+    ).rejects.toMatchObject({ loginRequired: true, source: 'nodeseek' });
+  });
+
   it('rejects an unknown identity before transport', async () => {
     const fetcher = vi.fn<typeof fetch>();
 

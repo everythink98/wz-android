@@ -11,6 +11,7 @@ import {
   validateTopicDraft,
   type TopicCreationContext,
   type TopicDraft,
+  type TopicDraftAttachment,
   type TopicEditContext
 } from './topicComposer';
 
@@ -57,6 +58,31 @@ function yaohuoDraft(): Extract<TopicDraft, { source: 'yaohuo' }> {
   };
 }
 
+function linuxDoEdit(categoryId: string): TopicEditContext {
+  return {
+    source: 'linuxdo',
+    identityKey: 'user:1',
+    topicId: '123',
+    original: { title: '原有主帖标题', body: '原始正文', categoryId, tags: [] },
+    permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
+    rules: ld
+  };
+}
+
+function yaohuoFile(extension: string, mimeType: string, size: number): TopicDraftAttachment {
+  const name = 'one.' + extension;
+  return {
+    id: 'one',
+    uri: 'file:///' + name,
+    name,
+    mimeType,
+    size,
+    kind: 'yaohuo-file',
+    status: 'queued',
+    description: ''
+  };
+}
+
 describe('topic draft validation and category changes', () => {
   it('compares legacy drafts and restored input without losing user edits', () => {
     const draft = emptyTopicDraft('linuxdo', 'user:1');
@@ -93,14 +119,10 @@ describe('topic draft validation and category changes', () => {
   });
 
   it('compares tag identities across optional ids in edits and conflict checks', () => {
-    const context: TopicEditContext = {
-      source: 'linuxdo',
-      identityKey: 'user:1',
-      topicId: '123',
+    const context = {
+      ...linuxDoEdit('4'),
       postId: 456,
-      original: { title: '原帖标题', body: '原始正文', categoryId: '4', tags: [{ name: '技术' }] },
-      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
-      rules: ld
+      original: { title: '原帖标题', body: '原始正文', categoryId: '4', tags: [{ name: '技术' }] }
     };
     const draft = draftFromTopicEdit(context);
     if (draft.source !== 'linuxdo') throw new Error('expected LinuxDo');
@@ -132,11 +154,7 @@ describe('topic draft validation and category changes', () => {
 
   it('revalidates unchanged tags when moving an existing topic to a restricted category', () => {
     const context: TopicEditContext = {
-      source: 'linuxdo',
-      identityKey: 'user:1',
-      topicId: '123',
-      original: { title: '原有主帖标题', body: '原始正文', categoryId: '5', tags: [] },
-      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
+      ...linuxDoEdit('5'),
       rules: {
         ...ld,
         categories: [
@@ -157,15 +175,7 @@ describe('topic draft validation and category changes', () => {
   });
 
   it('lets the server conflict check run when a restored draft carries a remotely removed legacy tag', () => {
-    const current: TopicEditContext = {
-      source: 'linuxdo',
-      identityKey: 'user:1',
-      topicId: '123',
-      postId: 789,
-      original: { title: '原有主帖标题', body: '原始正文', categoryId: '5', tags: [] },
-      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
-      rules: { ...ld, canCreateTag: false }
-    };
+    const current = { ...linuxDoEdit('5'), postId: 789, rules: { ...ld, canCreateTag: false } };
     const restored = {
       ...draftFromTopicEdit({ ...current, original: { ...current.original, tags: [{ name: '旧标签' }] } }),
       categoryId: '4'
@@ -177,15 +187,7 @@ describe('topic draft validation and category changes', () => {
   });
 
   it('validates an existing topic category without applying creation-only voting rules', () => {
-    const context: TopicEditContext = {
-      source: 'linuxdo',
-      identityKey: 'user:1',
-      topicId: '123',
-      postId: 789,
-      original: { title: '原有主帖标题', body: '原始正文', categoryId: '4', tags: [] },
-      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
-      rules: ld
-    };
+    const context = { ...linuxDoEdit('4'), postId: 789 };
     const draft = { ...draftFromTopicEdit(context), categoryId: '5' };
     expect(draft).toMatchObject({ body: '原始正文', categoryId: '5', postVoting: false });
     expect(validateTopicEdit(draft, context)).toEqual({});
@@ -213,26 +215,12 @@ describe('topic draft validation and category changes', () => {
     expect(
       validateTopicDraft({ ...normal, kind: 'gift', gift: { total: '2000', perPerson: '10001' } }, yh)
     ).toHaveProperty('gift');
-    const file = {
-      id: 'one',
-      uri: 'file:///one.gif',
-      name: 'one.gif',
-      mimeType: 'image/gif',
-      size: 1024 * 1024 + 1,
-      kind: 'yaohuo-file' as const,
-      status: 'queued' as const,
-      description: ''
-    };
-    expect(validateTopicDraft({ ...normal, kind: 'files', attachments: [file] }, yh)).toHaveProperty('attachments');
-    expect(validateTopicDraft({ ...normal, kind: 'files', attachments: [{ ...file, size: 1024 * 1024 }] }, yh)).toEqual(
-      {}
-    );
-    expect(
-      validateTopicDraft(
-        { ...normal, kind: 'files', attachments: [{ ...file, name: 'one.png', mimeType: 'image/png' }] },
-        yh
-      )
-    ).toEqual({});
+    const file = yaohuoFile('gif', 'image/gif', 1024 * 1024 + 1);
+    const validateFile = (attachment: TopicDraftAttachment) =>
+      validateTopicDraft({ ...normal, kind: 'files', attachments: [attachment] }, yh);
+    expect(validateFile(file)).toHaveProperty('attachments');
+    expect(validateFile({ ...file, size: 1024 * 1024 })).toEqual({});
+    expect(validateFile({ ...file, name: 'one.png', mimeType: 'image/png' })).toEqual({});
   });
 
   it.each([
@@ -244,16 +232,7 @@ describe('topic draft validation and category changes', () => {
     ['heic', 'application/octet-stream'],
     ['heif', '']
   ])('applies the 10 MiB image limit by MIME or extension to an allowed %s attachment', (extension, mimeType) => {
-    const file = {
-      id: 'one',
-      uri: `file:///one.${extension}`,
-      name: `one.${extension}`,
-      mimeType,
-      size: 10 * 1024 * 1024,
-      kind: 'yaohuo-file' as const,
-      status: 'queued' as const,
-      description: ''
-    };
+    const file = yaohuoFile(extension, mimeType, 10 * 1024 * 1024);
     const context: TopicCreationContext = { ...yh, allowedFileExtensions: [extension] };
     const draft = { ...yaohuoDraft(), kind: 'files' as const, attachments: [file] };
     expect(validateTopicDraft(draft, context)).toEqual({});

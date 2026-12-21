@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveAndroidDevice, resolveLoggedOutDevice, runDeviceReplay } from './run-device-replay.mjs';
+import { resolveLoggedOutDevice, runDeviceReplay } from './run-device-replay.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const rootDir = path.resolve(path.dirname(scriptPath), '..');
@@ -10,10 +10,7 @@ const rootDir = path.resolve(path.dirname(scriptPath), '..');
 export { resolveLoggedOutDevice };
 
 export async function runLoggedOutDeviceReplay() {
-  const device = resolveLoggedOutDevice(process.env, resolveAndroidDevice);
   await runDeviceReplay({
-    selectedDevice: device.id,
-    device,
     replayDirectory: path.join(rootDir, 'tests', 'device-logged-out')
   });
 }

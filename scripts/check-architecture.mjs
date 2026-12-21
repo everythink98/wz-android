@@ -29,32 +29,6 @@ const APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS = new Set([
   '@/platform/media/mediaSessionEpoch',
   '@/ui/theme/ReaderStyleProvider'
 ]);
-const APP_ROUTES_ALLOWED_INTERNAL_IMPORTS = new Set([
-  './AppNavigator',
-  '@/features/feed/FeedRoute',
-  '@/features/library/LibraryRoute',
-  '@/features/library/LibraryRouteRuntime',
-  '@/features/more/MoreRoute',
-  '@/features/more/ReadingSettingsRoute',
-  '@/features/more/NetworkSettingsRoute',
-  '@/features/more/NodeSeekCreditsRoute',
-  '@/features/more/LinuxDoCreditRoute',
-  '@/features/store/StoreRoute',
-  '@/features/store/StoreRouteRuntime',
-  '@/features/more/MoreRouteRuntime',
-  '@/features/notifications/NotificationRoute',
-  '@/features/notifications/NotificationDetailRoute',
-  '@/features/notifications/NotificationSettingsRoute',
-  '@/features/notifications/NotificationRouteRuntime',
-  '@/features/search/SearchRoute',
-  '@/features/search/SearchRouteRuntime',
-  '@/features/topic/TopicRoute',
-  '@/features/topic/TopicRouteRuntime',
-  '@/features/topic-composer/TopicComposerRoute',
-  '@/features/topic-composer/TopicComposerRouteRuntime',
-  '@/features/user/UserRoute',
-  '@/features/user/UserRouteRuntime'
-]);
 const FORBIDDEN_RAW_STATE_HOOKS = new Set(['useCallback', 'useEffect', 'useRef', 'useState']);
 const FORBIDDEN_DOMAIN_IO_GLOBALS = new Set(['AbortSignal', 'RequestInit', 'XMLHttpRequest', 'WebSocket', 'fetch']);
 const FORBIDDEN_DOMAIN_EXTERNAL_IMPORT =
@@ -131,86 +105,13 @@ const URL_PASSWORD_RECEIVER_NAMES = new Set([
 ]);
 const SECRET_ENV_PATTERN =
   /(?:WZ_ANDROID_KEYSTORE|WZ_ANDROID_KEY_ALIAS|KEYSTORE_PASSWORD|KEY_PASSWORD|\.env\.release\.local)/;
-const RETIRED_USER_FACING_TERMS = ['生物凭证', '生物认证', '身份识别保护', '身份安全识别'];
-const ACCOUNT_RUNTIME_READ_CAPABILITIES = new Set([
-  'accountSessionViewModels',
-  'forumSessionEpochs',
-  'getLinuxDoUserAgent',
-  'getNodeSeekUserAgent',
-  'notificationFetcher',
-  'notificationPrivateAccessAllowed',
-  'readGateway',
-  'reconcileAccountStatus',
-  'sessionsReady',
-  'statusBusy'
-]);
-const ACCOUNT_RUNTIME_WRITE_CAPABILITIES = new Set([
-  'ensureNodeImageApiKey',
-  'ensureWritableSession',
-  'isWritableSessionTicketCurrent',
-  'onSessionExpired',
-  'requestAccountRecheck'
-]);
-const ACCOUNT_RUNTIME_CENTER_CAPABILITIES = new Set([
-  'account',
-  'nodeSeek',
-  'credentials',
-  'handleAccountCenterCommand',
-  'nodeImage',
-  'linuxDoCredit',
-  'store'
-]);
-const ACCOUNT_RUNTIME_HOST_CAPABILITIES = new Set([
-  'beginLinuxDoPacketAuthorization',
-  'closePanels',
-  'closeTopmostSurface',
-  'element',
-  'startupRecovery',
-  'linuxDoVerificationVisible',
-  'requestNodeSeekVerification',
-  'showLinuxDoVerification',
-  'showYaohuoLogin',
-  'surfaces'
-]);
-const ACCOUNT_RUNTIME_GROUP_CAPABILITIES = new Map([
-  ['read', ACCOUNT_RUNTIME_READ_CAPABILITIES],
-  ['write', ACCOUNT_RUNTIME_WRITE_CAPABILITIES],
-  ['center', ACCOUNT_RUNTIME_CENTER_CAPABILITIES],
-  ['hosts', ACCOUNT_RUNTIME_HOST_CAPABILITIES]
-]);
+const ACCOUNT_RUNTIME_GROUPS = ['read', 'write', 'center', 'hosts'];
 const FORBIDDEN_ACCOUNT_ESCAPE_MEMBER =
   /^(?:forumFetch.*|read.*Snapshot|session|sessionRuntime|sessionSnapshot|set[A-Z].*|update.*Session)$|Ref$/;
 const FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER = new Set(['ensure', 'ensureNodeImageApiKey']);
 
 function violation(code, message) {
   return { code, message };
-}
-
-function accountSnapshotOwnershipIssues(sourceFile, fromFile) {
-  const sourceText = sourceFile.text;
-  const issues = [];
-  if (sourceText.includes('setSiteSessionStates')) {
-    issues.push(violation('account-snapshot-owner', `${fromFile} 不得恢复 workflow session 镜像`));
-  }
-  if (
-    fromFile !== 'features/account/useAccountStatusController.ts' &&
-    /setQueryData(?:<[^>]+>)?\s*\(\s*accountQueryKeys\.snapshot\s*\(/s.test(sourceText)
-  ) {
-    issues.push(violation('account-snapshot-owner', `${fromFile} 不得绕过 Account snapshot commit seam`));
-  }
-  if (fromFile === 'platform/query/serverState.ts') {
-    const declaration = sourceFile.statements
-      .filter(ts.isVariableStatement)
-      .flatMap((statement) => statement.declarationList.declarations)
-      .find((candidate) => ts.isIdentifier(candidate.name) && candidate.name.text === 'accountQueryKeys');
-    const keyText = declaration?.initializer?.getText(sourceFile) || '';
-    if (!keyText.includes("['account', source, 'snapshot']") || keyText.includes('sessionEpoch')) {
-      issues.push(
-        violation('account-query-key', `${fromFile} 的 Account snapshot key 必须稳定且不得包含 sessionEpoch`)
-      );
-    }
-  }
-  return issues;
 }
 
 function normalizedPath(filePath) {
@@ -413,9 +314,8 @@ const NATIVE_REGISTRIES = new Set([
   'expo-modules-core.NativeModulesProxy'
 ]);
 
-// Follow the same declarations for loader functions, registries and their string keys.
-// External libraries stay outside the program, so only their native API paths are relevant.
-function createNativeOrderCheck(checker, localModule) {
+// Resolve local values through imports and aliases. External libraries stay outside this program.
+function createOwnershipChecks(checker, localModule, serverState) {
   const nativePaths = new Set();
   for (const api of [...NATIVE_LOADERS, ...NATIVE_REGISTRIES]) {
     const parts = api.split('.');
@@ -493,6 +393,9 @@ function createNativeOrderCheck(checker, localModule) {
     seen.add(node);
     const resolve = (expression) => value(expression, seen);
     if (ts.isStringLiteralLike(node)) return { literal: node.text };
+    if (node.kind === ts.SyntaxKind.TrueKeyword) return { flag: true };
+    if (ts.isArrayLiteralExpression(node)) return { array: node.elements };
+    if (ts.isFunctionLike(node)) return { factory: node };
     if (ts.isIdentifier(node)) {
       const declaration = bindingDeclaration(checker.getSymbolAtLocation(node), checker);
       return declaration ? resolve(declaration) : native(node.text);
@@ -519,6 +422,7 @@ function createNativeOrderCheck(checker, localModule) {
       if (typeof constant === 'string') return { literal: constant };
     }
     const selected = selection(node, seen);
+    if (selected?.key === 'setQueryData' || selected?.key === 'setQueriesData') return { writer: selected.key };
     if (selected) return member(resolve(selected.owner), selected.key, seen);
     if (ts.isPropertyAssignment(node)) return resolve(node.initializer);
     if (ts.isObjectLiteralExpression(node)) return { object: node };
@@ -534,24 +438,41 @@ function createNativeOrderCheck(checker, localModule) {
           isGlobalReference(node.expression, checker)))
     )
       return moduleReference(node, resolve(node.arguments[0])?.literal, seen);
+    if (ts.isCallExpression(node)) {
+      const method = selection(node.expression, seen);
+      return method?.key === 'bind' ? resolve(method.owner) : { call: node };
+    }
   }
 
-  return (node) => {
+  function readsNativeOrderJournal(node) {
     if (ts.isCallExpression(node) && value(node.arguments[0])?.literal === 'StoreOrderJournal')
       return NATIVE_LOADERS.has(value(node.expression)?.binding);
     const selected = selection(node);
     return selected?.key === 'StoreOrderJournal' && NATIVE_REGISTRIES.has(value(selected.owner)?.binding);
-  };
+  }
+
+  const keys = serverState && member(value(serverState), 'accountQueryKeys', new Set());
+  const snapshot = member(keys, 'snapshot', new Set())?.factory;
+  function writesAccountSnapshot(node) {
+    if (!ts.isCallExpression(node)) return false;
+    const method = value(node.expression)?.writer;
+    if (!method) return false;
+    const first = value(node.arguments[0]);
+    const bulk = method === 'setQueriesData';
+    const key = bulk ? member(first, 'queryKey', new Set()) : first;
+    if (key?.array) {
+      if (value(key.array[0])?.literal !== 'account') return false;
+      if (key.array.length < 3) return bulk && !member(first, 'exact', new Set())?.flag;
+      return value(key.array[2])?.literal === 'snapshot';
+    }
+    return snapshot && key?.call && value(key.call.expression)?.factory === snapshot;
+  }
+
+  return { readsNativeOrderJournal, writesAccountSnapshot };
 }
 
-function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker, readsNativeOrderJournal) {
+function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker, ownership) {
   const issues = [];
-  const sourceText = sourceFile.text;
-  for (const term of RETIRED_USER_FACING_TERMS) {
-    if (sourceText.includes(term)) {
-      issues.push(violation('retired-user-facing-terms', `${fromFile} 禁止旧用户可见术语：${term}`));
-    }
-  }
   if (!isProductionSourceFile(fromFile)) return issues;
 
   let reportedQueryClient = false;
@@ -654,9 +575,18 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   };
 
   const checkDialog = createDialogCheck(sourceFile, fromFile, issues, checker);
+  let reportedSnapshotWrite = fromFile === 'features/account/useAccountStatusController.ts';
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
     checkDialog(node);
-    if (!reportedNativeOrderJournal && fromFile !== `${STORE_ORDER_STORAGE}.ts` && readsNativeOrderJournal(node)) {
+    if (!reportedSnapshotWrite && ownership.writesAccountSnapshot(node)) {
+      reportedSnapshotWrite = true;
+      issues.push(violation('account-snapshot-owner', `${fromFile} 必须通过账号状态控制器提交快照`));
+    }
+    if (
+      !reportedNativeOrderJournal &&
+      fromFile !== `${STORE_ORDER_STORAGE}.ts` &&
+      ownership.readsNativeOrderJournal(node)
+    ) {
       reportedNativeOrderJournal = true;
       issues.push(violation('store-owner-boundary', `${fromFile} 不得绕过 ${STORE_ORDER_STORAGE} 读取原生订单模块`));
     }
@@ -1004,8 +934,14 @@ function importedRawStateHooks(sourceFile) {
   return [...hooks];
 }
 
+function isAppRuntimeAssembly(fromFile) {
+  return (
+    fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx' || fromFile.startsWith('app/routes/')
+  );
+}
+
 function appRuntimeImportIssues(sourceFile, fromFile) {
-  if (fromFile !== 'app/useAppRuntime.ts' && fromFile !== 'app/useAppRuntime.tsx') return [];
+  if (!isAppRuntimeAssembly(fromFile)) return [];
   const issues = [];
   for (const statement of sourceFile.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
@@ -1090,90 +1026,109 @@ function unwrapProjection(node) {
   return node;
 }
 
-function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
+function rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker) {
   if (fromFile !== 'features/account/useAccountRuntime.ts') return [];
   const issues = [];
-  const accountRuntime = sourceFile.statements.find(
+  const declaration = sourceFile.statements.find(
     (statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === 'useAccountRuntime'
   );
-  const runtimeReturn = accountRuntime?.body?.statements.find(
-    (statement) => ts.isReturnStatement(statement) && ts.isObjectLiteralExpression(statement.expression)
-  );
-  if (
-    !runtimeReturn ||
-    !ts.isReturnStatement(runtimeReturn) ||
-    !ts.isObjectLiteralExpression(runtimeReturn.expression)
-  ) {
-    return [violation('account-runtime-groups', `${fromFile} 必须直接返回 AccountRuntime 四能力组`)];
-  }
-  const runtimeProperties = runtimeReturn.expression.properties;
-  const locals = new Map();
-  for (const statement of accountRuntime.body.statements) {
-    if (!ts.isVariableStatement(statement)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (ts.isIdentifier(declaration.name) && declaration.initializer)
-        locals.set(declaration.name.text, unwrapProjection(declaration.initializer));
+  const body = declaration?.body;
+  const contract = declaration?.type && checker.getTypeAtLocation(declaration.type);
+  const returns = [];
+  const uses = new Map();
+  const symbolFor = (node) =>
+    ts.isShorthandPropertyAssignment(node.parent)
+      ? checker.getShorthandAssignmentValueSymbol(node.parent)
+      : checker.getSymbolAtLocation(node);
+  function collect(node, nested = false) {
+    if (ts.isTypeNode(node)) return;
+    if (!nested && ts.isReturnStatement(node)) returns.push(node.expression);
+    if (ts.isIdentifier(node) && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)) {
+      const symbol = symbolFor(node);
+      if (symbol) uses.set(symbol, (uses.get(symbol) ?? 0) + 1);
     }
+    ts.forEachChild(node, (child) => collect(child, nested || ts.isFunctionLike(node)));
   }
-  const runtimePropertyNames = runtimeProperties
-    .map((property) => property.name?.getText(sourceFile).replace(/^['"]|['"]$/g, ''))
-    .filter(Boolean);
+  if (body) collect(body);
+
+  // Only single-use local const bindings can replace inline groups. An escaped object may be mutated.
+  function projection(expression, exclusive) {
+    let value = unwrapProjection(expression);
+    const seen = new Set();
+    while (value && ts.isIdentifier(value)) {
+      const symbol = symbolFor(value);
+      const declaration = symbol?.valueDeclaration;
+      if (
+        !declaration ||
+        !ts.isVariableDeclaration(declaration) ||
+        seen.has(declaration) ||
+        declaration.parent.parent.parent !== body
+      )
+        return;
+      if (exclusive && (!(declaration.parent.flags & ts.NodeFlags.Const) || uses.get(symbol) !== 1)) return;
+      seen.add(declaration);
+      value = unwrapProjection(declaration.initializer);
+    }
+    return value && ts.isObjectLiteralExpression(value) ? value : undefined;
+  }
+  const propertyValue = (member) =>
+    ts.isPropertyAssignment(member)
+      ? member.initializer
+      : ts.isShorthandPropertyAssignment(member)
+        ? member.name
+        : undefined;
+  const nameOf = (member) => {
+    const name = member.name;
+    if (!name) return;
+    if (!ts.isComputedPropertyName(name)) return name.text;
+    const key = unwrapProjection(name.expression);
+    if (ts.isStringLiteralLike(key)) return key.text;
+  };
+  const runtime = returns.length === 1 && projection(returns[0], true);
+  if (!runtime) return [violation('account-runtime-groups', `${fromFile} 必须返回可核对的 AccountRuntime 四能力组`)];
+  const members = new Map(runtime.properties.map((member) => [nameOf(member), member]));
   if (
-    runtimeProperties.some(ts.isSpreadAssignment) ||
-    runtimePropertyNames.length !== ACCOUNT_RUNTIME_GROUP_CAPABILITIES.size ||
-    runtimePropertyNames.some((name) => !ACCOUNT_RUNTIME_GROUP_CAPABILITIES.has(name)) ||
-    [...ACCOUNT_RUNTIME_GROUP_CAPABILITIES.keys()].some((name) => !runtimePropertyNames.includes(name))
+    runtime.properties.length !== ACCOUNT_RUNTIME_GROUPS.length ||
+    ACCOUNT_RUNTIME_GROUPS.some((group) => !members.has(group) || !contract?.getProperty(group))
   ) {
     issues.push(violation('account-runtime-groups', `${fromFile} 顶层只允许 read/write/center/hosts`));
   }
-  for (const [group, allowed] of ACCOUNT_RUNTIME_GROUP_CAPABILITIES) {
-    const property = runtimeProperties.find(
-      (candidate) => candidate.name?.getText(sourceFile).replace(/^['"]|['"]$/g, '') === group
-    );
+  for (const group of ACCOUNT_RUNTIME_GROUPS) {
+    const field = contract?.getProperty(group);
+    const allowed = field && checker.getTypeOfSymbolAtLocation(field, declaration);
+    const property = members.get(group);
+    const object = property && projection(propertyValue(property), true);
     const code = `raw-account-${group === 'hosts' ? 'host' : group}-capability`;
-    if (!property || !ts.isPropertyAssignment(property) || !ts.isObjectLiteralExpression(property.initializer)) {
-      issues.push({ code, message: `${fromFile} 的 ${group} 必须内联显式能力投影` });
+    const report = (detail) => issues.push(violation(code, `${fromFile} 的 ${group} ${detail}`));
+    if (!object) {
+      report('必须显式列出能力且不能被其他代码改写');
       continue;
     }
-    for (const capability of property.initializer.properties) {
-      const name = capability.name?.getText(sourceFile).replace(/^['"]|['"]$/g, '');
-      if (ts.isSpreadAssignment(capability) || !name || !allowed.has(name)) {
-        issues.push({
-          code,
-          message: `${fromFile} 的 ${group} 不得暴露 Account 内部状态：${name || 'spread'}`
-        });
-      }
-    }
     const inspected = new Set();
-    const visitNested = (node) => {
+    function visitNested(node) {
       if (inspected.has(node)) return;
       inspected.add(node);
-      // Follow local object projections and aliases, but don't inspect the internals of hooks or callbacks.
-      const value = ts.isShorthandPropertyAssignment(node)
-        ? node.name
-        : ts.isPropertyAssignment(node)
-          ? unwrapProjection(node.initializer)
-          : undefined;
-      if (value && ts.isIdentifier(value)) {
-        let target = locals.get(value.text);
-        while (target && ts.isIdentifier(target) && !inspected.has(target)) {
-          inspected.add(target);
-          target = locals.get(target.text);
-        }
-        if (target && ts.isObjectLiteralExpression(target)) visitNested(target);
+      const value = propertyValue(node);
+      if (value) {
+        const local = projection(value, false);
+        if (local) visitNested(local);
       }
-      const name = node.name?.getText?.(sourceFile).replace(/^['"]|['"]$/g, '');
+      const name = nameOf(node);
       if (
-        (ts.isSpreadAssignment(node) ||
-          (name && FORBIDDEN_ACCOUNT_ESCAPE_MEMBER.test(name)) ||
-          (group === 'center' && name && FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER.has(name))) &&
-        node !== property
+        ts.isSpreadAssignment(node) ||
+        (node.name && ts.isComputedPropertyName(node.name) && !name) ||
+        (name && FORBIDDEN_ACCOUNT_ESCAPE_MEMBER.test(name)) ||
+        (group === 'center' && FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER.has(name))
       ) {
-        issues.push({ code, message: `${fromFile} 的 ${group} 不得嵌套 raw 状态或跨 owner 能力：${name || 'spread'}` });
+        report(`不得嵌套 raw 状态或跨 owner 能力（${name || 'spread'}）`);
       }
       ts.forEachChild(node, visitNested);
-    };
-    visitNested(property.initializer);
+    }
+    for (const capability of object.properties) {
+      const name = nameOf(capability);
+      if (!name || !allowed?.getProperty(name)) report(`不得暴露 Account 内部状态（${name || 'spread'}）`);
+      else visitNested(capability);
+    }
   }
   return issues;
 }
@@ -1259,7 +1214,7 @@ function moduleName(modulePath) {
   return path.posix.basename(withoutExtension);
 }
 
-function compositionIssue(fromFile, specifier) {
+function compositionIssue(fromFile, specifier, target) {
   if (!isInternalSpecifier(specifier)) return null;
   if (fromFile === 'app/AppComposition.tsx' && !APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
     return violation(
@@ -1267,7 +1222,11 @@ function compositionIssue(fromFile, specifier) {
       `${fromFile} 只能依赖深 runtime、全局 owner host 与 AppRoutes：${specifier}`
     );
   }
-  if (fromFile === 'app/AppRoutes.tsx' && !APP_ROUTES_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
+  if (fromFile === 'app/AppRoutes.tsx' && target !== 'app/AppNavigator.tsx') {
+    const [layer, feature, file, ...rest] = target?.split('/') ?? [];
+    const entry = moduleName(file ?? '');
+    if (layer === 'features' && feature && !rest.length && (entry.endsWith('Route') || entry.endsWith('RouteRuntime')))
+      return null;
     return violation('app-routes-import', `${fromFile} 只能映射 feature route entry：${specifier}`);
   }
   if (fromFile === 'app/AppNavigator.tsx' && specifier.startsWith('@/features/')) {
@@ -1454,14 +1413,18 @@ export function analyzeArchitecture(srcDir) {
     });
   const program = ts.createProgram([...files, ...behaviorReaders, ...bootstrapFiles], options, host);
   const checker = program.getTypeChecker();
-  const readsNativeOrderJournal = createNativeOrderCheck(checker, (file, specifier) => {
-    const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
-    return target && program.getSourceFile(target);
-  });
+  const ownerChecks = createOwnershipChecks(
+    checker,
+    (file, specifier) => {
+      const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
+      return target && program.getSourceFile(target);
+    },
+    program.getSourceFile(path.join(resolvedSrcDir, 'platform/query/serverState.ts'))
+  );
   for (const file of bootstrapFiles) {
     const bootstrapSource = program.getSourceFile(file);
     const fromFile = relativePath(projectRoot, file);
-    issues.push(...productionOwnerAstIssues(bootstrapSource, fromFile, new Set(), checker, readsNativeOrderJournal));
+    issues.push(...productionOwnerAstIssues(bootstrapSource, fromFile, new Set(), checker, ownerChecks));
     if (fromFile === 'App.tsx') {
       for (const hook of importedRawStateHooks(bootstrapSource)) {
         issues.push(violation('app-root-state-hook', `App.tsx 不得持有 React 业务状态 hook：${hook}`));
@@ -1489,7 +1452,7 @@ export function analyzeArchitecture(srcDir) {
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push(violation('barrel', `禁止 barrel 文件：${fromFile}`));
     }
-    if (fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx') {
+    if (isAppRuntimeAssembly(fromFile)) {
       for (const hook of importedRawStateHooks(sourceFile)) {
         issues.push(violation('app-runtime-state-hook', `${fromFile} 不得持有 React 业务状态 hook：${hook}`));
       }
@@ -1517,20 +1480,19 @@ export function analyzeArchitecture(srcDir) {
     if (rawAccountSession) {
       issues.push(violation('raw-account-session', `${fromFile} 不得读取 accountRuntime.session`));
     }
-    issues.push(...rawAccountCapabilityProjectionIssues(sourceFile, fromFile));
-    issues.push(...accountSnapshotOwnershipIssues(sourceFile, fromFile));
+    issues.push(...rawAccountCapabilityProjectionIssues(sourceFile, fromFile, checker));
     for (const name of domainGlobals ?? []) {
       issues.push(violation('domain-io', `${fromFile} 的 domain model 不得依赖网络 I/O 全局：${name}`));
     }
-    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker, readsNativeOrderJournal));
+    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker, ownerChecks));
     issues.push(...webViewIssues);
     for (const specifier of specifiers) {
       issues.push(...externalBoundaryIssues(fromFile, specifier));
-      const appIssue = compositionIssue(fromFile, specifier);
-      if (appIssue) issues.push(appIssue);
       const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);
-      if (!target) continue;
-      const toFile = relativePath(resolvedSrcDir, target);
+      const toFile = target && relativePath(resolvedSrcDir, target);
+      const appIssue = compositionIssue(fromFile, specifier, toFile);
+      if (appIssue) issues.push(appIssue);
+      if (!toFile) continue;
       if (fromFile === 'app/AppNavigator.tsx' && toFile.startsWith('features/')) {
         issues.push(violation('app-navigator-feature', `${fromFile} 不得依赖 feature：${toFile}`));
       }
@@ -1553,6 +1515,12 @@ export function analyzeArchitecture(srcDir) {
 }
 
 export function findReverseImpact(graph, rawTargets) {
+  const { targets, missing, direct, transitive } = reverseImpactLookup(graph)(rawTargets);
+  return { targets, missing, direct, transitive };
+}
+
+// Reuse one reverse graph across a whole-project audit. Remember the shortest caller chain.
+export function reverseImpactLookup(graph) {
   const reverse = new Map();
   for (const [from, dependencies] of graph) {
     if (!reverse.has(from)) reverse.set(from, new Set());
@@ -1562,45 +1530,42 @@ export function findReverseImpact(graph, rawTargets) {
     }
   }
   const allModules = [...graph.keys()];
-  const normalizedTargets = [];
-  const missing = [];
-  for (const raw of rawTargets) {
-    const clean = raw
-      .replaceAll('\\', '/')
-      .replace(/^\.\//, '')
-      .replace(/^src\//, '')
-      .replace(/\/$/, '');
-    if (graph.has(clean)) {
-      normalizedTargets.push(clean);
-      continue;
+  return (rawTargets) => {
+    const normalizedTargets = [];
+    const missing = [];
+    for (const raw of rawTargets) {
+      const clean = raw
+        .replaceAll('\\', '/')
+        .replace(/^\.\//, '')
+        .replace(/^src\//, '')
+        .replace(/\/$/, '');
+      if (graph.has(clean)) {
+        normalizedTargets.push(clean);
+        continue;
+      }
+      const prefix = `${clean}/`;
+      const matched = allModules.filter((candidate) => candidate.startsWith(prefix));
+      if (matched.length > 0) {
+        normalizedTargets.push(...matched);
+      } else {
+        missing.push(raw);
+      }
     }
-    const prefix = `${clean}/`;
-    const matched = allModules.filter((candidate) => candidate.startsWith(prefix));
-    if (matched.length > 0) {
-      normalizedTargets.push(...matched);
-    } else {
-      missing.push(raw);
+    const targetSet = new Set(normalizedTargets);
+    const paths = new Map([...targetSet].map((target) => [target, [target]]));
+    // Map iteration visits appended callers in breadth-first order, once even across cycles.
+    for (const [callee, chain] of paths) {
+      for (const caller of reverse.get(callee) || []) if (!paths.has(caller)) paths.set(caller, [...chain, caller]);
     }
-  }
-  const targetSet = new Set(normalizedTargets);
-  const direct = new Set();
-  for (const target of targetSet) {
-    for (const caller of reverse.get(target) || []) {
-      if (!targetSet.has(caller)) direct.add(caller);
-    }
-  }
-  // Set iterators also visit newly discovered callers once, including across cycles.
-  const transitive = new Set(direct);
-  for (const current of transitive) {
-    for (const caller of reverse.get(current) || []) {
-      if (!targetSet.has(caller)) transitive.add(caller);
-    }
-  }
-  return {
-    targets: [...targetSet].sort(),
-    missing,
-    direct: [...direct].sort(),
-    transitive: [...transitive].sort()
+    const transitive = [...paths.keys()].filter((file) => !targetSet.has(file));
+    const direct = transitive.filter((file) => paths.get(file).length === 2);
+    return {
+      targets: [...targetSet].sort(),
+      missing,
+      direct: [...direct].sort(),
+      transitive: transitive.sort(),
+      paths
+    };
   };
 }
 

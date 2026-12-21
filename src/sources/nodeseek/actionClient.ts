@@ -12,6 +12,8 @@ import { isRecord } from '@/domain/forum/html';
 import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL } from './protocol';
 import { canContainCloudflareChallengePage } from '@/platform/network/cloudflareChallenge';
 
+export class NodeSeekActionProtocolError extends Error {}
+
 export const NODESEEK_ACTION_HEADERS = {
   accept: 'application/json, text/plain, */*',
   'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -122,7 +124,7 @@ export async function fetchNodeSeekVoteInfo({
   }
   const poll = normalizeNodeSeekVoteInfo(data);
   if (!poll || poll.id !== cleanPollId) {
-    throw new Error('NodeSeek 返回内容格式不正确');
+    throw new NodeSeekActionProtocolError('NodeSeek 返回内容格式不正确');
   }
   return poll;
 }
@@ -184,7 +186,7 @@ export async function runNodeSeekAction({
     );
   }
   if (!parsedJson) {
-    throw new Error('NodeSeek 返回内容格式不正确');
+    throw new NodeSeekActionProtocolError('NodeSeek 返回内容格式不正确');
   }
   return data;
 }

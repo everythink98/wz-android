@@ -228,7 +228,7 @@ export function parseYaohuoListDocument(
     categories,
     pageLinks
   }: YaohuoListPage & ListFlags = {}
-): FeedResponse {
+): FeedResponse<string> {
   const primaryRows: HTMLElement[] = [];
   const fallbackRows: HTMLElement[] = [];
   let compactCandidates = 0;

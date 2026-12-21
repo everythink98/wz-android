@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildSearchListItems, nextSearchPage, searchGroupEmptyText, type SearchGroup } from './listItems';
+import { buildSearchListItems, searchGroupEmptyText } from './listItems';
+import { nextSearchPage, type SearchGroup } from '@/platform/query/searchPages';
 import type { Topic } from '@/domain/forum/models';
 
 function topic(id: string, source: Topic['source'], category = '默认'): Topic {
@@ -43,36 +44,20 @@ describe('Android search list items', () => {
   });
 
   it('uses a two-topic non-paginating preview for the all-source overview', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [topic('v1', 'v2ex'), topic('v2', 'v2ex'), topic('v3', 'v2ex')],
-        hasMore: true,
-        nextPage: 2
-      },
-      {
-        source: 'linuxdo',
-        label: 'linux.do',
-        items: [topic('l1', 'linuxdo'), topic('l2', 'linuxdo'), topic('l3', 'linuxdo')],
-        hasMore: true,
-        nextPage: 2
-      },
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [topic('n1', 'nodeseek'), topic('n2', 'nodeseek'), topic('n3', 'nodeseek')],
-        hasMore: true,
-        nextPage: 2
-      },
-      {
-        source: 'yaohuo',
-        label: '妖火',
-        items: [topic('y1', 'yaohuo'), topic('y2', 'yaohuo'), topic('y3', 'yaohuo')],
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
+    const groups = (
+      [
+        ['v2ex', 'V2EX', 'v'],
+        ['linuxdo', 'linux.do', 'l'],
+        ['nodeseek', 'NodeSeek', 'n'],
+        ['yaohuo', '妖火', 'y']
+      ] as const
+    ).map(([source, label, prefix]) => ({
+      source,
+      label,
+      items: [1, 2, 3].map((n) => topic(prefix + n, source)),
+      hasMore: true,
+      nextPage: 2
+    }));
 
     const items = buildSearchListItems({ groups, mode: 'overview' });
 
@@ -96,235 +81,120 @@ describe('Android search list items', () => {
     expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '已载入 3 条' });
   });
 
-  it('renders the full source list and pagination sentinel without a group header', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'linuxdo',
-        label: 'linux.do',
-        items: [topic('1', 'linuxdo'), topic('2', 'linuxdo')],
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'source' });
-
-    expect(items.map((item) => item.type)).toEqual(['topic', 'topic', 'groupLoadMore']);
-    expect(items.filter((item) => item.type === 'topic')).toHaveLength(2);
-  });
-
-  it('retains the single-site page and shows refresh status in place of pagination', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'linuxdo',
-        label: 'linux.do',
-        items: [topic('1', 'linuxdo')],
-        loading: true,
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
-
-    expect(buildSearchListItems({ groups, mode: 'source' }).map((item) => item.type)).toEqual([
-      'topic',
-      'groupLoading'
-    ]);
-  });
-
-  it('keeps source auth notices visible instead of treating them as empty results', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [],
-        authNotice: {
-          kind: 'login-required',
-          message: '未登录搜索，结果可能不完整。',
-          tone: 'warning'
-        }
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupAuthNotice', 'groupEmpty']);
-    expect(items[1]).toMatchObject({
-      type: 'groupAuthNotice',
-      group: { authNotice: { message: '未登录搜索，结果可能不完整。', tone: 'warning' } }
+  it.each([
+    [
+      'next page',
+      { items: [topic('1', 'linuxdo'), topic('2', 'linuxdo')], hasMore: true, nextPage: 2 },
+      ['topic', 'topic', 'groupLoadMore']
+    ],
+    [
+      'refresh',
+      { items: [topic('1', 'linuxdo')], loading: true, hasMore: true, nextPage: 2 },
+      ['topic', 'groupLoading']
+    ]
+  ] as const)('shows the full source without a header during %s', (_, group, types) => {
+    const items = buildSearchListItems({
+      groups: [{ source: 'linuxdo', label: 'linux.do', ...group, items: [...group.items] }],
+      mode: 'source'
     });
+    expect(items.map((item) => item.type)).toEqual(types);
   });
 
-  it('shows an unsettled source notice without an empty terminal state', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [],
+  const notice = { kind: 'login-required', message: '未登录搜索，结果可能不完整。', tone: 'warning' } as const;
+  const node: SearchGroup = { source: 'nodeseek', label: 'NodeSeek', items: [] };
+  const verify = 'NodeSeek 要求额外操作';
+  const login = '妖火需要登录后使用此功能。';
+  it.each([
+    {
+      name: 'login notice',
+      group: { ...node, authNotice: notice },
+      body: ['groupAuthNotice', 'groupEmpty'],
+      meta: '已载入 0 条'
+    },
+    {
+      name: 'pending identity',
+      group: {
+        ...node,
         settled: false,
         authNotice: {
           kind: 'verification-required',
           message: 'NodeSeek 登录状态待确认，已暂停新请求和写入。',
           tone: 'warning'
         }
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupAuthNotice']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '等待账号状态' });
-  });
-
-  it('treats an external search as a settled action instead of an empty result', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'linuxdo',
-        label: 'linux.do',
-        items: [],
-        externalSearchUrl: 'https://www.google.com/search?q=site%3Alinux.do+codex',
-        settled: true
-      }
-    ];
-
-    expect(buildSearchListItems({ groups, mode: 'overview' }).map((item) => item.type)).toEqual(['externalSearch']);
-  });
-
-  it('shows an enabled unsettled request as loading', () => {
-    const items = buildSearchListItems({
-      groups: [
-        {
-          source: 'v2ex',
-          label: 'V2EX',
-          items: [],
-          settled: false,
-          loading: true
-        }
-      ],
-      mode: 'overview'
-    });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupLoading']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '搜索中' });
-  });
-
-  it('keeps neutral auth notices out of source result bodies', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [],
-        authNotice: {
-          kind: 'logged-in',
-          message: '已登录搜索。',
-          tone: 'neutral'
-        }
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupEmpty']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '已载入 0 条' });
-    expect(searchGroupEmptyText(groups[0])).toBe('NodeSeek 没有匹配结果');
-  });
-
-  it('renders an auth notice instead of an ordinary error when the same message is also the error', () => {
-    const groups: SearchGroup[] = [
-      {
+      },
+      body: ['groupAuthNotice'],
+      meta: '等待账号状态'
+    },
+    {
+      name: 'pending request',
+      group: { source: 'v2ex', label: 'V2EX', items: [], settled: false, loading: true },
+      body: ['groupLoading'],
+      meta: '搜索中'
+    },
+    {
+      name: 'neutral login',
+      group: { ...node, authNotice: { kind: 'logged-in', message: '已登录搜索。', tone: 'neutral' } },
+      body: ['groupEmpty'],
+      meta: '已载入 0 条'
+    },
+    {
+      name: 'login error with the same notice',
+      group: {
         source: 'yaohuo',
         label: '妖火',
         items: [],
-        authNotice: {
-          kind: 'login-required',
-          message: '妖火需要登录后使用此功能。',
-          tone: 'warning'
-        },
-        error: '妖火需要登录后使用此功能。',
+        authNotice: { kind: 'login-required', message: login, tone: 'warning' },
+        error: login,
         errorKind: 'login-required'
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupAuthNotice']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '需登录' });
-  });
-
-  it('keeps non-neutral auth notices visible when a separate source error also happens', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [],
-        authNotice: {
-          kind: 'login-required',
-          message: '未登录搜索，结果可能不完整。',
-          tone: 'warning'
-        },
-        error: '请求超时，请稍后重试'
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupAuthNotice', 'groupError']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '请求失败' });
-  });
-
-  it('keeps loaded topics visible when the next page fails', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [topic('1', 'v2ex')],
-        error: '第 2 页请求失败',
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'source' });
-
-    expect(items.map((item) => item.type)).toEqual(['topic', 'groupError']);
-    expect(items[0]).toMatchObject({ type: 'topic', topic: { id: '1' } });
-  });
-
-  it('keeps a first-page partial failure on the whole-source error path', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [topic('1', 'v2ex')],
-        error: '首屏请求失败',
-        hasMore: false,
-        nextPage: null
-      }
-    ];
-
-    const items = buildSearchListItems({ groups, mode: 'source' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupError']);
-  });
-
-  it('labels verification-required search groups separately from login limits', () => {
-    const groups: SearchGroup[] = [
-      {
-        source: 'nodeseek',
-        label: 'NodeSeek',
-        items: [],
-        authNotice: {
-          kind: 'verification-required',
-          message: 'NodeSeek 要求额外操作',
-          tone: 'warning'
-        },
-        error: 'NodeSeek 要求额外操作',
+      },
+      body: ['groupAuthNotice'],
+      meta: '需登录'
+    },
+    {
+      name: 'login notice and a separate error',
+      group: { ...node, authNotice: notice, error: '请求超时，请稍后重试' },
+      body: ['groupAuthNotice', 'groupError'],
+      meta: '请求失败'
+    },
+    {
+      name: 'verification error with the same notice',
+      group: {
+        ...node,
+        authNotice: { kind: 'verification-required', message: verify, tone: 'warning' },
+        error: verify,
         errorKind: 'verification-required'
-      }
+      },
+      body: ['groupAuthNotice'],
+      meta: '需验证'
+    }
+  ] satisfies { name: string; group: SearchGroup; body: string[]; meta: string }[])(
+    'shows the expected header and rows for $name',
+    ({ group, body, meta }) => {
+      const items = buildSearchListItems({ groups: [group], mode: 'overview' });
+      expect(items.map((item) => item.type)).toEqual(['groupHeader', ...body]);
+      expect(items[0]).toMatchObject({ type: 'groupHeader', meta });
+      if (body.includes('groupAuthNotice')) expect(items[1]).toMatchObject({ group: { authNotice: group.authNotice } });
+      if (body.includes('groupEmpty')) expect(searchGroupEmptyText(group)).toBe('NodeSeek 没有匹配结果');
+    }
+  );
+
+  it('treats an external search as a settled action instead of an empty result', () => {
+    const url = 'https://www.google.com/search?q=site%3Alinux.do+codex';
+    const groups: SearchGroup[] = [
+      { source: 'linuxdo', label: 'linux.do', items: [], externalSearchUrl: url, settled: true }
     ];
+    expect(buildSearchListItems({ groups, mode: 'overview' })).toMatchObject([{ type: 'externalSearch', url }]);
+  });
 
-    const items = buildSearchListItems({ groups, mode: 'overview' });
-
-    expect(items.map((item) => item.type)).toEqual(['groupHeader', 'groupAuthNotice']);
-    expect(items[0]).toMatchObject({ type: 'groupHeader', meta: '需验证' });
+  it.each([
+    ['第 2 页请求失败', 2, ['topic', 'groupError']],
+    ['首屏请求失败', null, ['groupError']]
+  ] as const)('retains topics only on a pagination error (%s)', (error, nextPage, types) => {
+    const groups: SearchGroup[] = [
+      { source: 'v2ex', label: 'V2EX', items: [topic('1', 'v2ex')], error, hasMore: nextPage !== null, nextPage }
+    ];
+    const items = buildSearchListItems({ groups, mode: 'source' });
+    expect(items.map((item) => item.type)).toEqual(types);
+    if (nextPage) expect(items[0]).toMatchObject({ type: 'topic', topic: { id: '1' } });
   });
 });

@@ -1,14 +1,14 @@
-import type {
-  Topic,
-  UserReplyActivity,
-  UserDetails,
-  UserTopicsPage,
-  UserRepliesPage,
-  UserActivityTab
-} from '@/domain/forum/models';
+import type { Topic, UserReplyActivity, SourceErrorInfo, UserActivityTab } from '@/domain/forum/models';
 
-// Local presentation data: a missing lane has not produced a trustworthy result yet.
-export type UserProfileView = UserDetails & Partial<UserTopicsPage> & UserRepliesPage;
+// Missing items means no trustworthy page yet. A successful empty page has items: [].
+export type UserActivityView<Item> = {
+  items?: Item[];
+  nextCursor?: string | null;
+  busy: boolean;
+  loadingMore: boolean;
+  error: SourceErrorInfo | null;
+  retry: () => void;
+};
 
 export type UserListItem =
   | { type: 'tabs'; key: string }

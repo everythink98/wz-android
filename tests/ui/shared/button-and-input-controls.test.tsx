@@ -6,6 +6,7 @@ import { Heart, Search } from 'lucide-react-native';
 import { PaperProvider, TouchableRipple } from 'react-native-paper';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { act, fireEvent, render, waitFor } from '../render';
+import { ancestor } from '../checks';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme } from '@/ui/theme/tokens';
@@ -238,8 +239,7 @@ describe('Shared action and form controls', () => {
       const labelHeight = 23;
       const fieldHeight = 70;
       const filledPadding = Math.ceil(8 * Dimensions.get('window').fontScale);
-      const field = label().parent?.parent;
-      if (!field) throw new Error('The floating label needs its input field');
+      const field = ancestor(label(), (node) => !!node.props.onLayout);
       await fireEvent(label(), 'layout', { nativeEvent: { layout: { height: labelHeight } } });
       await fireEvent(field, 'layout', { nativeEvent: { layout: { height: fieldHeight } } });
 
@@ -256,16 +256,12 @@ describe('Shared action and form controls', () => {
           expect(labelView).toHaveStyle({ fontFamily: 'sans-serif', fontSize: 16 * fontScale });
           expect(labelView).toHaveProp('numberOfLines', 1);
           expect(view.getByLabelText('悬赏妖晶')).toHaveStyle({ fontFamily: 'sans-serif', fontSize: inputSize });
-          if (!labelView.parent) throw new Error('The floating label must have a positioning container');
-          expect(labelView.parent).toHaveStyle({
+          const position = ancestor(labelView, (node) => !!StyleSheet.flatten(node.props.style)?.transformOrigin);
+          expect(position).toHaveStyle({
             top: 0,
             transformOrigin: direction === 'rtl' ? 'right top' : 'left top'
           });
-          expect(getNativeAnimatedStyle(labelView.parent).transform).toEqual([
-            { translateX },
-            { translateY },
-            { scale }
-          ]);
+          expect(getNativeAnimatedStyle(position).transform).toEqual([{ translateX }, { translateY }, { scale }]);
         });
       };
 
@@ -287,7 +283,8 @@ describe('Shared action and form controls', () => {
     try {
       await act(async () => Dimensions.set({ window: { ...original, fontScale: 0.9 } }));
       const view = await render(<AppTextInput label="缩放测试" />);
-      const field = () => view.getByText('缩放测试', { includeHiddenElements: true }).parent?.parent;
+      const field = () =>
+        ancestor(view.getByText('缩放测试', { includeHiddenElements: true }), (node) => !!node.props.onLayout);
       expect(field()).toHaveStyle({ minHeight: 51 });
       await act(async () => Dimensions.set({ window: { ...original, fontScale: 2 } }));
       expect(field()).toHaveStyle({ minHeight: 112 });

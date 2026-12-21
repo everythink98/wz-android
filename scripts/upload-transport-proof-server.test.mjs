@@ -2,28 +2,38 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
-import { afterEach, test } from 'node:test';
+import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startUploadTransportProofServers } from './upload-transport-proof-server.mjs';
 
-/** @type {Awaited<ReturnType<typeof startUploadTransportProofServers>>[]} */
-const runningServers = [];
-
-afterEach(async () => {
-  while (runningServers.length > 0) {
-    const instance = runningServers.pop();
-    if (instance) await instance.close();
-  }
-});
-
-async function startTestServers() {
+async function startTestServers(t) {
   const servers = await startUploadTransportProofServers({ portA: 0, portB: 0 });
-  runningServers.push(servers);
+  t.after(() => servers.close());
   return servers;
 }
 
-test('binds strictly to 127.0.0.1 and tracks warmup, small-fast-200, metrics, header audit, and reset', async () => {
-  const servers = await startTestServers();
+function pendingUpload(servers, path, payload) {
+  const controller = new AbortController();
+  const result = new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: servers.portA,
+        path,
+        method: 'POST',
+        headers: { 'Content-Length': payload.length },
+        signal: controller.signal
+      },
+      () => resolve('unexpected-response')
+    );
+    req.on('error', (error) => resolve(error.name));
+    req.end(payload);
+  });
+  return { controller, result };
+}
+
+test('binds strictly to 127.0.0.1 and tracks warmup, small-fast-200, metrics, header audit, and reset', async (t) => {
+  const servers = await startTestServers(t);
   assert.equal(servers.serverA.address().address, '127.0.0.1');
   assert.equal(servers.serverB.address().address, '127.0.0.1');
 
@@ -67,8 +77,8 @@ test('binds strictly to 127.0.0.1 and tracks warmup, small-fast-200, metrics, he
   assert.equal(afterReset.serverA.totalXWzHeaders, 0);
 });
 
-test('headers-200-then-drop-mid-body flushes 200 headers + partial JSON then destroys socket mid-body', async () => {
-  const servers = await startTestServers();
+test('headers-200-then-drop-mid-body flushes 200 headers + partial JSON then destroys socket mid-body', async (t) => {
+  const servers = await startTestServers(t);
   const payload = Buffer.alloc(1024, 0x61);
 
   const rawResult = await new Promise((resolve, reject) => {
@@ -103,8 +113,8 @@ test('headers-200-then-drop-mid-body flushes 200 headers + partial JSON then des
   assert.equal(metrics.serverA.requests[0].drainComplete, true);
 });
 
-test('slow-upload-exceeds-fixed-timeout throttles body reading over loopback and returns 200 JSON', async () => {
-  const servers = await startTestServers();
+test('slow-upload-exceeds-fixed-timeout throttles body reading over loopback and returns 200 JSON', async (t) => {
+  const servers = await startTestServers(t);
   const body = Buffer.alloc(512 * 1024, 0x42);
   const startedAt = Date.now();
   const response = await fetch(
@@ -123,26 +133,9 @@ test('slow-upload-exceeds-fixed-timeout throttles body reading over loopback and
   assert.ok(elapsed >= 250, `Expected throttled upload duration >= 250ms, got ${elapsed}ms`);
 });
 
-test('hang-after-upload-write drains body, stays silent, and detects client abort disconnect', async () => {
-  const servers = await startTestServers();
-  const controller = new AbortController();
-  const payload = Buffer.alloc(4096, 0x43);
-
-  const reqPromise = new Promise((resolve) => {
-    const req = httpRequest(
-      {
-        host: '127.0.0.1',
-        port: servers.portA,
-        path: '/hang-after-upload-write',
-        method: 'POST',
-        headers: { 'Content-Length': payload.length },
-        signal: controller.signal
-      },
-      () => resolve('unexpected-response')
-    );
-    req.on('error', (error) => resolve(error.name));
-    req.end(payload);
-  });
+test('hang-after-upload-write drains body, stays silent, and detects client abort disconnect', async (t) => {
+  const servers = await startTestServers(t);
+  const { controller, result } = pendingUpload(servers, '/hang-after-upload-write', Buffer.alloc(4096, 0x43));
 
   await delay(120);
   const midMetrics = servers.getMetrics();
@@ -151,8 +144,7 @@ test('hang-after-upload-write drains body, stays silent, and detects client abor
   assert.equal(midMetrics.serverA.requests[0].statusSent, null);
 
   controller.abort();
-  const errorName = await reqPromise;
-  assert.equal(errorName, 'AbortError');
+  assert.equal(await result, 'AbortError');
 
   await delay(100);
   const afterMetrics = servers.getMetrics();
@@ -160,8 +152,8 @@ test('hang-after-upload-write drains body, stays silent, and detects client abor
   assert.equal(afterMetrics.serverA.requests[0].disconnectedByClient, true);
 });
 
-test('redirect matrix targets Server B and raw sink accurately distinguishes zero-forward vs forwarded bytes', async () => {
-  const servers = await startTestServers();
+test('redirect matrix targets Server B and raw sink accurately distinguishes zero-forward vs forwarded bytes', async (t) => {
+  const servers = await startTestServers(t);
 
   for (const status of [307, 308, 301, 302, 303]) {
     const response = await fetch(`${servers.baseUrlA}/redirect-${status}`, {
@@ -198,23 +190,19 @@ test('redirect matrix targets Server B and raw sink accurately distinguishes zer
   assert.equal(JSON.stringify(followedMetrics.serverB).includes('secret-api-key'), false);
 });
 
-test('serves 408, 503 Retry-After:0, drop-after-receive, cf-challenge-403, cancel-mid-upload, and stall-mid-upload', async () => {
-  const servers = await startTestServers();
+test('serves 408, 503 Retry-After:0, drop-after-receive, cf-challenge-403, cancel-mid-upload, and stall-mid-upload', async (t) => {
+  const servers = await startTestServers(t);
 
-  const r408Default = await fetch(`${servers.baseUrlA}/status-408`, { method: 'POST', body: 'a' });
-  assert.equal(r408Default.status, 408);
-  assert.equal(r408Default.headers.get('retry-after'), null);
-  await r408Default.text();
-
-  const r408Zero = await fetch(`${servers.baseUrlA}/status-408?retryAfter=0`, { method: 'POST', body: 'b' });
-  assert.equal(r408Zero.status, 408);
-  assert.equal(r408Zero.headers.get('retry-after'), '0');
-  await r408Zero.text();
-
-  const r503 = await fetch(`${servers.baseUrlA}/status-503-retry-after-0`, { method: 'POST', body: 'c' });
-  assert.equal(r503.status, 503);
-  assert.equal(r503.headers.get('retry-after'), '0');
-  await r503.text();
+  for (const [path, body, status, retryAfter] of [
+    ['/status-408', 'a', 408, null],
+    ['/status-408?retryAfter=0', 'b', 408, '0'],
+    ['/status-503-retry-after-0', 'c', 503, '0']
+  ]) {
+    const response = await fetch(servers.baseUrlA + path, { method: 'POST', body });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('retry-after'), retryAfter);
+    await response.text();
+  }
 
   await assert.rejects(
     () => fetch(`${servers.baseUrlA}/drop-after-receive`, { method: 'POST', body: 'drop-payload' }),
@@ -228,54 +216,26 @@ test('serves 408, 503 Retry-After:0, drop-after-receive, cf-challenge-403, cance
   assert.match(cf.headers.get('content-type') || '', /^text\/html/i);
   await cf.text();
 
-  // Cancel mid-upload cleanly records abort and disconnect.
-  const cancelController = new AbortController();
   const largeBody = Buffer.alloc(1024 * 1024, 0x55);
-  const cancelPromise = new Promise((resolve) => {
-    const req = httpRequest(
-      {
-        host: '127.0.0.1',
-        port: servers.portA,
-        path: '/cancel-mid-upload?targetMs=10000&chunkBytes=16384&intervalMs=50',
-        method: 'POST',
-        headers: { 'Content-Length': largeBody.length },
-        signal: cancelController.signal
-      },
-      () => resolve('response')
-    );
-    req.on('error', (error) => resolve(error.name));
-    req.end(largeBody);
-  });
+  const cancel = pendingUpload(servers, '/cancel-mid-upload?targetMs=10000&chunkBytes=16384&intervalMs=50', largeBody);
   await delay(100);
-  cancelController.abort();
-  assert.equal(await cancelPromise, 'AbortError');
+  cancel.controller.abort();
+  assert.equal(await cancel.result, 'AbortError');
   await delay(100);
 
   // Stall mid-upload pauses socket after initial bytes and /reset cleanly closes it.
-  const stallController = new AbortController();
-  const stallPromise = new Promise((resolve) => {
-    const req = httpRequest(
-      {
-        host: '127.0.0.1',
-        port: servers.portA,
-        path: '/stall-mid-upload?initialBytes=16384',
-        method: 'POST',
-        headers: { 'Content-Length': largeBody.length },
-        signal: stallController.signal
-      },
-      () => resolve('response')
-    );
-    req.on('error', (error) => resolve(error.name));
-    req.end(largeBody);
-  });
+  const stall = pendingUpload(servers, '/stall-mid-upload?initialBytes=16384', largeBody);
   await delay(100);
   const beforeReset = servers.getMetrics();
   assert.equal(beforeReset.serverA.postCounts['/drop-after-receive'], 1);
   assert.equal(beforeReset.serverA.postCounts['/cf-challenge-403'], 1);
   assert.equal(beforeReset.serverA.postCounts['/cancel-mid-upload'], 1);
   assert.equal(beforeReset.serverA.postCounts['/stall-mid-upload'], 1);
+  const waiting = beforeReset.serverA.requests.find((request) => request.path === '/stall-mid-upload');
+  assert.equal(waiting.statusSent, null);
+  assert.equal(waiting.drainComplete, false);
 
   servers.reset();
-  stallController.abort();
-  await stallPromise;
+  stall.controller.abort();
+  assert.notEqual(await stall.result, 'unexpected-response');
 });

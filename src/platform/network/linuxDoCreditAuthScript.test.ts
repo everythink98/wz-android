@@ -5,6 +5,8 @@ import { isLinuxDoCreditAuthMessage, linuxDoCreditAuthScript } from './linuxDoCr
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 const nonce = '0123456789abcdef0123456789abcdef';
+const complete = JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' });
+const interactionRequired = JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' });
 const origin = 'https://credit.linux.do';
 const authorizationUrl =
   'https://connect.linux.do/oauth2/authorize?response_type=code&client_id=credit&state=opaque&redirect_uri=https%3A%2F%2Fcredit.linux.do%2Flogin';
@@ -32,6 +34,7 @@ function authorizedUser() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.clearAllTimers();
   vi.useRealTimers();
   document.body.innerHTML = '';
@@ -39,7 +42,6 @@ afterEach(() => {
 
 describe('Credit silent browser login', () => {
   it('accepts the origin-only URL supplied by Android WebMessageListener after the page confirms its session', () => {
-    const complete = JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' });
     expect(isLinuxDoCreditAuthMessage(complete, origin, nonce)).toBe('complete');
     expect(isLinuxDoCreditAuthMessage(complete, `${origin}/`, nonce)).toBe('complete');
     expect(isLinuxDoCreditAuthMessage(complete, 'https://connect.linux.do', nonce)).toBeNull();
@@ -64,9 +66,7 @@ describe('Credit silent browser login', () => {
   ])('rejects an unexpected authorization destination: %s', (url) => {
     const login = page(`${origin}/api/v1/oauth/login`, JSON.stringify({ error_msg: '', data: url }));
     expect(login.location.assign).not.toHaveBeenCalled();
-    expect(login.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
-    );
+    expect(login.postMessage).toHaveBeenCalledWith(interactionRequired);
   });
 
   it('waits for the official callback to establish a session without requiring a payment password', async () => {
@@ -80,31 +80,16 @@ describe('Credit silent browser login', () => {
       credentials: 'include',
       headers: { Accept: 'application/json' }
     });
-    expect(result.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-    );
+    expect(result.postMessage).toHaveBeenCalledWith(complete);
     expect(result.postMessage.mock.calls.flat().join('')).not.toMatch(/secret-code|alice/);
-  });
-
-  it('requires a successful account response instead of treating the home URL as proof', async () => {
-    const result = page(`${origin}/home`);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(result.postMessage).not.toHaveBeenCalled();
-    expect(result.location.assign).toHaveBeenCalledWith(`${origin}/api/v1/oauth/login`);
   });
 
   it.each(['/home', '/login'])('reuses an existing Credit session from %s without starting OAuth', async (path) => {
     const result = page(`${origin}${path}`, '<input type="checkbox" />', [authorizedUser()]);
     const click = vi.spyOn(HTMLElement.prototype, 'click');
-    try {
-      await vi.advanceTimersByTimeAsync(0);
-      expect(result.postMessage).toHaveBeenCalledWith(
-        JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-      );
-      expectNoCalls({ assign: result.location.assign, click });
-    } finally {
-      click.mockRestore();
-    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result.postMessage).toHaveBeenCalledWith(complete);
+    expectNoCalls({ assign: result.location.assign, click });
   });
 
   it.each(['<form id="challenge-form"></form>', '<title>Just a moment...</title>'])(
@@ -112,20 +97,13 @@ describe('Credit silent browser login', () => {
     async (html) => {
       const submit = vi.spyOn(HTMLFormElement.prototype, 'submit');
       const click = vi.spyOn(HTMLElement.prototype, 'click');
-      try {
-        const result = page(`${origin}/home`, html, [authorizedUser()]);
-        await vi.advanceTimersByTimeAsync(4000);
-        expectNoCalls({ fetch: result.fetch, postMessage: result.postMessage });
-        document.body.innerHTML = '';
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(result.postMessage).toHaveBeenCalledWith(
-          JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-        );
-        expectNoCalls({ assign: result.location.assign, submit, click });
-      } finally {
-        submit.mockRestore();
-        click.mockRestore();
-      }
+      const result = page(`${origin}/home`, html, [authorizedUser()]);
+      await vi.advanceTimersByTimeAsync(4000);
+      expectNoCalls({ fetch: result.fetch, postMessage: result.postMessage });
+      document.body.innerHTML = '';
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(result.postMessage).toHaveBeenCalledWith(complete);
+      expectNoCalls({ assign: result.location.assign, submit, click });
     }
   );
 
@@ -134,14 +112,12 @@ describe('Credit silent browser login', () => {
     await vi.advanceTimersByTimeAsync(24000);
     expect(result.postMessage).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1000);
-    expect(result.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
-    );
+    expect(result.postMessage).toHaveBeenCalledWith(interactionRequired);
     expectNoCalls({ fetch: result.fetch, assign: result.location.assign });
   });
 
-  it('starts OAuth from a logged-out login page only after its account probe returns 401', async () => {
-    const result = page(`${origin}/login`);
+  it.each(['/home', '/login'])('starts OAuth from %s only after its account probe returns 401', async (path) => {
+    const result = page(`${origin}${path}`);
     await vi.advanceTimersByTimeAsync(0);
     expect(result.fetch).toHaveBeenCalledTimes(1);
     expect(result.location.assign).toHaveBeenCalledWith(`${origin}/api/v1/oauth/login`);
@@ -157,9 +133,7 @@ describe('Credit silent browser login', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(result.fetch).toHaveBeenCalledTimes(3);
     expect(result.location.assign).not.toHaveBeenCalled();
-    expect(result.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-    );
+    expect(result.postMessage).toHaveBeenCalledWith(complete);
   });
 
   it.each(['fetch', 'json'] as const)('keeps one account probe while %s is pending', async (stage) => {
@@ -179,9 +153,7 @@ describe('Credit silent browser login', () => {
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(4000);
       expect(result.fetch).toHaveBeenCalledTimes(1);
-      expect(result.postMessage).toHaveBeenCalledExactlyOnceWith(
-        JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-      );
+      expect(result.postMessage).toHaveBeenCalledExactlyOnceWith(complete);
     } finally {
       pending.resolve(response);
       await vi.advanceTimersByTimeAsync(0);
@@ -192,9 +164,7 @@ describe('Credit silent browser login', () => {
     const result = page(`${origin}/login?code=secret-code&state=opaque`);
     await vi.advanceTimersByTimeAsync(25000);
     expect(result.location.assign).not.toHaveBeenCalled();
-    expect(result.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
-    );
+    expect(result.postMessage).toHaveBeenCalledWith(interactionRequired);
   });
 
   it.each(['fetch', 'json'] as const)('expires an outstanding %s and ignores its late result', async (stage) => {
@@ -206,9 +176,7 @@ describe('Credit silent browser login', () => {
     await vi.advanceTimersByTimeAsync(24_999);
     expect(result.postMessage).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(result.postMessage).toHaveBeenCalledExactlyOnceWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
-    );
+    expect(result.postMessage).toHaveBeenCalledExactlyOnceWith(interactionRequired);
     pending.resolve(new Response('null', { status: 401 }));
     await vi.advanceTimersByTimeAsync(1000);
     expect(result.location.assign).not.toHaveBeenCalled();
@@ -220,9 +188,7 @@ describe('Credit silent browser login', () => {
     const result = page(`${origin}/home`, '', [new Response('', { status: 403 }), authorizedUser()]);
     await vi.advanceTimersByTimeAsync(1000);
     expect(result.location.assign).not.toHaveBeenCalled();
-    expect(result.postMessage).toHaveBeenCalledWith(
-      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' })
-    );
+    expect(result.postMessage).toHaveBeenCalledWith(complete);
   });
 
   it.each([
@@ -232,17 +198,10 @@ describe('Credit silent browser login', () => {
   ])('leaves consent, login and challenges to the user on %s', (url, html) => {
     const submit = vi.spyOn(HTMLFormElement.prototype, 'submit');
     const click = vi.spyOn(HTMLElement.prototype, 'click');
-    try {
-      const result = page(url, html);
-      expectNoCalls({ assign: result.location.assign, fetch: result.fetch });
-      expect(result.postMessage).toHaveBeenCalledWith(
-        JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
-      );
-      expectNoCalls({ submit, click });
-    } finally {
-      submit.mockRestore();
-      click.mockRestore();
-    }
+    const result = page(url, html);
+    expectNoCalls({ assign: result.location.assign, fetch: result.fetch });
+    expect(result.postMessage).toHaveBeenCalledWith(interactionRequired);
+    expectNoCalls({ submit, click });
   });
 
   it('stops waiting for an unrecognized page within the deadline', async () => {
@@ -256,7 +215,6 @@ describe('Credit silent browser login', () => {
   });
 
   it('accepts only current, bounded messages from the appropriate official document', () => {
-    const complete = JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'complete' });
     expect(isLinuxDoCreditAuthMessage(complete, `${origin}/home`, nonce)).toBe('complete');
     expect(isLinuxDoCreditAuthMessage(complete, `${origin}/login`, nonce)).toBe('complete');
     expect(isLinuxDoCreditAuthMessage(complete, `${origin}/login?state=x&code=y`, nonce)).toBe('complete');

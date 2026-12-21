@@ -40,7 +40,7 @@ export function useNotificationMarkAll(
   }, [cancel, source, visit]);
 
   const markAll = useCallback(() => {
-    const current = () => visit.isCurrent() && isRouteFocused?.() !== false && focusManager.isFocused();
+    const current = () => visit.isCurrent() && isRouteFocused() && focusManager.isFocused();
     if (!source || active.current || !current()) return;
     const identityKey = runtime.identityKeys[source];
     if (!identityKey) return;
@@ -55,7 +55,12 @@ export function useNotificationMarkAll(
       run.phase = 'submitting';
       setBusy(true);
       try {
-        const result = await runtime.gateway.markAllRead(source, identityKey, run.controller.signal, sessionEpoch);
+        const result = await runtime.gateway.markAllRead(source, {
+          expectedIdentityKey: identityKey,
+          signal: run.controller.signal,
+          expectedSessionEpoch: sessionEpoch,
+          dispatchState: { mayHaveSent: false }
+        });
         if (active.current !== run || !current()) return;
         runtime.notify(result.confirmed ? '已按原站状态标记全部已读' : result.message || '原站未确认已读');
       } catch (error) {

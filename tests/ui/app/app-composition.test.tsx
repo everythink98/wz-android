@@ -48,7 +48,16 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 
 describe('App composition bootstrap', () => {
-  const forumCatalog = { active: false, enabledFeedSources: [], readGateway: {} as ReadGateway };
+  const forumCatalog = {
+    ready: false,
+    feedContentReady: false,
+    enabledFeedSources: [],
+    titleEmojiAllowed: false,
+    getTitleEmojiUrls: jest.fn<ReadGateway['getEmojiUrls']>(),
+    getCurrentScreen: () => 'feed' as const,
+    subscribeNavigation: () => () => undefined,
+    readGateway: {} as ReadGateway
+  };
   const originalRequestIdleCallback = globalThis.requestIdleCallback;
   const originalCancelIdleCallback = globalThis.cancelIdleCallback;
   let idleCallback: Parameters<typeof globalThis.requestIdleCallback>[0] | undefined;
@@ -86,9 +95,24 @@ describe('App composition bootstrap', () => {
     }
   });
 
-  function mockNavigationRuntime() {
+  function startupRuntime(label = '账号') {
     const settings = createEmptyReaderData().settings;
     const theme = createTheme(settings);
+    return {
+      forumCatalog,
+      onUserInteraction: jest.fn(),
+      accountHost: (<Text>{label}</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
+      appStyles: createAppStyles(theme),
+      mediaTransportIdentity: 'loading' as const,
+      mediaReadLanes: publicMediaReadLanes,
+      readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
+      routes: null,
+      sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
+      theme
+    } satisfies ReturnType<typeof useAppRuntime>;
+  }
+
+  function mockNavigationRuntime() {
     const onScreenChange = jest.fn<ComponentProps<typeof AppRoutes>['onScreenChange']>();
     // AppRoutes is replaced at this boundary; only its navigation callbacks and badge are consumed here.
     const routes = {
@@ -98,39 +122,32 @@ describe('App composition bootstrap', () => {
       onReady: jest.fn<() => void>(),
       moreBadgeState: 'messages'
     } as unknown as NonNullable<ReturnType<typeof useAppRuntime>['routes']>;
-    const runtime = {
-      forumCatalog,
-      onUserInteraction: jest.fn(),
-      accountHost: (<Text>账号</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
-      appStyles: createAppStyles(theme),
-      mediaTransportIdentity: 'disabled',
-      mediaReadLanes: publicMediaReadLanes,
-      readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
-      routes,
-      sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
-      theme
-    } satisfies ReturnType<typeof useAppRuntime>;
+    const runtime = { ...startupRuntime(), mediaTransportIdentity: 'disabled', routes } satisfies ReturnType<
+      typeof useAppRuntime
+    >;
     jest.mocked(useAppRuntime).mockReturnValue(runtime);
     return { runtime, routes, onScreenChange };
   }
 
+  const latestRouteProps = () => jest.mocked(AppRoutes).mock.calls.at(-1)![0];
+
   it('keeps navigation delivery stable across root updates and uses a replaced handler', async () => {
     const { runtime, routes, onScreenChange } = mockNavigationRuntime();
     const view = await render(<AppComposition />);
-    const initial = jest.mocked(AppRoutes).mock.calls.at(-1)![0].onScreenChange;
+    const initial = latestRouteProps().onScreenChange;
     for (let index = 0; index < 10; index++) {
       const moreBadgeState = index % 2 ? 'messages' : 'none';
       jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, routes: { ...routes, moreBadgeState } });
       await view.rerender(<AppComposition />);
-      expect(jest.mocked(AppRoutes).mock.calls.at(-1)![0].onScreenChange).toBe(initial);
-      expect(jest.mocked(AppRoutes).mock.calls.at(-1)![0].moreBadgeState).toBe(moreBadgeState);
+      expect(latestRouteProps().onScreenChange).toBe(initial);
+      expect(latestRouteProps().moreBadgeState).toBe(moreBadgeState);
     }
     await act(async () => initial('search', 'search-route'));
     expect(onScreenChange).toHaveBeenCalledWith('search', 'search-route');
     const next = jest.fn<ComponentProps<typeof AppRoutes>['onScreenChange']>();
     jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, routes: { ...routes, onScreenChange: next } });
     await view.rerender(<AppComposition />);
-    await act(async () => jest.mocked(AppRoutes).mock.calls.at(-1)![0].onScreenChange('feed', 'feed-route'));
+    await act(async () => latestRouteProps().onScreenChange('feed', 'feed-route'));
     expect(next).toHaveBeenCalledWith('feed', 'feed-route');
     expect(onScreenChange).toHaveBeenCalledTimes(1);
   });
@@ -216,26 +233,15 @@ describe('App composition bootstrap', () => {
   });
 
   it('shows an actionable local recovery without mounting navigation or reporting page readiness', async () => {
-    const settings = createEmptyReaderData().settings;
-    const theme = createTheme(settings);
     const phases: StartupPhase[] = [];
     setStartupTimingRecorder((phase) => phases.push(phase));
     const retry = jest.fn();
     const runtime = {
-      forumCatalog,
-      onUserInteraction: jest.fn(),
-      accountHost: (<Text>账号</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
-      appStyles: createAppStyles(theme),
-      mediaTransportIdentity: 'loading',
-      mediaReadLanes: publicMediaReadLanes,
-      readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
-      routes: null,
-      sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
+      ...startupRuntime(),
       startupRecovery: (
         <RecoverableEmptyState message="本地登录身份读取失败，请重试" actionLabel="重试启动" onAction={retry} />
-      ),
-      theme
-    } satisfies ReturnType<typeof useAppRuntime>;
+      )
+    };
     jest.mocked(useAppRuntime).mockReturnValue(runtime);
     const view = await render(<AppComposition />);
     expect(view.getByText('本地登录身份读取失败，请重试')).toBeTruthy();
@@ -271,21 +277,9 @@ describe('App composition bootstrap', () => {
   });
 
   it('exposes a static accessible status while the startup gate is pending', async () => {
-    const settings = createEmptyReaderData().settings;
-    const theme = createTheme(settings);
-    const onInteraction = jest.fn();
-    jest.mocked(useAppRuntime).mockReturnValue({
-      forumCatalog,
-      onUserInteraction: onInteraction,
-      accountHost: (<Text>账号 WebView 已阻止</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
-      appStyles: createAppStyles(theme),
-      mediaTransportIdentity: 'loading',
-      mediaReadLanes: publicMediaReadLanes,
-      readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
-      routes: null,
-      sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
-      theme
-    });
+    const runtime = startupRuntime('账号 WebView 已阻止');
+    const onInteraction = runtime.onUserInteraction;
+    jest.mocked(useAppRuntime).mockReturnValue(runtime);
 
     const view = await render(<AppComposition />);
 

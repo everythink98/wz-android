@@ -24,7 +24,7 @@ import { AccountVerificationPage, type VerificationBrowser } from './AccountVeri
 import { CleanAuthSubmitWebView } from './CleanAuthSubmitWebView';
 import { CustomLoginFormView } from './CustomLoginFormView';
 import { LoginCaptchaSheet } from './LoginCaptchaSheet';
-import { LegacyLoginWebViewSurface } from './LegacyLoginWebViewSurface';
+import { SiteLoginWebViewSurface } from './SiteLoginWebViewSurface';
 import { dismissAnd, LoginFormHeader } from './LoginFormLayout';
 import { TwoFactorStepView } from './TwoFactorStepView';
 import { hiddenBrowserStyles } from '../accountHostStyles';
@@ -53,8 +53,8 @@ function headerSubtitleBase(state: CustomLoginState, sessionSummary: string): st
   if (state.phase === 'github_oauth') return '应用内 GitHub 授权 · 支持切后台确认 2FA';
   if (state.phase === 'browser_otp_wait') return '系统浏览器授权（支持 GitHub / Passkey）';
   if (state.phase === 'browser_otp_prepare' || state.phase === 'browser_otp_redeem') return '正在确认浏览器授权';
-  if (state.phase === 'legacy_webview')
-    return state.legacyReason === 'nodeseek-email-signin' ? '完成邮箱登录验证' : '原站网页登录';
+  if (state.phase === 'site_login_webview')
+    return state.webViewReason === 'nodeseek-email-signin' ? '完成邮箱登录验证' : '原站网页登录';
   if (state.phase === 'session_init' || state.phase === 'verifying') return '正在确认登录状态';
   return sessionSummary.trim();
 }
@@ -94,20 +94,20 @@ export function UnifiedLoginModal({
   const { styles, theme } = useReaderThemeStyles(createUnifiedLoginModalStyles);
   const safeAreaInsets = useContext(SafeAreaInsetsContext);
 
-  const legacyWebViewRef = useRef<WebView | null>(null);
+  const siteLoginWebViewRef = useRef<WebView | null>(null);
   const sessionInitWebViewRef = useRef<WebView | null>(null);
   const [expandedCaptchaAttempt, setExpandedCaptchaAttempt] = useState<string | null>(null);
   const [webViewError, setWebViewError] = useState('');
-  const [legacyLoadState, setLegacyLoadState] = useState<{ key: string; loading: boolean } | null>(null);
+  const [siteLoginLoadState, setSiteLoginLoadState] = useState<{ key: string; loading: boolean } | null>(null);
   const [loadedLoginForm, setLoadedLoginForm] = useState<{ key: string; url: string; webView: WebView } | null>(null);
   const lastProbedUrlRef = useRef('');
   const probeSequence = useRef(0);
-  const legacyMainFrameStarted = useRef(false);
-  const bindLegacyWebView = useCallback(
+  const siteLoginMainFrameStarted = useRef(false);
+  const bindSiteLoginWebView = useCallback(
     (webView: WebView | null) => {
-      legacyWebViewRef.current = webView;
+      siteLoginWebViewRef.current = webView;
       if (activeDocumentRef) activeDocumentRef.current = webView;
-      legacyMainFrameStarted.current = false;
+      siteLoginMainFrameStarted.current = false;
     },
     [activeDocumentRef]
   );
@@ -123,35 +123,36 @@ export function UnifiedLoginModal({
   const captchaExpanded = captchaAttempt !== null && expandedCaptchaAttempt === captchaAttempt;
   const attemptId = state?.attemptId ?? null;
   const site = state?.site ?? null;
-  const legacyWebViewKey = `${site}:${state?.sessionId}:${phase}:${attemptId}:${controller.legacyWebViewKey}`;
+  const siteLoginWebViewKey = `${site}:${state?.sessionId}:${phase}:${attemptId}:${controller.siteLoginWebViewKey}`;
   const sessionInitKey = `${site}:${state?.sessionId}:session-init:${attemptId}`;
   const currentSessionInitKey = useCommittedRef(
     visible && phase === 'session_init' && !controller.webViewBlockMessage ? sessionInitKey : null
   );
-  const currentLegacyKey = useCommittedRef(
-    visible && (phase === 'legacy_webview' || phase === 'github_oauth') && !controller.webViewBlockMessage
-      ? legacyWebViewKey
+  const currentSiteLoginKey = useCommittedRef(
+    visible && (phase === 'site_login_webview' || phase === 'github_oauth') && !controller.webViewBlockMessage
+      ? siteLoginWebViewKey
       : null
   );
   const loginFormAdapter = LOGIN_FORM_ADAPTERS[site ?? 'nodeseek'];
-  const legacyLoginFormEnabled = visible && phase === 'legacy_webview' && !controller.webViewBlockMessage;
-  const legacyLoginForm = useLoginFormProbe({
+  const siteLoginFormEnabled = visible && phase === 'site_login_webview' && !controller.webViewBlockMessage;
+  const siteLoginForm = useLoginFormProbe({
     adapter: loginFormAdapter,
-    enabled: legacyLoginFormEnabled,
-    webViewKey: legacyWebViewKey,
-    webViewRef: legacyWebViewRef,
+    enabled: siteLoginFormEnabled,
+    webViewKey: siteLoginWebViewKey,
+    webViewRef: siteLoginWebViewRef,
     onRetired: (attempt) => {
       if (site) credentials.retireCredentialFillDocument(site, attempt);
     }
   });
-  const currentLoginForm = legacyLoginFormEnabled && loadedLoginForm?.key === legacyWebViewKey ? loadedLoginForm : null;
+  const currentLoginForm =
+    siteLoginFormEnabled && loadedLoginForm?.key === siteLoginWebViewKey ? loadedLoginForm : null;
 
-  const retireLegacyLoginForm = () => {
-    legacyLoginForm.retire();
+  const retireSiteLoginForm = () => {
+    siteLoginForm.retire();
     setLoadedLoginForm(null);
   };
 
-  const fallbackState = state?.phase === 'legacy_webview' || state?.phase === 'github_oauth' ? state : null;
+  const fallbackState = state?.phase === 'site_login_webview' || state?.phase === 'github_oauth' ? state : null;
   const keyboard = useAndroidModalKeyboard(visible && !fallbackState && phase !== 'access_challenge');
 
   // The verification sheet covers the form while its keyboard is dismissed.
@@ -159,7 +160,7 @@ export function UnifiedLoginModal({
     if (!visible) return;
     if (
       phase === 'captcha_popup_stage1' ||
-      phase === 'legacy_webview' ||
+      phase === 'site_login_webview' ||
       phase === 'github_oauth' ||
       phase === 'session_init'
     ) {
@@ -170,9 +171,9 @@ export function UnifiedLoginModal({
   useEffect(() => {
     setWebViewError('');
     setLoadedLoginForm(null);
-    setLegacyLoadState(null);
+    setSiteLoginLoadState(null);
     lastProbedUrlRef.current = '';
-  }, [controller.webViewBlockMessage, legacyWebViewKey, visible]);
+  }, [controller.webViewBlockMessage, siteLoginWebViewKey, visible]);
 
   if (!visible || !state) {
     return null;
@@ -180,7 +181,8 @@ export function UnifiedLoginModal({
 
   const trackDocument = (slot: LoginWebViewDocument['slot'], generation: string) => () =>
     controller.mountWebViewDocument({ site: state.site, sessionId: state.sessionId, slot, generation });
-  const legacyDocumentIsCurrent = () => currentLegacyKey.current === legacyWebViewKey && !!legacyWebViewRef.current;
+  const siteLoginDocumentIsCurrent = () =>
+    currentSiteLoginKey.current === siteLoginWebViewKey && !!siteLoginWebViewRef.current;
   const sessionInitDocumentIsCurrent = () =>
     currentSessionInitKey.current === sessionInitKey && !!sessionInitWebViewRef.current;
 
@@ -212,13 +214,14 @@ export function UnifiedLoginModal({
   const resumeBrowserOtp = state.phase === 'session_init' && state.resumeOtp === true;
   const interactiveChallenge = state.phase === 'session_init' && (state.challengeVisible === true || resumeBrowserOtp);
   const subtitle = buildHeaderSubtitle(state, sessionSummary, controller.proxyEnabled);
-  const shouldMountLegacyOrGitHub = fallbackState !== null && !controller.webViewBlockMessage;
-  const legacyLoading =
-    shouldMountLegacyOrGitHub && (legacyLoadState?.key === legacyWebViewKey ? legacyLoadState.loading : true);
-  const failLegacyDocument = (message: string) => {
-    if (!legacyDocumentIsCurrent()) return;
-    setLegacyLoadState({ key: legacyWebViewKey, loading: false });
-    retireLegacyLoginForm();
+  const shouldMountSiteLoginOrGitHub = fallbackState !== null && !controller.webViewBlockMessage;
+  const siteLoginLoading =
+    shouldMountSiteLoginOrGitHub &&
+    (siteLoginLoadState?.key === siteLoginWebViewKey ? siteLoginLoadState.loading : true);
+  const failSiteLoginDocument = (message: string) => {
+    if (!siteLoginDocumentIsCurrent()) return;
+    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: false });
+    retireSiteLoginForm();
     setWebViewError(message);
   };
   const failSessionInit = (message: string) => {
@@ -255,7 +258,7 @@ export function UnifiedLoginModal({
             onCodeChange={controller.onTwoFactorCodeChange}
             onSelectMethod={controller.onSelectTwoFactorMethod}
             onSubmit={dismissAnd(controller.onSubmitTwoFactor)}
-            onFallbackLegacy={dismissAnd(controller.onOpenLegacyWebView)}
+            onOpenSiteLogin={dismissAnd(controller.onOpenSiteLoginWebView)}
           />
         );
       }
@@ -281,10 +284,10 @@ export function UnifiedLoginModal({
       {scrollBody}
     </ScrollView>
   );
-  const resetLegacyDocument = (action: () => void) => {
+  const resetSiteLoginDocument = (action: () => void) => {
     setWebViewError('');
     lastProbedUrlRef.current = '';
-    retireLegacyLoginForm();
+    retireSiteLoginForm();
     action();
   };
 
@@ -302,7 +305,10 @@ export function UnifiedLoginModal({
         {state.phase === 'access_challenge' ? (
           <>
             {!controller.webViewBlockMessage && (
-              <WebViewMountTracker onMount={trackDocument('legacy', legacyWebViewKey)} generation={legacyWebViewKey} />
+              <WebViewMountTracker
+                onMount={trackDocument('site-login', siteLoginWebViewKey)}
+                generation={siteLoginWebViewKey}
+              />
             )}
             <AccountVerificationPage
               target={state.site}
@@ -314,11 +320,11 @@ export function UnifiedLoginModal({
             />
           </>
         ) : fallbackState ? (
-          <LegacyLoginWebViewSurface
+          <SiteLoginWebViewSurface
             state={fallbackState}
             sessionSummary={sessionSummary}
-            loading={legacyLoading}
-            checking={controller.legacyWebViewChecking}
+            loading={siteLoginLoading}
+            checking={controller.siteLoginWebViewChecking}
             error={controller.webViewBlockMessage || webViewError}
             canFill={!!currentLoginForm && credentials.pendingCredentialFillSite !== fallbackState.site}
             ambiguousUser={controller.ambiguousAccountUser?.username}
@@ -327,37 +333,37 @@ export function UnifiedLoginModal({
             onFill={
               controller.credentialSaved
                 ? () => {
-                    if (!currentLoginForm || currentLoginForm.webView !== legacyWebViewRef.current) return;
+                    if (!currentLoginForm || currentLoginForm.webView !== siteLoginWebViewRef.current) return;
                     const attempt = credentials.requestWebViewCredentialFill(fallbackState.site);
-                    if (attempt !== null) legacyLoginForm.probe(currentLoginForm.url, attempt);
+                    if (attempt !== null) siteLoginForm.probe(currentLoginForm.url, attempt);
                   }
                 : undefined
             }
-            onOpenSitePage={() => resetLegacyDocument(controller.onLegacyWebViewOpenSitePage)}
-            onClear={controller.onLegacyWebViewClearLogin}
+            onOpenSitePage={() => resetSiteLoginDocument(controller.onSiteLoginWebViewOpenSitePage)}
+            onClear={controller.onSiteLoginWebViewClearLogin}
             onCheck={
               controller.ambiguousAccountUser
                 ? controller.onConfirmAmbiguousAccount
-                : controller.onLegacyWebViewCheckLogin
+                : controller.onSiteLoginWebViewCheckLogin
             }
-            onRefresh={() => resetLegacyDocument(controller.onLegacyWebViewRefresh)}
+            onRefresh={() => resetSiteLoginDocument(controller.onSiteLoginWebViewRefresh)}
           >
-            {shouldMountLegacyOrGitHub ? (
+            {shouldMountSiteLoginOrGitHub ? (
               <View
                 collapsable={false}
                 style={styles.flex}
-                pointerEvents={controller.legacyWebViewChecking ? 'none' : 'auto'}
+                pointerEvents={controller.siteLoginWebViewChecking ? 'none' : 'auto'}
               >
                 <WebViewMountTracker
-                  onMount={trackDocument('legacy', legacyWebViewKey)}
-                  generation={legacyWebViewKey}
+                  onMount={trackDocument('site-login', siteLoginWebViewKey)}
+                  generation={siteLoginWebViewKey}
                 />
                 <WebView
                   userAgent={userAgent}
-                  key={legacyWebViewKey}
-                  ref={bindLegacyWebView}
+                  key={siteLoginWebViewKey}
+                  ref={bindSiteLoginWebView}
                   testID="login-webview"
-                  source={{ uri: controller.legacyWebViewUrl }}
+                  source={{ uri: controller.siteLoginWebViewUrl }}
                   androidLayerType="hardware"
                   javaScriptEnabled
                   javaScriptCanOpenWindowsAutomatically={false}
@@ -370,63 +376,63 @@ export function UnifiedLoginModal({
                     fallbackState.site === 'nodeseek'
                       ? NODESEEK_LOGIN_PROBE_SCRIPT
                       : fallbackState.site === 'linuxdo' &&
-                          controller.legacyWebViewUrl.startsWith('https://cdk.linux.do/')
+                          controller.siteLoginWebViewUrl.startsWith('https://cdk.linux.do/')
                         ? LINUXDO_WEBVIEW_PROBE_SCRIPT
                         : undefined
                   }
                   injectedJavaScriptBeforeContentLoaded={
                     fallbackState.site === 'linuxdo' ? LINUXDO_SESSION_INIT_OBSERVER_SCRIPT : undefined
                   }
-                  onShouldStartLoadWithRequest={controller.legacyWebViewNavigation}
+                  onShouldStartLoadWithRequest={controller.siteLoginWebViewNavigation}
                   onMainFrameLoadStart={() => {
-                    if (!legacyDocumentIsCurrent()) return;
-                    const kind = legacyMainFrameStarted.current ? 'navigation' : 'initial-load';
-                    legacyMainFrameStarted.current = true;
+                    if (!siteLoginDocumentIsCurrent()) return;
+                    const kind = siteLoginMainFrameStarted.current ? 'navigation' : 'initial-load';
+                    siteLoginMainFrameStarted.current = true;
                     ++probeSequence.current;
-                    controller.onLegacyNavigation(fallbackState.attemptId, kind);
-                    setLegacyLoadState({ key: legacyWebViewKey, loading: true });
+                    controller.onSiteLoginNavigation(fallbackState.attemptId, kind);
+                    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: true });
                     lastProbedUrlRef.current = '';
-                    retireLegacyLoginForm();
+                    retireSiteLoginForm();
                   }}
                   onLoadEnd={(event) => {
-                    if (!legacyDocumentIsCurrent()) return;
+                    if (!siteLoginDocumentIsCurrent()) return;
                     const url = event.nativeEvent.url || '';
-                    setLegacyLoadState({ key: legacyWebViewKey, loading: false });
+                    setSiteLoginLoadState({ key: siteLoginWebViewKey, loading: false });
                     if ('code' in event.nativeEvent) return;
                     setWebViewError('');
-                    if (legacyLoginFormEnabled) {
-                      const webView = legacyWebViewRef.current;
+                    if (siteLoginFormEnabled) {
+                      const webView = siteLoginWebViewRef.current;
                       setLoadedLoginForm(
-                        webView && loginFormAdapter.matchesUrl(url) ? { key: legacyWebViewKey, url, webView } : null
+                        webView && loginFormAdapter.matchesUrl(url) ? { key: siteLoginWebViewKey, url, webView } : null
                       );
                     }
                     if (fallbackState.site === 'linuxdo') {
                       injectLinuxDoProbeOnce(
-                        legacyWebViewRef.current,
+                        siteLoginWebViewRef.current,
                         url,
-                        `${fallbackState.phase}:${controller.legacyWebViewKey}`
+                        `${fallbackState.phase}:${controller.siteLoginWebViewKey}`
                       );
                     }
                   }}
                   onMessage={(event) => {
-                    if (!legacyDocumentIsCurrent()) return;
+                    if (!siteLoginDocumentIsCurrent()) return;
                     if (
-                      legacyLoginFormEnabled &&
-                      credentials.handleCredentialLoginFormMessage(event, legacyLoginForm.currentDocument())
+                      siteLoginFormEnabled &&
+                      credentials.handleCredentialLoginFormMessage(event, siteLoginForm.currentDocument())
                     )
                       return;
-                    controller.onLegacyWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
+                    controller.onSiteLoginWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
                   }}
                   onError={(event) =>
-                    failLegacyDocument(`登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
+                    failSiteLoginDocument(`登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
                   }
-                  onRenderProcessGone={() => failLegacyDocument('登录页面已停止，请点击刷新重试。')}
+                  onRenderProcessGone={() => failSiteLoginDocument('登录页面已停止，请点击刷新重试。')}
                   style={styles.modalSurface}
                   renderError={() => <View style={styles.modalSurface} />}
                 />
               </View>
             ) : null}
-          </LegacyLoginWebViewSurface>
+          </SiteLoginWebViewSurface>
         ) : (
           <SafeAreaView
             style={styles.modalSurface}

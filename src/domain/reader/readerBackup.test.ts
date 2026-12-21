@@ -19,6 +19,21 @@ import { expectExcludes } from '../../../tests/unit/checks';
 import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 describe('reader JSON backup', () => {
+  it('derives private topic identities from the records and keeps scan metadata out of exported backups', () => {
+    const data = createEmptyReaderData();
+    const savedAt = '2026-05-20T00:00:00Z';
+    const topic = createTestTopic('linuxdo', '7', { title: 'Public' });
+    data.history[topicKey(topic)] = { topic, savedAt };
+    const parsed = parseReaderBackupJson(JSON.stringify({ ...data, privateTopicKeys: ['linuxdo:7'] }));
+    const merged = mergeReaderData(createEmptyReaderData(), parsed);
+    expect(merged.history['linuxdo:7']?.topic.title).toBe('Public');
+    expect(JSON.parse(exportReaderBackupJson(parsed))).not.toHaveProperty('privateTopicKeys');
+
+    data.history['linuxdo:7'] = { topic: { ...topic, isPrivateMessage: true }, savedAt };
+    const imported = parseReaderBackupJson(JSON.stringify({ ...data, privateTopicKeys: [] }));
+    for (const remote of [data, imported]) expect(mergeReaderData(merged, remote).history).toEqual({});
+  });
+
   it.each(['favorite', 'profile'] as const)('removes every copy of a private topic identified in the %s', (marker) => {
     const data = createEmptyReaderData();
     const topic: Topic = { source: 'linuxdo', id: '7', title: '合成主题', author: 'test', url: '/t/7', createdAt: '' };

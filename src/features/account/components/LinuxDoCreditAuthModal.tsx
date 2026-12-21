@@ -133,7 +133,7 @@ type CreditAuthModalProps = {
 export function LinuxDoCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAuthModalProps) {
   const { document, failSilent } = panel;
   useEffect(() => {
-    if (document?.mode === 'silent' && webViewBlockMessage) failSilent(document.generation);
+    if (document?.mode === 'silent' && webViewBlockMessage) failSilent();
   }, [document, failSilent, webViewBlockMessage]);
   if (document?.mode === 'silent') {
     return webViewBlockMessage ? null : (
@@ -160,16 +160,14 @@ export function LinuxDoCreditAuthModal({ panel, styles, webViewBlockMessage }: C
           onShouldStartLoadWithRequest={creditNavigationAllowed}
           onMainFrameLoadStart={({ nativeEvent }) => {
             if (creditNavigationAllowed(nativeEvent)) return;
-            panel.webViewRef.current?.stopLoading();
-            failSilent(document.generation);
+            failSilent();
           }}
           onMessage={panel.handleMessage}
-          onError={() => failSilent(document.generation)}
+          onError={failSilent}
           onHttpError={(event) => {
-            if (event.nativeEvent.statusCode >= 400 && event.nativeEvent.statusCode !== 403)
-              failSilent(document.generation);
+            if (event.nativeEvent.statusCode >= 400 && event.nativeEvent.statusCode !== 403) failSilent();
           }}
-          onRenderProcessGone={() => failSilent(document.generation)}
+          onRenderProcessGone={failSilent}
           renderError={() => <View style={styles.webView} />}
         />
       </View>

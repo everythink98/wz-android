@@ -1,3 +1,4 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -48,6 +49,8 @@ if (values['exercise-failure'] === 'cancel-import' && !recovery)
   throw new Error('cancel-import requires recovery acceptance');
 if (values['resume-restore'] && (values.apk || values.build || values.acceptance || values['exercise-failure']))
   throw new Error('Resume cannot install or run new acceptance');
+if (values.apk)
+  checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/review-remediation-proof/index.tsx' });
 const output = resolveNewScratchOutput(
   path.join(root, '.codex-tmp'),
   values.output,

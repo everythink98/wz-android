@@ -16,18 +16,21 @@ function device({
   build = 'userdebug',
   qemu = '1',
   file = null,
-  kind
+  kind,
+  dump = packageDump(),
+  afterDump,
+  fileAfterRead
 }: {
   avd?: string;
   build?: string;
   qemu?: string;
   file?: string | null;
   kind?: string;
+  dump?: string;
+  afterDump?: string;
+  fileAfterRead?: string;
 } = {}) {
   const mutations: string[][] = [];
-  let dump = packageDump();
-  let afterDump: string | undefined;
-  let fileAfterRead: string | undefined;
   let reads = 0;
   const adb = (...args: string[]) => {
     const command = args.join(' ');
@@ -55,19 +58,10 @@ function device({
     return '';
   };
   return {
-    adb,
+    configure: (profile: string, serial = 'emulator-5554') => configureEmulatorWebView({ serial, profile }, adb),
     mutations,
     get file() {
       return file;
-    },
-    setDump(value: string) {
-      dump = value;
-    },
-    changeIdentityAfterRead(value: string) {
-      afterDump = value;
-    },
-    changeFileAfterRead(value: string) {
-      fileAfterRead = value;
     }
   };
 }
@@ -80,7 +74,7 @@ it('refuses physical serials, unfamiliar AVDs and production builds before any m
     ['emulator-5554', { qemu: '0' }]
   ] as const) {
     const fake = device(options);
-    expect(() => configureEmulatorWebView({ serial, profile: 'native-egl' }, fake.adb)).toThrow();
+    expect(() => fake.configure('native-egl', serial)).toThrow();
     expect(fake.mutations).toEqual([]);
   }
 });
@@ -89,9 +83,9 @@ it('preserves unfamiliar flag files and reports only their profile', () => {
   for (const file of ['secret-unfamiliar-flags\n', '', `${owned}\n`]) {
     const fake = device({ file });
     for (const profile of ['native-egl', 'default']) {
-      expect(() => configureEmulatorWebView({ serial: 'emulator-5554', profile }, fake.adb)).toThrow('unrecognized');
+      expect(() => fake.configure(profile)).toThrow('unrecognized');
     }
-    const result = configureEmulatorWebView({ serial: 'emulator-5554', profile: 'status' }, fake.adb);
+    const result = fake.configure('status');
     expect(result.profile).toBe('unknown');
     expect(JSON.stringify(result)).not.toContain('secret-unfamiliar-flags');
     expect(fake.file).toBe(file);
@@ -101,18 +95,15 @@ it('preserves unfamiliar flag files and reports only their profile', () => {
 
 it('preserves symlinks and other non-regular paths even if their bytes look owned', () => {
   const fake = device({ file: owned, kind: 'unsupported' });
-  expect(() => configureEmulatorWebView({ serial: 'emulator-5554', profile: 'default' }, fake.adb)).toThrow(
-    'unrecognized'
-  );
+  expect(() => fake.configure('default')).toThrow('unrecognized');
   expect(fake.file).toBe(owned);
   expect(fake.mutations).toEqual([]);
 });
 
 it('never overwrites or deletes unfamiliar flags appearing after the initial read', () => {
   for (const profile of ['native-egl', 'default']) {
-    const fake = device({ file: profile === 'native-egl' ? null : owned });
-    fake.changeFileAfterRead('other-operator-flags\n');
-    expect(() => configureEmulatorWebView({ serial: 'emulator-5554', profile }, fake.adb)).toThrow();
+    const fake = device({ file: profile === 'native-egl' ? null : owned, fileAfterRead: 'other-operator-flags\n' });
+    expect(() => fake.configure(profile)).toThrow();
     expect(fake.file).toBe('other-operator-flags\n');
     expect(fake.mutations.some((args) => args.join(' ') === 'shell am force-stop com.wz.reader')).toBe(false);
   }
@@ -120,7 +111,7 @@ it('never overwrites or deletes unfamiliar flags appearing after the initial rea
 
 it('applies and restores only its exact flags, stopping the app once per actual change', () => {
   const fake = device();
-  const configure = (profile: string) => configureEmulatorWebView({ serial: 'emulator-5554', profile }, fake.adb);
+  const { configure } = fake;
   expect(configure('default').changed).toBe(false);
   expect(configure('native-egl')).toMatchObject({ profile: 'native-egl', changed: true, restartRequired: true });
   expect(fake.file).toBe(owned);
@@ -138,21 +129,29 @@ it('applies and restores only its exact flags, stopping the app once per actual 
   }
 });
 
+it.each(['appId=10215', 'versionCode=158', 'firstInstallTime=2026-10-09 12:00:00', 'User 0: installed=true'])(
+  'refuses ambiguous installed identity before changing WebView flags (%s)',
+  (extra) => {
+    const fake = device({ dump: packageDump() + extra });
+    expect(() => fake.configure('native-egl')).toThrow();
+    expect(fake.mutations).toEqual([]);
+  }
+);
+
 it('requires a complete installed identity and detects UID, version and installation-time changes', () => {
-  const missing = device();
-  missing.setDump('Package not found');
-  expect(() => configureEmulatorWebView({ serial: 'emulator-5554', profile: 'native-egl' }, missing.adb)).toThrow();
+  const withUserDetails = device({ dump: 'User 0: domain verification\n' + packageDump() });
+  expect(() => withUserDetails.configure('status')).not.toThrow();
+  const missing = device({ dump: 'Package not found' });
+  expect(() => missing.configure('native-egl')).toThrow();
   expect(missing.mutations).toEqual([]);
-  for (const changed of [
+  for (const afterDump of [
     packageDump('10215'),
     packageDump('158'),
+    packageDump('10214', '158'),
     packageDump('10214', '157', '2026-10-09 12:00:00')
   ]) {
-    const fake = device();
-    fake.changeIdentityAfterRead(changed);
-    expect(() => configureEmulatorWebView({ serial: 'emulator-5554', profile: 'native-egl' }, fake.adb)).toThrow(
-      'identity'
-    );
+    const fake = device({ afterDump });
+    expect(() => fake.configure('native-egl')).toThrow('identity');
     expect(fake.mutations).toEqual([]);
   }
 });

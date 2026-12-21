@@ -13,6 +13,7 @@ import type { StoreGateway } from '@/sources/storeGateway';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, pressLabels, render, waitFor } from '../render';
+import { renderStorePage } from './renderStorePage';
 
 jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
 jest.mock('@/features/store/StoreImage', () => ({
@@ -66,6 +67,13 @@ beforeEach(() => {
   mockStore = store();
 });
 const options = { wrapper: QueryTestWrapper };
+
+async function loadNextMessages(readyText: string) {
+  const view = await renderStorePage(<StoreMessagesScreen />, '加载更多', options);
+  await pressLabels(view, '加载更多');
+  await view.findByText(readyText);
+  return view;
+}
 
 describe('我的士多', () => {
   it('keeps a single restock status retry busy after a failed refresh', async () => {
@@ -134,10 +142,7 @@ describe('我的士多', () => {
       .mockRejectedValueOnce(new StoreError('刷新失败'))
       .mockResolvedValueOnce({ items: [{ id: '3', title: '最新进度' }], nextPage: 2 })
       .mockResolvedValueOnce({ items: [{ id: '1', title: '过往消息' }] });
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('加载更多');
-    await pressLabels(view, '加载更多');
-    await view.findByText('商品上架');
+    const view = await loadNextMessages('商品上架');
     await fireEvent(view.getByText('订单进度'), 'refresh');
     await view.findByText('刷新失败');
     expect(view.getAllByText(/刷新失败|订单进度|商品上架/).map((node) => node.props.children)).toEqual([
@@ -171,8 +176,7 @@ describe('我的士多', () => {
     const ticket = jest.spyOn(tickets, 'CouponTicket');
     try {
       mockStore.gateway.coupons.mockResolvedValue({ items: [{ claimId: '1', claimStatus: 'available', campaign }] });
-      const view = await render(<CouponsScreen />, options);
-      await view.findByText('鲜花优惠');
+      const view = await renderStorePage(<CouponsScreen />, '鲜花优惠', options);
       expect(ticket).toHaveBeenCalled();
       ticket.mockClear();
       await act(async () => appQueryClient.invalidateQueries({ queryKey: mockStore.queryKey }));
@@ -251,8 +255,7 @@ describe('我的士多', () => {
 
   it('clears the submitted search and the unsubmitted input from empty favorites', async () => {
     mockStore.gateway.favorites.mockResolvedValue({ items: [] });
-    const view = await render(<FavoritesScreen />, options);
-    await view.findByText('还没有收藏商品');
+    const view = await renderStorePage(<FavoritesScreen />, '还没有收藏商品', options);
     await fireEvent.changeText(view.getByLabelText('搜索收藏'), '时钟');
     await pressLabels(view, '提交收藏搜索');
     await view.findByText('没有匹配的收藏');
@@ -268,8 +271,7 @@ describe('我的士多', () => {
     favorites.mockResolvedValue({
       items: Array.from({ length: 10 }, (_, i) => ({ id: String(i + 1), productType: 'normal', name: '绣球花 ' + i }))
     });
-    const view = await render(<FavoritesScreen />, options);
-    await view.findByText('绣球花 9');
+    const view = await renderStorePage(<FavoritesScreen />, '绣球花 9', options);
     mockStore.renderImage.mockClear();
     for (const term of ['白', '白色', '白色绣', '白色绣球', '白色绣球花']) {
       await fireEvent.changeText(view.getByLabelText('搜索收藏'), term);
@@ -284,8 +286,7 @@ describe('我的士多', () => {
     mockStore.scope = 'guest';
     mockStore.queryKey = ['store', 'guest'];
     mockStore.user = undefined;
-    const view = await render(page(), options);
-    await view.findByText('8.5 折');
+    const view = await renderStorePage(page(), '8.5 折', options);
     await pressLabels(view, '连接士多后领取');
     expect(mockStore.connect).toHaveBeenCalledTimes(1);
     mockStore.scope = 'signed';
@@ -313,8 +314,7 @@ describe('我的士多', () => {
   it('checks an uncertain claim through reads and never resends it', async () => {
     const { coupon, claimCoupon } = mockStore.gateway;
     claimCoupon.mockRejectedValue(new StoreError('超时', 'NETWORK', 0, true));
-    const view = await render(<CouponScreen token="test-link" />, options);
-    await view.findByText('领取优惠券');
+    const view = await renderStorePage(<CouponScreen token="test-link" />, '领取优惠券', options);
     await pressLabels(view, '领取优惠券');
     await view.findByText('领取结果待核对，请查看券包或刷新领取状态。');
     expect(view.queryByText('已领取')).toBeNull();
@@ -330,8 +330,7 @@ describe('我的士多', () => {
   it('refreshes eligibility on a rejected claim without showing success or resending', async () => {
     const { coupon, claimCoupon } = mockStore.gateway;
     claimCoupon.mockRejectedValue(new StoreError('已领完', 'COUPON_SOLD_OUT', 409));
-    const view = await render(<CouponScreen token="test-link" />, options);
-    await view.findByText('领取优惠券');
+    const view = await renderStorePage(<CouponScreen token="test-link" />, '领取优惠券', options);
     coupon.mockResolvedValue({ ...campaign, state: 'sold_out', claimable: false });
     await pressLabels(view, '领取优惠券');
     await view.findByText('已领完');
@@ -357,8 +356,7 @@ describe('我的士多', () => {
       .mockResolvedValueOnce({
         items: [{ claimId: '5', claimStatus: 'available', campaign, invalidReason: '超出有效期' }]
       });
-    const view = await render(<CouponsScreen />, options);
-    await view.findByText('待生效');
+    const view = await renderStorePage(<CouponsScreen />, '待生效', options);
     await pressLabels(view, '去使用', '查看占用订单', '已使用');
     await view.findByText('已省 2 LDC');
     await pressLabels(view, '查看使用订单', '已失效');
@@ -390,8 +388,7 @@ describe('我的士多', () => {
         ]
       })
       .mockResolvedValue({ items: [{ ...restock, isRead: true }] });
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('补货通知 · 未读');
+    const view = await renderStorePage(<StoreMessagesScreen />, '补货通知 · 未读', options);
     expect(view.queryByLabelText('查看详情')).toBeNull();
     expect(view.queryByLabelText('查看订单')).toBeNull();
     await pressLabels(view, '查看商品');
@@ -410,8 +407,7 @@ describe('我的士多', () => {
     });
     claimCoupon.mockReturnValue(receipt);
     const page = () => <CouponScreen token="test-link" />;
-    const view = await render(page(), options);
-    await view.findByText('领取优惠券');
+    const view = await renderStorePage(page(), '领取优惠券', options);
     await pressLabels(view, '领取优惠券', '领取优惠券');
     expect(claimCoupon).toHaveBeenCalledTimes(1);
     mockStore.scope = 'other';
@@ -429,8 +425,7 @@ describe('我的士多', () => {
       .mockResolvedValueOnce({ items: [{ id: '2', title: '订单进度', isRead: false }] })
       .mockRejectedValueOnce(new StoreError('稍后刷新'));
     markMessageRead.mockResolvedValue(undefined);
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('订单进度');
+    const view = await renderStorePage(<StoreMessagesScreen />, '订单进度', options);
     await pressLabels(view, '标记已读');
     await act(async () => appQueryClient.invalidateQueries({ queryKey: mockStore.queryKey }));
     await view.findByText('稍后刷新');
@@ -446,13 +441,28 @@ describe('我的士多', () => {
         : { items: [{ id: '1', title: '商品上架', isRead: markMessageRead.mock.calls.length > 0 }] }
     );
     markMessageRead.mockResolvedValue(undefined);
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('加载更多');
-    await pressLabels(view, '加载更多');
-    await view.findByText('商品上架');
+    const view = await loadNextMessages('商品上架');
     await pressLabels(view, '标记已读');
     await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
     expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2]);
+  });
+
+  it('preserves a failed next page when marking a message read (STORE-03)', async () => {
+    const { messages, markMessageRead } = mockStore.gateway;
+    messages
+      .mockResolvedValueOnce({ items: [{ id: '2', title: '订单进度', isRead: false }], nextPage: 2 })
+      .mockRejectedValueOnce(new StoreError('下一页读取失败'))
+      .mockResolvedValueOnce({ items: [{ id: '1', title: '到货提醒' }] });
+    markMessageRead.mockResolvedValue(undefined);
+    const view = await loadNextMessages('下一页读取失败');
+    await pressLabels(view, '标记已读');
+    await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
+    expect(view.queryByText('下一页读取失败')).toBeTruthy();
+    expect(view.queryByLabelText('加载更多')).toBeNull();
+    await pressLabels(view, '重试');
+    await view.findByText('到货提醒');
+    expect(messages.mock.calls.map(([page]) => page)).toEqual([1, 2, 2]);
+    expect(view.queryByLabelText('标记已读')).toBeNull();
   });
 
   it('retries a failed page without discarding or duplicating earlier messages', async () => {
@@ -462,10 +472,7 @@ describe('我的士多', () => {
       .mockResolvedValueOnce({ items: [first], nextPage: 2 })
       .mockRejectedValueOnce(new StoreError('稍后刷新'))
       .mockResolvedValueOnce({ items: [first, { id: '1', title: '到货提醒' }] });
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('加载更多');
-    await pressLabels(view, '加载更多');
-    await view.findByText('稍后刷新');
+    const view = await loadNextMessages('稍后刷新');
     expect(view.getByText('订单进度')).toBeTruthy();
     await pressLabels(view, '重试');
     await view.findByText('到货提醒');
@@ -481,10 +488,7 @@ describe('我的士多', () => {
       .mockRejectedValueOnce(new StoreError('下一页读取失败'))
       .mockResolvedValueOnce({ items: [{ ...message, isRead: true }] });
     markMessageRead.mockRejectedValueOnce(new StoreError('回执超时', 'NETWORK', 0, true));
-    const view = await render(<StoreMessagesScreen />, options);
-    await view.findByText('加载更多');
-    await pressLabels(view, '加载更多');
-    await view.findByText('下一页读取失败');
+    const view = await loadNextMessages('下一页读取失败');
     await pressLabels(view, '标记已读');
     expect(markMessageRead).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(view.queryByLabelText('标记已读')).toBeNull());
@@ -498,8 +502,7 @@ describe('我的士多', () => {
         { claimId: '2', claimStatus: 'available', campaign: { ...campaign, name: '节日优惠' } }
       ]
     });
-    const view = await render(<CouponsScreen />, options);
-    await view.findByText('节日优惠');
+    const view = await renderStorePage(<CouponsScreen />, '节日优惠', options);
     const actions = view.getAllByLabelText('去使用');
     expect(actions.map((action) => action.props.accessibilityHint)).toEqual(['鲜花优惠', '节日优惠']);
     for (const action of actions) expect(action).toHaveStyle({ minHeight: 48 });

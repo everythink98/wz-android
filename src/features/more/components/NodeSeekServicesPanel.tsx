@@ -5,6 +5,8 @@ import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-nativ
 import { Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { AppTextInput } from '@/ui/controls/InputControls';
+import { useDraftState } from '@/ui/hooks/useDraftState';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableControls';
 import type { ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -40,13 +42,21 @@ export function NodeSeekServicesPanel({
   onSaveApiKey: (value: string) => Promise<boolean>;
 }) {
   const [expansion, setExpansion] = useState<DisclosureState>('unopened');
-  const [manualExpansion, setManualExpansion] = useState<DisclosureState>('unopened');
+  const [manual, currentManual, setManual] = useDraftState<'unopened' | 'collapsed' | { value: string }>('unopened');
   const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
-  const [draft, setDraft] = useState({ value: '' });
   const keyInput = useRef<TextInputInstance>(null);
   const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
   const expanded = expansion === 'expanded';
-  const manualEntry = manualExpansion === 'expanded';
+  const draft = typeof manual === 'object' ? manual : null;
+  const entry = useScopedVisit(active && expanded && draft ? 'manual' : null);
+  const changeKey = useVisitCallback(entry, (value: string) => {
+    if (typeof currentManual.current === 'object') setManual({ value });
+  });
+  const saveKey = useVisitCallback(entry, async (expected: typeof draft) => {
+    if (!expected || currentManual.current !== expected || apiKeyBusy || !expected.value.trim()) return;
+    const saved = await onSaveApiKey(expected.value);
+    if (saved && entry.isCurrent() && currentManual.current === expected) setManual({ value: '' });
+  });
   const authorization = apiKeyAuthorized ? '已授权' : '未授权';
   const authorizeLabel = apiKeyAuthorized ? '重新授权' : apiKeySaved ? '恢复授权' : '获取授权';
   const openThresholdMenu = () => {
@@ -71,11 +81,10 @@ export function NodeSeekServicesPanel({
     if (!active) {
       keyInput.current?.blur();
       setExpansion('unopened');
-      setManualExpansion('unopened');
+      setManual('unopened');
       setThresholdMenuOpen(false);
-      setDraft({ value: '' });
     }
-  }, [active]);
+  }, [active, setManual]);
 
   return (
     <>
@@ -129,8 +138,7 @@ export function NodeSeekServicesPanel({
           setExpansion((value) => (value === 'expanded' ? 'collapsed' : 'expanded'));
           if (expanded) {
             keyInput.current?.blur();
-            setManualExpansion((value) => (value === 'unopened' ? value : 'collapsed'));
-            setDraft({ value: '' });
+            if (currentManual.current !== 'unopened') setManual('collapsed');
           }
         }}
       />
@@ -151,18 +159,15 @@ export function NodeSeekServicesPanel({
           </View>
           <SiteSettingRow
             label="手动粘贴 Key"
-            accessibilityLabel={manualEntry ? '收起手动备用' : '手动粘贴备用'}
-            expanded={manualEntry}
+            accessibilityLabel={draft ? '收起手动备用' : '手动粘贴备用'}
+            expanded={!!draft}
             onPress={() => {
-              setManualExpansion((value) => (value === 'expanded' ? 'collapsed' : 'expanded'));
-              if (manualEntry) {
-                keyInput.current?.blur();
-                setDraft({ value: '' });
-              }
+              if (draft) keyInput.current?.blur();
+              setManual(draft ? 'collapsed' : { value: '' });
             }}
           />
-          {manualExpansion !== 'unopened' ? (
-            <ExpandableContent expanded={manualEntry} style={settingStyles.manualEntry}>
+          {manual !== 'unopened' ? (
+            <ExpandableContent expanded={!!draft} style={settingStyles.manualEntry}>
               <AppTextInput
                 ref={keyInput}
                 variant="outlined"
@@ -175,21 +180,17 @@ export function NodeSeekServicesPanel({
                 placeholder="NodeImage API Key"
                 placeholderTextColor={theme.muted}
                 secureTextEntry
-                value={draft.value}
+                value={draft?.value ?? ''}
                 onChange={recordUserInteraction}
-                onChangeText={(value) => setDraft({ value })}
+                onChangeText={changeKey}
               />
               <SettingsAction
                 tone="confirm"
                 label={apiKeyBusy ? '保存中' : '保存 Key'}
                 accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}
                 loading={apiKeyBusy}
-                disabled={apiKeyBusy || !draft.value.trim()}
-                onPress={() => {
-                  void onSaveApiKey(draft.value).then((saved) => {
-                    if (saved) setDraft((current) => (current === draft ? { value: '' } : current));
-                  });
-                }}
+                disabled={apiKeyBusy || !draft?.value.trim()}
+                onPress={() => void saveKey(draft)}
               />
             </ExpandableContent>
           ) : null}

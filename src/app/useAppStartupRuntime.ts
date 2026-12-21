@@ -10,11 +10,13 @@ import { navigationRef } from './appNavigation';
 
 const iconSource = { uri: 'reader_app_icon' };
 
-try {
-  void SplashScreen.preventAutoHideAsync().catch((error) => recordDiagnosticError('app', 'startup', error));
-  SplashScreen.setOptions({ duration: 0, fade: false });
-} catch (error) {
-  recordDiagnosticError('app', 'startup', error);
+export function holdNativeSplashUntilLayout() {
+  try {
+    void SplashScreen.preventAutoHideAsync().catch((error) => recordDiagnosticError('app', 'startup', error));
+    SplashScreen.setOptions({ duration: 0, fade: false });
+  } catch (error) {
+    recordDiagnosticError('app', 'startup', error);
+  }
 }
 
 function currentRouteKey() {

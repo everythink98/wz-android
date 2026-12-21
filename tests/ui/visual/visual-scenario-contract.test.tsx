@@ -1,9 +1,18 @@
-import { fireEvent, render, waitFor, within } from '@testing-library/react-native';
-import { StyleSheet } from 'react-native';
+import { act, fireEvent, render, waitFor, within } from '@testing-library/react-native';
+import { Dimensions, StyleSheet } from 'react-native';
 import type { TestInstance } from 'test-renderer';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { SafeAreaFrameContext, SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import * as SplashScreen from 'expo-splash-screen';
+
+jest.unmock('lucide-react-native');
+
+jest.mock('expo-splash-screen', () => ({
+  preventAutoHideAsync: jest.fn(async () => true),
+  setOptions: jest.fn(),
+  hide: jest.fn()
+}));
 
 jest.mock('@shopify/flash-list', () =>
   require('../flashListMock').createFlashListMock({
@@ -16,6 +25,8 @@ jest.mock('@shopify/flash-list', () =>
 import capabilitiesRegistry from '../../contracts/capabilities.json';
 import { createTheme } from '@/ui/theme/tokens';
 import { visualScenarioCatalog, VisualScenarioView } from './catalog';
+import { accountVisualScenarios } from './scenarios/account/manifest';
+import { writeVisualScenarios } from './scenarios/write/manifest';
 import { dataVisualScenarios } from './scenarios/data/manifest';
 import { feedVisualScenarios } from './scenarios/feed/manifest';
 import { libraryVisualScenarios } from './scenarios/library/manifest';
@@ -47,6 +58,63 @@ function renderGallery(top = 0, bottom = 0) {
 }
 
 describe('visual scenario catalog', () => {
+  it.each(['checking', 'result', 'completed', 'blocked'])(
+    'routes website verification %s to account recovery',
+    (phase) => {
+      expect(
+        visualScenarioCatalog.find((scene) => scene.id === `account.verification.${phase}`)?.capabilityIds
+      ).toEqual(['ACCOUNT-02']);
+    }
+  );
+  it.each([
+    ['account.credentials.saved-summary', ['ACCOUNT-03', 'ACCOUNT-05']],
+    ['account.credentials.system-auth', ['ACCOUNT-05']]
+  ])('routes %s to credential protection', (id, ids) => {
+    expect(visualScenarioCatalog.find((scene) => scene.id === id)?.capabilityIds).toEqual(ids);
+  });
+  it.each([
+    [410, 56, 123],
+    [411, 57, 124],
+    [420, 58, 126],
+    [440, 61, 132]
+  ])(
+    'renders four square reorder grips inside 48 dp or larger targets at %i dpi (MORE-05)',
+    async (dpi, pixels, minimum) => {
+      const original = Dimensions.get('window');
+      const scale = dpi / 160;
+      try {
+        Dimensions.set({ window: { ...original, scale } });
+        const view = await render(preview('more.sources.mixed'));
+        const handles = view.getAllByLabelText(/^拖动排序：/);
+        expect(handles).toHaveLength(4);
+        for (const handle of handles) {
+          const target = StyleSheet.flatten(handle.props.style);
+          expect(target.width * scale).toBeGreaterThanOrEqual(minimum);
+          expect(target.height * scale).toBeGreaterThanOrEqual(minimum);
+          expect(handle.children[0]).toHaveStyle({
+            width: '100%',
+            height: '100%',
+            maxWidth: pixels / scale,
+            maxHeight: pixels / scale
+          });
+        }
+      } finally {
+        await act(() => Dimensions.set({ window: original }));
+      }
+    }
+  );
+
+  it('opens the exit hint in full screen with automatic splash dismissal', async () => {
+    const view = await renderGallery();
+    const search = view.getByLabelText('搜索视觉场景');
+    expect(search).toBeVisible();
+    await fireEvent.changeText(search, 'nav.exit-hint');
+    await fireEvent.press(view.getByRole('button', { name: '全屏预览' }));
+    const frame = view.getByTestId('visual-frame-nav.exit-hint-light-1-full');
+    expect(within(frame).getByText('再返回一次即可退出阅坛')).toBeVisible();
+    expect(SplashScreen.preventAutoHideAsync).not.toHaveBeenCalled();
+  });
+
   it('changes the recent search text size when the Gallery font preset changes', async () => {
     const view = await renderGallery();
     await fireEvent.changeText(view.getByLabelText('搜索视觉场景'), 'search.idle.recent');
@@ -115,7 +183,9 @@ describe('visual scenario catalog', () => {
 
   it('uses unique stable scenario IDs and covers the registered App capabilities', () => {
     const covers = (scenes: readonly VisualScenarioMeta[], ...families: string[]) => {
-      const expected = capabilitiesRegistry.app.filter((id) => !families.length || families.includes(id.split('-')[0]));
+      const expected = Object.keys(capabilitiesRegistry.app).filter(
+        (id) => !families.length || families.includes(id.split('-')[0])
+      );
       expect(new Set(scenes.flatMap((scene) => scene.capabilityIds))).toEqual(new Set(expected));
     };
     expect(new Set(visualScenarioCatalog.map(({ id }) => id)).size).toBe(visualScenarioCatalog.length);
@@ -124,6 +194,8 @@ describe('visual scenario catalog', () => {
       expect(capabilityIds.length).toBeGreaterThan(0);
     }
     covers(visualScenarioCatalog);
+    covers(accountVisualScenarios, 'ACCOUNT');
+    covers(writeVisualScenarios, 'WRITE');
     covers(dataVisualScenarios, 'DATA');
     covers(libraryVisualScenarios, 'LIBRARY');
     covers(moreVisualScenarios, 'MORE');

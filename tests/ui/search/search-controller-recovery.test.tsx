@@ -1,3 +1,4 @@
+import { inactiveReadingDependencies } from '../../helpers/reading';
 import {
   standardTopic,
   topicFor,
@@ -31,7 +32,6 @@ import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
 import { createReadGateway } from '@/sources/readGateway';
 import type { SearchResponse, Topic } from '@/domain/forum/models';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
 function loginRequiredError(message = '妖火需要登录') {
@@ -214,9 +214,14 @@ describe('search controller recovery', () => {
         return Response.json({ ...responses[offsets.length - 1], total: 32 });
       };
       const gateway = createReadGateway({
+        ...inactiveReadingDependencies(),
+        onSessionExpired: () => undefined,
+        requestAccountRecheck: () => undefined,
+        pendingLinuxDoReadRecheck: () => undefined,
+        beforeRequest: async () => undefined,
         fetcher,
         anonymousFetcher: fetcher,
-        getEnabledSources: () => ['v2ex'],
+        getVisibleContentSources: () => ['v2ex'],
         nodeSeekUserAgent: () => 'fixture',
         readSessionRuntimeSnapshot: (source) =>
           createSessionRuntimeSnapshot(source, { identityTrust: 'none', sessionEpoch: 0, sourceEnabled: false })
@@ -260,9 +265,14 @@ describe('search controller recovery', () => {
         return Response.json({ hits: hits.slice(from, from + size), total: hits.length });
       });
       const gateway = createReadGateway({
+        ...inactiveReadingDependencies(),
+        onSessionExpired: () => undefined,
+        requestAccountRecheck: () => undefined,
+        pendingLinuxDoReadRecheck: () => undefined,
+        beforeRequest: async () => undefined,
         fetcher,
         anonymousFetcher: fetcher,
-        getEnabledSources: () => ['v2ex'],
+        getVisibleContentSources: () => ['v2ex'],
         nodeSeekUserAgent: () => 'fixture',
         readSessionRuntimeSnapshot: (source) =>
           createSessionRuntimeSnapshot(source, { identityTrust: 'none', sessionEpoch: 0, sourceEnabled: false })
@@ -386,14 +396,11 @@ describe('search controller recovery', () => {
       });
       await runSearch(hook, { query: 'cached pages', source: 'all' });
       await waitFor(() => expect(groupOf(hook, 'v2ex')?.items).toEqual([preview]));
-      const pageKey = forumQueryKeys.search({
-        source: 'v2ex',
+      const pageKey = forumQueryKeys.search(gateway.getReadPlan('v2ex', 'search'), {
         lane: 'pages',
         query: 'cached pages',
-        readPlanScope: gateway.getReadPlan('v2ex', 'search').cacheScope,
         sort: 'time',
-        filter: DEFAULT_SEARCH_FILTERS.v2ex,
-        scope: initialForumSessionEpochs
+        filter: DEFAULT_SEARCH_FILTERS.v2ex
       });
       const firstPage = {
         kind: 'success',
@@ -419,7 +426,7 @@ describe('search controller recovery', () => {
 
   it('requests a fresh first page when source filters do not match the aggregate preview', async () => {
     const { hook, searchTopics } = await renderSearch({
-      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchTopics: async ({ source, sort }) => lastTopicPage([topicFor(source, sort === 'relevance' ? '2' : '1')]),
       sessionViewModels: loggedInYaohuoSessions
     });
 
@@ -428,10 +435,12 @@ describe('search controller recovery', () => {
     });
     await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(groupOf(hook, 'v2ex')?.items).toEqual([topicFor('v2ex', '1')]));
 
     await setSearchSource(hook, 'v2ex');
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(5));
+    await waitForFirstGroup(hook, ['2'], {});
     expect(searchTopics.mock.calls[4]?.[0]).toMatchObject({
       source: 'v2ex',
       page: 1,
@@ -460,10 +469,13 @@ describe('search controller recovery', () => {
     const searchTopics = mockSearchTopics()
       .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
       .mockResolvedValue(lastTopicPage([]));
-    const { hook, showYaohuoLogin } = await renderSearch({ searchTopics, sessionViewModels: loggedInYaohuoSessions });
+    const { hook, requestYaohuoVerification } = await renderSearch({
+      searchTopics,
+      sessionViewModels: loggedInYaohuoSessions
+    });
     await runSearch(hook, { query: 'test', source: 'yaohuo' });
-    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
-    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    await waitFor(() => expect(requestYaohuoVerification).toHaveBeenCalledTimes(1));
+    const recovery = requestYaohuoVerification.mock.calls[0][1]!;
     expect(recovery).toBeDefined();
     await act(async () => expect(await recovery.resume()).toBe('completed'));
     expect(searchTopics).toHaveBeenCalledTimes(2);
@@ -509,24 +521,24 @@ describe('search controller recovery', () => {
   });
 
   it('keeps a dismissed anonymous Yaohuo login closed until explicit retry', async () => {
-    let authSurfaceOpen = false;
+    let sessionTransitionPending = false;
     const { hook, showYaohuoLogin } = await renderSearch({
       searchTopics: async () => {
         throw loginRequiredError();
       },
       sessionViewModels: anonymousSessions,
       showYaohuoLogin: () => {
-        authSurfaceOpen = true;
+        sessionTransitionPending = true;
       },
       reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>(),
-      getAuthSurfaceOpen: (source) => source === 'yaohuo' && authSurfaceOpen
+      getAuthSurfaceOpen: (source) => source === 'yaohuo' && sessionTransitionPending
     });
 
     await runSearch(hook, { query: 'codex', source: 'yaohuo' });
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
 
     await act(async () => hook.rerender(undefined));
-    authSurfaceOpen = false;
+    sessionTransitionPending = false;
     await act(async () => hook.rerender(undefined));
     await actAndWait(() => appQueryClient.refetchQueries({ queryKey: ['forum', 'yaohuo', 'search'] }));
 

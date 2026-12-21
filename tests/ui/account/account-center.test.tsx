@@ -12,19 +12,21 @@ import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { Profiler, type ComponentProps } from 'react';
 import { CredentialVaultError, emptyCredentialSummaries } from '@/platform/storage/credentialVault';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { morePanelFixture } from '../more/morePanelFixture';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
-import { createMoreScreenStyles } from '@/features/more/styles';
-import { expectNoTexts, expectTexts } from '../checks';
+import { ancestor, expectNoTexts, expectTexts } from '../checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
-const readerData = createEmptyReaderData();
-const theme = createTheme(readerData.settings);
-const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
+const { styles, theme } = morePanelFixture();
 const sessions = projectTestAccountSessions(createSiteSessionStates());
 const allSessionSources = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
+
+function savedCredentials(site: keyof ReturnType<typeof emptyCredentialSummaries>, protection: 'biometric' | 'device') {
+  const credentials = emptyCredentialSummaries();
+  credentials[site] = { site, state: 'saved', hasCredential: true, protection };
+  return credentials;
+}
 
 function panelProps(
   onCommand: ComponentProps<typeof AccountCenterPanel>['onCommand'] = jest.fn<() => void>(),
@@ -48,6 +50,24 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+type PanelView = Awaited<ReturnType<typeof render>>;
+
+async function openEditor(view: PanelView) {
+  await fireEvent.press(view.getByLabelText('站点设置'));
+  await fireEvent.press(view.getByText('设置'));
+}
+
+async function enterCredentials(view: PanelView, account = 'local-account', password = 'local-password') {
+  await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), account);
+  await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), password);
+}
+
+async function requestCredentialDeletion(view: PanelView) {
+  await fireEvent.press(view.getByLabelText('站点设置'));
+  await fireEvent.press(view.getByText('管理'));
+  await fireEvent.press(view.getByLabelText('删除'));
+}
+
 describe('Account center user authentication', () => {
   const credentialPanel = (active: boolean, onCommand: (command: AccountCenterCommand) => Promise<void>) => (
     <AccountCenterPanel {...panelProps(onCommand)} active={active} />
@@ -69,8 +89,7 @@ describe('Account center user authentication', () => {
           await view.rerender(credentialPanel(true, onCommand));
         }
         await fireEvent.press(view.getByText('设置'));
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), account);
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+        await enterCredentials(view, account);
         await fireEvent.press(view.getByLabelText('保存'));
         await waitFor(() => expect(onCommand).toHaveBeenCalledTimes(index + 1));
       }
@@ -94,10 +113,8 @@ describe('Account center user authentication', () => {
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
     const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('设置'));
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+    await openEditor(view);
+    await enterCredentials(view);
     await fireEvent.press(view.getByLabelText('保存'));
     await waitFor(() => expect(alert).toHaveBeenCalled());
     const proceed = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '继续保存')?.onPress;
@@ -120,17 +137,14 @@ describe('Account center user authentication', () => {
       const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const view = await render(credentialPanel(true, onCommand));
       try {
-        await fireEvent.press(view.getByLabelText('站点设置'));
-        await fireEvent.press(view.getByText('设置'));
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'first-account');
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'first-password');
+        await openEditor(view);
+        await enterCredentials(view, 'first-account', 'first-password');
         await fireEvent.press(view.getByLabelText('保存'));
         await waitFor(() => expect(onCommand).toHaveBeenCalledTimes(1));
         await view.rerender(credentialPanel(false, onCommand));
         await view.rerender(credentialPanel(true, onCommand));
         await fireEvent.press(view.getByText('设置'));
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'new-account');
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'new-password');
+        await enterCredentials(view, 'new-account', 'new-password');
         await act(async () => {
           if (outcome === 'success') saved.resolve();
           else saved.reject(new Error('old save failure'));
@@ -148,10 +162,8 @@ describe('Account center user authentication', () => {
   it('does not dispatch a credential save after its editor retires before the frame', async () => {
     const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(async () => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('设置'));
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+    await openEditor(view);
+    await enterCredentials(view);
     const frames: FrameRequestCallback[] = [];
     const frame = jest.spyOn(global, 'requestAnimationFrame').mockImplementation((callback) => {
       frames.push(callback);
@@ -177,9 +189,7 @@ describe('Account center user authentication', () => {
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
     const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('管理'));
-    await fireEvent.press(view.getByLabelText('删除'));
+    await requestCredentialDeletion(view);
     const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '删除')?.onPress;
     expect(confirm).toBeDefined();
     expect(dialogs.getByText('删除已保存登录信息？')).toBeTruthy();
@@ -202,7 +212,9 @@ describe('Account center user authentication', () => {
         }}
       />
     );
-    const card = view.getByText('NS 账号内容').parent?.parent?.parent;
+    const accountCard = (label: string) =>
+      ancestor(view.getByText(label), (node) => node.parent?.props.testID === 'my-account');
+    const card = accountCard('NS 账号内容');
     expect(card).toBeTruthy();
     for (const [site, label] of [
       ['linuxdo', 'L 账号内容'],
@@ -210,7 +222,7 @@ describe('Account center user authentication', () => {
       ['nodeseek', 'NS 账号内容']
     ]) {
       await fireEvent.press(view.getByTestId(`account-site-${site}`));
-      expect(view.getByText(label).parent?.parent?.parent).toBe(card);
+      expect(accountCard(label)).toBe(card);
       for (let node = view.getByText(label).parent; node; node = node.parent) {
         expect(node.props.entering).toBeUndefined();
       }
@@ -267,22 +279,18 @@ describe('Account center user authentication', () => {
       />
     );
     const view = await render(panel('123'));
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('设置'));
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+    await openEditor(view);
+    await enterCredentials(view);
     await view.rerender(panel('123', 'linuxdo'));
     expect(view.queryByLabelText('NodeSeek 登录密码', { includeHiddenElements: true })).toBeNull();
     await view.rerender(panel('123', 'nodeseek'));
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('设置'));
+    await openEditor(view);
     expect(view.getByLabelText('NodeSeek 登录账号').props.value).toBe('');
     expect(view.getByLabelText('NodeSeek 登录密码').props.value).toBe('');
     await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'another-draft');
     await view.rerender(panel('456'));
     expect(view.queryByLabelText('NodeSeek 登录密码', { includeHiddenElements: true })).toBeNull();
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('设置'));
+    await openEditor(view);
     expect(view.getByLabelText('NodeSeek 登录账号').props.value).toBe('');
     expect(view.getByLabelText('NodeSeek 登录密码').props.value).toBe('');
   });
@@ -292,8 +300,7 @@ describe('Account center user authentication', () => {
     const onCommand = jest.fn<() => void>();
     try {
       const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
-      await fireEvent.press(view.getByLabelText('站点设置'));
-      await fireEvent.press(view.getByText('设置'));
+      await openEditor(view);
       for (const label of ['NodeSeek 登录账号', 'NodeSeek 登录密码']) {
         const input = view.getByLabelText(label);
         expect(input.props.autoComplete).toBe('off');
@@ -307,8 +314,7 @@ describe('Account center user authentication', () => {
             endCoordinates: { height: 300, width: 400, screenX: 0, screenY: 500 }
           })
         );
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), `draft-account-${cycle}`);
-        await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), `draft-password-${cycle}`);
+        await enterCredentials(view, `draft-account-${cycle}`, `draft-password-${cycle}`);
         await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
         expect(view.getByLabelText('NodeSeek 登录账号').props.value).toBe(`draft-account-${cycle}`);
         expect(view.getByLabelText('NodeSeek 登录密码').props.value).toBe(`draft-password-${cycle}`);
@@ -448,13 +454,7 @@ describe('Account center user authentication', () => {
         yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sid'] })
       })
     );
-    const credentials = emptyCredentialSummaries();
-    credentials.yaohuo = {
-      site: 'yaohuo',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'device'
-    };
+    const credentials = savedCredentials('yaohuo', 'device');
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const view = await render(
       <>
@@ -512,7 +512,7 @@ describe('Account center user authentication', () => {
     const view = await render(panel(signedIn.linuxdo));
     const settings = () => within(view.getByTestId('account-site-settings'));
     await fireEvent.press(view.getByLabelText('站点设置'));
-    await view.rerender(panel({ ...signedIn.linuxdo, identityTrust: 'unknown', canWrite: false }));
+    await view.rerender(panel({ ...signedIn.linuxdo, identityTrust: 'unknown', hasConfirmedAccount: false }));
     expect(settings().getByTestId('account-site-logout')).toBeDisabled();
     expect(settings().getByRole('button', { name: '重新登录' })).toBeEnabled();
     expect(settings().getByRole('button', { name: '填入已保存账号' })).toBeEnabled();
@@ -538,13 +538,7 @@ describe('Account center user authentication', () => {
   });
 
   it('uses the canonical label and explains the confirmed device-encryption fallback', async () => {
-    const credentials = emptyCredentialSummaries();
-    credentials.nodeseek = {
-      site: 'nodeseek',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'biometric'
-    };
+    const credentials = savedCredentials('nodeseek', 'biometric');
     const onCommand = jest.fn(async (command: AccountCenterCommand) => {
       if (command.type === 'save-credential' && !command.allowUnprotected) {
         throw new CredentialVaultError(
@@ -560,8 +554,7 @@ describe('Account center user authentication', () => {
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByText('已设置 · 用户身份认证')).toBeTruthy();
     await fireEvent.press(view.getByText('管理'));
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
-    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+    await enterCredentials(view);
     await fireEvent.press(view.getByLabelText('保存'));
 
     await waitFor(() =>
@@ -602,20 +595,12 @@ describe('Account center user authentication', () => {
   });
 
   it('deletes saved credentials only after destructive confirmation', async () => {
-    const credentials = emptyCredentialSummaries();
-    credentials.nodeseek = {
-      site: 'nodeseek',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'biometric'
-    };
+    const credentials = savedCredentials('nodeseek', 'biometric');
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
 
-    await fireEvent.press(view.getByLabelText('站点设置'));
-    await fireEvent.press(view.getByText('管理'));
-    await fireEvent.press(view.getByLabelText('删除'));
+    await requestCredentialDeletion(view);
     expect(alert).toHaveBeenCalledWith(
       '删除已保存登录信息？',
       '只删除保存的账号密码，不会退出当前网站登录。',

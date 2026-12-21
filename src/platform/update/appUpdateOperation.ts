@@ -1,6 +1,7 @@
 import type { DownloadTask } from 'expo-file-system';
 import { createListenerSet } from '@/domain/shared/listenerSet';
-import type { AppUpdateDownloadProgress } from './appUpdate';
+import type { AppUpdateDownloadProgress, AppUpdateInfo } from './appUpdate';
+import type { AppUpdateArtifact } from './appUpdateDownload';
 
 export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | null = null) {
   let current = initial;
@@ -23,87 +24,100 @@ export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | nul
 export type AppUpdateProgressSource = Pick<ReturnType<typeof createAppUpdateProgress>, 'getSnapshot' | 'subscribe'>;
 
 export type AppUpdatePhase = 'restoring' | 'idle' | 'checking' | 'downloading' | 'pausing' | 'verifying' | 'installing';
-type RunningPhase = Exclude<AppUpdatePhase, 'restoring' | 'idle'>;
-type Work =
-  | { phase: 'restoring' | 'idle'; identity: object }
-  | { phase: RunningPhase; identity: object; intent: 'continue' | 'pause' };
-type Binding = 'attached' | 'detached';
-type Task = { kind: 'none' } | { kind: 'owned'; identity: object; task: DownloadTask };
+type ActivePhase = Exclude<AppUpdatePhase, 'idle'>;
+type Operation = { pauseRequested: boolean; task?: DownloadTask };
+type UpdateSnapshot = {
+  phase: AppUpdatePhase;
+  appUpdateInfo: AppUpdateInfo | null;
+  artifact: AppUpdateArtifact | null;
+  restoreFailed: boolean;
+  appUpdateMessage: string;
+};
 
 export function createAppUpdateOperations() {
-  let work: Work = { phase: 'restoring', identity: {} };
-  let binding: Binding = 'attached';
-  let resource: Task = { kind: 'none' };
-  const current = (identity: object) => binding === 'attached' && work.identity === identity;
-  const ticket = (identity: object) => ({
-    current: () => current(identity),
-    get pauseRequested() {
-      return work.identity === identity && 'intent' in work && work.intent === 'pause';
-    },
-    stage(phase: RunningPhase) {
-      if (current(identity) && 'intent' in work) work = { ...work, phase };
-    },
-    created(task: DownloadTask) {
-      resource = { kind: 'owned', identity, task };
-    },
-    acceptsProgress(task: DownloadTask) {
-      return (
-        current(identity) &&
-        work.phase === 'downloading' &&
-        resource.kind === 'owned' &&
-        resource.identity === identity &&
-        resource.task === task
-      );
-    },
-    released(task: DownloadTask) {
-      task.release();
-      if (resource.kind === 'owned' && resource.task === task) resource = { kind: 'none' };
-    },
-    finished() {
-      if (!current(identity)) return false;
-      if (resource.kind === 'owned' && resource.identity === identity) {
-        resource.task.release();
-        resource = { kind: 'none' };
+  const listeners = createListenerSet();
+  let snapshot: UpdateSnapshot = {
+    phase: 'restoring',
+    appUpdateInfo: null,
+    artifact: null,
+    restoreFailed: false,
+    appUpdateMessage: ''
+  };
+  let active: Operation | 'idle' | 'detached' = 'detached';
+  let automaticCheckStarted = false;
+
+  function publish(changes: Partial<UpdateSnapshot>) {
+    if ((Object.keys(changes) as (keyof UpdateSnapshot)[]).every((key) => snapshot[key] === changes[key])) return;
+    snapshot = { ...snapshot, ...changes };
+    listeners.notify();
+  }
+
+  function start(phase: ActivePhase, silent = false) {
+    const operation: Operation = { pauseRequested: false };
+    active = operation;
+    publish(silent ? { phase } : { phase, appUpdateMessage: '' });
+    return {
+      current: () => active === operation,
+      get pauseRequested() {
+        return operation.pauseRequested;
+      },
+      stage(next: 'downloading' | 'verifying' | 'installing') {
+        if (active === operation) publish({ phase: next });
+      },
+      update(changes: Partial<Omit<UpdateSnapshot, 'phase'>>) {
+        if (active === operation) publish(changes);
+      },
+      restored(artifact: AppUpdateArtifact | null) {
+        if (active === operation) publish({ artifact, restoreFailed: false, appUpdateMessage: '' });
+      },
+      created(task: DownloadTask) {
+        operation.task = task;
+      },
+      acceptsProgress(task: DownloadTask) {
+        return active === operation && snapshot.phase === 'downloading' && operation.task === task;
+      },
+      released(task: DownloadTask) {
+        if (operation.task === task) operation.task = undefined;
+        task.release();
+      },
+      finished() {
+        if (active !== operation) return false;
+        operation.task?.release();
+        active = 'idle';
+        publish({ phase: 'idle' });
+        return true;
       }
-      work = { phase: 'idle', identity };
-      return true;
-    }
-  });
+    };
+  }
+
   return {
-    get phase() {
-      return work.phase;
-    },
-    restore() {
-      binding = 'attached';
-      const identity = {};
-      work = { phase: 'restoring', identity };
-      return ticket(identity);
-    },
+    getSnapshot: () => snapshot,
+    subscribe: listeners.subscribe,
+    restore: () => start('restoring'),
     retire() {
-      binding = 'detached';
-      return resource.kind === 'owned' ? resource.task : null;
+      const task = typeof active === 'object' ? active.task : undefined;
+      active = 'detached';
+      return task;
     },
-    begin(kind: 'check' | 'download' | 'install') {
-      if (binding === 'detached' || work.phase !== 'idle') return null;
-      const identity = {};
-      work = {
-        phase: kind === 'check' ? 'checking' : kind === 'download' ? 'downloading' : 'verifying',
-        identity,
-        intent: 'continue'
-      };
-      return ticket(identity);
+    claimAutomaticCheck() {
+      if (active !== 'idle' || automaticCheckStarted) return false;
+      automaticCheckStarted = true;
+      return true;
+    },
+    begin(kind: 'check' | 'download' | 'install', silent: boolean) {
+      if (active !== 'idle') return null;
+      return start(kind === 'check' ? 'checking' : kind === 'download' ? 'downloading' : 'verifying', silent);
     },
     pause() {
-      if (binding === 'detached' || work.phase !== 'downloading') return null;
-      const identity = work.identity;
-      work = { ...work, phase: 'pausing', intent: 'pause' };
+      if (typeof active !== 'object' || snapshot.phase !== 'downloading') return null;
+      const operation = active;
+      // A failed native pause leaves a running task, but still rules out automatic installation.
+      operation.pauseRequested = true;
+      publish({ phase: 'pausing' });
       return {
-        task: resource.kind === 'owned' && resource.identity === identity ? resource.task : null,
-        failed() {
-          if (!current(identity) || work.phase !== 'pausing') return false;
-          // Keep the pause intent so completion leaves the package ready for manual installation.
-          work = { ...work, phase: 'downloading' };
-          return true;
+        task: operation.task,
+        failed(appUpdateMessage: string) {
+          if (active === operation && snapshot.phase === 'pausing') publish({ phase: 'downloading', appUpdateMessage });
         }
       };
     }

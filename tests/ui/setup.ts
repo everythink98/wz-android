@@ -1,6 +1,7 @@
 import 'react-native-gesture-handler/jestSetup';
 import { NativeModules } from 'react-native';
 import { appQueryClient } from '@/platform/query/serverState';
+import { endForumWrites } from '@/platform/query/forumWrites';
 
 jest.mock('react-native-keyboard-controller', () => require('./keyboardControllerMock').default);
 
@@ -73,6 +74,7 @@ afterEach(async () => {
     '@testing-library/react-native/pure'
   );
   await cleanup();
+  endForumWrites(appQueryClient);
   appQueryClient.clear();
 });
 

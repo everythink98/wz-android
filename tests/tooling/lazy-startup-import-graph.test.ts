@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import packageConfig from '../../package.json';
 import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
@@ -114,7 +115,20 @@ function collectEagerTopLevelRequires(node: ts.Node, specifiers: string[]): void
   ts.forEachChild(node, (child) => collectEagerTopLevelRequires(child, specifiers));
 }
 
-function topLevelValueImportSpecifiers(filePath: string): string[] {
+function collectBundledCalls(node: ts.Node, specifiers: string[]): void {
+  if (ts.isTypeNode(node) || hasModifier(node, ts.SyntaxKind.DeclareKeyword)) return;
+  if (ts.isCallExpression(node)) {
+    const arg = node.arguments[0];
+    const specifier =
+      node.expression.kind === ts.SyntaxKind.ImportKeyword && arg && ts.isStringLiteralLike(arg)
+        ? arg.text
+        : extractRequireSpecifier(node);
+    if (specifier) specifiers.push(specifier);
+  }
+  ts.forEachChild(node, (child) => collectBundledCalls(child, specifiers));
+}
+
+function valueImportSpecifiers(filePath: string, collectCalls: typeof collectEagerTopLevelRequires): string[] {
   const sourceText = readFileSync(filePath, 'utf8');
   const sourceFile = ts.createSourceFile(
     filePath,
@@ -162,13 +176,17 @@ function topLevelValueImportSpecifiers(filePath: string): string[] {
         specifiers.push(statement.moduleReference.expression.text);
       }
     } else {
-      collectEagerTopLevelRequires(statement, specifiers);
+      collectCalls(statement, specifiers);
     }
   }
   return specifiers;
 }
 
-function collectStaticStartupViolations(projectRoot: string, entryRelativeFile = 'index.ts'): string[] {
+function traceImports(
+  projectRoot: string,
+  entryRelativeFile: string,
+  collectCalls: typeof collectEagerTopLevelRequires
+) {
   const visited = new Map<string, string>();
   const externals = new Set<string>();
   const queue = new Set([path.join(projectRoot, entryRelativeFile)]);
@@ -178,7 +196,7 @@ function collectStaticStartupViolations(projectRoot: string, entryRelativeFile =
     if (visited.has(key)) continue;
     visited.set(key, path.relative(projectRoot, filePath).replaceAll('\\', '/'));
 
-    for (const specifier of topLevelValueImportSpecifiers(filePath)) {
+    for (const specifier of valueImportSpecifiers(filePath, collectCalls)) {
       const resolved = resolveStartupModule(projectRoot, filePath, specifier);
       if ('external' in resolved && resolved.external) {
         externals.add(resolved.external);
@@ -188,13 +206,18 @@ function collectStaticStartupViolations(projectRoot: string, entryRelativeFile =
     }
   }
 
+  return { files: [...visited.values()].sort(), externals: [...externals].sort() };
+}
+
+function collectStaticStartupViolations(projectRoot: string, entryRelativeFile = 'index.ts'): string[] {
+  const { files, externals } = traceImports(projectRoot, entryRelativeFile, collectEagerTopLevelRequires);
   const violations: string[] = [];
-  for (const external of [...externals].sort()) {
+  for (const external of externals) {
     if (external.startsWith('@mathjax/') || external === 'expo-sharing') {
       violations.push(`eager startup external import: ${external}`);
     }
   }
-  for (const relativeFile of [...visited.values()].sort()) {
+  for (const relativeFile of files) {
     if (relativeFile.startsWith('src/ui/composer/generated/')) {
       violations.push(`eager startup generated composer import: ${relativeFile}`);
     }
@@ -215,9 +238,33 @@ function startupFixture(prefix: string) {
   return { fixtureRoot, write };
 }
 
+describe('production imports', () => {
+  function diagnosticProofImports(root: string, entry: string) {
+    const { files } = traceImports(root, entry, collectBundledCalls);
+    return files.filter((file) => file.startsWith('dev/diagnostics-proof/'));
+  }
+
+  it('keeps the diagnostic proof out of both eager and deferred dependencies', () => {
+    expect(diagnosticProofImports(rootDir, packageConfig.main)).toEqual([]);
+  });
+
+  it('follows deferred imports through local modules but ignores comments and type references', () => {
+    const { fixtureRoot, write } = startupFixture('wz-production-imports-');
+    const proof = 'dev/diagnostics-proof/index.tsx';
+    write(proof, 'export type Proof = string;');
+    write('index.ts', "// import './dev/diagnostics-proof';\nimport type { Proof } from './dev/diagnostics-proof';");
+    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([]);
+    write('index.ts', "import './dev/diagnostics-proof';");
+    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([proof]);
+    write('index.ts', "export const open = () => require('@/panel');");
+    write('src/panel.ts', "export const load = () => import('../dev/diagnostics-proof');");
+    expect(diagnosticProofImports(fixtureRoot, 'index.ts')).toEqual([proof]);
+  });
+});
+
 describe('lazy startup static import graph', () => {
   it('never eagerly evaluates MathJax, generated composer HTML, expo-sharing, or non-Feed screens from index.ts', () => {
-    expect(collectStaticStartupViolations(rootDir, 'index.ts')).toEqual([]);
+    expect(collectStaticStartupViolations(rootDir, packageConfig.main)).toEqual([]);
   });
 
   it('catches eager startup imports while allowing type-only and function-scoped lazy requires', () => {

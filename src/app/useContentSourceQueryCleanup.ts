@@ -1,55 +1,32 @@
 import { useEffect, useRef } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import type { Source } from '@/domain/forum/models';
 import {
   cancelForumSourceQueries,
   removeUnconfirmedForumSourceQueries
 } from '@/features/account/sessionQueryOwnership';
 
-type ContentSourceQuerySnapshot = {
-  enabledSources: readonly Source[];
-  enabledSourcesKey: string;
-};
-type ContentSourceQueryScope = { phase: 'uninitialized' } | { phase: 'watching'; snapshot: ContentSourceQuerySnapshot };
+export function cleanupContentSourceQueries(client: QueryClient, previous: readonly Source[], next: readonly Source[]) {
+  const disabled = previous.filter((source) => !next.includes(source));
+  if (!disabled.length && previous.length === next.length) return;
 
-export function cleanupContentSourceQueries(
-  client: QueryClient,
-  previous: ContentSourceQuerySnapshot,
-  next: ContentSourceQuerySnapshot
-) {
-  if (previous.enabledSourcesKey === next.enabledSourcesKey) return;
-
-  const nextSources = new Set(next.enabledSources);
-  for (const source of previous.enabledSources) {
-    if (nextSources.has(source)) continue;
+  for (const source of disabled) {
     void cancelForumSourceQueries(source, client, false);
     removeUnconfirmedForumSourceQueries(source, client);
   }
-
-  const previousAggregate = ({ queryKey }: { queryKey: readonly unknown[] }) => {
-    const scope = queryKey[3];
-    return (
-      queryKey[0] === 'forum' &&
-      queryKey[1] === 'all' &&
-      (queryKey[2] === 'feed' || queryKey[2] === 'categories') &&
-      typeof scope === 'object' &&
-      scope !== null &&
-      'enabledSources' in scope &&
-      scope.enabledSources === previous.enabledSourcesKey
-    );
-  };
-  void client.cancelQueries({ predicate: previousAggregate });
-  client.removeQueries({ predicate: previousAggregate });
+  for (const kind of ['feed', 'categories'] as const) {
+    const queryKey = forumQueryKeys.aggregate(kind, previous);
+    void client.cancelQueries({ queryKey });
+    client.removeQueries({ queryKey });
+  }
 }
 
-export function useContentSourceQueryCleanup(enabledSources: readonly Source[], enabledSourcesKey: string) {
+export function useContentSourceQueryCleanup(enabledSources: readonly Source[]) {
   const client = useQueryClient();
-  const previousRef = useRef<ContentSourceQueryScope>({ phase: 'uninitialized' });
-
+  const previous = useRef(enabledSources);
   useEffect(() => {
-    const next = { enabledSources, enabledSourcesKey };
-    const previous = previousRef.current;
-    previousRef.current = { phase: 'watching', snapshot: next };
-    if (previous.phase === 'watching') cleanupContentSourceQueries(client, previous.snapshot, next);
-  }, [client, enabledSources, enabledSourcesKey]);
+    cleanupContentSourceQueries(client, previous.current, enabledSources);
+    previous.current = enabledSources;
+  }, [client, enabledSources]);
 }

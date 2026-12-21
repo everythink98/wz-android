@@ -1,6 +1,6 @@
 import type { ReaderMembership } from '@/domain/reader/readerRecordState';
 import { categoryKey, topicKey } from '@/domain/reader/readerData';
-import type { Category, Reply, Topic } from './models';
+import type { Category, FeedResponse, FeedSourcePosition, Reply, Topic } from './models';
 import { shouldUpdateAccessRequirement } from './accessRequirements';
 import { sourceLabel } from './presentation';
 import { isTopicVisited } from './topicListItemState';
@@ -11,6 +11,39 @@ import { sha256Hex } from '@/domain/network/sha256';
 export type ReadingFilter = 'all' | 'unread' | 'read' | 'favorite';
 export type SearchSort = 'relevance' | 'time';
 export type LibraryTab = 'favorites' | 'users' | 'history';
+
+export function hasFeedContinuation(states: readonly FeedSourcePosition[]) {
+  return states.some(({ buffer, continuation }) => buffer.length || continuation);
+}
+
+export function removeTopic<T extends Topic>(items: T[], target: Pick<Topic, 'source' | 'id'>) {
+  const keep = (item: T) => item.source !== target.source || item.id !== target.id;
+  return items.every(keep) ? items : items.filter(keep);
+}
+
+export function removeFeedTopic(target: Pick<Topic, 'source' | 'id'>) {
+  return (page: FeedResponse) => {
+    const position = page.nextCursor;
+    if (typeof position === 'object' && position?.kind === 'aggregate') {
+      const index = position.states.findIndex((state) => state.source === target.source);
+      const state = position.states[index];
+      const buffer = state && removeTopic(state.buffer, target);
+      if (state && buffer !== state.buffer) {
+        const states = position.states.slice();
+        states[index] = { ...state, buffer };
+        page = hasFeedContinuation(states)
+          ? { ...page, nextCursor: { ...position, states } }
+          : { ...page, hasMore: false, nextPage: null, nextCursor: undefined, manualContinuation: undefined };
+      }
+    }
+    const items = removeTopic(page.items, target);
+    const carouselTopics = page.carouselTopics && removeTopic(page.carouselTopics, target);
+    const topicUpdates = page.topicUpdates && removeTopic(page.topicUpdates, target);
+    return items === page.items && carouselTopics === page.carouselTopics && topicUpdates === page.topicUpdates
+      ? page
+      : { ...page, items, carouselTopics, topicUpdates };
+  };
+}
 
 export function applyFeedFilter(
   items: Topic[],

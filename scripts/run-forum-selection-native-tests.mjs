@@ -101,5 +101,5 @@ try {
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
 
-const count = verifyNativeTestReports(resultsRoot, reportRun, expected, { exactCases: true });
+const count = verifyNativeTestReports(resultsRoot, reportRun, expected);
 console.log(`Forum selection ${mode}: ${count} tests`);

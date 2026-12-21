@@ -1,3 +1,4 @@
+import { queryPlan } from '../../helpers/readPlans';
 import {
   firstTopic,
   firstReply,
@@ -20,6 +21,7 @@ import { waitForState, actResolveAndWait, actAndWait } from '../../helpers/actAn
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useTopicController } from '@/features/topic/useTopicController';
+import { commitReplyDeletion } from '@/features/topic/model/topicReplyViews';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { type ReadGateway } from '@/sources/readGateway';
@@ -33,6 +35,39 @@ function singleReplyGateway(detail: TopicDetail, getReply: TestGetReply): TestRe
   return { getTopic: jest.fn<TestGetTopic>(async () => detail), getReply };
 }
 
+function acceptedAnswer(commentId: number, contentHtml: string): Reply {
+  return { ...firstReply, acceptedAnswer: true, commentId, contentHtml, floor: 9 };
+}
+
+async function prefetchAnswer(
+  topicId: string,
+  getReply: TestGetReply,
+  {
+    detail = { replyCompleteness: 'complete', replyCount: 0, replyHasMore: false },
+    getReplies,
+    showLinuxDoVerification
+  }: {
+    detail?: Partial<TopicDetail>;
+    getReplies?: TestGetReplies;
+    showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification'];
+  } = {}
+) {
+  const topic: Topic = { ...firstTopic, source: 'linuxdo', id: topicId, url: 'https://linux.do/t/topic/' + topicId };
+  const solved: TopicDetail = { ...firstDetail, ...topic, replies: [], solved: true, ...detail };
+  const notify = jest.fn();
+  const readGateway = singleReplyGateway(solved, getReply);
+  if (getReplies) readGateway.getReplies = getReplies;
+  const hook = await renderTopicController({ topic, notify, readGateway, showLinuxDoVerification });
+  const instanceKey = 'accepted-answer:linuxdo:' + topicId + ':9';
+  const reference = { source: 'linuxdo' as const, topicId, postNumber: 9 };
+  await actAndWait(() => hook.result.current.controller.openTopic(topic));
+  await waitForTopicDetail(hook, solved);
+  notify.mockClear();
+  await actAndWait(() =>
+    hook.result.current.controller.toggleTopicBodyQuote({ instanceKey, prefetch: 'accepted-answer', reference })
+  );
+  return { hook, notify, instanceKey, reference };
+}
 async function openLinuxDoQuote(
   getReply: TestGetReply,
   showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification']
@@ -65,6 +100,31 @@ describe('topic quote reads', () => {
     const hook = await openLinuxDoQuote(getReply);
     await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:1:2']).toEqual(quoted));
     await expectStableQuotesAfterRerender(hook);
+    expect(getReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears an expanded quote without leaving a spinner or starting another read after deletion (WRITE-02)', async () => {
+    const quoted = { ...createTestReply(2, 'carol', '<p>quoted</p>'), commentId: 101 };
+    const getReply = jest.fn<TestGetReply>(async () => quoted);
+    const hook = await openLinuxDoQuote(getReply);
+    await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:1:2']).toEqual(quoted));
+    const plan = queryPlan('linuxdo', 'reply', 'authenticated:0');
+    const detailKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', plan.cacheScope), '1');
+    const scope = {
+      detailKey,
+      repliesKey: forumQueryKeys.replies(detailKey, 'oldest', plan.cacheScope),
+      repliesReadPlanScope: plan.cacheScope,
+      quotedReplyKey: forumQueryKeys.reply(plan, '1', 2)
+    };
+    expect(appQueryClient.getQueryData(scope.quotedReplyKey)).toEqual(quoted);
+    await actAndWait(() =>
+      commitReplyDeletion(appQueryClient, scope, {
+        target: { kind: 'comment-id', commentId: 101 },
+        countAtSend: undefined
+      })
+    );
+    await waitForState(() => expect(hook.result.current.controller.loadedQuotedReplies).toEqual({}));
+    expect(hook.result.current.controller.loadingQuotedFloors).toEqual({});
     expect(getReply).toHaveBeenCalledTimes(1);
   });
 
@@ -156,56 +216,12 @@ describe('topic quote reads', () => {
   });
 
   it('prefetches an accepted answer without expanding a quote or notifying', async () => {
-    const solvedTopic: Topic = {
-      ...firstTopic,
-      source: 'linuxdo',
-      id: '206',
-      url: 'https://linux.do/t/topic/206'
-    };
-    const solvedDetail: TopicDetail = {
-      ...firstDetail,
-      ...solvedTopic,
-      acceptedAnswerFloor: 9,
-      replies: [],
-      solved: true
-    };
-    const acceptedReply: Reply = {
-      acceptedAnswer: true,
-      author: 'bob',
-      commentId: 99,
-      contentHtml: '<p>解决方案</p>',
-      createdAt: '2026-07-20T00:01:00.000Z',
-      floor: 9
-    };
-    const notify = jest.fn();
+    const acceptedReply = acceptedAnswer(99, '<p>解决方案</p>');
     const getReply = jest.fn<TestGetReply>(async () => acceptedReply);
-    const hook = await renderTopicController({
-      notify,
-      topic: solvedTopic,
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => solvedDetail),
-        getReplies: jest.fn<TestGetReplies>(async () => ({
-          items: [],
-          completeness: 'partial',
-          currentPage: 1,
-          hasMore: false,
-          nextPage: null
-        })),
-        getReply
-      }
+    const { hook, notify, instanceKey } = await prefetchAnswer('206', getReply, {
+      detail: { acceptedAnswerFloor: 9 },
+      getReplies: jest.fn<TestGetReplies>(async () => ({ ...lastReplyPage([], 1), completeness: 'partial' }))
     });
-    const instanceKey = 'accepted-answer:linuxdo:206:9';
-
-    await actAndWait(() => hook.result.current.controller.openTopic(solvedTopic));
-    await waitForTopicDetail(hook, solvedDetail);
-    notify.mockClear();
-    await actAndWait(() =>
-      hook.result.current.controller.toggleTopicBodyQuote({
-        instanceKey,
-        prefetch: 'accepted-answer',
-        reference: { source: 'linuxdo', topicId: '206', postNumber: 9 }
-      })
-    );
 
     await waitForState(() =>
       expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:206:9']).toEqual(acceptedReply)
@@ -216,44 +232,11 @@ describe('topic quote reads', () => {
   });
 
   it('keeps a failed accepted-answer prefetch silent', async () => {
-    const solvedTopic: Topic = {
-      ...firstTopic,
-      source: 'linuxdo',
-      id: '207',
-      url: 'https://linux.do/t/topic/207'
-    };
-    const solvedDetail: TopicDetail = {
-      ...firstDetail,
-      ...solvedTopic,
-      replies: [],
-      replyCompleteness: 'complete',
-      replyCount: 0,
-      replyHasMore: false,
-      solved: true
-    };
-    const notify = jest.fn();
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const getReply = jest.fn<TestGetReply>(async () => {
       throw new LinuxDoCloudflareError();
     });
-    const hook = await renderTopicController({
-      notify,
-      showLinuxDoVerification,
-      topic: solvedTopic,
-      readGateway: singleReplyGateway(solvedDetail, getReply)
-    });
-    const instanceKey = 'accepted-answer:linuxdo:207:9';
-
-    await actAndWait(() => hook.result.current.controller.openTopic(solvedTopic));
-    await waitForTopicDetail(hook, solvedDetail);
-    notify.mockClear();
-    await actAndWait(() =>
-      hook.result.current.controller.toggleTopicBodyQuote({
-        instanceKey,
-        prefetch: 'accepted-answer',
-        reference: { source: 'linuxdo', topicId: '207', postNumber: 9 }
-      })
-    );
+    const { hook, notify, instanceKey } = await prefetchAnswer('207', getReply, { showLinuxDoVerification });
     await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
     await actAndWait(() => Promise.resolve());
 
@@ -267,30 +250,7 @@ describe('topic quote reads', () => {
   ] as [string, boolean, number][])(
     'recovers a failed prefetch interactively %s',
     async (_case, withLocalPost, expectedCalls) => {
-      const solvedTopic: Topic = {
-        ...firstTopic,
-        source: 'linuxdo',
-        id: '208',
-        url: 'https://linux.do/t/topic/208'
-      };
-      const solvedDetail: TopicDetail = {
-        ...firstDetail,
-        ...solvedTopic,
-        replies: [],
-        replyCompleteness: 'complete',
-        replyCount: 0,
-        replyHasMore: false,
-        solved: true
-      };
-      const acceptedReply: Reply = {
-        acceptedAnswer: true,
-        author: 'bob',
-        commentId: 100,
-        contentHtml: '<p>恢复后的解决方案</p>',
-        createdAt: '2026-07-20T00:01:00.000Z',
-        floor: 9
-      };
-      const notify = jest.fn();
+      const acceptedReply = acceptedAnswer(100, '<p>恢复后的解决方案</p>');
       let replyAttempt = 0;
       const getReply = jest.fn<TestGetReply>(async () => {
         replyAttempt += 1;
@@ -299,25 +259,8 @@ describe('topic quote reads', () => {
         }
         return prepareReplyContent(acceptedReply, 'linuxdo', 'quoted-reply');
       });
-      const hook = await renderTopicController({
-        notify,
-        topic: solvedTopic,
-        readGateway: singleReplyGateway(solvedDetail, getReply)
-      });
-      const reference = { source: 'linuxdo' as const, topicId: '208', postNumber: 9 };
-      const acceptedInstanceKey = 'accepted-answer:linuxdo:208:9';
+      const { hook, notify, reference } = await prefetchAnswer('208', getReply);
       const quoteInstanceKey = 'topic:208:linuxdo:208:9';
-
-      await actAndWait(() => hook.result.current.controller.openTopic(solvedTopic));
-      await waitForTopicDetail(hook, solvedDetail);
-      notify.mockClear();
-      await actAndWait(() =>
-        hook.result.current.controller.toggleTopicBodyQuote({
-          instanceKey: acceptedInstanceKey,
-          prefetch: 'accepted-answer',
-          reference
-        })
-      );
       await waitFor(() => expect(getReply).toHaveBeenCalledTimes(1));
 
       await actAndWait(() =>
@@ -394,11 +337,7 @@ describe('topic quote reads', () => {
       expect(quoteSignal).toBeDefined();
     });
 
-    const unrelatedKey = forumQueryKeys.topic({
-      source: 'nodeseek',
-      topicId: '99',
-      scope: initialForumSessionEpochs
-    });
+    const unrelatedKey = forumQueryKeys.topic(queryPlan('nodeseek', 'topic'), '99');
     void appQueryClient
       .query({
         queryKey: unrelatedKey,
@@ -600,12 +539,7 @@ describe('topic quote reads', () => {
     };
     const networkReply: Reply = createTestReply(1, 'network', '<p>不应重复请求</p>');
     const getReply = jest.fn<TestGetReply>(async () => networkReply);
-    const targetTopicKey = forumQueryKeys.topic({
-      source: 'linuxdo',
-      topicId: cachedTarget.id,
-      readPlanScope: 'authenticated:0',
-      scope: initialForumSessionEpochs
-    });
+    const targetTopicKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', 'authenticated:0'), cachedTarget.id);
     appQueryClient.setQueryData(targetTopicKey, cachedTarget);
     const hook = await renderTopicController({
       topic: linuxTopic,

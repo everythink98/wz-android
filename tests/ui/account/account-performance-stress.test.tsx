@@ -1,8 +1,10 @@
+import { checkedAccountSnapshot } from '../../helpers/accountSessions';
+import { testAccountNavigation } from '../account/testAccountNavigation';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
-import { accountSessionSnapshotFromEvent, createAccountSessionSnapshot } from '@/domain/session/siteSessionState';
+import { systemProxy } from './loginRuntimeFixture';
 import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import type { Fetcher } from '@/platform/network/request';
@@ -28,11 +30,7 @@ describe('account identity reconciliation pressure', () => {
     setDiagnosticWriter(() => {});
     appQueryClient.setQueryData(
       accountQueryKeys.snapshot('linuxdo'),
-      accountSessionSnapshotFromEvent(createAccountSessionSnapshot('linuxdo'), {
-        type: 'session-updated',
-        loggedIn: true,
-        currentUser: testForumUser('linuxdo', 'initial', 'initial')
-      })
+      checkedAccountSnapshot('linuxdo', testForumUser('linuxdo', 'initial', 'initial'))
     );
     let pending = Promise.withResolvers<Response>();
     let active = 0;
@@ -52,16 +50,19 @@ describe('account identity reconciliation pressure', () => {
     const hook = await renderHook(
       () =>
         useAccountRuntime({
+          ...systemProxy,
+          ...testAccountNavigation,
           initialAuthDeepLinkSettled: true,
           appActive: true,
-          enabledSources: ['linuxdo'],
+          visibleContentSources: ['linuxdo'],
           fetcher,
           loginNavigation,
           notify,
           nodeSeekRecoveryThreshold: 1,
           openUser: async () => undefined,
-          ready: true,
-          screen: 'search',
+          readerDataLoaded: true,
+          hasCommittedSourceSettings: true,
+          moreSectionActive: false,
           webViewBlockMessage: ''
         }),
       { wrapper: QueryTestWrapper }

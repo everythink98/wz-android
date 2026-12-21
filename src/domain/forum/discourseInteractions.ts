@@ -6,6 +6,27 @@ export type DiscourseInteractionPatch = Partial<
   Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'likeCount' | 'liked' | 'canLike' | 'siteExtension'>
 >;
 
+export type DiscoursePostCheck =
+  { kind: 'set-like' | 'toggle-reaction' | 'create-boost' } | { kind: 'delete-boost'; boostId: number };
+
+// A matching post identifies the target. The operation determines what the viewer must be able to confirm.
+export function canReconcileDiscoursePost(check: DiscoursePostCheck, reply: Reply) {
+  switch (check.kind) {
+    case 'set-like':
+      return typeof reply.liked === 'boolean';
+    case 'toggle-reaction':
+      return reply.currentUserReaction !== undefined;
+    case 'create-boost':
+    case 'delete-boost': {
+      const { boosts, boostCount, canBoost } = reply.siteExtension ?? {};
+      if (!boosts) return false;
+      if (check.kind === 'delete-boost' && boosts.some((boost) => boost.id === check.boostId)) return true;
+      if (boostCount !== undefined && boosts.length !== boostCount) return false;
+      return check.kind === 'delete-boost' || typeof canBoost === 'boolean';
+    }
+  }
+}
+
 export function discourseReactionPreview(
   post: Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'liked' | 'likeCount'>,
   reactionId: string,

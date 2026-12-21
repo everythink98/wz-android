@@ -1,7 +1,7 @@
 import { composerHostMessages } from '../composerHostMessages';
-import { afterAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { nonEmptyRichSnapshot } from '../topic/replySnapshot';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import type { DatabaseSync } from 'node:sqlite';
 import { loadTopicDraft, readTopicSubmissionAttempt } from '@/platform/persistence/topicDrafts';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
@@ -13,16 +13,8 @@ import { writtenProofFiles } from '../topicProofFileSystem';
 import { act, fireEvent, render, waitFor } from '../render';
 import { webViewMessage } from '../../helpers/nativeEvents';
 
-const mockDatabases = new Map<string, DatabaseSync>();
 // Replace native I/O only: routes, controllers, gateways and SQLite statements remain production code.
-jest.mock('expo-sqlite', () => ({
-  openDatabaseAsync: async (name: string) => {
-    const { DatabaseSync } = jest.requireActual<typeof import('node:sqlite')>('node:sqlite');
-    const db = mockDatabases.get(name) || new DatabaseSync(':memory:');
-    mockDatabases.set(name, db);
-    return require('../../helpers/fileBackedSqlite').wrapSqliteDatabaseSync(db, { onClose: () => undefined });
-  }
-}));
+jest.mock('expo-sqlite', () => require('./composerSqlite').composerSqlite());
 jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
 jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ noopReaction: true }));
 
@@ -42,17 +34,37 @@ async function editor(view: Rendered) {
   expect(init).toBeDefined();
   const onMessage = view.getByTestId('structured-composer-webview').props.onMessage;
   const send = (type: string, payload: object) =>
-    onMessage(webViewMessage({ type, payload: { documentEpoch: init!.payload.documentEpoch, ...payload } }));
+    onMessage(webViewMessage({ type, payload: { documentEpoch: init.payload.documentEpoch, ...payload } }));
   await act(() => send('READY', { revision: 0 }));
-  return { send, initial: init!.payload.markdown };
+  return { send, initial: init.payload.markdown };
 }
-function snapshot(markdown: string, revision = 1) {
-  return { markdown, revision, mode: 'rich', isEmpty: false, validationIssues: [], pendingNodeSeekPolls: [] };
+
+type Editor = Awaited<ReturnType<typeof editor>>;
+
+function replayStaleSnapshots(old: Editor, markdown: string) {
+  return act(() => {
+    for (let index = 0; index < 100; index++)
+      old.send('SNAPSHOT', { snapshot: nonEmptyRichSnapshot(index + 2, markdown) });
+  });
 }
-async function respondToSnapshot(view: Rendered, current: Awaited<ReturnType<typeof editor>>, body: string) {
+
+async function pressRepeatedly(view: Rendered, label: string) {
+  for (let index = 0; index < 100; index++) await fireEvent.press(view.getByLabelText(label));
+}
+
+async function stressSubmit(view: Rendered, label: string, current: Editor, body: string) {
+  const requests = () => composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT');
+  const before = requests().length;
+  await pressRepeatedly(view, label);
+  expect(requests()).toHaveLength(before + 1);
+  await respondToSnapshot(view, current, body);
+}
+async function respondToSnapshot(view: Rendered, current: Editor, body: string) {
   const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
   expect(request).toBeDefined();
-  await act(() => current.send('SNAPSHOT', { requestId: request!.payload.requestId, snapshot: snapshot(body) }));
+  await act(() =>
+    current.send('SNAPSHOT', { requestId: request!.payload.requestId, snapshot: nonEmptyRichSnapshot(1, body) })
+  );
 }
 function rejection(source: TopicCreationSource) {
   return new Response(
@@ -69,7 +81,6 @@ describe('large topic drafts through production create and edit screens', () => 
     await AsyncStorage.clear();
     writtenProofFiles.clear();
   });
-  afterAll(() => mockDatabases.forEach((db) => db.close()));
 
   it.each(sites)(
     '%s retains a 60000-character draft across reopen, rejection and 300 publish presses',
@@ -104,7 +115,7 @@ describe('large topic drafts through production create and edit screens', () => 
         await waitFor(() => expect(view.getByText('打开测试发帖')).toBeTruthy());
         await fireEvent.press(view.getByText('打开测试发帖'));
         const old = await editor(view);
-        await act(() => old.send('SNAPSHOT', { snapshot: snapshot(body) }));
+        await act(() => old.send('SNAPSHOT', { snapshot: nonEmptyRichSnapshot(1, body) }));
         for (let index = 0; index < 100; index++)
           await fireEvent.changeText(view.getByLabelText('帖子标题'), `压力草稿标题 ${index}`);
         await fireEvent.press(view.getByLabelText('返回'));
@@ -114,25 +125,13 @@ describe('large topic drafts through production create and edit screens', () => 
         await fireEvent.press(view.getByText('打开测试发帖'));
         const current = await editor(view);
         expect(view.getByLabelText('帖子标题').props.value).toBe('压力草稿标题 99');
-        if (old)
-          await act(() => {
-            for (let index = 0; index < 100; index++) old.send('SNAPSHOT', { snapshot: snapshot('STALE', index + 2) });
-          });
+        await replayStaleSnapshots(old, 'STALE');
         expect((await loadTopicDraft(source, identity(source)))?.body).toBe(body);
         expect(current.initial).toBe(body);
         for (let attempt = 0; attempt < 2; attempt++) {
-          const before = current
-            ? composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT').length
-            : 0;
-          for (let index = 0; index < 100; index++) await fireEvent.press(view.getByLabelText('发布'));
-          if (current)
-            expect(composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT')).toHaveLength(
-              before + 1
-            );
-          await respondToSnapshot(view, current, body);
+          await stressSubmit(view, '发布', current, body);
           await waitFor(() => expect(transport.writes).toHaveLength(attempt + 1));
-          if (attempt === 0)
-            for (let index = 0; index < 100; index++) await fireEvent.press(view.getByLabelText('发布'));
+          if (attempt === 0) await pressRepeatedly(view, '发布');
           expect(transport.writes).toHaveLength(attempt + 1);
           const posted =
             source === 'nodeseek'
@@ -204,18 +203,9 @@ describe('large topic drafts through production create and edit screens', () => 
         for (let index = 0; index < 100; index++)
           await fireEvent.changeText(view.getByLabelText('帖子标题'), `保留原文编辑标题 ${index}`);
         for (let attempt = 0; attempt < 2; attempt++) {
-          const before = current
-            ? composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT').length
-            : 0;
-          for (let index = 0; index < 100; index++) await fireEvent.press(view.getByLabelText('保存修改'));
-          if (current)
-            expect(composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT')).toHaveLength(
-              before + 1
-            );
-          await respondToSnapshot(view, current, body);
+          await stressSubmit(view, '保存修改', current, body);
           await waitFor(() => expect(editing.writes()).toHaveLength(attempt + 1));
-          if (attempt === 0)
-            for (let index = 0; index < 100; index++) await fireEvent.press(view.getByLabelText('保存修改'));
+          if (attempt === 0) await pressRepeatedly(view, '保存修改');
           expect(editing.writes()).toHaveLength(attempt + 1);
           await act(() => release?.(attempt === 0));
           if (attempt === 0) {
@@ -229,11 +219,7 @@ describe('large topic drafts through production create and edit screens', () => 
             const old = current;
             await fireEvent.press(view.getByText('编辑测试主帖'));
             current = await editor(view);
-            if (old)
-              await act(() => {
-                for (let index = 0; index < 100; index++)
-                  old.send('SNAPSHOT', { snapshot: snapshot('STALE EDIT', index + 2) });
-              });
+            await replayStaleSnapshots(old, 'STALE EDIT');
             expect((await loadTopicDraft(source, identity, 'edit:123'))?.body).toBe(body);
             expect(view.getByLabelText('帖子标题').props.value).toBe('保留原文编辑标题 99');
             expect(current.initial).toBe(body);

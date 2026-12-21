@@ -1,3 +1,4 @@
+import { unexpectedFetch } from '../../tests/helpers/unexpectedFetch';
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -81,7 +82,7 @@ vi.mock('@/platform/storage/readerDataStore', () => ({
 
 import './notificationBackgroundTask';
 import { informationNotification, completeNotificationPage } from '../../tests/helpers/notificationFixtures';
-import { expectNoCalls } from '../../tests/unit/checks';
+import { expectNoCalls, expectCalledOnce } from '../../tests/unit/checks';
 import { testAccountSnapshot } from '../../tests/helpers/accountSessions';
 
 beforeEach(() => {
@@ -100,15 +101,24 @@ beforeEach(() => {
   mocks.runWorker.mockReset().mockResolvedValue({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
 });
 
+const delivery = { listPage: mocks.listPage, presentDigest: mocks.presentDigest };
+function runTask() {
+  if (!mocks.task) throw new Error('Background task was not registered');
+  return mocks.task();
+}
+
+async function expectDelivery(source: NotificationSource) {
+  await expect(runTask()).resolves.toBe('success');
+  expectCalledOnce(delivery);
+  expect((await loadNotificationState()).sources[source].deliveredIds).toEqual(['new-reply', 'previous']);
+}
+
 describe('notification background task content-source allowlist', () => {
   it.each(['open', 'read'])(
     'times out a delayed settings %s and closes the connection without starting delivery',
     async (stage) => {
       vi.useFakeTimers();
-      let release!: () => void;
-      const blocked = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
       const close = vi.fn();
       const read = vi.fn(async () => {
         if (stage === 'read') await blocked;
@@ -123,7 +133,7 @@ describe('notification background task content-source allowlist', () => {
         }
       });
       let result: unknown = 'pending';
-      const task = mocks.task!().then((value) => {
+      const task = runTask().then((value) => {
         result = value;
       });
       try {
@@ -145,20 +155,17 @@ describe('notification background task content-source allowlist', () => {
   it('uses the remaining task budget for the worker and rejects a late identity probe', async () => {
     await prepareBackgroundDelivery('nodeseek');
     vi.useFakeTimers();
-    let release!: () => void;
-    const blocked = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
     mocks.loadReaderSettings.mockImplementationOnce(async () => {
       await new Promise((resolve) => setTimeout(resolve, 40_000));
       return {};
     });
     mocks.probeAccess.mockImplementationOnce(async () => {
       await blocked;
-      return { identityKey: 'nodeseek:7', userId: '7' };
+      return { fetcher: unexpectedFetch, identityKey: 'nodeseek:7', userId: '7' };
     });
     let result: unknown = 'pending';
-    const task = mocks.task!().then((value) => {
+    const task = runTask().then((value) => {
       result = value;
     });
     try {
@@ -173,14 +180,14 @@ describe('notification background task content-source allowlist', () => {
       await task;
       vi.useRealTimers();
     }
-    expectNoCalls({ listPage: mocks.listPage, presentDigest: mocks.presentDigest });
+    expectNoCalls(delivery);
   });
 
   it('records task-entry failure before the worker starts', async () => {
     mocks.loadReaderSettings.mockRejectedValueOnce(new Error('storage PRIVATE_SETTINGS'));
     const recordedEvents = captureDiagnosticEvents();
     try {
-      await expect(mocks.task?.()).rejects.toThrow('PRIVATE_SETTINGS');
+      await expect(runTask()).rejects.toThrow('PRIVATE_SETTINGS');
     } finally {
       setDiagnosticWriter(null);
     }
@@ -210,7 +217,7 @@ describe('notification background task content-source allowlist', () => {
       expect(await dependencies.sourceAllowed('nodeseek')).toBe(false);
       return { status: 'success', delivered: 0, failedSources: 0, timedOut: false };
     });
-    await expect(mocks.task?.()).resolves.toBe('success');
+    await expect(runTask()).resolves.toBe('success');
     const firstDependencies = mocks.runWorker.mock.calls[0]![0];
     expect(firstDependencies.sources).toEqual(['nodeseek', 'yaohuo']);
     await firstDependencies.system.dismissDigest('wz-message-nodeseek-nodeseek%3A7-a');
@@ -219,7 +226,7 @@ describe('notification background task content-source allowlist', () => {
     await firstDependencies.system.reconcileDigests('nodeseek', 'nodeseek:7', 'wz-message-nodeseek-nodeseek%3A7-a');
     expect(mocks.reconcile).toHaveBeenCalledWith('nodeseek', 'nodeseek:7', 'wz-message-nodeseek-nodeseek%3A7-a');
 
-    await expect(mocks.task?.()).resolves.toBe('success');
+    await expect(runTask()).resolves.toBe('success');
     expect(mocks.runWorker.mock.calls[1]![0].sources).toEqual(['linuxdo', 'nodeseek', 'yaohuo']);
     expect(mocks.loadReaderSettings).toHaveBeenCalledTimes(3);
     expect(withReaderSettings).toHaveBeenCalledTimes(2);
@@ -250,7 +257,7 @@ async function prepareBackgroundDelivery(source: NotificationSource) {
     deliveredIds: ['previous']
   };
   await saveNotificationState(state);
-  mocks.probeAccess.mockResolvedValue({ identityKey: `${source}:7`, userId: '7' });
+  mocks.probeAccess.mockResolvedValue({ fetcher: unexpectedFetch, identityKey: `${source}:7`, userId: '7' });
   mocks.listPage.mockResolvedValue(
     completeNotificationPage([
       informationNotification({
@@ -275,14 +282,14 @@ describe('notification background task account handoff', () => {
       await clearNotificationSourceForContentDisable('nodeseek', { identityKey: 'nodeseek:7', deliveryGeneration: 0 });
     });
     try {
-      await expect(mocks.task?.()).resolves.toBe('success');
+      await expect(runTask()).resolves.toBe('success');
       expectNoCalls({ probeAccess: mocks.probeAccess, listPage: mocks.listPage });
       expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['previous']);
     } finally {
       release.resolve();
       await operation;
     }
-    await expect(mocks.task?.()).resolves.toBe('success');
+    await expect(runTask()).resolves.toBe('success');
     expect(mocks.listPage).toHaveBeenCalledOnce();
     expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['new-reply']);
     expect(mocks.presentDigest).not.toHaveBeenCalled();
@@ -292,19 +299,14 @@ describe('notification background task account handoff', () => {
     await prepareBackgroundDelivery('nodeseek');
     const corrupted = '{"version":1,"globalEnabled":true,"sources":';
     mocks.storage.set(NOTIFICATION_STORAGE_KEY, corrupted);
-    await expect(mocks.task?.()).rejects.toThrow('通知存储格式损坏');
+    await expect(runTask()).rejects.toThrow('通知存储格式损坏');
     expect(mocks.storage.get(NOTIFICATION_STORAGE_KEY)).toBe(corrupted);
-    expect(mocks.probeAccess).not.toHaveBeenCalled();
-    expect(mocks.listPage).not.toHaveBeenCalled();
-    expect(mocks.presentDigest).not.toHaveBeenCalled();
+    expectNoCalls({ probeAccess: mocks.probeAccess, ...delivery });
   });
 
   it.each(notificationSources)('delivers %s only after its durable account identity is confirmed', async (source) => {
     await prepareBackgroundDelivery(source);
-    await expect(mocks.task?.()).resolves.toBe('success');
-    expect(mocks.listPage).toHaveBeenCalledOnce();
-    expect(mocks.presentDigest).toHaveBeenCalledOnce();
-    expect((await loadNotificationState()).sources[source].deliveredIds).toEqual(['new-reply', 'previous']);
+    await expectDelivery(source);
   });
 
   it.each(notificationSources)(
@@ -314,17 +316,14 @@ describe('notification background task account handoff', () => {
       const previous = (await loadNotificationState()).sources[source];
       mocks.probeAccess.mockImplementationOnce(async () => {
         await markAccountSessionHandoffPending(source);
-        return { identityKey: `${source}:7`, userId: '7' };
+        return { fetcher: unexpectedFetch, identityKey: `${source}:7`, userId: '7' };
       });
-      await expect(mocks.task?.()).resolves.toBe('success');
-      expectNoCalls({ listPage: mocks.listPage, presentDigest: mocks.presentDigest });
+      await expect(runTask()).resolves.toBe('success');
+      expectNoCalls(delivery);
       expect((await loadNotificationState()).sources[source]).toEqual(previous);
 
       await saveAccountSessionSnapshot(snapshot, () => true);
-      await expect(mocks.task?.()).resolves.toBe('success');
-      expect(mocks.listPage).toHaveBeenCalledOnce();
-      expect(mocks.presentDigest).toHaveBeenCalledOnce();
-      expect((await loadNotificationState()).sources[source].deliveredIds).toEqual(['new-reply', 'previous']);
+      await expectDelivery(source);
     }
   );
 
@@ -352,10 +351,8 @@ describe('notification background task account handoff', () => {
         });
       }
 
-      await expect(mocks.task?.()).resolves.toBe('success');
-      expect(mocks.probeAccess).not.toHaveBeenCalled();
-      expect(mocks.listPage).not.toHaveBeenCalled();
-      expect(mocks.presentDigest).not.toHaveBeenCalled();
+      await expect(runTask()).resolves.toBe('success');
+      expectNoCalls({ probeAccess: mocks.probeAccess, ...delivery });
       expect(mocks.reconcile).not.toHaveBeenCalled();
       expect(await loadNotificationState()).toEqual(previous);
     }

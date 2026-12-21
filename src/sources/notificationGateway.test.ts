@@ -1,3 +1,4 @@
+import { unexpectedFetch } from '../../tests/helpers/unexpectedFetch';
 import { withCapturedDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { jsonResponse } from '../../tests/helpers/jsonResponse';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../tests/helpers/uploadReceipt';
@@ -14,8 +15,10 @@ import { completeNotificationPage } from '../../tests/helpers/notificationFixtur
 import { expectNoCalls } from '../../tests/unit/checks';
 
 type GatewayOptions = Parameters<typeof createProductionNotificationGateway>[0];
-type TestGatewayOptions = Omit<GatewayOptions, 'privateAccessAllowed' | 'sourceAllowed'> &
-  Partial<Pick<GatewayOptions, 'privateAccessAllowed' | 'sourceAllowed'>>;
+type TestGatewayOptions = Pick<GatewayOptions, 'readAccess'> & Partial<GatewayOptions>;
+function writeOptions(expectedSessionEpoch: number) {
+  return { expectedSessionEpoch, signal: new AbortController().signal, dispatchState: { mayHaveSent: false } };
+}
 
 const EMPTY_PAGE = completeNotificationPage();
 const LOGIN_REQUIRED_BODY = '{"errors":["您需要登录才能执行此操作。"]}';
@@ -47,7 +50,7 @@ function accessFor(
   userId = 'user',
   extra: Partial<NotificationAdapterAccess> = {}
 ): NotificationAdapterAccess {
-  return { identityKey: `${source}:${userId}`, userId, ...extra };
+  return { fetcher: unexpectedFetch, identityKey: `${source}:${userId}`, userId, ...extra };
 }
 
 function makeNotification(overrides: Partial<ForumNotification> = {}): ForumNotification {
@@ -82,6 +85,10 @@ function privateMessageItem(source: NotificationSource, overrides: Partial<Forum
 
 function createNotificationGateway(options: TestGatewayOptions) {
   return createProductionNotificationGateway({
+    onSessionExpired: vi.fn(),
+    requestAccountRecheck: vi.fn(),
+    requestSessionEpoch: () => 0,
+    privateWriteAllowed: () => true,
     ...options,
     readAccess: async (source) => {
       const access = await options.readAccess(source);
@@ -115,7 +122,7 @@ function adapter(result: 'ok' | 'fail'): NotificationAdapter {
     }),
     readUnreadSnapshot: vi.fn(async () => ({ total: 1, checkedAt: '2026-08-03T00:00:00Z' })),
     loadDetail: vi.fn(async (item) => ({ notification: item, title: item.title })),
-    replyToConversation: vi.fn(async () => ({ confirmed: true })),
+    replyToConversation: vi.fn(async () => ({ kind: 'confirmed' as const })),
     markRead: vi.fn(async () => ({ confirmed: true }))
   };
 }
@@ -148,7 +155,43 @@ function fetcherGateway(
   });
 }
 
+function accountRecheckGateway(source: NotificationSource, fetcher: Fetcher) {
+  const requestAccountRecheck = vi.fn();
+  const onSessionExpired = vi.fn();
+  const gateway = fetcherGateway(source, fetcher, {
+    requestAccountRecheck,
+    onSessionExpired,
+    requestSessionEpoch: () => 9
+  });
+  return { gateway, requestAccountRecheck, onSessionExpired };
+}
+
 describe('notification gateway', () => {
+  it.each(['confirmed', 'enqueued'] as const)(
+    'keeps the %s reply receipt if access closes after dispatch',
+    async (kind) => {
+      const sourceAdapter = adapter('ok');
+      let epoch = 1;
+      const receipt = kind === 'confirmed' ? { kind } : { kind, message: '等待审核' };
+      sourceAdapter.replyToConversation = async () => {
+        epoch++;
+        return receipt;
+      };
+      const gateway = nodeSeekGateway(sourceAdapter, { requestSessionEpoch: () => epoch });
+      await expect(
+        gateway.replyToConversation(makeNotification(), 'reply', {
+          ...writeOptions(1),
+          expectedIdentityKey: 'nodeseek:user',
+          signal: new AbortController().signal,
+          dispatchState: { mayHaveSent: true }
+        })
+      ).resolves.toEqual(receipt);
+    }
+  );
+
+  const nodeImage = { expectedIdentityKey: 'nodeseek:user', file: SAMPLE_IMAGE_FILE, nodeImageApiKey: 'key' };
+  const privateImage = { expectedIdentityKey: 'linuxdo:7', privateConversationId: '201', file: SAMPLE_LINUXDO_FILE };
+
   const historyItem = makeNotification({
     source: 'linuxdo',
     id: 'pm:201',
@@ -255,7 +298,13 @@ describe('notification gateway', () => {
     );
     const gateway = fetcherGateway('linuxdo', fetcher);
     const recordedEvents = await withCapturedDiagnosticEvents(async () => {
-      await expect(gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7')).resolves.toEqual({
+      await expect(
+        gateway.setPolicyAcceptance(announcement, policy, true, {
+          ...writeOptions(0),
+          expectedIdentityKey: 'linuxdo:7',
+          assertPolicyCurrent: () => {}
+        })
+      ).resolves.toEqual({
         confirmed: true
       });
     });
@@ -289,13 +338,18 @@ describe('notification gateway', () => {
       });
       const gateway = fetcherGateway('linuxdo', fetcher, {
         sourceAllowed: () => (change === 'disabled' ? allowed : true),
-        privateAccessAllowed: () => (change === 'identity' ? allowed : true)
+        privateWriteAllowed: () => (change === 'identity' ? allowed : true)
       });
       const assertPolicyCurrent = () => {
         if (change === 'policy version' && !allowed) throw new Error('公告状态已变化，请刷新后重试');
       };
       await expect(
-        gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7', controller.signal, assertPolicyCurrent)
+        gateway.setPolicyAcceptance(announcement, policy, true, {
+          ...writeOptions(0),
+          expectedIdentityKey: 'linuxdo:7',
+          signal: controller.signal,
+          assertPolicyCurrent
+        })
       ).rejects.toBeInstanceOf(Error);
       expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/session/csrf']);
     }
@@ -305,7 +359,11 @@ describe('notification gateway', () => {
     const fetcher = vi.fn();
     const gateway = fetcherGateway('linuxdo', fetcher);
     await expect(
-      gateway.setPolicyAcceptance(announcement, { ...policy, postId: '778' }, true, 'linuxdo:7')
+      gateway.setPolicyAcceptance(announcement, { ...policy, postId: '778' }, true, {
+        ...writeOptions(0),
+        expectedIdentityKey: 'linuxdo:7',
+        assertPolicyCurrent: () => {}
+      })
     ).rejects.toThrow('公告');
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -328,15 +386,23 @@ describe('notification gateway', () => {
     };
     const gateway = fetcherGateway(source, fetcher);
     const item = privateMessageItem(source);
-    await expect(gateway.replyToConversation(item, 'fixture', `${source}:7`, undefined, dispatchState)).rejects.toThrow(
-      'transport preparation failed'
-    );
+    await expect(
+      gateway.replyToConversation(item, 'fixture', {
+        ...writeOptions(0),
+        expectedIdentityKey: `${source}:7`,
+        dispatchState
+      })
+    ).rejects.toThrow('transport preparation failed');
     expect(dispatchState.mayHaveSent).toBe(false);
     expect(writes).not.toHaveBeenCalled();
     stopBeforeDispatch = false;
     await expect(
-      gateway.replyToConversation(item, 'fixture', `${source}:7`, undefined, dispatchState)
-    ).resolves.toMatchObject({ confirmed: false });
+      gateway.replyToConversation(item, 'fixture', {
+        ...writeOptions(0),
+        expectedIdentityKey: `${source}:7`,
+        dispatchState
+      })
+    ).resolves.toMatchObject({ kind: 'unconfirmed' });
     expect(dispatchState.mayHaveSent).toBe(true);
     expect(writes).toHaveBeenCalledTimes(1);
   });
@@ -386,7 +452,7 @@ describe('notification gateway', () => {
       const onSessionExpired = vi.fn();
       const gateway = fetcherGateway(source, fetcher, {
         onSessionExpired,
-        privateAccessAllowed: () => current,
+        privateWriteAllowed: () => current,
         requestSessionEpoch: () => epoch
       });
       const item = privateMessageItem(source, { unread: true, remoteGroup: 'message' });
@@ -394,14 +460,25 @@ describe('notification gateway', () => {
         const identityKey = `${source}:7`;
         if (operation === 'upload')
           return gateway.uploadReplyImage(source, {
+            ...writeOptions(epoch),
+            beforeSend: () => {},
             expectedIdentityKey: identityKey,
             privateConversationId: '9',
             file: SAMPLE_IMAGE_FILE,
             nodeImageApiKey: 'fixture'
           });
-        if (operation === 'reply') return gateway.replyToConversation(item, 'fixture', identityKey);
-        if (operation === 'mark-all-read') return gateway.markAllRead(source, identityKey);
-        return gateway.markRead(item, { notification: item, title: item.title, unreadMessageIds: ['9'] }, identityKey);
+        if (operation === 'reply')
+          return gateway.replyToConversation(item, 'fixture', {
+            ...writeOptions(epoch),
+            expectedIdentityKey: identityKey
+          });
+        if (operation === 'mark-all-read')
+          return gateway.markAllRead(source, { ...writeOptions(epoch), expectedIdentityKey: identityKey });
+        return gateway.markRead(
+          item,
+          { notification: item, title: item.title, unreadMessageIds: ['9'] },
+          { ...writeOptions(epoch), expectedIdentityKey: identityKey }
+        );
       };
       const request = run();
       const rejected = expect(request).rejects.toMatchObject({ reason: 'private-access-stale' });
@@ -415,7 +492,11 @@ describe('notification gateway', () => {
 
         current = true;
         await expect(run()).resolves.toMatchObject(
-          operation === 'upload' ? { markup: expect.stringContaining('image.png') } : { confirmed: true }
+          operation === 'upload'
+            ? { markup: expect.stringContaining('image.png') }
+            : operation === 'reply'
+              ? { kind: 'confirmed' }
+              : { confirmed: true }
         );
         expect(transport.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expectedPaths);
         for (const [, init] of transport.mock.calls)
@@ -567,13 +648,10 @@ describe('notification gateway', () => {
   });
 
   it.each([403, 404])('requests account reconciliation for an explicit login-required HTTP %s', async (status) => {
-    const requestAccountRecheck = vi.fn();
-    const onSessionExpired = vi.fn();
-    const gateway = fetcherGateway('linuxdo', async () => new Response(LOGIN_REQUIRED_BODY, { status }), {
-      requestAccountRecheck,
-      onSessionExpired,
-      requestSessionEpoch: () => 9
-    });
+    const { gateway, requestAccountRecheck, onSessionExpired } = accountRecheckGateway(
+      'linuxdo',
+      async () => new Response(LOGIN_REQUIRED_BODY, { status })
+    );
     await expect(gateway.listPage('linuxdo')).rejects.toMatchObject({
       reason: 'account-recheck-required',
       kind: 'login-required',
@@ -586,14 +664,8 @@ describe('notification gateway', () => {
   it.each(['list', 'unread'] as const)(
     'rechecks the captured NodeSeek account after an own-user %s failure',
     async (entry) => {
-      const requestAccountRecheck = vi.fn();
-      const onSessionExpired = vi.fn();
       const fetcher = vi.fn(async () => new Response('{"error":"USER NOT FOUND"}', { status: 500 }));
-      const gateway = fetcherGateway('nodeseek', fetcher, {
-        requestAccountRecheck,
-        onSessionExpired,
-        requestSessionEpoch: () => 9
-      });
+      const { gateway, requestAccountRecheck, onSessionExpired } = accountRecheckGateway('nodeseek', fetcher);
       await expect(
         entry === 'list'
           ? gateway.listPage('nodeseek', { categoryId: 'mentions' })
@@ -615,25 +687,32 @@ describe('notification gateway', () => {
       (gateway) => gateway.readUnreadSnapshot('linuxdo'),
       (gateway) => gateway.loadDetail(historyItem, 'linuxdo:7'),
       (gateway) => gateway.loadEarlierMessages(historyItem, '2', 'linuxdo:7'),
-      (gateway) => gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7'),
+      (gateway) =>
+        gateway.setPolicyAcceptance(announcement, policy, true, {
+          ...writeOptions(9),
+          expectedIdentityKey: 'linuxdo:7',
+          assertPolicyCurrent: () => {}
+        }),
       (gateway) =>
         gateway.markRead(
           { ...announcement, remoteReadId: '1' },
           { notification: announcement, title: announcement.title },
-          'linuxdo:7'
+          { ...writeOptions(9), expectedIdentityKey: 'linuxdo:7' }
         ),
-      (gateway) => gateway.markAllRead('linuxdo', 'linuxdo:7'),
-      (gateway) => gateway.replyToConversation(historyItem, 'draft', 'linuxdo:7'),
+      (gateway) => gateway.markAllRead('linuxdo', { ...writeOptions(9), expectedIdentityKey: 'linuxdo:7' }),
+      (gateway) =>
+        gateway.replyToConversation(historyItem, 'draft', { ...writeOptions(9), expectedIdentityKey: 'linuxdo:7' }),
       (gateway) =>
         gateway.uploadReplyImage('linuxdo', {
-          expectedIdentityKey: 'linuxdo:7',
-          privateConversationId: '201',
+          ...writeOptions(9),
+          beforeSend: () => {},
+          ...privateImage,
           file: SAMPLE_IMAGE_FILE
         }),
       (gateway) => gateway.resolveLinuxDoUpload('upload://image.png', 'linuxdo:7'),
       (gateway) => gateway.loadLinuxDoPollCapabilities('linuxdo:7'),
       (gateway) => gateway.loadLinuxDoTemplates('linuxdo:7'),
-      (gateway) => gateway.recordLinuxDoTemplateUse('7', 'linuxdo:7')
+      (gateway) => gateway.recordLinuxDoTemplateUse('7', { ...writeOptions(9), expectedIdentityKey: 'linuxdo:7' })
     ];
     for (const run of operations) {
       const requestAccountRecheck = vi.fn();
@@ -742,10 +821,16 @@ describe('notification gateway', () => {
     });
     const gateway = createNotificationGateway({ readAccess, requestSessionEpoch: () => 2 });
     const stale = { reason: 'private-access-stale' };
-    await expect(gateway.markAllRead('nodeseek', 'nodeseek:1', undefined, 1)).rejects.toMatchObject(stale);
+    await expect(
+      gateway.markAllRead('nodeseek', { ...writeOptions(1), expectedIdentityKey: 'nodeseek:1' })
+    ).rejects.toMatchObject(stale);
     await expect(gateway.loadLaterMessages(historyItem, '2', 'linuxdo:7', undefined, 1)).rejects.toMatchObject(stale);
     await expect(
-      gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7', undefined, undefined, 1)
+      gateway.setPolicyAcceptance(announcement, policy, true, {
+        ...writeOptions(1),
+        expectedIdentityKey: 'linuxdo:7',
+        assertPolicyCurrent: () => {}
+      })
     ).rejects.toMatchObject(stale);
     expect(readAccess).not.toHaveBeenCalled();
   });
@@ -761,20 +846,16 @@ describe('notification gateway', () => {
       kind: 'private-message',
       target: { type: 'private-conversation', conversationId: '9' }
     });
-    const detail = { notification: item, title: item.title };
+    const inbox = inboxRequests(gateway, item, 'nodeseek:user');
     const operations = [
       gateway.getCategories('nodeseek', 'nodeseek:user'),
-      gateway.listPage('nodeseek', { expectedIdentityKey: 'nodeseek:user' }),
+      inbox.listPage(),
       gateway.readUnreadSnapshot('nodeseek'),
-      gateway.loadDetail(item, 'nodeseek:user'),
-      gateway.markRead(item, detail, 'nodeseek:user'),
-      gateway.replyToConversation(item, 'reply', 'nodeseek:user'),
-      gateway.uploadReplyImage('nodeseek', {
-        expectedIdentityKey: 'nodeseek:user',
-        file: SAMPLE_IMAGE_FILE,
-        nodeImageApiKey: 'key'
-      }),
-      gateway.markAllRead('nodeseek', 'nodeseek:user')
+      inbox.loadDetail(),
+      inbox.markRead(),
+      gateway.replyToConversation(item, 'reply', { ...writeOptions(0), expectedIdentityKey: 'nodeseek:user' }),
+      gateway.uploadReplyImage('nodeseek', { ...writeOptions(0), beforeSend: () => {}, ...nodeImage }),
+      inbox.markAllRead()
     ];
 
     await Promise.all(
@@ -836,7 +917,9 @@ describe('notification gateway', () => {
       sourceAllowed: () => allowed
     });
 
-    await expect(gateway.markAllRead('nodeseek', 'nodeseek:user')).rejects.toMatchObject({
+    await expect(
+      gateway.markAllRead('nodeseek', { ...writeOptions(0), expectedIdentityKey: 'nodeseek:user' })
+    ).rejects.toMatchObject({
       reason: 'source-disabled',
       source: 'nodeseek'
     });
@@ -877,6 +960,7 @@ describe('notification gateway', () => {
       });
       const gateway = nodeSeekGateway(sourceAdapter, {
         privateAccessAllowed,
+        privateWriteAllowed: privateAccessAllowed,
         readAccess: async () => accessFor('nodeseek', 'user', { fetcher: transport })
       });
       const item = makeNotification();
@@ -884,7 +968,12 @@ describe('notification gateway', () => {
         list: () => gateway.listPage('nodeseek', { expectedIdentityKey: 'nodeseek:user' }),
         snapshot: () => gateway.readUnreadSnapshot('nodeseek'),
         detail: () => gateway.loadDetail(item, 'nodeseek:user'),
-        mutate: () => gateway.markRead(item, { notification: item, title: item.title }, 'nodeseek:user')
+        mutate: () =>
+          gateway.markRead(
+            item,
+            { notification: item, title: item.title },
+            { ...writeOptions(0), expectedIdentityKey: 'nodeseek:user' }
+          )
       };
 
       const operation = operations[operationName]();
@@ -906,7 +995,9 @@ describe('notification gateway', () => {
 
     await gateway.listPage('nodeseek', { expectedIdentityKey: 'nodeseek:user' });
     expect(sourceAdapter.listPage).toHaveBeenCalledTimes(1);
-    await expect(gateway.markAllRead('nodeseek', 'nodeseek:user')).rejects.toMatchObject({
+    await expect(
+      gateway.markAllRead('nodeseek', { ...writeOptions(0), expectedIdentityKey: 'nodeseek:user' })
+    ).rejects.toMatchObject({
       reason: 'private-access-stale'
     });
     expect(sourceAdapter.markAllRead).not.toHaveBeenCalled();
@@ -946,50 +1037,40 @@ describe('notification gateway', () => {
   it('rejects anonymous or mismatched access before any source request', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = nodeSeekGateway(sourceAdapter, {
-      readAccess: async () => ({ identityKey: 'nodeseek:old-user', userId: 'new-user' })
+      readAccess: async () => ({ fetcher: unexpectedFetch, identityKey: 'nodeseek:old-user', userId: 'new-user' })
     });
 
     await expect(gateway.listPage('nodeseek')).rejects.toThrow('账号身份尚未确认');
     expect(sourceAdapter.listPage).not.toHaveBeenCalled();
   });
 
-  it('rejects a list retry after the confirmed account changes', async () => {
-    const sourceAdapter = adapter('ok');
-    const gateway = nodeSeekGateway(sourceAdapter, {}, 'new-user');
+  function inboxRequests(gateway: ReturnType<typeof nodeSeekGateway>, item: ForumNotification, identity: string) {
+    return {
+      listPage: () => gateway.listPage(item.source, { expectedIdentityKey: identity }),
+      markRead: () =>
+        gateway.markRead(
+          item,
+          { notification: item, title: item.title },
+          { ...writeOptions(0), expectedIdentityKey: identity }
+        ),
+      loadDetail: () => gateway.loadDetail(item, identity),
+      markAllRead: () => gateway.markAllRead(item.source, { ...writeOptions(0), expectedIdentityKey: identity })
+    };
+  }
 
-    await expect(gateway.listPage('nodeseek', { expectedIdentityKey: 'nodeseek:old-user' })).rejects.toThrow(
-      '账号状态已变化'
-    );
-    expect(sourceAdapter.listPage).not.toHaveBeenCalled();
-  });
-
-  it('rejects a read write when the confirmed account no longer matches the opened notification', async () => {
+  it.each([
+    ['rejects a list retry after the confirmed account changes', 'listPage'],
+    ['rejects a read write when the confirmed account no longer matches the opened notification', 'markRead'],
+    ['rejects detail loading when the confirmed account no longer matches the route', 'loadDetail'],
+    ['rejects mark-all when the confirmed account no longer matches the selected source', 'markAllRead']
+  ] as const)('%s', async (_, operation) => {
     const sourceAdapter = adapter('ok');
+    if (operation === 'markAllRead') sourceAdapter.markAllRead = vi.fn(async () => ({ confirmed: true }));
     const gateway = nodeSeekGateway(sourceAdapter, {}, 'new-user');
     const item = makeNotification({ id: 'reply:old-user', title: 'old account notification' });
-
-    await expect(
-      gateway.markRead(item, { notification: item, title: item.title }, 'nodeseek:old-user')
-    ).rejects.toThrow('账号状态已变化');
-    expect(sourceAdapter.markRead).not.toHaveBeenCalled();
-  });
-
-  it('rejects detail loading when the confirmed account no longer matches the route', async () => {
-    const sourceAdapter = adapter('ok');
-    const gateway = nodeSeekGateway(sourceAdapter, {}, 'new-user');
-    const item = makeNotification({ id: 'reply:old-user', title: 'old account notification' });
-
-    await expect(gateway.loadDetail(item, 'nodeseek:old-user')).rejects.toThrow('账号状态已变化');
-    expect(sourceAdapter.loadDetail).not.toHaveBeenCalled();
-  });
-
-  it('rejects mark-all when the confirmed account no longer matches the selected source', async () => {
-    const sourceAdapter = adapter('ok');
-    sourceAdapter.markAllRead = vi.fn(async () => ({ confirmed: true }));
-    const gateway = nodeSeekGateway(sourceAdapter, {}, 'new-user');
-
-    await expect(gateway.markAllRead('nodeseek', 'nodeseek:old-user')).rejects.toThrow('账号状态已变化');
-    expect(sourceAdapter.markAllRead).not.toHaveBeenCalled();
+    const requests = inboxRequests(gateway, item, 'nodeseek:old-user');
+    await expect(requests[operation]()).rejects.toThrow('账号状态已变化');
+    expect(sourceAdapter[operation]).not.toHaveBeenCalled();
   });
 
   it('does not start an adapter write after the caller cancels an in-flight access check', async () => {
@@ -999,7 +1080,11 @@ describe('notification gateway', () => {
     const item = makeNotification();
     const controller = new AbortController();
 
-    const write = gateway.markRead(item, { notification: item, title: item.title }, 'nodeseek:user', controller.signal);
+    const write = gateway.markRead(
+      item,
+      { notification: item, title: item.title },
+      { ...writeOptions(0), expectedIdentityKey: 'nodeseek:user', signal: controller.signal }
+    );
     controller.abort();
     access.resolve(accessFor('nodeseek'));
 
@@ -1009,19 +1094,17 @@ describe('notification gateway', () => {
 
   it('returns an unconfirmed reply without persisting its private body in diagnostics', async () => {
     const sourceAdapter = adapter('ok');
-    sourceAdapter.replyToConversation = vi.fn(async () => ({ confirmed: false, message: '未确认' }));
+    sourceAdapter.replyToConversation = vi.fn(async () => ({ kind: 'unconfirmed' as const, message: '未确认' }));
     const gateway = nodeSeekGateway(sourceAdapter);
-    const item = makeNotification({
-      id: 'message:9',
-      kind: 'private-message',
-      actor: { name: 'Bob' },
-      title: '私信',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    });
+    const item = privateMessageItem('nodeseek', { actor: { name: 'Bob' }, title: '私信' });
     const recordedEvents = await withCapturedDiagnosticEvents(async () => {
-      await expect(gateway.replyToConversation(item, 'PRIVATE_REPLY_BODY', 'nodeseek:user')).resolves.toEqual({
-        confirmed: false,
+      await expect(
+        gateway.replyToConversation(item, 'PRIVATE_REPLY_BODY', {
+          ...writeOptions(0),
+          expectedIdentityKey: 'nodeseek:user'
+        })
+      ).resolves.toEqual({
+        kind: 'unconfirmed' as const,
         message: '未确认'
       });
     });
@@ -1051,12 +1134,11 @@ describe('notification gateway', () => {
       'user'
     );
     await expect(
-      gateway.uploadReplyImage('nodeseek', {
-        expectedIdentityKey: 'nodeseek:user',
-        file: SAMPLE_IMAGE_FILE,
-        nodeImageApiKey: 'key'
-      })
-    ).rejects.toMatchObject({ reason: 'missing_credential', nodeImageApiKeyExpired: true });
+      gateway.uploadReplyImage('nodeseek', { ...writeOptions(0), beforeSend: () => {}, ...nodeImage })
+    ).rejects.toMatchObject({
+      reason: 'missing_credential',
+      nodeImageApiKeyExpired: true
+    });
     expect(onSessionExpired).not.toHaveBeenCalled();
   });
 
@@ -1072,9 +1154,8 @@ describe('notification gateway', () => {
     const gateway = fetcherGateway('nodeseek', fetcher, {}, 'user');
     await expect(
       gateway.uploadReplyImage('nodeseek', {
-        expectedIdentityKey: 'nodeseek:user',
-        file: SAMPLE_IMAGE_FILE,
-        nodeImageApiKey: 'key',
+        ...writeOptions(0),
+        ...nodeImage,
         beforeSend: () => {
           if (!current) throw new Error('stale');
         }
@@ -1095,9 +1176,8 @@ describe('notification gateway', () => {
     const gateway = fetcherGateway('linuxdo', fetcher);
     await expect(
       gateway.uploadReplyImage('linuxdo', {
-        expectedIdentityKey: 'linuxdo:7',
-        privateConversationId: '201',
-        file: SAMPLE_LINUXDO_FILE,
+        ...writeOptions(0),
+        ...privateImage,
         beforeSend: () => {
           if (!current) throw new Error('route lost');
         }
@@ -1116,11 +1196,7 @@ describe('notification gateway', () => {
     const fetcher = vi.fn<Fetcher>(async () => Response.json({ ...privateReplyTopic(201), archetype: 'regular' }));
     const gateway = fetcherGateway('linuxdo', fetcher);
     await expect(
-      gateway.uploadReplyImage('linuxdo', {
-        expectedIdentityKey: 'linuxdo:7',
-        privateConversationId: '201',
-        file: SAMPLE_LINUXDO_FILE
-      })
+      gateway.uploadReplyImage('linuxdo', { ...writeOptions(0), beforeSend: () => {}, ...privateImage })
     ).rejects.toThrow('该私信已转为公开主题');
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/t/201.json']);
     expect(cleanup).toHaveBeenCalledTimes(1);
@@ -1137,6 +1213,8 @@ describe('notification gateway', () => {
     const recordedEvents = await withCapturedDiagnosticEvents(async () => {
       await expect(
         nodeGateway.uploadReplyImage('nodeseek', {
+          ...writeOptions(0),
+          beforeSend: () => {},
           expectedIdentityKey: 'nodeseek:user',
           file,
           nodeImageApiKey: 'PRIVATE_NODEIMAGE_KEY'
@@ -1161,6 +1239,8 @@ describe('notification gateway', () => {
     });
     await expect(
       discourseGateway.uploadReplyImage('linuxdo', {
+        ...writeOptions(0),
+        beforeSend: () => {},
         expectedIdentityKey: 'linuxdo:user',
         privateConversationId: '201',
         file
@@ -1187,18 +1267,21 @@ describe('notification gateway', () => {
       { onSessionExpired: yaohuoSessionExpired }
     );
     const yaohuoFile = { ...file, size: 512 };
-    await expect(
-      yaohuoGateway.uploadReplyImage('yaohuo', { expectedIdentityKey: 'yaohuo:7', file: yaohuoFile })
-    ).resolves.toEqual({ markup: '[img]https://img.meituan.net/yaohuo-pm.jpg[/img]' });
+    const uploadYaohuo = () =>
+      yaohuoGateway.uploadReplyImage('yaohuo', {
+        ...writeOptions(0),
+        beforeSend: () => {},
+        expectedIdentityKey: 'yaohuo:7',
+        file: yaohuoFile
+      });
+    await expect(uploadYaohuo()).resolves.toEqual({ markup: '[img]https://img.meituan.net/yaohuo-pm.jpg[/img]' });
     expect(yaohuoFetcher).toHaveBeenCalledWith(
       'https://aapi.helioho.st/upload.php',
       expect.objectContaining({ method: 'POST' })
     );
 
     yaohuoFetcher.mockResolvedValueOnce(jsonResponse({ code: 401, msg: 'unauthorized' }, { status: 401 }));
-    await expect(
-      yaohuoGateway.uploadReplyImage('yaohuo', { expectedIdentityKey: 'yaohuo:7', file: yaohuoFile })
-    ).rejects.toThrow('图床上传失败');
+    await expect(uploadYaohuo()).rejects.toThrow('图床上传失败');
     expect(yaohuoSessionExpired).not.toHaveBeenCalled();
   });
 
@@ -1216,11 +1299,13 @@ describe('notification gateway', () => {
       return Response.json({ usage_count: 1 });
     });
     const gateway = createNotificationGateway({
-      privateAccessAllowed,
+      privateWriteAllowed: privateAccessAllowed,
       readAccess: async () => accessFor('linuxdo', 'alice', { fetcher: transport, userAgent: 'test-agent' })
     });
 
-    await expect(gateway.recordLinuxDoTemplateUse('7', 'linuxdo:alice')).rejects.toMatchObject({
+    await expect(
+      gateway.recordLinuxDoTemplateUse('7', { ...writeOptions(0), expectedIdentityKey: 'linuxdo:alice' })
+    ).rejects.toMatchObject({
       reason: 'private-access-stale'
     });
     expect(transport.mock.calls.map(([url]) => String(url))).toEqual(['https://linux.do/session/csrf']);

@@ -48,24 +48,25 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
         const event = JSON.parse(line);
         if (!event || typeof event.source !== 'string' || !Object.hasOwn(sourceCatalog, event.source)) continue;
         const site = sourceCatalog[event.source as Source].label;
+        const httpStatus =
+          Number.isInteger(event.status) && event.status >= 100 && event.status <= 599 ? event.status : 0;
+        const http = httpStatus ? `HTTP ${httpStatus}` : '';
         if (native) {
           if (event.diagnosticKind !== 'network' || event.operation !== 'request' || event.outcome === 'canceled')
             continue;
           let stage = nativeStages.get(event.phase);
           if (!stage || !Number.isSafeInteger(event.timeMs) || event.timeMs <= 0 || event.timeMs > 8.64e15) continue;
-          const status =
-            Number.isInteger(event.status) && event.status >= 100 && event.status <= 599 ? event.status : 0;
-          const failed = event.phase.endsWith('failed') || status >= 400;
+          const failed = event.phase.endsWith('failed') || httpStatus >= 400;
           if (failed && event.errorType === 'UnknownHostException') stage = 'DNS 解析';
           if (failed && ['SSLHandshakeException', 'SSLPeerUnverifiedException'].includes(event.errorType))
             stage = 'TLS 握手';
-          const result = status
-            ? `HTTP ${status}`
-            : failed
+          const result =
+            http ||
+            (failed
               ? (failures.get(event.socketFailure) ?? '失败')
               : event.phase === 'tls-end' && ['TLSv1.3', 'TLSv1.2'].includes(event.tlsVersion)
                 ? event.tlsVersion
-                : '成功';
+                : '成功');
           entries.push({ time: event.timeMs, site, stage, result, failed });
         } else {
           const time = typeof event.time === 'string' ? Date.parse(event.time) : NaN;
@@ -87,10 +88,7 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
             const structure = (
               replyReceipt
                 ? [
-                    Number.isInteger(event.status) &&
-                      event.status >= 100 &&
-                      event.status <= 599 &&
-                      `HTTP ${event.status}`,
+                    http,
                     event.isJson && 'JSON',
                     ['OK', 'CSRFERR', 'NEED_LOGIN'].includes(event.replyCode) && event.replyCode,
                     event.hasReplyFloor && '已返回楼层'
@@ -117,10 +115,6 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
             event.phase === 'finish' &&
             ['success', 'blocked', 'failure'].includes(event.outcome)
           ) {
-            const http =
-              Number.isInteger(event.status) && event.status >= 100 && event.status <= 599
-                ? `HTTP ${event.status}`
-                : '';
             const detail = event.outcome === 'success' ? '可访问' : (failures.get(event.reason) ?? '连接失败');
             entries.push({
               time,
@@ -154,11 +148,8 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
             if (event.verificationAction === 'load-end' && event.hasLoadError === true) continue;
             const failed = event.verificationAction !== 'load-end';
             const result =
-              event.verificationAction === 'http-error' &&
-              Number.isInteger(event.status) &&
-              event.status >= 400 &&
-              event.status <= 599
-                ? `HTTP ${event.status}`
+              event.verificationAction === 'http-error' && httpStatus >= 400
+                ? http
                 : event.verificationAction === 'load-timeout'
                   ? '页面加载超时'
                   : failed

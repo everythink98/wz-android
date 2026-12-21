@@ -4,12 +4,27 @@ import { describe, expect, it, vi } from 'vitest';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { loadRemoteAvatarSvgText, setDefaultAvatarFetcher } from './avatarImages';
 import * as svgPosterRenderer from './svgPosterRenderer';
+import { pendingFetch } from '../../../tests/helpers/pendingFetch';
 import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 const nodeSeekMediaContext = {
   contentSource: 'nodeseek',
+  readLane: 'authenticated' as const,
   sessionIdentity: 'nodeseek:4'
 } as const;
+
+const sampleSvg = '<svg viewBox="0 0 32 32"></svg>';
+const svgHeaders = { 'content-type': 'image/svg+xml' };
+const pngHeaders = { 'content-type': 'image/png' };
+const avatarUrl = (id: number) => 'https://www.nodeseek.com/avatar/' + id + '.png';
+const avatarOptions = { mediaContext: nodeSeekMediaContext };
+
+function svgFetcher(body = sampleSvg) {
+  return vi.fn(
+    async (_input: string, init?: RequestInit) =>
+      new Response(init?.method === 'HEAD' ? null : body, { headers: svgHeaders })
+  );
+}
 
 describe('Android remote avatar images', () => {
   it.each(['HEAD', 'GET', 'native'] as const)('reacquires an avatar when %s reports no-store', async (noStoreAt) => {
@@ -27,11 +42,9 @@ describe('Android remote avatar images', () => {
       });
     });
     const reset = setDefaultAvatarFetcher(fetcher);
-    const native = vi
-      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockImplementation(async () =>
-        noStoreAt === 'native' ? { base64: Buffer.from(nextSvg()).toString('base64'), noStore: true } : undefined
-      );
+    const native = vi.spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument');
+    if (noStoreAt === 'native')
+      native.mockImplementation(async () => ({ bytes: Buffer.from(nextSvg()), noStore: true }));
     try {
       expect(await loadRemoteAvatarSvgText(uri, fetcher, options)).toBe('<svg><desc>1</desc></svg>');
       expect(await loadRemoteAvatarSvgText(uri, fetcher, options)).toBe('<svg><desc>2</desc></svg>');
@@ -63,62 +76,31 @@ describe('Android remote avatar images', () => {
   });
 
   it('loads NodeSeek default avatars when the avatar endpoint returns SVG', async () => {
-    const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') {
-        return new Response(null, {
-          headers: { 'content-type': 'image/svg+xml' }
-        });
-      }
-      return new Response('<svg viewBox="0 0 32 32"></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
-    });
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/58159.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBe('<svg viewBox="0 0 32 32"></svg>');
+    const fetcher = svgFetcher();
+    const uri = avatarUrl(58159);
+    await expect(loadRemoteAvatarSvgText(uri, fetcher, avatarOptions)).resolves.toBe(sampleSvg);
+    const source = { 'X-WZ-Forum-Media-Source': 'nodeseek' };
     expect(fetcher).toHaveBeenCalledWith(
-      'https://www.nodeseek.com/avatar/58159.png',
+      uri,
       expect.objectContaining({
         method: 'HEAD',
-        headers: expect.objectContaining({
-          'X-WZ-Forum-Media-Source': 'nodeseek'
-        })
+        headers: expect.objectContaining(source)
       })
     );
     expect(fetcher).toHaveBeenLastCalledWith(
-      'https://www.nodeseek.com/avatar/58159.png',
+      uri,
       expect.objectContaining({
-        headers: expect.objectContaining({
-          Accept: 'image/svg+xml,image/*,*/*;q=0.8',
-          'X-WZ-Forum-Media-Source': 'nodeseek'
-        })
+        headers: expect.objectContaining({ ...source, Accept: 'image/svg+xml,image/*,*/*;q=0.8' })
       })
     );
     expect(getDefaultAndroidWebViewUserAgent).not.toHaveBeenCalled();
   });
 
   it('uses the configured default fetcher for NodeSeek SVG avatar probes', async () => {
-    const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') {
-        return new Response(null, {
-          headers: { 'content-type': 'image/svg+xml' }
-        });
-      }
-      return new Response('<svg></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
-    });
+    const fetcher = svgFetcher('<svg></svg>');
     const resetFetcher = setDefaultAvatarFetcher(fetcher);
-
     try {
-      await expect(
-        loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/63000.png', undefined, {
-          mediaContext: nodeSeekMediaContext
-        })
-      ).resolves.toBe('<svg></svg>');
+      await expect(loadRemoteAvatarSvgText(avatarUrl(63000), undefined, avatarOptions)).resolves.toBe('<svg></svg>');
       expect(fetcher).toHaveBeenCalledTimes(2);
     } finally {
       resetFetcher();
@@ -126,33 +108,15 @@ describe('Android remote avatar images', () => {
   });
 
   it('reuses one pending request for the same NodeSeek SVG avatar', async () => {
-    const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') {
-        return new Response(null, {
-          headers: { 'content-type': 'image/svg+xml' }
-        });
-      }
-      return new Response('<svg viewBox="0 0 32 32"></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
-    });
-
-    await expect(
-      Promise.all([
-        loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62001.png', fetcher, {
-          mediaContext: nodeSeekMediaContext
-        }),
-        loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62001.png', fetcher, {
-          mediaContext: nodeSeekMediaContext
-        })
-      ])
-    ).resolves.toEqual(['<svg viewBox="0 0 32 32"></svg>', '<svg viewBox="0 0 32 32"></svg>']);
+    const fetcher = svgFetcher();
+    const load = () => loadRemoteAvatarSvgText(avatarUrl(62001), fetcher, avatarOptions);
+    await expect(Promise.all([load(), load()])).resolves.toEqual([sampleSvg, sampleSvg]);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls.filter((call) => call[1]?.method === 'HEAD')).toHaveLength(1);
   });
 
   it('evicts the oldest inserted avatar even after a cache hit', async () => {
-    const fetcher = vi.fn(async (_url: string) => new Response(null, { headers: { 'content-type': 'image/png' } }));
+    const fetcher = vi.fn(async (_url: string) => new Response(null, { headers: pngHeaders }));
     const options = { mediaContext: { ...nodeSeekMediaContext, sessionIdentity: 'avatar-insertion-order' } };
     const url = (index: number) => `https://www.nodeseek.com/avatar/${950000 + index}.png`;
     await Promise.all(Array.from({ length: 200 }, (_, i) => loadRemoteAvatarSvgText(url(i), fetcher, options)));
@@ -170,10 +134,9 @@ describe('Android remote avatar images', () => {
       const url = 'https://www.nodeseek.com/avatar/910001.png';
       const options = { mediaContext: { ...nodeSeekMediaContext, sessionIdentity: `avatar-ownership-${failure}` } };
       const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
-        if (init?.method !== 'HEAD')
-          return new Response('<svg></svg>', { headers: { 'content-type': 'image/svg+xml' } });
-        if (input !== url) return new Response(null, { headers: { 'content-type': 'image/png' } });
-        if (pending.length >= 2) return new Response(null, { headers: { 'content-type': 'image/svg+xml' } });
+        if (init?.method !== 'HEAD') return new Response('<svg></svg>', { headers: svgHeaders });
+        if (input !== url) return new Response(null, { headers: pngHeaders });
+        if (pending.length >= 2) return new Response(null, { headers: svgHeaders });
         return new Promise<Response>((resolve, reject) => pending.push({ resolve, reject }));
       });
       const retired = loadRemoteAvatarSvgText(url, fetcher, options);
@@ -188,139 +151,55 @@ describe('Android remote avatar images', () => {
       else pending[0].reject(new Error('Retired request failed'));
       await expect(retired).resolves.toBeNull();
       const joined = loadRemoteAvatarSvgText(url, fetcher, options);
-      pending[1].resolve(new Response(null, { headers: { 'content-type': 'image/svg+xml' } }));
+      pending[1].resolve(new Response(null, { headers: svgHeaders }));
       await expect(Promise.all([replacement, joined])).resolves.toEqual(['<svg></svg>', '<svg></svg>']);
       expect(fetcher.mock.calls.filter(([input, init]) => input === url && init?.method === 'HEAD')).toHaveLength(2);
       expect(fetcher.mock.calls.filter(([input, init]) => input === url && init?.method !== 'HEAD')).toHaveLength(1);
     }
   );
 
-  it('keeps regular bitmap avatars on the native Image path', async () => {
-    const fetcher = textFetcher(null, {
-      headers: { 'content-type': 'image/png' }
-    });
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/55849.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
+  it.each([
+    { id: 55849, reads: 1 },
+    { id: 62002, reads: 2 }
+  ])('keeps bitmap avatar $id on the native path with one probe for $reads reads', async ({ id, reads }) => {
+    const fetcher = textFetcher(null, { headers: pngHeaders });
+    for (let index = 0; index < reads; index++) {
+      await expect(loadRemoteAvatarSvgText(avatarUrl(id), fetcher, avatarOptions)).resolves.toBeNull();
+    }
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('loads SVG avatars when HEAD cannot identify the image type', async () => {
-    const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') {
-        return new Response(null);
-      }
-      return new Response('<svg viewBox="0 0 32 32"></svg>', {
-        headers: { 'content-type': 'image/svg+xml' }
-      });
-    });
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62004.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBe('<svg viewBox="0 0 32 32"></svg>');
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    const fetcher = svgFetcher().mockResolvedValueOnce(new Response(null));
+    await expect(loadRemoteAvatarSvgText(avatarUrl(62004), fetcher, avatarOptions)).resolves.toBe(sampleSvg);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['HEAD', 'GET']);
   });
 
-  it('caches bitmap avatar checks as null results', async () => {
-    const fetcher = textFetcher(null, {
-      headers: { 'content-type': 'image/png' }
-    });
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62002.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62002.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('retries after a failed avatar request', async () => {
-    const fetcher = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('network'))
-      .mockResolvedValueOnce(
-        new Response(null, {
-          headers: { 'content-type': 'image/png' }
-        })
-      );
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62003.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62003.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(2);
+  it.each([
+    { reason: 'network failure', id: 62003, first: new Error('network') },
+    {
+      reason: 'oversized SVG',
+      id: 62006,
+      first: new Response(null, { headers: { ...svgHeaders, 'content-length': String(65 * 1024) } })
+    }
+  ])('retries the bitmap probe after $reason', async ({ id, first }) => {
+    const fetcher = textFetcher(null, { headers: pngHeaders });
+    if (first instanceof Error) fetcher.mockRejectedValueOnce(first);
+    else fetcher.mockResolvedValueOnce(first);
+    const load = () => loadRemoteAvatarSvgText(avatarUrl(id), fetcher, avatarOptions);
+    await expect(load()).resolves.toBeNull();
+    await expect(load()).resolves.toBeNull();
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['HEAD', 'HEAD']);
   });
 
   it('does not cache temporary SVG avatar HTTP failures as bitmap results', async () => {
-    let imageReads = 0;
-    const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') {
-        return new Response(null, {
-          headers: { 'content-type': 'image/svg+xml' }
-        });
-      }
-      imageReads += 1;
-      return imageReads === 1
-        ? new Response('temporarily unavailable', { status: 503 })
-        : new Response('<svg viewBox="0 0 32 32"></svg>', {
-            headers: { 'content-type': 'image/svg+xml' }
-          });
-    });
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62005.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62005.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBe('<svg viewBox="0 0 32 32"></svg>');
-    expect(fetcher).toHaveBeenCalledTimes(4);
-  });
-
-  it('rejects oversized SVG avatar responses without caching them as bitmap results', async () => {
-    const fetcher = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(null, {
-          headers: { 'content-type': 'image/svg+xml', 'content-length': String(65 * 1024) }
-        })
-      )
-      .mockResolvedValueOnce(
-        new Response(null, {
-          headers: { 'content-type': 'image/png' }
-        })
-      );
-
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62006.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    await expect(
-      loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62006.png', fetcher, {
-        mediaContext: nodeSeekMediaContext
-      })
-    ).resolves.toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    const fetcher = svgFetcher()
+      .mockResolvedValueOnce(new Response(null, { headers: svgHeaders }))
+      .mockResolvedValueOnce(new Response('temporarily unavailable', { status: 503 }));
+    const load = () => loadRemoteAvatarSvgText(avatarUrl(62005), fetcher, avatarOptions);
+    await expect(load()).resolves.toBeNull();
+    await expect(load()).resolves.toBe(sampleSvg);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['HEAD', 'GET', 'HEAD', 'GET']);
   });
 
   it('finishes and releases a shared avatar request when its response body stalls', async () => {
@@ -341,7 +220,7 @@ describe('Android remote avatar images', () => {
           cancelBody();
         }
       }),
-      { headers: { 'content-type': 'image/svg+xml' } }
+      { headers: svgHeaders }
     );
     const fetcher = vi.fn(async (_input: string, init?: RequestInit) =>
       init?.method === 'HEAD' ? new Response(null, { headers: response.headers }) : response
@@ -361,7 +240,7 @@ describe('Android remote avatar images', () => {
       expect(cancelBody).toHaveBeenCalled();
       await expect(Promise.all([first, joined])).resolves.toEqual([null, null]);
       expect(fetcher).toHaveBeenCalledTimes(2);
-      const retry = textFetcher(null, { headers: { 'content-type': 'image/png' } });
+      const retry = textFetcher(null, { headers: pngHeaders });
       await loadRemoteAvatarSvgText(uri, retry, options);
       expect(retry).toHaveBeenCalledOnce();
     } finally {
@@ -381,7 +260,7 @@ describe('Android remote avatar images', () => {
         },
         cancel
       }),
-      { headers: { 'content-type': 'image/svg+xml' } }
+      { headers: svgHeaders }
     );
     const fetcher = vi.fn(async (_input: string, init?: RequestInit) =>
       init?.method === 'HEAD' ? new Response(null, { headers: response.headers }) : response
@@ -395,14 +274,14 @@ describe('Android remote avatar images', () => {
 
   it('keeps the shared native avatar read for other consumers and cancels it on final exit', async () => {
     const uri = 'https://www.nodeseek.com/avatar/62008.png';
-    const fetcher = vi.fn(async () => new Response(null, { headers: { 'content-type': 'image/svg+xml' } }));
+    const fetcher = vi.fn(async () => new Response(null, { headers: svgHeaders }));
     const reset = setDefaultAvatarFetcher(fetcher);
     const pending = Promise.withResolvers<null>();
     const next = '<svg><desc>new</desc></svg>';
     const native = vi
       .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValueOnce({ base64: Buffer.from(next).toString('base64') });
+      .mockResolvedValueOnce({ bytes: Buffer.from(next) });
     const first = new AbortController();
     const second = new AbortController();
     const read = (signal?: AbortSignal) =>
@@ -431,14 +310,7 @@ describe('Android remote avatar images', () => {
 
   it('settles canceled SVG avatar probes without throwing', async () => {
     const controller = new AbortController();
-    const fetcher = vi.fn(
-      (_input: string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () =>
-            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-          );
-        })
-    );
+    const fetcher = pendingFetch();
 
     const request = loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62007.png', fetcher, {
       mediaContext: nodeSeekMediaContext,

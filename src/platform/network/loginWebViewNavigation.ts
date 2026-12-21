@@ -1,5 +1,3 @@
-type LinuxDoLoginNavigationMode = 'default' | 'cf-recovery' | 'active-login' | 'github-oauth';
-
 export const LOGIN_WEBVIEW_ALLOWED_HOSTS = {
   linuxdo: ['linux.do', 'challenges.cloudflare.com'],
   linuxdoOAuth: ['linux.do', 'challenges.cloudflare.com', 'https://github.com'],
@@ -7,12 +5,6 @@ export const LOGIN_WEBVIEW_ALLOWED_HOSTS = {
   nodeseek: ['nodeseek.com', 'challenges.cloudflare.com'],
   yaohuo: ['https://yaohuo.me', 'https://www.yaohuo.me', 'https://challenges.cloudflare.com']
 } as const;
-
-export function getLinuxDoLoginAllowedHosts(mode: LinuxDoLoginNavigationMode = 'default'): readonly string[] {
-  return mode === 'active-login' || mode === 'github-oauth'
-    ? LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdoOAuth
-    : LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo;
-}
 
 export function shouldOpenLoginWebViewUrl(url: string, allowedHosts: readonly string[]) {
   try {
@@ -34,6 +26,9 @@ export function shouldOpenLoginWebViewUrl(url: string, allowedHosts: readonly st
   }
 }
 
-export function shouldOpenLinuxDoLoginWebViewUrl(url: string, mode: LinuxDoLoginNavigationMode = 'default') {
-  return shouldOpenLoginWebViewUrl(url, getLinuxDoLoginAllowedHosts(mode));
+export function shouldOpenLinuxDoLoginWebViewUrl(url: string, mode: 'default' | 'github-oauth' = 'default') {
+  return shouldOpenLoginWebViewUrl(
+    url,
+    mode === 'github-oauth' ? LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdoOAuth : LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo
+  );
 }

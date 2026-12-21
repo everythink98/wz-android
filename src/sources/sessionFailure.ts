@@ -10,16 +10,13 @@ import { discourseActionResponseMessage } from '@/sources/discourse/actionReques
 import { linuxDoRequestError } from '@/sources/linuxdo/protocol';
 import { errorRequiresAccountRecheck } from './sourceErrors';
 
-export async function forumResponseAccountFailure(
+export async function classifyForumSessionResponse(
   source: Source,
   input: string,
   response: Response,
   signal?: AbortSignal
-): Promise<'http-401' | 'account-recheck-required' | undefined> {
-  if (response.status === 401) {
-    const reason = await classifyForumUnauthorizedResponse(source, input, response, signal);
-    return reason === 'http-401' ? reason : undefined;
-  }
+): Promise<'http-401' | 'account-recheck-required' | 'verification-required' | undefined> {
+  if (response.status === 401) return classifyForumUnauthorizedResponse(source, input, response, signal);
   if (
     source !== 'linuxdo' ||
     ![403, 404].includes(response.status) ||

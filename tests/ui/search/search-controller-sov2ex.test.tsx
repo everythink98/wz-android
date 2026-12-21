@@ -5,6 +5,7 @@ import {
   renderSearch,
   waitForFirstGroup,
   runSearch,
+  setSearchSource,
   loadMore,
   retrySource,
   groupOf,
@@ -86,6 +87,29 @@ describe('search controller sov2ex', () => {
       expect(searchTopics).toHaveBeenCalledTimes(3);
     }
   );
+
+  it('revisits the same text without exchanging incomplete preview and paged hits (SEARCH-02, SEARCH-04)', async () => {
+    const post = (id: string, day: string) => topicFor('v2ex', id, { createdAt: `2026-10-${day}T01:00:00Z` });
+    const searchTopics = mockSearchTopics()
+      .mockResolvedValueOnce(timedOutPage([post('1', '10')]))
+      .mockResolvedValueOnce(timedOutPage([post('2', '11')]))
+      .mockResolvedValueOnce(lastTopicPage([post('3', '12')]))
+      .mockResolvedValueOnce(firstSearchPage([post('4', '13')]))
+      .mockResolvedValueOnce(lastTopicPage([post('5', '09')]));
+    const { hook } = await renderSearch({ searchTopics, enabledSearchSources: ['v2ex'] });
+    const query = 'shared text';
+    await runSearch(hook, { source: 'all', query });
+    await waitForFirstGroup(hook, ['1'], { timedOut: true });
+    await setSearchSource(hook, 'v2ex');
+    await waitForFirstGroup(hook, ['2'], { timedOut: true });
+    await runSearch(hook, { source: 'all', query });
+    await waitForFirstGroup(hook, ['3', '1'], {});
+    await runSearch(hook, { source: 'v2ex', query });
+    await waitForFirstGroup(hook, ['4', '2'], { nextPage: 2 });
+    await loadMore(hook, 'v2ex', 2);
+    await waitForFirstGroup(hook, ['4', '2', '5'], {});
+    expect(requestedPages(searchTopics)).toEqual([1, 1, 1, 1, 2]);
+  });
 
   it.each(['v2ex', 'all'] as const)(
     'uses the fresh order and fields when the complete %s response includes an earlier partial hit',

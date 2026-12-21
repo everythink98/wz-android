@@ -23,7 +23,7 @@ export function AccountOverviewPanel({
   onCommand,
   onOpenCredits
 }: {
-  data: ReturnType<typeof useAccountOverview>;
+  data: Omit<ReturnType<typeof useAccountOverview>, 'owner' | 'visit' | 'privatePlan'>;
   site: SessionSite;
   user: UserIdentity;
   settingsAction?: ReactNode;

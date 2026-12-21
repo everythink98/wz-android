@@ -349,8 +349,12 @@ export async function exercisePollJournal(token: string) {
   const readerDb = await openDatabaseAsync('reader-data.db', { useNewConnection: true });
   const original = await readReaderSnapshot(readerDb);
   try {
-    await reader.importReaderDataBackup(JSON.stringify(createEmptyReaderData()));
-    await reader.commitReaderCommand({ type: 'clear-history', at: new Date().toISOString() });
+    const imported = await reader.importReaderDataBackup(JSON.stringify(createEmptyReaderData()));
+    await reader.commitReaderCommand({
+      type: 'clear-history',
+      confirmedHistory: imported.history,
+      at: new Date().toISOString()
+    });
     check(Object.keys((await readReaderSnapshot(readerDb)).history).length === 0, 'Reader clear did not execute');
     check(
       (await journal.readNodeSeekPollJournalEntry(identity, concurrent.localId))?.remoteId === '501',

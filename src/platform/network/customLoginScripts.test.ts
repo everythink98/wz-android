@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { CustomLoginSite } from '@/domain/session/customLoginMachine';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -28,6 +29,10 @@ import {
 } from './customLoginScripts';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
+function jsonReply(data: object, status = 200) {
+  return new Response(JSON.stringify(data), { status });
+}
+
 function extractInlineScript(html: string) {
   const match = html.match(/<script>([\s\S]*?)<\/script>/i);
   if (!match) throw new Error('Expected inline <script> in generated HTML');
@@ -44,8 +49,9 @@ function extractCspMeta(html: string) {
     .replace(/&gt;/g, '>');
 }
 
-function createBrowserSandbox(origin: string, extraWindow: Record<string, unknown> = {}) {
-  const postMessage = vi.fn();
+function createBrowserSandbox(site: CustomLoginSite, extraWindow: Record<string, unknown> = {}) {
+  const origin = getCustomLoginSiteOrigin(site);
+  const postMessage = vi.fn<(message: string) => void>();
   const storageMap = new Map<string, string>();
   const localStorageMock = {
     getItem: vi.fn((key: string) => (storageMap.has(key) ? storageMap.get(key)! : null)),
@@ -81,8 +87,23 @@ function createBrowserSandbox(origin: string, extraWindow: Record<string, unknow
     fetch: fetchMock,
     localStorage: localStorageMock
   };
-  const waitForPost = () => vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1), { interval: 1 });
-  return { windowEvents, browserWindow, context, postMessage, waitForPost, fetchMock, storageMap, localStorageMock };
+  async function submit(script: string) {
+    runInNewContext(script, context);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1), { interval: 1 });
+    return postMessage.mock.calls[0][0];
+  }
+  const postedParams = () => new URLSearchParams(String(fetchMock.mock.calls[1][1].body));
+  return {
+    origin,
+    postedParams,
+    windowEvents,
+    browserWindow,
+    context,
+    postMessage,
+    submit,
+    fetchMock,
+    storageMap
+  };
 }
 
 afterEach(() => {
@@ -105,11 +126,10 @@ describe('Original-site logout requests', () => {
       buildSiteLogoutScript('nodeseek', 'blocked', 'sample'),
       buildNodeSeekCredentialSubmitScript('blocked', 'sample', 'sample', 'fixture')
     ]) {
-      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'));
+      const sandbox = createBrowserSandbox('nodeseek');
       sandbox.fetchMock.mockResolvedValueOnce(new Response(body, { status, headers: { 'Content-Type': 'text/html' } }));
-      runInNewContext(script, sandbox.context);
-      await sandbox.waitForPost();
-      const result = JSON.parse(sandbox.postMessage.mock.calls[0][0]);
+      const posted = await sandbox.submit(script);
+      const result = JSON.parse(posted);
       expect(result.reason === 'cf-challenge').toBe(challenge);
       expect(result.writeSent).toBe(true);
     }
@@ -124,13 +144,12 @@ describe('Original-site logout requests', () => {
         [403, false],
         [429, false]
       ] as const) {
-        const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin(site));
+        const sandbox = createBrowserSandbox(site);
         sandbox.fetchMock.mockResolvedValueOnce(
           new Response('', { status, headers: challenge ? { 'cf-mitigated': 'challenge' } : {} })
         );
-        runInNewContext(buildSiteLogoutScript(site, 'denial', 'fixture'), sandbox.context);
-        await sandbox.waitForPost();
-        expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], site, 'denial')).toMatchObject({
+        const posted = await sandbox.submit(buildSiteLogoutScript(site, 'denial', 'fixture'));
+        expect(parseStage2BridgeMessage(posted, site, 'denial')).toMatchObject({
           status,
           writeSent: site === 'nodeseek',
           reason: challenge ? 'cf-challenge' : status === 429 ? 'rate-limited' : 'http-error'
@@ -142,7 +161,7 @@ describe('Original-site logout requests', () => {
 
   it.each(['nodeseek', 'yaohuo'] as const)('separates a CF challenge from a plain 403 for %s login', async (site) => {
     for (const challenge of [false, true]) {
-      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin(site));
+      const sandbox = createBrowserSandbox(site);
       sandbox.fetchMock.mockResolvedValueOnce(
         new Response('', { status: 403, headers: challenge ? { 'cf-mitigated': 'challenge' } : {} })
       );
@@ -154,11 +173,10 @@ describe('Original-site logout requests', () => {
               token: 'fixture',
               obtainedAt: 1
             });
-      runInNewContext(script, sandbox.context);
-      await sandbox.waitForPost();
-      const result = JSON.parse(sandbox.postMessage.mock.calls[0][0]);
+      const posted = await sandbox.submit(script);
+      const result = JSON.parse(posted);
       expect(result.reason === 'cf-challenge').toBe(challenge);
-      if (!challenge) expect(result.outcome).not.toBe('redirect-legacy');
+      if (!challenge) expect(result.outcome).not.toBe('redirect-site-login');
     }
   });
   it.each([
@@ -170,17 +188,15 @@ describe('Original-site logout requests', () => {
   ] as const)(
     'accepts only a direct successful Discourse logout receipt (%s, %s, redirected %s)',
     async (body, mime, redirected, recognized) => {
-      const origin = getCustomLoginSiteOrigin('linuxdo');
-      const sandbox = createBrowserSandbox(origin);
+      const sandbox = createBrowserSandbox('linuxdo');
       const response = new Response(body, { headers: { 'content-type': mime } });
       Object.defineProperties(response, {
-        url: { value: origin + '/session/fixture' },
+        url: { value: sandbox.origin + '/session/fixture' },
         redirected: { value: redirected }
       });
       sandbox.fetchMock.mockResolvedValueOnce(Response.json({ csrf: 'fixture' })).mockResolvedValueOnce(response);
-      runInNewContext(buildSiteLogoutScript('linuxdo', 'receipt', 'fixture'), sandbox.context);
-      await sandbox.waitForPost();
-      const result = parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'receipt');
+      const posted = await sandbox.submit(buildSiteLogoutScript('linuxdo', 'receipt', 'fixture'));
+      const result = parseStage2BridgeMessage(posted, 'linuxdo', 'receipt');
       expect(result).toMatchObject({
         outcome: 'logout-submit',
         status: 200,
@@ -192,7 +208,7 @@ describe('Original-site logout requests', () => {
   it.each(['csrf', 'captcha', 'session'] as const)(
     'records exactly which LinuxDo step was challenged at %s',
     async (step) => {
-      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+      const sandbox = createBrowserSandbox('linuxdo');
       if (step !== 'csrf') sandbox.fetchMock.mockResolvedValueOnce(Response.json({ csrf: 'fixture' }));
       if (step === 'session') sandbox.fetchMock.mockResolvedValueOnce(Response.json({ success: true }));
       sandbox.fetchMock.mockResolvedValueOnce(
@@ -201,9 +217,10 @@ describe('Original-site logout requests', () => {
           headers: { 'cf-mitigated': 'challenge' }
         })
       );
-      runInNewContext(buildLinuxDoCredentialSubmitScript('cf-step', 'fixture', 'fixture', 'fixture'), sandbox.context);
-      await sandbox.waitForPost();
-      const result = parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'cf-step');
+      const posted = await sandbox.submit(
+        buildLinuxDoCredentialSubmitScript('cf-step', 'fixture', 'fixture', 'fixture')
+      );
+      const result = parseStage2BridgeMessage(posted, 'linuxdo', 'cf-step');
       expect(result).toMatchObject({ reason: 'cf-challenge', writeSent: step === 'session' });
       expect(result && 'captchaUnused' in result && result.captchaUnused === true).toBe(step === 'csrf');
       expect(sandbox.fetchMock).toHaveBeenCalledTimes(step === 'csrf' ? 1 : step === 'captcha' ? 2 : 3);
@@ -211,15 +228,14 @@ describe('Original-site logout requests', () => {
   );
 
   it.each([403, 429])('does not send an ordinary HTTP %s CSRF denial to Cloudflare verification', async (status) => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const sandbox = createBrowserSandbox('linuxdo');
     sandbox.fetchMock.mockResolvedValueOnce(new Response('rate limited', { status }));
-    runInNewContext(
-      buildLinuxDoCredentialSubmitScript('http-denial', 'fixture', 'fixture', 'fixture'),
-      sandbox.context
+    const posted = await sandbox.submit(
+      buildLinuxDoCredentialSubmitScript('http-denial', 'fixture', 'fixture', 'fixture')
     );
-    await sandbox.waitForPost();
-    expect(JSON.parse(sandbox.postMessage.mock.calls[0][0])).toMatchObject({ writeSent: false });
-    expect(JSON.parse(sandbox.postMessage.mock.calls[0][0]).reason).not.toBe('cf-challenge');
+    const result = JSON.parse(posted);
+    expect(result).toMatchObject({ writeSent: false });
+    expect(result.reason).not.toBe('cf-challenge');
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -231,16 +247,14 @@ describe('Original-site logout requests', () => {
   ] as const)(
     'sends the NodeSeek logout POST once and checks the final response (%s, %s, %s)',
     async (path, redirected, challenge, recognized) => {
-      const origin = getCustomLoginSiteOrigin('nodeseek');
-      const sandbox = createBrowserSandbox(origin);
+      const sandbox = createBrowserSandbox('nodeseek');
       const response = new Response('', { headers: challenge ? { 'cf-mitigated': 'challenge' } : {} });
       Object.defineProperties(response, {
-        url: { value: new URL(path, origin).href },
+        url: { value: new URL(path, sandbox.origin).href },
         redirected: { value: redirected }
       });
       sandbox.fetchMock.mockResolvedValue(response);
-      runInNewContext(buildSiteLogoutScript('nodeseek', 'logout-1', 'fixture'), sandbox.context);
-      await sandbox.waitForPost();
+      const posted = await sandbox.submit(buildSiteLogoutScript('nodeseek', 'logout-1', 'fixture'));
       expect(sandbox.fetchMock).toHaveBeenCalledExactlyOnceWith(
         '/api/account/signOut',
         expect.objectContaining({
@@ -250,7 +264,7 @@ describe('Original-site logout requests', () => {
         })
       );
       expect(sandbox.fetchMock.mock.calls[0][1]).not.toHaveProperty('body');
-      expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'nodeseek', 'logout-1')).toMatchObject(
+      expect(parseStage2BridgeMessage(posted, 'nodeseek', 'logout-1')).toMatchObject(
         challenge
           ? { outcome: 'uncertain', reason: 'cf-challenge', writeSent: true }
           : {
@@ -263,12 +277,11 @@ describe('Original-site logout requests', () => {
   );
 
   it('uses a fresh CSRF header for the linux.do current-user DELETE without a Web Push subscription', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const sandbox = createBrowserSandbox('linuxdo');
     sandbox.fetchMock
       .mockResolvedValueOnce(Response.json({ csrf: 'csrf-fixture' }))
       .mockResolvedValueOnce(new Response(''));
-    runInNewContext(buildSiteLogoutScript('linuxdo', 'logout-2', 'fixture-user'), sandbox.context);
-    await sandbox.waitForPost();
+    await sandbox.submit(buildSiteLogoutScript('linuxdo', 'logout-2', 'fixture-user'));
     expect(sandbox.fetchMock.mock.calls.map(([path]) => path)).toEqual(['/session/csrf', '/session/fixture-user']);
     const request = sandbox.fetchMock.mock.calls[1][1];
     expect(request).toMatchObject({
@@ -286,12 +299,11 @@ describe('Original-site logout requests', () => {
   ] as const)(
     'submits the Yaohuo form with site CSRF and verifies its returned login form (%s, %s)',
     async (hasToken, action, recognized) => {
-      const origin = getCustomLoginSiteOrigin('yaohuo');
-      const sandbox = createBrowserSandbox(origin);
+      const sandbox = createBrowserSandbox('yaohuo');
       const response = new Response(
         `<form method="post" name="login" action="${action}"><input name="logname" id="logname"><input name="logpass" id="password"></form>`
       );
-      Object.defineProperty(response, 'url', { value: origin + '/waplogin.aspx?siteid=1000' });
+      Object.defineProperty(response, 'url', { value: sandbox.origin + '/waplogin.aspx?siteid=1000' });
       sandbox.fetchMock
         .mockResolvedValueOnce(
           new Response(`
@@ -302,11 +314,10 @@ describe('Original-site logout requests', () => {
         </form>`)
         )
         .mockResolvedValueOnce(response);
-      runInNewContext(buildSiteLogoutScript('yaohuo', 'logout-3', 'fixture'), sandbox.context);
-      await sandbox.waitForPost();
+      const posted = await sandbox.submit(buildSiteLogoutScript('yaohuo', 'logout-3', 'fixture'));
       if (!hasToken) {
         expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
-        expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0])).toMatchObject({
+        expect(parseStage2BridgeMessage(posted)).toMatchObject({
           outcome: 'rejected',
           writeSent: false
         });
@@ -322,7 +333,7 @@ describe('Original-site logout requests', () => {
         isGO: 'command-fixture',
         __CSRFToken: 'csrf-fixture'
       });
-      expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'logout-3')).toMatchObject({
+      expect(parseStage2BridgeMessage(posted, 'yaohuo', 'logout-3')).toMatchObject({
         outcome: 'logout-submit',
         writeSent: true,
         receipt: recognized ? 'yaohuo-login-form' : undefined
@@ -384,7 +395,7 @@ describe('Stage 1 & Stage 2 CSP and subframe security contracts (Section 8.2 #3)
       expect(html).not.toMatch(/<iframe\b/i);
       expect(html).not.toMatch(/<form\b/i);
 
-      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin(site));
+      const sandbox = createBrowserSandbox(site);
       runInNewContext(extractInlineScript(html), sandbox.context);
       expect(sandbox.postMessage).toHaveBeenCalledTimes(1);
       expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], site, 'attempt_001')).toEqual({
@@ -426,7 +437,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
     expect(scripts).toHaveLength(1);
     document.body.innerHTML = '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>';
     const render = vi.fn(() => 'widget');
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), { turnstile: { render } });
+    const sandbox = createBrowserSandbox('yaohuo', { turnstile: { render } });
     runInNewContext(scripts[0].textContent || '', sandbox.context);
     expect(render).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ sitekey: siteKey }));
     sandbox.windowEvents.dispatchEvent(new Event('pagehide'));
@@ -454,7 +465,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
     });
     const reset = vi.fn();
     const remove = vi.fn();
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const sandbox = createBrowserSandbox('yaohuo', {
       turnstile: { render, reset, remove }
     });
 
@@ -499,7 +510,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
   it('reports a slow or timed-out load while the Turnstile SDK is still unavailable', () => {
     vi.useFakeTimers();
     const html = buildStage1CaptchaHtml({ site: 'yaohuo', provider: 'turnstile', nonce: 'pending_sdk' });
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
+    const sandbox = createBrowserSandbox('yaohuo');
     runInNewContext(extractInlineScript(html), sandbox.context);
     vi.advanceTimersByTime(30_000);
     expect(
@@ -528,7 +539,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       capturedOpts = opts;
       return 'hc-1';
     });
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'), {
+    const sandbox = createBrowserSandbox('linuxdo', {
       hcaptcha: { render, remove: vi.fn() }
     });
     runInNewContext(extractInlineScript(html), sandbox.context);
@@ -605,7 +616,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       });
     });
 
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), { initGeetest });
+    const sandbox = createBrowserSandbox('yaohuo', { initGeetest });
     runInNewContext(extractInlineScript(html), sandbox.context);
     expect(initGeetest).toHaveBeenCalledTimes(1);
 
@@ -661,7 +672,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       (opts.getInstance as (inst: unknown) => void)({ show, hide });
     });
 
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), { initAliyunCaptcha });
+    const sandbox = createBrowserSandbox('yaohuo', { initAliyunCaptcha });
     runInNewContext(extractInlineScript(html), sandbox.context);
 
     expect(sandbox.browserWindow.AliyunCaptchaConfig).toEqual({ region: 'cn', prefix: '1q58gv' });
@@ -700,7 +711,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
     });
 
     // Separate run: userDismiss before success returns clean stage1-close without error
-    const dismissSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const dismissSandbox = createBrowserSandbox('yaohuo', {
       initAliyunCaptcha: vi.fn((opts: Record<string, unknown>) => {
         (opts.getInstance as (inst: unknown) => void)({ show: vi.fn(), hide: vi.fn() });
         (opts.onClose as (reason: string) => void)('userDismiss');
@@ -720,20 +731,39 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
   });
 });
 
+function yaohuoLoginForm(includeRoutingFields = false) {
+  const classField = '\n        <input type="hidden" name="classid" value="0" />';
+  const returnFields =
+    '\n        <input type="hidden" name="backurl" value="wapindex.aspx?siteid=1000" />' +
+    '\n        <input type="hidden" name="__CSRFToken" value="live-csrf-9" />';
+  return `
+      <form action="/waplogin.aspx" method="post" name="login">
+        <input type="text" name="logname" id="logname" />
+        <input type="password" name="logpass" id="password" />
+        <input type="hidden" name="action" value="login" />${includeRoutingFields ? classField : ''}
+        <input type="hidden" name="siteid" value="1000" />${includeRoutingFields ? returnFields : ''}
+        <input type="hidden" name="captchaProvider" value="cloudflare" />
+        <input type="hidden" name="aliyunCaptchaVerifyParam" value="" />
+        <input type="hidden" name="elLotNumber" value="" />
+        <input type="hidden" name="elCaptchaOutput" value="" />
+        <input type="hidden" name="elPassToken" value="" />
+        <input type="hidden" name="elGenTime" value="" />
+      </form>`;
+}
+
 describe('Stage 2 clean submission scripts execution', () => {
   it('runs linux.do credentials with GET /session/csrf, exact 404 fallback to /hcaptcha/create.json, and POST /session.json without retry', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const sandbox = createBrowserSandbox('linuxdo');
     sandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-123' }), { status: 200 }))
+      .mockResolvedValueOnce(jsonReply({ csrf: 'csrf-123' }))
       .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: 'OK' }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: 88, username: 'alice' } }), { status: 200 }));
+      .mockResolvedValueOnce(jsonReply({ success: 'OK' }))
+      .mockResolvedValueOnce(jsonReply({ user: { id: 88, username: 'alice' } }));
 
     const script = buildLinuxDoCredentialSubmitScript('att_ld_1', 'alice', 's3cr3t', 'hc-token-xyz');
     runInNewContext(script, sandbox.context);
     // Re-running with same attemptId must be ignored (zero duplicate POST)
-    runInNewContext(script, sandbox.context);
-    await sandbox.waitForPost();
+    const posted = await sandbox.submit(script);
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual([
       '/session/csrf',
@@ -741,7 +771,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       '/hcaptcha/create.json',
       '/session.json'
     ]);
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_1')).toEqual({
+    expect(parseStage2BridgeMessage(posted, 'linuxdo', 'att_ld_1')).toEqual({
       type: 'stage2-result',
       site: 'linuxdo',
       attemptId: 'att_ld_1',
@@ -753,13 +783,12 @@ describe('Stage 2 clean submission scripts execution', () => {
   });
 
   it('runs linux.do 2FA reusing h_captcha_temp_id cookie without re-calling hcaptcha/create.json', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const sandbox = createBrowserSandbox('linuxdo');
     sandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-2fa' }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: 88, username: 'alice' } }), { status: 200 }));
+      .mockResolvedValueOnce(jsonReply({ csrf: 'csrf-2fa' }))
+      .mockResolvedValueOnce(jsonReply({ user: { id: 88, username: 'alice' } }));
 
-    runInNewContext(buildLinuxDoTwoFactorSubmitScript('att_ld_2fa', 'alice', 's3cr3t', '123456', 1), sandbox.context);
-    await sandbox.waitForPost();
+    await sandbox.submit(buildLinuxDoTwoFactorSubmitScript('att_ld_2fa', 'alice', 's3cr3t', '123456', 1));
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual(['/session/csrf', '/session.json']);
     const body = String((sandbox.fetchMock.mock.calls[1][1] as { body: string }).body);
@@ -767,15 +796,14 @@ describe('Stage 2 clean submission scripts execution', () => {
   });
 
   it('runs linux.do OTP redemption with manual redirect, X-CSRF-Token, opaqueredirect => otp-redirected, and zero auto-retry', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const sandbox = createBrowserSandbox('linuxdo');
     const opaqueRedirectResponse = { type: 'opaqueredirect', status: 0, ok: false, text: vi.fn(async () => '') };
     sandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-otp' }), { status: 200 }))
+      .mockResolvedValueOnce(jsonReply({ csrf: 'csrf-otp' }))
       .mockResolvedValueOnce(opaqueRedirectResponse);
 
     const otpHex = '0123456789abcdef0123456789abcdef';
-    runInNewContext(buildLinuxDoOtpRedeemScript('att_otp_1', otpHex), sandbox.context);
-    await sandbox.waitForPost();
+    const posted = await sandbox.submit(buildLinuxDoOtpRedeemScript('att_otp_1', otpHex));
 
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(2);
     expect(sandbox.fetchMock.mock.calls[1][0]).toBe(`/session/otp/${otpHex}`);
@@ -784,7 +812,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       redirect: 'manual',
       credentials: 'include'
     });
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_otp_1')).toEqual({
+    expect(parseStage2BridgeMessage(posted, 'linuxdo', 'att_otp_1')).toEqual({
       type: 'stage2-result',
       site: 'linuxdo',
       attemptId: 'att_otp_1',
@@ -793,23 +821,20 @@ describe('Stage 2 clean submission scripts execution', () => {
     });
 
     // Invalid OTP returns HTTP 200 HTML with alert-error -> rejected
-    const expiredSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+    const expiredSandbox = createBrowserSandbox('linuxdo');
     expiredSandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-otp-2' }), { status: 200 }))
+      .mockResolvedValueOnce(jsonReply({ csrf: 'csrf-otp-2' }))
       .mockResolvedValueOnce(new Response('<div class="alert alert-error">无效的一次性密码</div>', { status: 200 }));
-    runInNewContext(buildLinuxDoOtpRedeemScript('att_otp_2', otpHex), expiredSandbox.context);
-    await expiredSandbox.waitForPost();
-    expect(parseStage2BridgeMessage(expiredSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_otp_2')).toMatchObject(
-      {
-        outcome: 'rejected',
-        writeSent: true,
-        message: '无效的一次性密码'
-      }
-    );
+    const expiredMessage = await expiredSandbox.submit(buildLinuxDoOtpRedeemScript('att_otp_2', otpHex));
+    expect(parseStage2BridgeMessage(expiredMessage, 'linuxdo', 'att_otp_2')).toMatchObject({
+      outcome: 'rejected',
+      writeSent: true,
+      message: '无效的一次性密码'
+    });
   });
 
   it('runs NodeSeek signIn reading/writing localStorage security_token and handling 2FA, emailSignIn redirect, and 403 risk', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'));
+    const sandbox = createBrowserSandbox('nodeseek');
     sandbox.storageMap.set('security_token', 'sec-old-1');
     sandbox.fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ success: true, need2FA: true, otpSession: 'otp-sess-99' }), {
@@ -818,8 +843,9 @@ describe('Stage 2 clean submission scripts execution', () => {
       })
     );
 
-    runInNewContext(buildNodeSeekCredentialSubmitScript('att_ns_1', 'alice', 's3cr3t', 'cf-ns-tok'), sandbox.context);
-    await sandbox.waitForPost();
+    const posted = await sandbox.submit(
+      buildNodeSeekCredentialSubmitScript('att_ns_1', 'alice', 's3cr3t', 'cf-ns-tok')
+    );
 
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
     const [signInUrl, signInRequest] = sandbox.fetchMock.mock.calls[0];
@@ -836,7 +862,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     });
     expect(JSON.parse(signInRequest.body)).toEqual({ username: 'alice', password: 's3cr3t' });
     expect(sandbox.storageMap.get('security_token')).toBe('sec-new-2');
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'nodeseek', 'att_ns_1')).toEqual({
+    expect(parseStage2BridgeMessage(posted, 'nodeseek', 'att_ns_1')).toEqual({
       type: 'stage2-result',
       site: 'nodeseek',
       attemptId: 'att_ns_1',
@@ -846,13 +872,12 @@ describe('Stage 2 clean submission scripts execution', () => {
     });
 
     // Second leg 2FA -> emailSignIn redirect
-    const twoFaSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'));
+    const twoFaSandbox = createBrowserSandbox('nodeseek');
     twoFaSandbox.storageMap.set('security_token', 'sec-new-2');
-    twoFaSandbox.fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: true, redirect: '/emailSignIn.html?ticket=t1' }), { status: 200 })
+    twoFaSandbox.fetchMock.mockResolvedValueOnce(jsonReply({ success: true, redirect: '/emailSignIn.html?ticket=t1' }));
+    const twoFaMessage = await twoFaSandbox.submit(
+      buildNodeSeekTwoFactorSubmitScript('att_ns_2', 'otp-sess-99', '654321')
     );
-    runInNewContext(buildNodeSeekTwoFactorSubmitScript('att_ns_2', 'otp-sess-99', '654321'), twoFaSandbox.context);
-    await twoFaSandbox.waitForPost();
     expect(twoFaSandbox.fetchMock).toHaveBeenCalledTimes(1);
     const [otpUrl, otpRequest] = twoFaSandbox.fetchMock.mock.calls[0];
     expect(otpUrl).toBe('/api/account/signIn');
@@ -864,11 +889,11 @@ describe('Stage 2 clean submission scripts execution', () => {
     expect(otpRequest.headers).not.toHaveProperty('x-captcha-token');
     expect(otpRequest.headers).not.toHaveProperty('x-captcha-source');
     expect(JSON.parse(otpRequest.body)).toEqual({ otp_code: '654321', otp_session: 'otp-sess-99' });
-    expect(parseStage2BridgeMessage(twoFaSandbox.postMessage.mock.calls[0][0], 'nodeseek', 'att_ns_2')).toEqual({
+    expect(parseStage2BridgeMessage(twoFaMessage, 'nodeseek', 'att_ns_2')).toEqual({
       type: 'stage2-result',
       site: 'nodeseek',
       attemptId: 'att_ns_2',
-      outcome: 'redirect-legacy',
+      outcome: 'redirect-site-login',
       writeSent: true,
       reason: 'nodeseek-email-signin',
       targetUrl: 'https://www.nodeseek.com/emailSignIn.html?ticket=t1',
@@ -876,80 +901,87 @@ describe('Stage 2 clean submission scripts execution', () => {
     });
 
     // Opaque 403 -> nodeseek-risk-403
-    const riskSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'));
+    const riskSandbox = createBrowserSandbox('nodeseek');
     riskSandbox.fetchMock.mockResolvedValueOnce(new Response('high risk action', { status: 403 }));
-    runInNewContext(
-      buildNodeSeekCredentialSubmitScript('att_ns_3', 'alice', 's3cr3t', 'cf-ns-tok'),
-      riskSandbox.context
+    const riskMessage = await riskSandbox.submit(
+      buildNodeSeekCredentialSubmitScript('att_ns_3', 'alice', 's3cr3t', 'cf-ns-tok')
     );
-    await riskSandbox.waitForPost();
-    expect(parseStage2BridgeMessage(riskSandbox.postMessage.mock.calls[0][0], 'nodeseek', 'att_ns_3')).toMatchObject({
-      outcome: 'redirect-legacy',
+    expect(parseStage2BridgeMessage(riskMessage, 'nodeseek', 'att_ns_3')).toMatchObject({
+      outcome: 'redirect-site-login',
       writeSent: true,
       reason: 'nodeseek-risk-403',
       status: 403
     });
   });
 
-  it('runs Yaohuo GET -> POST preserving hidden inputs and mapping all 3 captcha engines + HTML receipt classification', async () => {
-    const loginFormHtml = `
-      <form action="/waplogin.aspx" method="post" name="login">
-        <input type="text" name="logname" id="logname" />
-        <input type="password" name="logpass" id="password" />
-        <input type="hidden" name="action" value="login" />
-        <input type="hidden" name="classid" value="0" />
-        <input type="hidden" name="siteid" value="1000" />
-        <input type="hidden" name="backurl" value="wapindex.aspx?siteid=1000" />
-        <input type="hidden" name="__CSRFToken" value="live-csrf-9" />
-        <input type="hidden" name="captchaProvider" value="cloudflare" />
-        <input type="hidden" name="aliyunCaptchaVerifyParam" value="" />
-        <input type="hidden" name="elLotNumber" value="" />
-        <input type="hidden" name="elCaptchaOutput" value="" />
-        <input type="hidden" name="elPassToken" value="" />
-        <input type="hidden" name="elGenTime" value="" />
-      </form>`;
-
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
-    sandbox.fetchMock
-      .mockResolvedValueOnce(new Response(loginFormHtml, { status: 200 }))
-      .mockResolvedValueOnce(
-        new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a><a href="/bbs/userinfo.aspx?touserid=42">空间</a></div>',
-          { status: 200 }
-        )
-      );
-
-    runInNewContext(
-      buildYaohuoCredentialSubmitScript('att_yh_1', '42', 's3cr3t', 'aliyun', {
-        provider: 'aliyun',
-        captchaVerifyParam: 'ali-param-v3',
-        obtainedAt: 1000
-      }),
-      sandbox.context
-    );
-    await sandbox.waitForPost();
-
-    expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual(['/waplogin.aspx?siteid=1000', '/waplogin.aspx']);
-    const postedParams = new URLSearchParams(String((sandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
-    expect(postedParams.get('__CSRFToken')).toBe('live-csrf-9');
-    expect(postedParams.get('action')).toBe('login');
-    expect(postedParams.get('siteid')).toBe('1000');
-    expect(postedParams.get('logname')).toBe('42');
-    expect(postedParams.get('logpass')).toBe('s3cr3t');
-    expect(postedParams.get('captchaProvider')).toBe('aliyun');
-    expect(postedParams.get('aliyunCaptchaVerifyParam')).toBe('ali-param-v3');
-    expect(postedParams.get('cf-turnstile-response')).toBeNull();
-
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_1')).toEqual({
-      type: 'stage2-result',
-      site: 'yaohuo',
+  it.each([
+    {
+      provider: 'aliyun',
       attemptId: 'att_yh_1',
-      outcome: 'credential-submit',
-      writeSent: true,
-      status: 200,
-      userId: '42'
-    });
-  });
+      captcha: { provider: 'aliyun', captchaVerifyParam: 'ali-param-v3', obtainedAt: 1000 },
+      fields: { __CSRFToken: 'live-csrf-9', aliyunCaptchaVerifyParam: 'ali-param-v3' },
+      receipt:
+        '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a><a href="/bbs/userinfo.aspx?touserid=42">空间</a></div>',
+      result: { outcome: 'credential-submit', userId: '42' }
+    },
+    {
+      provider: 'engagelab',
+      attemptId: 'att_yh_el',
+      captcha: {
+        provider: 'engagelab',
+        lotNumber: 'lot1',
+        captchaOutput: 'out2',
+        passToken: 'pass3',
+        genTime: 'gen4',
+        obtainedAt: 1000
+      },
+      fields: { elLotNumber: 'lot1', elCaptchaOutput: 'out2', elPassToken: 'pass3', elGenTime: 'gen4' },
+      receipt: '<div class="tip">验证码校验失败</div>',
+      result: { outcome: 'rejected', message: '验证码校验失败' }
+    },
+    {
+      provider: 'cloudflare',
+      attemptId: 'att_yh_cf',
+      captcha: { provider: 'turnstile', token: 'yh-cf-token', obtainedAt: 1000 },
+      fields: { 'cf-turnstile-response': 'yh-cf-token' },
+      receipt: '<div class="tip">登录成功，正在跳转</div>',
+      result: { outcome: 'credential-submit' }
+    }
+  ] as const)(
+    'posts the original Yaohuo form once with $provider and verifies the receipt',
+    async ({ provider, attemptId, captcha, fields, receipt, result }) => {
+      const sandbox = createBrowserSandbox('yaohuo');
+      sandbox.fetchMock
+        .mockResolvedValueOnce(new Response(yaohuoLoginForm(provider === 'aliyun'), { status: 200 }))
+        .mockResolvedValueOnce(new Response(receipt, { status: 200 }));
+      const posted = await sandbox.submit(
+        buildYaohuoCredentialSubmitScript(attemptId, '42', 's3cr3t', provider, captcha)
+      );
+      expect(sandbox.fetchMock.mock.calls.map(([path]) => path)).toEqual([
+        '/waplogin.aspx?siteid=1000',
+        '/waplogin.aspx'
+      ]);
+      const params = sandbox.postedParams();
+      const expected = {
+        action: 'login',
+        siteid: '1000',
+        logname: '42',
+        logpass: 's3cr3t',
+        captchaProvider: provider,
+        ...fields
+      };
+      for (const [key, value] of Object.entries(expected)) expect(params.get(key), key).toBe(value);
+      if (provider !== 'cloudflare') expect(params.get('cf-turnstile-response')).toBeNull();
+      expect(parseStage2BridgeMessage(posted, 'yaohuo', attemptId)).toEqual({
+        type: 'stage2-result',
+        site: 'yaohuo',
+        attemptId,
+        writeSent: true,
+        status: 200,
+        ...result
+      });
+    }
+  );
 
   it.each([
     ['<div class="tip">密码错误，请重试</div>', '/waplogin.aspx', { outcome: 'rejected', message: '密码错误，请重试' }],
@@ -961,26 +993,23 @@ describe('Stage 2 clean submission scripts execution', () => {
     [
       '<title>访问验证 - 妖火网</title><script src="/ImageCaptcha.js"></script>',
       '/waplogin.aspx',
-      { outcome: 'redirect-legacy', reason: 'yaohuo-risk' }
+      { outcome: 'redirect-site-login', reason: 'yaohuo-risk' }
     ]
   ] as const)('classifies the Yaohuo response from the submitted document %s', async (body, path, outcome) => {
-    const origin = getCustomLoginSiteOrigin('yaohuo');
-    const sandbox = createBrowserSandbox(origin);
+    const sandbox = createBrowserSandbox('yaohuo');
     const form =
       '<form name="login" action="/waplogin.aspx" method="post"><input name="logname"><input name="logpass"></form>';
     const response = new Response(body);
-    Object.defineProperty(response, 'url', { value: origin + path });
+    Object.defineProperty(response, 'url', { value: sandbox.origin + path });
     sandbox.fetchMock.mockResolvedValueOnce(new Response(form)).mockResolvedValueOnce(response);
-    runInNewContext(
+    const posted = await sandbox.submit(
       buildYaohuoCredentialSubmitScript('fixture-submit', 'reader', 'fixture', 'cloudflare', {
         provider: 'turnstile',
         token: 'fixture',
         obtainedAt: 0
-      }),
-      sandbox.context
+      })
     );
-    await sandbox.waitForPost();
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'fixture-submit')).toMatchObject({
+    expect(parseStage2BridgeMessage(posted, 'yaohuo', 'fixture-submit')).toMatchObject({
       ...outcome,
       writeSent: true,
       status: 200
@@ -989,19 +1018,17 @@ describe('Stage 2 clean submission scripts execution', () => {
   });
 
   it('reports when Yaohuo blocks the login page before credentials can be submitted', async () => {
-    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
+    const sandbox = createBrowserSandbox('yaohuo');
     sandbox.fetchMock.mockResolvedValueOnce(new Response('', { status: 567 }));
-    runInNewContext(
+    const posted = await sandbox.submit(
       buildYaohuoCredentialSubmitScript('att_yh_blocked', '42', 'password-fixture', 'cloudflare', {
         provider: 'turnstile',
         token: 'captcha-fixture',
         obtainedAt: 1000
-      }),
-      sandbox.context
+      })
     );
-    await sandbox.waitForPost();
     expect(sandbox.fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(['GET']);
-    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_blocked')).toMatchObject({
+    expect(parseStage2BridgeMessage(posted, 'yaohuo', 'att_yh_blocked')).toMatchObject({
       outcome: 'rejected',
       writeSent: false,
       status: 567,
@@ -1009,145 +1036,12 @@ describe('Stage 2 clean submission scripts execution', () => {
     });
   });
 
-  it('maps Yaohuo cloudflare and engagelab fields accurately and reports rejected tip without retry', async () => {
-    const loginFormHtml = `
-      <form action="/waplogin.aspx" method="post" name="login">
-        <input type="text" name="logname" id="logname" />
-        <input type="password" name="logpass" id="password" />
-        <input type="hidden" name="action" value="login" />
-        <input type="hidden" name="siteid" value="1000" />
-        <input type="hidden" name="captchaProvider" value="cloudflare" />
-        <input type="hidden" name="aliyunCaptchaVerifyParam" value="" />
-        <input type="hidden" name="elLotNumber" value="" />
-        <input type="hidden" name="elCaptchaOutput" value="" />
-        <input type="hidden" name="elPassToken" value="" />
-        <input type="hidden" name="elGenTime" value="" />
-      </form>`;
-
-    // EngageLab 4-field submission + tip error
-    const elSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
-    elSandbox.fetchMock
-      .mockResolvedValueOnce(new Response(loginFormHtml, { status: 200 }))
-      .mockResolvedValueOnce(new Response('<div class="tip">验证码校验失败</div>', { status: 200 }));
-
-    runInNewContext(
-      buildYaohuoCredentialSubmitScript('att_yh_el', '42', 's3cr3t', 'engagelab', {
-        provider: 'engagelab',
-        lotNumber: 'lot1',
-        captchaOutput: 'out2',
-        passToken: 'pass3',
-        genTime: 'gen4',
-        obtainedAt: 1000
-      }),
-      elSandbox.context
-    );
-    await elSandbox.waitForPost();
-    const elParams = new URLSearchParams(String((elSandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
-    expect(elParams.get('captchaProvider')).toBe('engagelab');
-    expect(elParams.get('elLotNumber')).toBe('lot1');
-    expect(elParams.get('elCaptchaOutput')).toBe('out2');
-    expect(elParams.get('elPassToken')).toBe('pass3');
-    expect(elParams.get('elGenTime')).toBe('gen4');
-    expect(elParams.get('cf-turnstile-response')).toBeNull();
-    expect(parseStage2BridgeMessage(elSandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_el')).toEqual({
-      type: 'stage2-result',
-      site: 'yaohuo',
-      attemptId: 'att_yh_el',
-      outcome: 'rejected',
-      writeSent: true,
-      status: 200,
-      message: '验证码校验失败'
-    });
-
-    // Cloudflare Turnstile submission
-    const cfSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
-    cfSandbox.fetchMock
-      .mockResolvedValueOnce(new Response(loginFormHtml, { status: 200 }))
-      .mockResolvedValueOnce(new Response('<div class="tip">登录成功，正在跳转</div>', { status: 200 }));
-    runInNewContext(
-      buildYaohuoCredentialSubmitScript('att_yh_cf', '42', 's3cr3t', 'cloudflare', {
-        provider: 'turnstile',
-        token: 'yh-cf-token',
-        obtainedAt: 1000
-      }),
-      cfSandbox.context
-    );
-    await cfSandbox.waitForPost();
-    const cfParams = new URLSearchParams(String((cfSandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
-    expect(cfParams.get('captchaProvider')).toBe('cloudflare');
-    expect(cfParams.get('cf-turnstile-response')).toBe('yh-cf-token');
-    expect(parseStage2BridgeMessage(cfSandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_cf')).toEqual({
-      type: 'stage2-result',
-      site: 'yaohuo',
-      attemptId: 'att_yh_cf',
-      outcome: 'credential-submit',
-      writeSent: true,
-      status: 200
-    });
-  });
-
-  it('enforces exact 404-only fallback on linux.do hcaptcha/create.json and zero auto-retry on network failure', async () => {
-    // Non-404 (422) does NOT call /hcaptcha/create.json or /session.json
-    const non404Sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
-    non404Sandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-1' }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: '无效验证码' }), { status: 422 }));
-    runInNewContext(
-      buildLinuxDoCredentialSubmitScript('att_ld_422', 'alice', 's3cr3t', 'hc-tok'),
-      non404Sandbox.context
-    );
-    await non404Sandbox.waitForPost();
-    expect(non404Sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual([
-      '/session/csrf',
-      '/captcha/hcaptcha/create.json'
-    ]);
-    expect(parseStage2BridgeMessage(non404Sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_422')).toMatchObject(
-      {
-        outcome: 'rejected',
-        writeSent: false,
-        message: '无效验证码'
-      }
-    );
-
-    // Network error during POST /session.json emits uncertain with writeSent: true and ZERO auto-retry
-    const errSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
-    errSandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-2' }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: 'OK' }), { status: 200 }))
-      .mockRejectedValueOnce(new Error('network reset'));
-    runInNewContext(buildLinuxDoCredentialSubmitScript('att_ld_net', 'alice', 's3cr3t', 'hc-tok'), errSandbox.context);
-    await errSandbox.waitForPost();
-    expect(errSandbox.fetchMock.mock.calls.filter((c) => c[0] === '/session.json')).toHaveLength(1);
-    expect(parseStage2BridgeMessage(errSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_net')).toMatchObject({
-      outcome: 'uncertain',
-      writeSent: true,
-      reason: 'network-error'
-    });
-
-    // invalid_second_factor* response emits require-2fa with 2-minute temp id expiry
-    const tfaSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
-    tfaSandbox.fetchMock
-      .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-3' }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: 'OK' }), { status: 200 }))
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            failed: 'FAILED',
-            error: '请输入两步验证码',
-            reason: 'invalid_second_factor',
-            totp_enabled: true,
-            backup_enabled: true,
-            security_key_enabled: false
-          }),
-          { status: 200 }
-        )
-      );
-    runInNewContext(
-      buildLinuxDoCredentialSubmitScript('att_ld_req2fa', 'alice', 's3cr3t', 'hc-tok'),
-      tfaSandbox.context
-    );
-    await tfaSandbox.waitForPost();
-    expect(parseStage2BridgeMessage(tfaSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_req2fa')).toMatchObject(
+  it.each([
+    ['att_ld_422', 'csrf-1', { outcome: 'rejected', writeSent: false, message: '无效验证码' }],
+    ['att_ld_net', 'csrf-2', { outcome: 'uncertain', writeSent: true, reason: 'network-error' }],
+    [
+      'att_ld_req2fa',
+      'csrf-3',
       {
         outcome: 'require-2fa',
         writeSent: true,
@@ -1156,7 +1050,33 @@ describe('Stage 2 clean submission scripts execution', () => {
         backupEnabled: true,
         securityKeyEnabled: false
       }
-    );
+    ]
+  ] as const)('does not retry a linux.do login after %s', async (attemptId, csrf, expected) => {
+    const sandbox = createBrowserSandbox('linuxdo');
+    const { fetchMock } = sandbox;
+    fetchMock.mockResolvedValueOnce(jsonReply({ csrf }));
+    if (attemptId === 'att_ld_422') {
+      fetchMock.mockResolvedValueOnce(jsonReply({ error: '无效验证码' }, 422));
+    } else {
+      fetchMock.mockResolvedValueOnce(jsonReply({ success: 'OK' }));
+      if (attemptId === 'att_ld_net') fetchMock.mockRejectedValueOnce(new Error('network reset'));
+      else
+        fetchMock.mockResolvedValueOnce(
+          jsonReply({
+            failed: 'FAILED',
+            error: '请输入两步验证码',
+            reason: 'invalid_second_factor',
+            totp_enabled: true,
+            backup_enabled: true,
+            security_key_enabled: false
+          })
+        );
+    }
+    const posted = await sandbox.submit(buildLinuxDoCredentialSubmitScript(attemptId, 'alice', 's3cr3t', 'hc-tok'));
+    const paths = ['/session/csrf', '/captcha/hcaptcha/create.json'];
+    if (attemptId !== 'att_ld_422') paths.push('/session.json');
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(paths);
+    expect(parseStage2BridgeMessage(posted, 'linuxdo', attemptId)).toMatchObject(expected);
   });
 
   it('verifies EngageLab SDK/onReady/verify timeouts, Aliyun 15s load timeout, and NodeSeek Turnstile default sitekey', () => {
@@ -1167,7 +1087,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     expectExcludes(nsHtml, '/api/account/signIn', 'type="password"');
     document.body.innerHTML = '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>';
     let nsOpts: Record<string, unknown> | undefined;
-    const nsSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'), {
+    const nsSandbox = createBrowserSandbox('nodeseek', {
       turnstile: {
         render: vi.fn((_el: unknown, opts: Record<string, unknown>) => {
           nsOpts = opts;
@@ -1183,7 +1103,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     const elHtml = buildStage1CaptchaHtml({ site: 'yaohuo', provider: 'engagelab', nonce: 'nonce_el_to' });
     document.body.innerHTML = '<div id="engagelab-slot"></div>';
     const destroy = vi.fn();
-    const elSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const elSandbox = createBrowserSandbox('yaohuo', {
       initGeetest: vi.fn((_params: unknown, cb: (obj: unknown) => void) => {
         cb({ onReady: vi.fn(), onSuccess: vi.fn(), onClose: vi.fn(), onError: vi.fn(), destroy });
       })
@@ -1203,7 +1123,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     const aliHtml = buildStage1CaptchaHtml({ site: 'yaohuo', provider: 'aliyun', nonce: 'nonce_ali_to' });
     document.body.innerHTML =
       '<div id="aliyun-captcha-element"></div><button type="button" id="aliyun-captcha-btn"></button>';
-    const aliSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const aliSandbox = createBrowserSandbox('yaohuo', {
       initAliyunCaptcha: vi.fn()
     });
     runInNewContext(extractInlineScript(aliHtml), aliSandbox.context);
@@ -1223,20 +1143,18 @@ describe('Stage 2 clean submission scripts execution', () => {
 
     const loginFormHtml =
       '<form action="/waplogin.aspx" method="post" name="login"><input name="logname" id="logname" /><input name="logpass" id="password" /><input type="hidden" name="captchaProvider" value="cloudflare" /></form>';
-    const yhSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'));
+    const yhSandbox = createBrowserSandbox('yaohuo');
     yhSandbox.fetchMock
       .mockResolvedValueOnce(new Response(loginFormHtml, { status: 200 }))
       .mockResolvedValueOnce(new Response(htmlWithEmptyTip, { status: 200 }));
-    runInNewContext(
+    const yhMessage = await yhSandbox.submit(
       buildYaohuoCredentialSubmitScript('att_yh_empty_tip', '42', 's3cr3t', 'cloudflare', {
         provider: 'turnstile',
         token: 'cf-tok',
         obtainedAt: 1000
-      }),
-      yhSandbox.context
+      })
     );
-    await yhSandbox.waitForPost();
-    expect(parseStage2BridgeMessage(yhSandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_empty_tip')).toEqual({
+    expect(parseStage2BridgeMessage(yhMessage, 'yaohuo', 'att_yh_empty_tip')).toEqual({
       type: 'stage2-result',
       site: 'yaohuo',
       attemptId: 'att_yh_empty_tip',
@@ -1251,7 +1169,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     document.body.innerHTML = '<div id="engagelab-slot"></div>';
     let onSuccessFn: ((arg?: unknown) => void) | undefined;
     const destroy = vi.fn();
-    const elSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const elSandbox = createBrowserSandbox('yaohuo', {
       initGeetest: vi.fn((_params: unknown, cb: (obj: unknown) => void) => {
         cb({
           onReady: vi.fn(),
@@ -1296,7 +1214,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     document.body.innerHTML =
       '<div id="aliyun-captcha-element"></div><button type="button" id="aliyun-captcha-btn"></button>';
     const hide = vi.fn();
-    const aliSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), {
+    const aliSandbox = createBrowserSandbox('yaohuo', {
       initAliyunCaptcha: vi.fn((opts: Record<string, unknown>) => {
         (opts.getInstance as (inst: unknown) => void)({ show: vi.fn(), hide });
         (opts.success as (param: unknown) => void)(null);

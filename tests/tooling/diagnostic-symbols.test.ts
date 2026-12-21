@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -15,12 +15,9 @@ import {
 const require = createRequire(import.meta.url);
 const { SourceMapGenerator } = require('source-map');
 const plugin = require('../../plugins/withDiagnosticJournal');
-const fixtures: string[] = [];
-afterEach(() => fixtures.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
 function archivedFixture(isolated = false) {
-  const root = mkdtempSync(path.join(tmpdir(), 'wz-diagnostic-symbols-'));
-  fixtures.push(root);
+  const root = temporaryDirectory('wz-diagnostic-symbols-');
   const androidDir = path.join(root, 'android');
   mkdirSync(androidDir, { recursive: true });
   const appBuildDir = isolated ? path.join(root, 'isolated') : path.join(androidDir, 'app/build');
@@ -57,14 +54,15 @@ function archivedFixture(isolated = false) {
   );
   const apk = path.join(root, 'test.apk');
   writeFileSync(apk, 'apk');
-  const { directory } = archiveDiagnosticSymbols({
+  const options = {
     rootDir: root,
     appBuildDir,
     buildId,
     apkPaths: [apk],
     gitSha: 'b'.repeat(40)
-  });
-  return { root, directory, buildId };
+  };
+  const { directory } = archiveDiagnosticSymbols(options);
+  return { root, directory, buildId, options };
 }
 
 describe('diagnostic build evidence', () => {
@@ -117,8 +115,7 @@ describe('diagnostic build evidence', () => {
     const first = archivedFixture();
     const second = archivedFixture();
     writeFileSync(path.join(second.root, 'test.apk'), 'different APK');
-    const rootDir = mkdtempSync(path.join(tmpdir(), 'wz-symbol-publish-'));
-    fixtures.push(rootDir);
+    const rootDir = temporaryDirectory('wz-symbol-publish-');
     const barrier = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
     const workerCode = `
       const { workerData, parentPort } = require('node:worker_threads');
@@ -141,7 +138,7 @@ describe('diagnostic build evidence', () => {
         parentPort.postMessage('published');
       }).catch((error) => parentPort.postMessage(error.message));
     `;
-    const archive = (source: string) =>
+    const archive = (source: typeof first) =>
       new Promise<string>((resolve, reject) => {
         const worker = new Worker(workerCode, {
           eval: true,
@@ -149,19 +146,13 @@ describe('diagnostic build evidence', () => {
             barrier,
             module: pathToFileURL(path.resolve('scripts/diagnostic-symbols.mjs')).href,
             manifest: path.join(rootDir, 'diagnostic-symbols', first.buildId, 'manifest.json'),
-            options: {
-              rootDir,
-              appBuildDir: path.join(source, 'android/app/build'),
-              buildId: first.buildId,
-              apkPaths: [path.join(source, 'test.apk')],
-              gitSha: 'b'.repeat(40)
-            }
+            options: { ...source.options, rootDir, buildId: first.buildId }
           }
         });
         worker.on('message', resolve);
         worker.on('error', reject);
       });
-    const results = await Promise.all([archive(first.root), archive(second.root)]);
+    const results = await Promise.all([archive(first), archive(second)]);
     expect(results.sort()).toEqual(['Diagnostic build identity already has different artifacts.', 'published']);
   });
   it('registers before application initialization and keeps the build identity stable on repeated injection', () => {
@@ -176,33 +167,19 @@ describe('diagnostic build evidence', () => {
   });
 
   it('archives exact symbols and restores a bytecode offset without changing the column', () => {
-    const { directory, buildId, root } = archivedFixture();
+    const { directory, buildId, options } = archivedFixture();
     const stack = 'TypeError\n    at [frame] (address at [bundle]:1:91827)';
     expect(symbolicateDiagnosticEvent({ buildId, stack }, directory)).toContain('loadTopic (app.ts:12:4)');
-    expect(
-      symbolicateDiagnosticEvent(
-        { buildId, stack: stack.replace('address at ', ''), stackFormat: 'rn-parsed' },
-        directory
-      )
-    ).toContain('app.ts:12:4');
-    expect(symbolicateDiagnosticEvent({ buildId, stack: stack.replace('address at ', '') }, directory)).toContain(
-      'wrong.ts:1:1'
-    );
+    const plain = { buildId, stack: stack.replace('address at ', '') };
+    expect(symbolicateDiagnosticEvent({ ...plain, stackFormat: 'rn-parsed' }, directory)).toContain('app.ts:12:4');
+    expect(symbolicateDiagnosticEvent(plain, directory)).toContain('wrong.ts:1:1');
     expect(() => symbolicateDiagnosticEvent({ buildId: 'c'.repeat(32), stack }, directory)).toThrow('does not match');
     expect(JSON.parse(readFileSync(path.join(directory, 'manifest.json'), 'utf8')).apks[0].sha256).toMatch(
       /^[a-f0-9]{64}$/
     );
     writeFileSync(path.join(directory, 'index.android.bundle.map'), 'damaged');
     expect(() => symbolicateDiagnosticEvent({ buildId, stack }, directory)).toThrow('checksum');
-    expect(
-      archiveDiagnosticSymbols({
-        rootDir: root,
-        appBuildDir: path.join(root, 'android/app/build'),
-        buildId,
-        apkPaths: [path.join(root, 'test.apk')],
-        gitSha: 'b'.repeat(40)
-      }).directory
-    ).toBe(directory);
+    expect(archiveDiagnosticSymbols(options).directory).toBe(directory);
     expect(symbolicateDiagnosticEvent({ buildId, stack }, directory)).toContain('loadTopic (app.ts:12:4)');
   });
 

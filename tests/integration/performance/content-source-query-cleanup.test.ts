@@ -1,5 +1,6 @@
+import { aggregateQueryPlan } from '../../helpers/readPlans';
+import type { Source } from '@/domain/forum/models';
 import { describe, expect, it } from 'vitest';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { accountQueryKeys, forumQueryKeys } from '@/platform/query/serverState';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { sources, sourceSelection, topicKey, feedKey } from '../../helpers/contentSourceQueries';
@@ -18,15 +19,15 @@ describe('content source query cleanup', () => {
         data: `${source} cached topic ${index}`
       }))
     }));
-    const aggregateKeys = (enabledSourcesKey: string) => [
-      feedKey(enabledSourcesKey),
-      forumQueryKeys.categories('all', initialForumSessionEpochs, enabledSourcesKey)
+    const aggregateKeys = (enabledSources: readonly Source[]) => [
+      feedKey(enabledSources),
+      forumQueryKeys.categories(aggregateQueryPlan('categories', enabledSources))
     ];
-    const fullAggregate = aggregateKeys(allSources.enabledSourcesKey);
+    const fullAggregate = aggregateKeys(allSources.enabledSources);
     for (let round = 0; round < 20; round++) {
       const disabled = siteCaches[round % sources.length];
       const nextSources = sourceSelection(disabled.source);
-      const nextAggregate = aggregateKeys(nextSources.enabledSourcesKey);
+      const nextAggregate = aggregateKeys(nextSources.enabledSources);
       siteCaches.forEach(({ source, accountKey, entries }) => {
         client.setQueryData(accountKey, `${source} canonical account`);
         entries.forEach(({ key, data }) => client.setQueryData(key, data));
@@ -44,14 +45,11 @@ describe('content source query cleanup', () => {
       expect(client.getQueryCache().getAll()).toHaveLength(408);
 
       const beforeReorder = client.getQueryCache().getAll();
-      cleanupContentSourceQueries(client, allSources, {
-        ...allSources,
-        enabledSources: [...sources].reverse()
-      });
+      cleanupContentSourceQueries(client, allSources.enabledSources, [...sources].reverse());
       expect(client.getQueryCache().getAll()).toEqual(beforeReorder);
       reads.forEach((abort) => expect(abort).not.toHaveBeenCalled());
 
-      cleanupContentSourceQueries(client, allSources, nextSources);
+      cleanupContentSourceQueries(client, allSources.enabledSources, nextSources.enabledSources);
       await Promise.resolve();
       siteCaches.forEach(({ source, accountKey, entries }) => {
         expect(client.getQueryData(accountKey)).toBe(`${source} canonical account`);
@@ -69,7 +67,7 @@ describe('content source query cleanup', () => {
       expect(nextAggregateAbort).not.toHaveBeenCalled();
       expect(client.getQueryCache().getAll()).toHaveLength(306);
 
-      cleanupContentSourceQueries(client, nextSources, allSources);
+      cleanupContentSourceQueries(client, nextSources.enabledSources, allSources.enabledSources);
       await Promise.resolve();
       expect(nextAggregateAbort).toHaveBeenCalledTimes(1);
       nextAggregate.forEach((key) => expect(client.getQueryData(key)).toBeUndefined());
@@ -96,9 +94,9 @@ describe('content source query cleanup', () => {
     const disabledTopic = topicKey('nodeseek', 'disabled');
     const disabledNotifications = forumQueryKeys.notifications('nodeseek');
     const enabledTopic = topicKey('v2ex', 'enabled');
-    const oldAllFeed = feedKey('v2ex,nodeseek');
-    const oldAllCategories = forumQueryKeys.categories('all', initialForumSessionEpochs, 'v2ex,nodeseek');
-    const newAllFeed = feedKey('v2ex');
+    const oldAllFeed = feedKey(['v2ex', 'nodeseek']);
+    const oldAllCategories = forumQueryKeys.categories(aggregateQueryPlan('categories', ['v2ex', 'nodeseek']));
+    const newAllFeed = feedKey(['v2ex']);
     const accountStatus = accountQueryKeys.snapshot('nodeseek');
     const disabledAbort = start(disabledTopic);
     const enabledAbort = start(enabledTopic);
@@ -109,11 +107,7 @@ describe('content source query cleanup', () => {
     client.setQueryData(accountStatus, 'canonical account');
     await Promise.resolve();
 
-    cleanupContentSourceQueries(
-      client,
-      { enabledSources: ['v2ex', 'nodeseek'], enabledSourcesKey: 'v2ex,nodeseek' },
-      { enabledSources: ['v2ex'], enabledSourcesKey: 'v2ex' }
-    );
+    cleanupContentSourceQueries(client, ['v2ex', 'nodeseek'], ['v2ex']);
     await Promise.resolve();
 
     expectCalledOnce({ disabledAbort, oldAllAbort });
@@ -133,11 +127,7 @@ describe('content source query cleanup', () => {
     const abort = start(sourceKey);
     await Promise.resolve();
 
-    cleanupContentSourceQueries(
-      client,
-      { enabledSources: ['v2ex', 'nodeseek'], enabledSourcesKey: 'v2ex,nodeseek' },
-      { enabledSources: ['nodeseek', 'v2ex'], enabledSourcesKey: 'v2ex,nodeseek' }
-    );
+    cleanupContentSourceQueries(client, ['v2ex', 'nodeseek'], ['nodeseek', 'v2ex']);
     await Promise.resolve();
 
     expect(abort).not.toHaveBeenCalled();
@@ -148,8 +138,8 @@ describe('content source query cleanup', () => {
     const { client, start } = createQueryScope();
     const v2exTopic = topicKey('v2ex', 'warm-v2ex');
     const nodeSeekTopic = topicKey('nodeseek', 'warm-nodeseek');
-    const oldAllFeed = feedKey('v2ex');
-    const newAllFeed = feedKey('v2ex,nodeseek');
+    const oldAllFeed = feedKey(['v2ex']);
+    const newAllFeed = feedKey(['v2ex', 'nodeseek']);
     const accountStatus = accountQueryKeys.snapshot('nodeseek');
     client.setQueryData(v2exTopic, 'warm v2ex');
     client.setQueryData(nodeSeekTopic, 'warm nodeseek');
@@ -162,11 +152,7 @@ describe('content source query cleanup', () => {
     const newAllAbort = start(newAllFeed, 0);
     await Promise.resolve();
 
-    cleanupContentSourceQueries(
-      client,
-      { enabledSources: ['v2ex'], enabledSourcesKey: 'v2ex' },
-      { enabledSources: ['v2ex', 'nodeseek'], enabledSourcesKey: 'v2ex,nodeseek' }
-    );
+    cleanupContentSourceQueries(client, ['v2ex'], ['v2ex', 'nodeseek']);
     await Promise.resolve();
 
     expect(oldAllAbort).toHaveBeenCalledTimes(1);

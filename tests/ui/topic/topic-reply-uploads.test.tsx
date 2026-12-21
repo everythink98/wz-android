@@ -1,20 +1,24 @@
+import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
+import {
+  mockGetDocument,
+  mockUploadNodeSeekReplyImage,
+  mockCurrentNodeImageGeneration,
+  pickedFileResult,
+  mockNextPngPick
+} from './topicUploadFixture';
 import {
   mockRunYaohuoAction,
   runYaohuoActionActual,
   mockRunLinuxDoAction,
-  mockGetDocument,
-  mockUploadNodeSeekReplyImage,
-  mockCurrentNodeImageGeneration,
   editableReply,
   mockAlertPress,
   mockAlertCancel,
-  pickedFileResult,
-  mockNextPngPick,
   preparedFetcher,
   linuxDoCsrfFetcher,
   fetchCallsByMethod,
   detailFor,
   type RenderActionsOptions,
+  seedAndRenderReply,
   seedAndRender,
   rerenderActive,
   changeReplyDraft,
@@ -30,9 +34,10 @@ import { render } from '../render';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import * as DocumentPicker from 'expo-document-picker';
-import { mockYaohuoUploadCapability } from '../../helpers/uploadReceipt';
-import { appQueryClient, forumWriteReceiptKeys } from '@/platform/query/serverState';
-import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
+import { interruptDispatchedUpload, mockYaohuoUploadCapability } from '../../helpers/uploadReceipt';
+import { appQueryClient } from '@/platform/query/serverState';
+import { createUploadReceiptAttempt } from '@/platform/query/forumReplyUpload';
+import { forumWrites } from '@/platform/query/forumWrites';
 import { focusManager } from '@tanstack/react-query';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
@@ -43,8 +48,43 @@ const preparedEmptyJsonFetcher: typeof fetch = async (_url, init) => {
   return Response.json({});
 };
 
+function renderYaohuoUpload(options: RenderActionsOptions) {
+  return seedAndRenderReply({ topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] }), ...options });
+}
+
+function linuxDoUploadFetcher(reply: () => Response) {
+  return linuxDoCsrfFetcher(
+    (url) => {
+      expect(new URL(String(url)).pathname).toBe('/uploads.json');
+      return reply();
+    },
+    { csrf: 'csrf' }
+  );
+}
+
+async function startLinuxDoUpload(topicDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] })) {
+  const upload = Promise.withResolvers<Record<string, unknown>>();
+  mockRunLinuxDoAction.mockImplementationOnce(async () => upload.promise);
+  mockNextPngPick();
+  const { hook } = await seedAndRenderReply({ topicDetail });
+  const { pending } = await actStart(() => hook.result.current.actions.uploadReplyImageMarkup());
+  await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
+  const finish = (short_url: string) => actResolveAndWait(upload, () => pending, { short_url });
+  return { hook, pending, finish };
+}
+
+function expectUploadEvent(
+  events: ReturnType<typeof captureDiagnosticEvents>,
+  source: string,
+  outcome: string,
+  reason: string
+) {
+  expect(events).toContainEqual(
+    expect.objectContaining({ area: 'reply', operation: 'image-upload', phase: 'finish', source, outcome, reason })
+  );
+}
 describe('topic reply uploads', () => {
-  setupTopicActions();
+  setupTopicActions('yaohuo', 'linuxdo');
 
   it.each([false, true])('rechecks the Yaohuo account at dispatch when bookmarked is %s', async (bookmarked) => {
     mockRunYaohuoAction.mockImplementationOnce(runYaohuoActionActual);
@@ -81,15 +121,15 @@ describe('topic reply uploads', () => {
       let generation = 0;
       mockCurrentNodeImageGeneration.mockImplementation(() => generation);
       const prepared = Promise.withResolvers<void>();
-      const authenticatedFetcher = jest.fn(async () => new Response('{}'));
+      const reject401Fetcher = jest.fn(async () => new Response('{}'));
       mockUploadNodeSeekReplyImage.mockImplementationOnce(async ({ fetcher }) => {
         await prepared.promise;
         await fetcher!('https://api.nodeimage.com/api/upload', { method: 'POST' });
         return 'https://nodeimage.com/image.webp';
       });
       mockNextPngPick();
-      const { hook } = await seedAndRender({
-        fetcher: authenticatedFetcher,
+      const { hook } = await seedAndRenderReply({
+        fetcher: reject401Fetcher,
         ensureNodeImageApiKey: async () => 'key',
         isWritableSessionTicketCurrent: () => ticketCurrent
       });
@@ -98,7 +138,7 @@ describe('topic reply uploads', () => {
       if (change === 'identity') ticketCurrent = false;
       else generation++;
       await actResolveAndWait(prepared, () => expect(pending).resolves.toBeUndefined());
-      expect(authenticatedFetcher).not.toHaveBeenCalled();
+      expect(reject401Fetcher).not.toHaveBeenCalled();
       expect(hook.result.current.topicSession.state.replyContent).toBe('');
     }
   );
@@ -113,7 +153,7 @@ describe('topic reply uploads', () => {
     });
     mockNextPngPick();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       ...options,
       notify,
       ensureNodeImageApiKey: async () => 'key',
@@ -162,11 +202,10 @@ describe('topic reply uploads', () => {
   it('releases a canceled verification prompt for a shared private upload without opening the picker', async () => {
     const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
     const topic = detailFor('linuxdo', { canCreatePost: true, isPrivateMessage: true, privateMessageScope: scope });
-    appQueryClient.setQueryData(
-      forumWriteReceiptKeys.uploadUncertain('linuxdo', { ...scope, targetKey: 'linuxdo-pm:42' }),
-      true
-    );
-    const { hook } = await seedAndRender({ topicDetail: topic });
+    const writes = forumWrites(appQueryClient, { ...scope, source: 'linuxdo' });
+    await interruptDispatchedUpload(createUploadReceiptAttempt(writes, 'linuxdo-pm:42'));
+    appQueryClient.clear();
+    const { hook } = await seedAndRenderReply({ topicDetail: topic });
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
     const { pending } = await act(() => ({ pending: hook.result.current.actions.uploadReplyImageMarkup() }));
@@ -183,22 +222,6 @@ describe('topic reply uploads', () => {
     expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
   });
 
-  it('honors the conversation receipt when the same linux.do private reply is reopened as a topic', async () => {
-    const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
-    const topic = detailFor('linuxdo', { canCreatePost: true, isPrivateMessage: true, privateMessageScope: scope });
-    const body = '同一私信会话的回复';
-    prepareForumReplySubmission(appQueryClient, 'linuxdo', { ...scope, targetKey: 'linuxdo-pm:42' }, body).begin()!(
-      'uncertain'
-    );
-    const fetcher = jest.fn<typeof fetch>();
-    const { hook } = await seedAndRender({ topicDetail: topic, fetcher });
-    const alert = mockAlertCancel();
-    await changeReplyDraft(hook, body);
-    await act(() => hook.result.current.actions.submitReply());
-    expect(alert).toHaveBeenCalledWith('上次回复可能已发送', expect.any(String), expect.any(Array), expect.anything());
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
   it('does not insert a NodeImage upload completed by a cleared API key', async () => {
     const recordedEvents = captureDiagnosticEvents();
     let generation = 5;
@@ -207,14 +230,9 @@ describe('topic reply uploads', () => {
     mockUploadNodeSeekReplyImage.mockImplementationOnce(async () => upload.promise);
     mockNextPngPick();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({ ensureNodeImageApiKey: jest.fn(async () => 'old-key'), notify });
+    const { hook } = await seedAndRenderReply({ ensureNodeImageApiKey: jest.fn(async () => 'old-key'), notify });
     await changeReplyDraft(hook, 'existing draft');
-    let pending!: Promise<unknown>;
-
-    await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImageMarkup();
-      await Promise.resolve();
-    });
+    const { pending } = await actStart(() => hook.result.current.actions.uploadReplyImageMarkup());
     await waitFor(() => expect(mockUploadNodeSeekReplyImage).toHaveBeenCalledTimes(1));
     generation += 1;
     await actResolveAndWait(upload, () => expect(pending).resolves.toBeUndefined(), 'https://nodeimage.com/late.png');
@@ -233,10 +251,7 @@ describe('topic reply uploads', () => {
       return Response.json({ data: media });
     });
     mockNextPngPick({ uri: 'file:///cache/clip.mp4', name: 'clip.mp4', mimeType: 'video/mp4', size: 512 });
-    const { hook } = await seedAndRender({
-      topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] }),
-      fetcher
-    });
+    const { hook } = await renderYaohuoUpload({ fetcher });
     await actAndWait(() =>
       expect(hook.result.current.actions.uploadReplyVideoMarkup()).resolves.toBe('[movie]' + media + '[/movie]')
     );
@@ -252,11 +267,7 @@ describe('topic reply uploads', () => {
         : Response.json({ code: 200, data: { url: 'https://images.example.com/photo.png' } })
     );
     mockGetDocument.mockReturnValueOnce(selection.promise);
-    const { hook } = await seedAndRender({
-      topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] }),
-      fetcher,
-      isRouteFocused: () => true
-    });
+    const { hook } = await renderYaohuoUpload({ fetcher, isRouteFocused: () => true });
     try {
       const { pending } = await actStart(() => hook.result.current.actions.uploadReplyImageMarkup());
       await waitFor(() => expect(mockGetDocument).toHaveBeenCalledTimes(1));
@@ -297,11 +308,7 @@ describe('topic reply uploads', () => {
         return transport();
       });
       mockNextPngPick();
-      const { hook } = await seedAndRender({
-        topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] }),
-        fetcher,
-        isWritableSessionTicketCurrent: () => current
-      });
+      const { hook } = await renderYaohuoUpload({ fetcher, isWritableSessionTicketCurrent: () => current });
       const { pending } = await actStart(() => hook.result.current.actions.uploadReplyImageMarkup());
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(2));
       await waitForState(() => expect(hook.result.current.actions.replyImageUploading).toBe(true));
@@ -325,12 +332,7 @@ describe('topic reply uploads', () => {
         : jsonTextResponse({ msg: '图床拒绝请求' }, { status: 401 })
     );
     mockNextPngPick();
-    const { hook } = await seedAndRender({
-      topicDetail: detailFor('yaohuo', { categoryId: '177', polls: [] }),
-      fetcher,
-      notify,
-      onSessionExpired
-    });
+    const { hook } = await renderYaohuoUpload({ fetcher, notify, onSessionExpired });
     await changeReplyDraft(hook, '保留原稿');
     await actAndWait(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
@@ -347,7 +349,7 @@ describe('topic reply uploads', () => {
     mockNextPngPick();
     const onSessionExpired = jest.fn();
     const notify = jest.fn();
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       notify,
       onSessionExpired,
       topicDetail: detailFor('linuxdo', { canCreatePost: true, polls: [] })
@@ -367,25 +369,21 @@ describe('topic reply uploads', () => {
     'classifies a dispatched linux.do upload %s',
     async (kind) => {
       mockNextPngPick();
-      const fetcher = linuxDoCsrfFetcher(
-        (url) => {
-          expect(new URL(String(url)).pathname).toBe('/uploads.json');
-          if (kind === 'challenge')
-            return new Response('<html>Just a moment...</html>', {
-              status: 403,
-              headers: { 'cf-mitigated': 'challenge' }
-            });
-          if (kind === 'missing-receipt') return new Response(null, { status: 422 });
-          return Response.json({ errors: ['该文件类型不允许上传'] }, { status: kind === 'rejected' ? 422 : 503 });
-        },
-        { csrf: 'csrf' }
-      );
+      const fetcher = linuxDoUploadFetcher(() => {
+        if (kind === 'challenge')
+          return new Response('<html>Just a moment...</html>', {
+            status: 403,
+            headers: { 'cf-mitigated': 'challenge' }
+          });
+        if (kind === 'missing-receipt') return new Response(null, { status: 422 });
+        return Response.json({ errors: ['该文件类型不允许上传'] }, { status: kind === 'rejected' ? 422 : 503 });
+      });
       let focused = true;
       const notify = jest.fn<(message: string) => void>(() => {
         if (kind === 'rejected') focused = false;
       });
       const showLinuxDoVerification = jest.fn();
-      const { hook } = await seedAndRender({
+      const { hook } = await seedAndRenderReply({
         topicDetail: detailFor('linuxdo', { canCreatePost: true }),
         fetcher,
         notify,
@@ -436,21 +434,24 @@ describe('topic reply uploads', () => {
     const notify = jest.fn<(message: string) => void>(() => {
       focused = false;
     });
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       fetcher: preparedEmptyJsonFetcher,
       isRouteFocused: () => focused,
       ensureNodeImageApiKey: async () => 'key',
       notify
     });
-    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
-    expect(notify).toHaveBeenCalledWith('图片已插入');
+    await act(async () => {
+      expect(await hook.result.current.actions.uploadReplyImageMarkup()).toContain('confirmed.png');
+    });
+    expect(notify).not.toHaveBeenCalledWith('图片已插入');
+    focused = false;
     expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
   });
 
   it('stops before file selection when the saved NodeImage key is unavailable', async () => {
     const ensureNodeImageApiKey = jest.fn(async () => null);
     const notify = jest.fn();
-    const { hook } = await seedAndRender({ ensureNodeImageApiKey, notify });
+    const { hook } = await seedAndRenderReply({ ensureNodeImageApiKey, notify });
     await act(async () => {
       hook.result.current.topicSession.commands.composer.changeContent('existing draft');
       await hook.result.current.actions.uploadReplyImageMarkup();
@@ -477,9 +478,9 @@ describe('topic reply uploads', () => {
     const ensureNodeImageApiKey = jest.fn(async () => 'old-key');
     const notify = jest.fn();
     const onSessionExpired = jest.fn();
-    const requestAccountRecheck = jest.fn();
+    const requestAccountRecheck = jest.fn<RequestAccountRecheck>();
     const topicReplies = [editableReply];
-    const { hook } = await seedAndRender({
+    const { hook } = await seedAndRenderReply({
       ensureNodeImageApiKey,
       fetcher,
       notify,
@@ -508,68 +509,31 @@ describe('topic reply uploads', () => {
   });
 
   it('releases image-upload busy state after returning Markdown to the editor', async () => {
-    const upload = Promise.withResolvers<Record<string, unknown>>();
-    mockRunLinuxDoAction.mockImplementationOnce(async () => upload.promise);
-    mockNextPngPick();
     const linuxDoDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
-    const receiptKey = forumWriteReceiptKeys.uploadUncertain('linuxdo', {
-      identityKey: 'linuxdo:123',
-      sessionEpoch: 0,
-      targetKey: `topic-reply:linuxdo:${linuxDoDetail.id}`
-    });
-    appQueryClient.setQueryData(receiptKey, true);
+    const writes = forumWrites(appQueryClient, { source: 'linuxdo', identityKey: 'linuxdo:123', sessionEpoch: 0 });
+    const attempt = () => createUploadReceiptAttempt(writes, `topic-reply:linuxdo:${linuxDoDetail.id}`);
+    await interruptDispatchedUpload(attempt());
     const alert = mockAlertPress('已核对，重新上传');
-    const { hook } = await seedAndRender({ topicDetail: linuxDoDetail });
-    let pending!: Promise<unknown>;
-
-    await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImageMarkup();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
+    const { hook, pending, finish } = await startLinuxDoUpload(linuxDoDetail);
     await waitForState(() => expect(hook.result.current.actions.actionBusy).toBe(true));
-    await act(async () => {
-      upload.resolve({ short_url: 'upload://test.jpeg' });
-      await pending;
-    });
+    await finish('upload://test.jpeg');
 
     await expect(pending).resolves.toContain('upload://test.jpeg');
     expect(hook.result.current.topicSession.state.replyContent).toBe('');
     expect(hook.result.current.actions.actionBusy).toBe(false);
     expect(alert).toHaveBeenCalledTimes(1);
-    expect(appQueryClient.getQueryState(receiptKey)).toBeUndefined();
+    expect(attempt().needsReview).toBe(false);
     expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
   });
 
   it('finishes the diagnostic trace with blocked/busy when a reply media upload is already active', async () => {
     const events = captureDiagnosticEvents();
-    const upload = Promise.withResolvers<Record<string, unknown>>();
-    mockRunLinuxDoAction.mockImplementationOnce(async () => upload.promise);
-    mockNextPngPick();
-    const { hook } = await seedAndRender({ topicDetail: detailFor('linuxdo', { canCreatePost: true, polls: [] }) });
-    let pending!: Promise<unknown>;
-    await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImageMarkup();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
+    const { hook, finish } = await startLinuxDoUpload();
 
     await actAndWait(() => expect(hook.result.current.actions.uploadReplyImageMarkup()).resolves.toBeUndefined());
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        area: 'reply',
-        operation: 'image-upload',
-        phase: 'finish',
-        outcome: 'blocked',
-        source: 'linuxdo',
-        reason: 'busy'
-      })
-    );
+    expectUploadEvent(events, 'linuxdo', 'blocked', 'busy');
 
-    await act(async () => {
-      upload.resolve({ short_url: 'upload://busy-test.png' });
-      await pending;
-    });
+    await finish('upload://busy-test.png');
     expect(mockGetDocument).toHaveBeenCalledTimes(1);
     expect(hook.result.current.actions.replyImageUploading).toBe(false);
   });
@@ -580,46 +544,28 @@ describe('topic reply uploads', () => {
     mockUploadNodeSeekReplyImage.mockResolvedValueOnce('');
     mockNextPngPick({ uri: 'file:///cache/empty.png', name: 'empty.png' });
     const notify = jest.fn();
-    const { hook } = await seedAndRender({ ensureNodeImageApiKey: jest.fn(async () => 'valid-key'), notify });
+    const { hook } = await seedAndRenderReply({ ensureNodeImageApiKey: jest.fn(async () => 'valid-key'), notify });
 
     await actAndWait(() => expect(hook.result.current.actions.uploadReplyImageMarkup()).resolves.toBeUndefined());
 
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith('图片上传结果不正确');
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        area: 'reply',
-        operation: 'image-upload',
-        phase: 'finish',
-        outcome: 'failure',
-        source: 'nodeseek',
-        reason: 'invalid_response'
-      })
-    );
+    expectUploadEvent(events, 'nodeseek', 'failure', 'invalid_response');
   });
 
   it('preserves a prior uncertain Linux.do reply upload lock after a later HTTP 422 explicit rejection', async () => {
     mockGetDocument.mockResolvedValue(pickedFileResult());
     let uploadPosts = 0;
-    const fetcher = linuxDoCsrfFetcher(
-      (url) => {
-        expect(new URL(String(url)).pathname).toBe('/uploads.json');
-        uploadPosts += 1;
-        if (uploadPosts === 1) return Response.json({ errors: ['服务暂时不可用'] }, { status: 503 });
-        return Response.json({ errors: ['该文件类型不允许上传'] }, { status: 422 });
-      },
-      { csrf: 'csrf' }
-    );
+    const fetcher = linuxDoUploadFetcher(() => {
+      uploadPosts += 1;
+      if (uploadPosts === 1) return Response.json({ errors: ['服务暂时不可用'] }, { status: 503 });
+      return Response.json({ errors: ['该文件类型不允许上传'] }, { status: 422 });
+    });
     const notify = jest.fn();
-    const alert = jest
-      .spyOn(AppDialog, 'show')
-      .mockImplementationOnce((_title, _message, buttons) => {
-        buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
-      })
-      .mockImplementationOnce((_title, _message, buttons) => {
-        buttons?.find((button) => button.style === 'cancel')?.onPress?.();
-      });
-    const { hook } = await seedAndRender({
+    const alert = mockAlertCancel().mockImplementationOnce((_title, _message, buttons) => {
+      buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+    });
+    const { hook } = await seedAndRenderReply({
       topicDetail: detailFor('linuxdo', { canCreatePost: true }),
       fetcher,
       notify

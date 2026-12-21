@@ -1,6 +1,11 @@
 import { projectRegionRows, sameMediaSequence } from './mediaSequence';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { topicListCompiledRow, topicListContentScope, type TopicListItem } from '../model/topicListModel';
+import {
+  isTopicMediaGroup,
+  topicListCompiledRow,
+  topicListContentScope,
+  type TopicListItem
+} from '../model/topicListModel';
 
 type ViewableTopicListItem = {
   index?: number | null;
@@ -102,15 +107,22 @@ function emptySnapshot(sessionIdentity: string): ViewportSnapshot {
   };
 }
 
-function directionalWindowIndexes(visibleIndexes: readonly number[], scrollingForward: boolean, itemCount: number) {
+function directionalWindowIndexes(
+  visibleIndexes: readonly number[],
+  scrollingForward: boolean,
+  items: readonly TopicListItem[]
+) {
   const firstVisibleIndex = visibleIndexes[0];
   const lastVisibleIndex = visibleIndexes.at(-1);
   if (firstVisibleIndex === undefined || lastVisibleIndex === undefined) return [];
-  const nearbyIndexes = scrollingForward
-    ? [lastVisibleIndex + 1, lastVisibleIndex + 2, firstVisibleIndex - 1]
-    : [firstVisibleIndex - 1, firstVisibleIndex - 2, lastVisibleIndex + 1];
+  const next = scrollingForward ? lastVisibleIndex + 1 : firstVisibleIndex - 1;
+  const behind = scrollingForward ? firstVisibleIndex - 1 : lastVisibleIndex + 1;
+  // Once the next group gets its real image sizes it can push a second group several screens away.
+  const nearbyIndexes = isTopicMediaGroup(items[next])
+    ? [next, behind]
+    : [next, next + (scrollingForward ? 1 : -1), behind];
   // The visible indexes are sorted and unique. Each neighbor lies strictly outside that range.
-  return visibleIndexes.concat(nearbyIndexes.filter((index) => index >= 0 && index < itemCount));
+  return visibleIndexes.concat(nearbyIndexes.filter((index) => index >= 0 && index < items.length));
 }
 
 function reconcileSnapshot(
@@ -154,7 +166,7 @@ function reconcileSnapshot(
     (index) => index - firstVisibleIndex <= snapshot.visibleIndexSpan
   );
   const visibleRowKeys = projectedVisibleIndexes.map((index) => items[index].key);
-  const rowKeys = directionalWindowIndexes(projectedVisibleIndexes, snapshot.scrollingForward, items.length)
+  const rowKeys = directionalWindowIndexes(projectedVisibleIndexes, snapshot.scrollingForward, items)
     .filter(
       (index) =>
         stableRowKeySet.has(items[index].key) || regionsByIndex.get(index)?.some((id) => changedRegionIds.has(id))
@@ -175,8 +187,9 @@ export function useTopicBodyMediaViewport({
   sessionIdentity: string;
 }) {
   const [snapshot, setSnapshot] = useState<ViewportSnapshot>(() => emptySnapshot(sessionIdentity));
-  const snapshotRef = useRef(snapshot);
-  const previousVisibleRef = useRef({ firstKey: '', firstIndex: -1, scrollingForward: true, sessionIdentity });
+  // Native callbacks can arrive in a burst. Keep the last observed index even
+  // when a prepend leaves every visible key (and therefore the render) unchanged.
+  const observation = useRef({ snapshot, firstKey: '', firstIndex: -1 });
   const itemMetadata = useMemo(() => createViewportItemMetadata(items), [items]);
   const reconciledSnapshot = useMemo(
     () => reconcileSnapshot(snapshot, items, itemMetadata, sessionIdentity),
@@ -184,40 +197,39 @@ export function useTopicBodyMediaViewport({
   );
 
   useLayoutEffect(() => {
-    snapshotRef.current = reconciledSnapshot;
-    if (!sameSnapshot(snapshot, reconciledSnapshot)) setSnapshot(reconciledSnapshot);
+    const previous = observation.current;
+    if (previous.snapshot !== snapshot || reconciledSnapshot === snapshot) return;
+    observation.current =
+      snapshot.sessionIdentity === reconciledSnapshot.sessionIdentity
+        ? { ...previous, snapshot: reconciledSnapshot }
+        : { snapshot: reconciledSnapshot, firstKey: '', firstIndex: -1 };
+    setSnapshot(reconciledSnapshot);
   }, [reconciledSnapshot, snapshot]);
 
   const observeViewableItems = useCallback(
     ({ viewableItems }: { viewableItems: readonly ViewableTopicListItem[] }) => {
+      const previous = observation.current;
+      if (previous.snapshot.sessionIdentity !== sessionIdentity) return;
       const { indexByKey, regionMembership: membership, regionsByIndex } = itemMetadata;
       const visible = new Set<number>();
-      for (const { index, isViewable, item } of viewableItems) {
+      for (const { isViewable, item } of viewableItems) {
         if (isViewable === false) continue;
         const stableIndex = indexByKey.get(item.key);
         if (stableIndex !== undefined) visible.add(stableIndex);
-        else if (typeof index === 'number' && items[index]?.key === item.key) visible.add(index);
       }
       const visibleIndexes = [...visible].sort((left, right) => left - right);
       const firstVisibleIndex = visibleIndexes[0];
-      const previous = previousVisibleRef.current;
       const previousFirstIndex = indexByKey.get(previous.firstKey) ?? previous.firstIndex;
       const scrollingForward =
-        previous.sessionIdentity !== sessionIdentity || previousFirstIndex < 0
+        previousFirstIndex < 0
           ? true
           : firstVisibleIndex === undefined || firstVisibleIndex === previousFirstIndex
-            ? previous.scrollingForward
+            ? previous.snapshot.scrollingForward
             : firstVisibleIndex > previousFirstIndex;
-      previousVisibleRef.current = {
-        firstKey: firstVisibleIndex === undefined ? '' : items[firstVisibleIndex].key,
-        firstIndex: firstVisibleIndex ?? -1,
-        scrollingForward,
-        sessionIdentity
-      };
 
       const keysAt = (indexes: readonly number[]) => indexes.map((index) => items[index]?.key).filter(Boolean);
       const visibleRowKeys = keysAt(visibleIndexes);
-      const rowKeys = keysAt(directionalWindowIndexes(visibleIndexes, scrollingForward, items.length));
+      const rowKeys = keysAt(directionalWindowIndexes(visibleIndexes, scrollingForward, items));
       const activeRegionIdentities = [...new Set(visibleIndexes.flatMap((index) => regionsByIndex.get(index) || []))];
       const nextSnapshot = {
         regions: activeRegionIdentities.map((identity) => ({ identity, rowKeys: membership.get(identity) || [] })),
@@ -227,16 +239,30 @@ export function useTopicBodyMediaViewport({
         visibleIndexSpan: (visibleIndexes.at(-1) ?? 0) - (firstVisibleIndex ?? 0),
         visibleRowKeys
       };
-      if (sameSnapshot(snapshotRef.current, nextSnapshot)) return;
-      snapshotRef.current = nextSnapshot;
-      setSnapshot((current) => (sameSnapshot(current, nextSnapshot) ? current : nextSnapshot));
+      const changed = !sameSnapshot(previous.snapshot, nextSnapshot);
+      observation.current = {
+        snapshot: changed ? nextSnapshot : previous.snapshot,
+        firstKey: visibleRowKeys[0] ?? '',
+        firstIndex: firstVisibleIndex ?? -1
+      };
+      if (changed) setSnapshot(nextSnapshot);
     },
     [itemMetadata, items, sessionIdentity]
   );
 
-  return {
-    observeViewableItems,
-    visibleRowKeys: reconciledSnapshot.visibleRowKeys,
-    viewportRowKeys: reconciledSnapshot.rowKeys
-  };
+  const { rowKeys, scrollingForward, visibleRowKeys } = reconciledSnapshot;
+  const hasVisibleMediaGroup = visibleRowKeys.some((key) =>
+    isTopicMediaGroup(items[itemMetadata.indexByKey.get(key)!])
+  );
+  const edge = visibleRowKeys.at(scrollingForward ? -1 : 0);
+  const index = edge === undefined ? undefined : itemMetadata.indexByKey.get(edge);
+  const next = index === undefined ? undefined : items[index + (scrollingForward ? 1 : -1)];
+  // At either end of the list, the only neighbor may be behind us.
+  const photoPrefetch: 'top' | 'bottom' | undefined =
+    hasVisibleMediaGroup && next && next.key === rowKeys[visibleRowKeys.length] && isTopicMediaGroup(next)
+      ? scrollingForward
+        ? 'bottom'
+        : 'top'
+      : undefined;
+  return { observeViewableItems, hasVisibleMediaGroup, photoPrefetch, visibleRowKeys, viewportRowKeys: rowKeys };
 }

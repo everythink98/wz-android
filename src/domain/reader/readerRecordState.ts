@@ -1,5 +1,12 @@
-import type { Source, Topic, UserDetails, UserTopicsPage } from '@/domain/forum/models';
-import { createEmptyReaderData, sanitizeReaderSettings, topicKey, userKey, type ReaderSettings } from './readerData';
+import type { Source, Topic, UserDetails } from '@/domain/forum/models';
+import {
+  createEmptyReaderData,
+  historyRetentionLimit,
+  sanitizeReaderSettings,
+  topicKey,
+  userKey,
+  type ReaderSettings
+} from './readerData';
 import { applyContentSourceEdit, type ContentSourceEdit } from './contentSourcePreferences';
 
 export type ReaderStatus = 'loading' | 'ready' | 'recovery' | 'restart-required';
@@ -35,10 +42,17 @@ export type ReaderCommand =
   | { type: 'visit'; topic: Topic; at: string }
   | { type: 'topic-summary'; topic: Topic }
   | { type: 'favorite'; topic: Topic; enabled: boolean; at: string }
-  | { type: 'follow'; user: UserDetails & Partial<UserTopicsPage>; enabled: boolean; at: string }
+  | { type: 'follow'; user: UserDetails & { topics?: Topic[] }; enabled: boolean; at: string }
   | { type: 'delete'; collection: ReaderCollection; keys: readonly string[]; at: string }
-  | { type: 'clear-history'; at: string }
+  | { type: 'clear-history'; confirmedHistory: ReaderKeys; at: string }
   | { type: 'settings'; patch: ReaderSettingsUpdate };
+
+export const historyChangedMessage = '历史记录已变化，请重新确认后再清空';
+
+// Optimistic visits may temporarily exceed the retention limit without changing the displayed count.
+export function matchesConfirmedHistory(confirmed: ReaderKeys, keys: readonly string[]) {
+  return keys.length === Object.keys(confirmed).length && keys.every((key) => Object.hasOwn(confirmed, key));
+}
 
 export function readerCommandTargetsPrivateTopic(command: ReaderCommand) {
   return 'topic' in command && command.topic.isPrivateMessage === true;
@@ -109,37 +123,62 @@ function applyToProjection(base: ReaderState, current: ReaderState, change: Read
   return next;
 }
 
-export function readerCommandChange(current: ReaderState, command: ReaderCommand) {
-  const change: ReaderDelta = { membership: [], counts: {} };
-  if (readerCommandTargetsPrivateTopic(command)) return change;
-  const set = (collection: ReaderCollection, key: string, present: boolean) => {
-    if (Object.hasOwn(current[collection], key) === present) return;
-    change.membership.push({ collection, key, present });
-    change.counts[collection] = (change.counts[collection] ?? current.counts[collection]) + (present ? 1 : -1);
-  };
+function readerCommandChange(current: ReaderState, command: ReaderCommand): ReaderDelta {
+  const unchanged = { membership: [], counts: {} };
+  if (readerCommandTargetsPrivateTopic(command)) return unchanged;
+  function set(collection: ReaderCollection, keys: Iterable<string>, present: boolean): ReaderDelta {
+    const membership: ReaderDelta['membership'] = [];
+    for (const key of keys) {
+      if (Object.hasOwn(current[collection], key) !== present) membership.push({ collection, key, present });
+    }
+    if (!membership.length) return unchanged;
+    const before = current.counts[collection];
+    const after = Math.max(0, before + (present ? membership.length : -membership.length));
+    // Pending visits mark topics read immediately. Only the transaction knows which old row will be evicted.
+    const count = collection === 'history' ? Math.min(after, historyRetentionLimit(before)) : after;
+    return { membership, counts: { [collection]: count } };
+  }
   switch (command.type) {
     case 'visit':
-      set('history', topicKey(command.topic), true);
-      break;
+      return set('history', [topicKey(command.topic)], true);
     case 'favorite':
-      set('favorites', topicKey(command.topic), command.enabled);
-      break;
+      return set('favorites', [topicKey(command.topic)], command.enabled);
     case 'follow':
-      set('followedUsers', userKey(command.user), command.enabled);
-      break;
+      return set('followedUsers', [userKey(command.user)], command.enabled);
     case 'delete':
-      for (const key of new Set(command.keys)) set(command.collection, key, false);
-      break;
-    case 'clear-history':
-      for (const key of Object.keys(current.history)) set('history', key, false);
-      break;
+      return set(command.collection, new Set(command.keys), false);
+    case 'clear-history': {
+      const keys = Object.keys(current.history);
+      if (current.history !== command.confirmedHistory && !matchesConfirmedHistory(command.confirmedHistory, keys))
+        return unchanged;
+      return set('history', keys, false);
+    }
     case 'settings':
-      change.settings = applyReaderSettings(current.settings, command.patch);
-      break;
+      return { ...unchanged, settings: applyReaderSettings(current.settings, command.patch) };
+    case 'topic-summary':
+      return unchanged;
   }
-  return change;
 }
 
-export function projectReaderCommand(current: ReaderState, command: ReaderCommand, published = current): ReaderState {
-  return applyToProjection(published, current, readerCommandChange(current, command));
+// A title or timestamp update can touch a row without changing its membership.
+export function confirmsReaderProjection(base: ReaderState, command: ReaderCommand, receipt: ReaderChange) {
+  const expected = readerCommandChange(base, command);
+  let index = 0;
+  for (const { collection, key, present } of receipt.membership) {
+    if (Object.hasOwn(base[collection], key) === present) continue;
+    const predicted = expected.membership[index++];
+    if (predicted?.collection !== collection || predicted.key !== key || predicted.present !== present) return false;
+  }
+  if (index !== expected.membership.length) return false;
+  for (const collection of readerCollections) {
+    const before = base.counts[collection];
+    if ((receipt.counts[collection] ?? before) !== (expected.counts[collection] ?? before)) return false;
+  }
+  const settings = receipt.settings ?? base.settings;
+  const projected = expected.settings ?? base.settings;
+  return settings === projected || JSON.stringify(settings) === JSON.stringify(projected);
+}
+
+export function projectReaderCommand(current: ReaderState, command: ReaderCommand): ReaderState {
+  return applyReaderChange(current, readerCommandChange(current, command));
 }

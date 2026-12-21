@@ -120,40 +120,6 @@ function pollTopicPayload(title: string, markdown: string) {
   });
 }
 
-function twoPageReplyFetcher() {
-  const pageOnePayload = encodeNodeSeekPostData({
-    postId: 723704,
-    title: 'NodeSeek topic',
-    comments: [
-      { poster: { name: 'alice' }, markdown: '正文' },
-      ...Array.from({ length: 10 }, (_, index) => ({
-        poster: { name: `reply ${index + 1}` },
-        markdown: `回复 ${index + 1}`
-      }))
-    ]
-  });
-  const pageTwoPayload = encodeNodeSeekPostData({
-    postId: 723704,
-    title: 'NodeSeek topic',
-    comments: [
-      { poster: { name: 'reply 11' }, markdown: '回复 11' },
-      { poster: { name: 'reply 12' }, markdown: '回复 12' }
-    ]
-  });
-  return routeFetcher([
-    ['/post-723704-2', html(`<script>${pageTwoPayload}</script>`)],
-    [
-      /.*/,
-      html(`
-        <script>${pageOnePayload}</script>
-        <div class="nsk-pager" role="navigation" aria-label="pagination">
-          <a href="/post-723704-2" rel="next">2</a>
-        </div>
-      `)
-    ]
-  ]);
-}
-
 function nodeSeekStaleCountPage(page: 1 | 2) {
   const floors = page === 1 ? Array.from({ length: 10 }, (_, index) => index + 1) : [11, 12, 13, 14];
   const comments = [
@@ -202,14 +168,28 @@ async function readTopicAndContinuation(fetcher: NonNullable<Parameters<typeof g
   return { topic, replies };
 }
 
-function staleCountReader() {
-  const requestedPages: number[] = [];
+function topicPages(topicId: number, respond: (page: number) => Response, requestedPages: number[] = []) {
+  const path = new RegExp(`post-${topicId}-([0-9]+)`);
   const fetcher = vi.fn(async (input: string) => {
-    const page = Number(input.match(/post-861053-(\d+)/)?.[1] || 1) as 1 | 2;
+    const page = Number(input.match(path)?.[1] || 1);
     requestedPages.push(page);
-    return nodeSeekStaleCountPage(page);
+    return respond(page);
   });
   return { requestedPages, fetcher };
+}
+
+function staleCountReader() {
+  return topicPages(861053, (page) => nodeSeekStaleCountPage(page as 1 | 2));
+}
+
+async function readTailAndOlder(id: string, fetcher: NodeSeekReplyOptions['fetcher'], replyCount: number) {
+  const options = { fetcher, order: 'newest' as const, replyCount };
+  const tail = await readNodeSeekPage(id, options);
+  const older = await readNodeSeekPage(id, {
+    ...options,
+    position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null }
+  });
+  return { tail, older };
 }
 
 describe('Android local sources', () => {
@@ -1030,48 +1010,55 @@ describe('Android local sources', () => {
     });
   });
 
-  it('maps rendered NodeSeek vote forms to unified polls and removes the raw form from content', async () => {
-    const fetcher = htmlFetcher(`
-      <h1>Rendered NodeSeek poll topic</h1>
+  const renderedSystemPoll = {
+    id: '2443',
+    title: '常用系统',
+    multiple: false,
+    voted: true,
+    options: [
+      { id: '71', label: 'Debian', count: 13, selected: false },
+      { id: '72', label: 'ArchLinux', count: 5, selected: true }
+    ]
+  };
+
+  function renderedPollTopic(title: string, body: string, { daily = false, date = '2026-06-03' } = {}) {
+    const category = daily
+      ? '\n        <span class="content-category"><a href="/categories/daily">日常</a></span>'
+      : '';
+    return htmlFetcher(`
+      <h1>${title}</h1>
       <div id="0" data-comment-id="100" class="content-item">
-        <div class="author-info"><a href="/space/9891" class="author-name">alice</a></div>
-        <span class="content-category"><a href="/categories/daily">日常</a></span>
-        <time datetime="2026-06-03T00:00:00.000Z"></time>
-        <article class="post-content">
+        <div class="author-info"><a href="/space/9891" class="author-name">alice</a></div>${category}
+        <time datetime="${date}T00:00:00.000Z"></time>
+        <article class="post-content">${body}</article>
+      </div>
+    `);
+  }
+
+  it('maps rendered NodeSeek vote forms to unified polls and removes the raw form from content', async () => {
+    const fetcher = renderedPollTopic(
+      'Rendered NodeSeek poll topic',
+      `
           <form class="vote-form" data-vote-id="2443">
             <div class="vote-title">常用系统</div>
             <label><input type="radio" name="ids" value="71">Debian <span class="vote-count">13 票</span></label>
             <label><input type="radio" name="ids" value="72" checked>ArchLinux <span class="vote-count">5 票</span></label>
           </form>
-        </article>
-      </div>
-    `);
+        `,
+      { daily: true }
+    );
 
     const topic = await getNodeSeekTopic('759903', { fetcher });
 
-    expect(topic.polls).toEqual([
-      {
-        id: '2443',
-        title: '常用系统',
-        multiple: false,
-        voted: true,
-        options: [
-          { id: '71', label: 'Debian', count: 13, selected: false },
-          { id: '72', label: 'ArchLinux', count: 5, selected: true }
-        ]
-      }
-    ]);
+    expect(topic.polls).toEqual([renderedSystemPoll]);
     expectExcludes(topic.contentHtml, '<form', 'Debian');
     expect(topic.contentHtml).toContain('<forum-nodeseek-poll id="2443"></forum-nodeseek-poll>');
   });
 
   it('maps hydrated NodeSeek embedded vote panels from the rendered page', async () => {
-    const fetcher = htmlFetcher(`
-      <h1>Rendered NodeSeek embedded poll topic</h1>
-      <div id="0" data-comment-id="100" class="content-item">
-        <div class="author-info"><a href="/space/9891" class="author-name">alice</a></div>
-        <time datetime="2026-06-03T00:00:00.000Z"></time>
-        <article class="post-content">
+    const fetcher = renderedPollTopic(
+      'Rendered NodeSeek embedded poll topic',
+      `
           <p></p>
           <div class="vote-panel">
             <div class="embed-vote">
@@ -1099,25 +1086,12 @@ describe('Android local sources', () => {
           </div>
           <p>&quot;&gt;</p>
           <p><span>nsapp://vote?id=2443</span></p>
-        </article>
-      </div>
-    `);
+        `
+    );
 
     const topic = await getNodeSeekTopic('759903', { fetcher });
 
-    expect(topic.polls).toEqual([
-      {
-        id: '2443',
-        title: '常用系统',
-        multiple: false,
-        public: true,
-        voted: true,
-        options: [
-          { id: '71', label: 'Debian', count: 13, selected: false },
-          { id: '72', label: 'ArchLinux', count: 5, selected: true }
-        ]
-      }
-    ]);
+    expect(topic.polls).toEqual([{ ...renderedSystemPoll, public: true }]);
     expectExcludes(topic.contentHtml, 'pure-form', 'vote-panel', 'embed-vote');
     expect(topic.contentHtml.trim()).toBe('<forum-nodeseek-poll id="2443"></forum-nodeseek-poll>');
   });
@@ -1166,12 +1140,9 @@ describe('Android local sources', () => {
   });
 
   it('removes an adjacent NodeSeek poll marker leak without splitting the surrounding paragraph', async () => {
-    const fetcher = htmlFetcher(`
-      <h1>NodeSeek mixed poll paragraph</h1>
-      <div id="0" data-comment-id="100" class="content-item">
-        <div class="author-info"><a href="/space/9891" class="author-name">alice</a></div>
-        <time datetime="2026-07-13T00:00:00.000Z"></time>
-        <article class="post-content">
+    const fetcher = renderedPollTopic(
+      'NodeSeek mixed poll paragraph',
+      `
           <p>投票前正文 1 &gt; 0<br>
             &quot;&gt;<div class="vote-panel">
               <div class="embed-vote">
@@ -1192,9 +1163,9 @@ describe('Android local sources', () => {
             投票后正文 <img class="sticker" src="/static/image/sticker/ac/2007.png" alt="ac2007"><br>
             正文结尾
           </p>
-        </article>
-      </div>
-    `);
+        `,
+      { date: '2026-07-13' }
+    );
 
     const topic = await getNodeSeekTopic('819647', { fetcher });
     const placeholder = '<forum-nodeseek-poll id="2674"></forum-nodeseek-poll>';
@@ -1391,9 +1362,7 @@ describe('Android local sources', () => {
   });
 
   it('reads a hinted NodeSeek post-write window with one list request', async () => {
-    const requestedPages: number[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      requestedPages.push(Number(input.match(/post-852804-(\d+)/)?.[1] || 1));
+    const { requestedPages, fetcher } = topicPages(852804, () => {
       return html(`
       <a class="post-title" href="/post-852804-440">NodeSeek topic</a>
       <li id="4391" data-comment-id="11640077" class="content-item">
@@ -1423,10 +1392,7 @@ describe('Android local sources', () => {
   });
 
   it('reads the real NodeSeek tail window before its adjacent older window', async () => {
-    const requestedPages: number[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-852805-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
+    const { requestedPages, fetcher } = topicPages(852805, (page) => {
       const replies = replyRows(floorRange((page - 1) * 10 + 1, page === 5 ? 5 : 10), 10000);
       return html(
         `<a class="post-title" href="/post-852805-${page}">NodeSeek topic</a>${replies}
@@ -1437,13 +1403,7 @@ describe('Android local sources', () => {
       );
     });
 
-    const tail = await readNodeSeekPage('852805', { fetcher, order: 'newest', replyCount: 45 });
-    const older = await readNodeSeekPage('852805', {
-      fetcher,
-      order: 'newest',
-      position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null },
-      replyCount: 45
-    });
+    const { tail, older } = await readTailAndOlder('852805', fetcher, 45);
 
     expect(requestedPages).toEqual([1, 5, 4]);
     expect(requestedPages).not.toEqual(expect.arrayContaining([2, 3]));
@@ -1454,7 +1414,6 @@ describe('Android local sources', () => {
   });
 
   it('excludes out-of-page featured copies from ordered NodeSeek reply windows', async () => {
-    const requestedPages: number[] = [];
     const row = (floor: number, featured = '') => `
       <li id="${floor}" data-comment-id="${80000 + floor}" class="content-item">
         <div class="floor-link-wrapper">${featured}<a class="floor-link">#${floor}</a></div>
@@ -1462,9 +1421,7 @@ describe('Android local sources', () => {
         <article class="post-content"><p>reply ${floor}</p></article>
       </li>
     `;
-    const fetcher = vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-832584-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
+    const { requestedPages, fetcher } = topicPages(832584, (page) => {
       const rows =
         page === 1
           ? [
@@ -1495,13 +1452,7 @@ describe('Android local sources', () => {
       );
     });
 
-    const tail = await readNodeSeekPage('832584', { fetcher, order: 'newest', replyCount: 434 });
-    const older = await readNodeSeekPage('832584', {
-      fetcher,
-      order: 'newest',
-      position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null },
-      replyCount: 434
-    });
+    const { tail, older } = await readTailAndOlder('832584', fetcher, 434);
 
     expect(requestedPages).toEqual([1, 44, 43]);
     expect(tail.items.map((reply) => reply.floor)).toEqual([434, 433, 432, 431]);
@@ -1531,10 +1482,7 @@ describe('Android local sources', () => {
   });
 
   it.each(['oldest', 'newest'] as const)('follows both NodeSeek edges from a centered %s window', async (order) => {
-    const requestedPages: number[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-852809-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
+    const { requestedPages, fetcher } = topicPages(852809, (page) => {
       const rows = replyRows(floorRange((page - 1) * 10 + 1, 10), 50000);
       return htmlAt(
         `<a class="post-title" href="/post-852809-${page}">NodeSeek topic</a>${rows}
@@ -1546,24 +1494,11 @@ describe('Android local sources', () => {
       );
     });
 
-    const center = await readNodeSeekPage('852809', {
-      fetcher,
-      order,
-      position: { kind: 'target', target: { floor: 25, pageHint: 3 } },
-      replyCount: 50
-    });
-    const previous = await readNodeSeekPage('852809', {
-      fetcher,
-      order,
-      position: { kind: 'cursor', page: center.previousPage!, offset: center.previousOffset ?? null },
-      replyCount: 50
-    });
-    const next = await readNodeSeekPage('852809', {
-      fetcher,
-      order,
-      position: { kind: 'cursor', page: center.nextPage!, offset: center.nextOffset ?? null },
-      replyCount: 50
-    });
+    const read = (position: NodeSeekReplyOptions['position']) =>
+      readNodeSeekPage('852809', { fetcher, order, position, replyCount: 50 });
+    const center = await read({ kind: 'target', target: { floor: 25, pageHint: 3 } });
+    const previous = await read({ kind: 'cursor', page: center.previousPage!, offset: center.previousOffset ?? null });
+    const next = await read({ kind: 'cursor', page: center.nextPage!, offset: center.nextOffset ?? null });
 
     expect(center.currentPage).toBe(3);
     expect(previous.currentPage).toBe(order === 'oldest' ? 2 : 4);
@@ -1588,59 +1523,73 @@ describe('Android local sources', () => {
       );
     });
 
-    const tail = await readNodeSeekPage('852808', { fetcher, order: 'newest', replyCount: 45 });
+    const options = { fetcher, order: 'newest' as const, replyCount: 45 };
+    const tail = await readNodeSeekPage('852808', options);
+    await expectUnconfirmedPage(
+      readNodeSeekPage('852808', {
+        ...options,
+        position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null }
+      })
+    );
+  });
 
-    const error = await readNodeSeekPage('852808', {
-      fetcher,
-      order: 'newest',
-      position: { kind: 'cursor', page: tail.nextPage!, offset: tail.nextOffset ?? null },
-      replyCount: 45
-    }).then(
+  async function expectUnconfirmedPage(read: Promise<unknown>) {
+    const error = await read.then(
       () => null,
       (reason: unknown) => reason
     );
-
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('未确认请求的回复页');
     expect((error as { reason?: unknown }).reason).toBeUndefined();
-  });
+  }
 
-  it('keeps a confirmed sparse NodeSeek ordinary cursor window', async () => {
-    const floors = [31, 32, 33, 34, 35, 37, 38, 39, 40];
-    const fetcher = vi.fn(async () =>
-      htmlAt(
-        `
-          <a class="post-title" href="/post-852808-4">NodeSeek topic</a>
-          ${replyRows(floors, 40000)}
-          <div class="nsk-pager"><a href="/post-852808-5" rel="next">5</a></div>
-        `,
-        'https://www.nodeseek.com/post-852808-4'
-      )
+  function replyPage(page: number, rows: string, script = '') {
+    const path = `/post-852808-${page}`;
+    return htmlAt(
+      `${script}<a class="post-title" href="${path}">NodeSeek topic</a>${rows}`,
+      `https://www.nodeseek.com${path}`
     );
+  }
 
-    const result = await readNodeSeekPage('852808', {
-      fetcher,
+  function embeddedComments(
+    comments: unknown[],
+    metadata?: { postPage: number; postPageCount?: number; replyCount?: number }
+  ) {
+    const payload = encodeNodeSeekPostData({ postId: 852808, ...metadata, title: 'NodeSeek topic', comments });
+    return `<script>${payload}</script>`;
+  }
+
+  function readFourthPage(rows: string, script = '') {
+    return readNodeSeekPage('852808', {
+      fetcher: vi.fn(async () => replyPage(4, rows, script)),
       order: 'oldest',
       position: { kind: 'cursor', page: 4, offset: 30 }
     });
+  }
+
+  const nextToSecond = '<div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>';
+
+  it('keeps a confirmed sparse NodeSeek ordinary cursor window', async () => {
+    const floors = [31, 32, 33, 34, 35, 37, 38, 39, 40];
+    const result = await readFourthPage(
+      replyRows(floors, 40000) + '<div class="nsk-pager"><a href="/post-852808-5" rel="next">5</a></div>'
+    );
 
     expect(result.items.map((reply) => reply.floor)).toEqual(floors);
     expect(result).toMatchObject({ currentPage: 4, completeness: 'partial' });
   });
 
   it('preserves empty records from the embedded NodeSeek comment collection', async () => {
-    const payload = encodeNodeSeekPostData({
-      postId: 852808,
-      postPage: 1,
-      title: 'NodeSeek topic',
-      comments: [
+    const script = embeddedComments(
+      [
         nodeSeekComment(1, 'op', 'body'),
         nodeSeekComment(2, 'first', 'first', { floorIndex: 1 }),
         {},
         { commentId: 4, poster: {}, markdown: '' }
-      ]
-    });
-    const response = htmlAt(`<script>${payload}</script>`, 'https://www.nodeseek.com/post-852808-1');
+      ],
+      { postPage: 1 }
+    );
+    const response = htmlAt(script, 'https://www.nodeseek.com/post-852808-1');
 
     const result = await readNodeSeekPage('852808', { fetcher: vi.fn(async () => response), order: 'oldest' });
 
@@ -1653,15 +1602,12 @@ describe('Android local sources', () => {
   });
 
   it('preserves partial evidence for an exact NodeSeek target window', async () => {
-    const payload = encodeNodeSeekPostData({
-      postId: 852808,
-      postPage: 1,
-      title: 'NodeSeek topic',
-      comments: [nodeSeekComment(1, 'op', 'body'), nodeSeekComment(40031, 'target', 'target', { floorIndex: 31 }), null]
-    });
-
+    const script = embeddedComments(
+      [nodeSeekComment(1, 'op', 'body'), nodeSeekComment(40031, 'target', 'target', { floorIndex: 31 }), null],
+      { postPage: 1 }
+    );
     const result = await readNodeSeekPage('852808', {
-      fetcher: vi.fn(async () => htmlAt(`<script>${payload}</script>`, 'https://www.nodeseek.com/post-852808-1')),
+      fetcher: vi.fn(async () => htmlAt(script, 'https://www.nodeseek.com/post-852808-1')),
       order: 'oldest',
       position: { kind: 'target', target: { commentId: 40031, floor: 31, pageHint: 1 } }
     });
@@ -1671,18 +1617,14 @@ describe('Android local sources', () => {
   });
 
   it('keeps a complete exact NodeSeek tail window out of partial status', async () => {
-    const payload = encodeNodeSeekPostData({
-      postId: 852808,
-      postPage: 2,
-      postPageCount: 2,
-      title: 'NodeSeek topic',
-      comments: Array.from({ length: 6 }, (_, index) =>
-        nodeSeekComment(40011 + index, `user-${11 + index}`, `reply ${11 + index}`, { floorIndex: 11 + index })
-      )
-    });
-
+    const script = embeddedComments(
+      floorRange(11, 6).map((floor) =>
+        nodeSeekComment(40000 + floor, `user-${floor}`, `reply ${floor}`, { floorIndex: floor })
+      ),
+      { postPage: 2, postPageCount: 2 }
+    );
     const result = await readNodeSeekPage('852808', {
-      fetcher: vi.fn(async () => htmlAt(`<script>${payload}</script>`, 'https://www.nodeseek.com/post-852808-2')),
+      fetcher: vi.fn(async () => htmlAt(script, 'https://www.nodeseek.com/post-852808-2')),
       order: 'oldest',
       position: { kind: 'target', target: { commentId: 40016, floor: 16, pageHint: 2 } }
     });
@@ -1710,25 +1652,7 @@ describe('Android local sources', () => {
   });
 
   it('deduplicates duplicate ordinary NodeSeek reply identifiers', async () => {
-    const row = `
-      <li id="31" data-comment-id="40031" class="content-item">
-        <a class="floor-link">#31</a>
-        <a href="/space/31" class="author-name">user-31</a>
-        <article class="post-content"><p>reply 31</p></article>
-      </li>
-    `;
-    const fetcher = vi.fn(async () =>
-      htmlAt(
-        `<a class="post-title" href="/post-852808-4">NodeSeek topic</a>${row}${row}`,
-        'https://www.nodeseek.com/post-852808-4'
-      )
-    );
-
-    const result = await readNodeSeekPage('852808', {
-      fetcher,
-      order: 'oldest',
-      position: { kind: 'cursor', page: 4, offset: 30 }
-    });
+    const result = await readFourthPage(replyRows([31, 31], 40000));
 
     expect(result.items.map((reply) => reply.commentId)).toEqual([40031]);
     expect(result).toMatchObject({ completeness: 'partial' });
@@ -1742,38 +1666,17 @@ describe('Android local sources', () => {
         <article class="post-content"><p>reply 31</p></article>
       </li>
     `;
-    const result = await readNodeSeekPage('852808', {
-      fetcher: vi.fn(async () =>
-        htmlAt(
-          `<a class="post-title" href="/post-852808-4">NodeSeek topic</a>${row(
-            '<div class="hot-badge"></div>'
-          )}${row()}`,
-          'https://www.nodeseek.com/post-852808-4'
-        )
-      ),
-      order: 'oldest',
-      position: { kind: 'cursor', page: 4, offset: 30 }
-    });
+    const result = await readFourthPage(row('<div class="hot-badge"></div>') + row());
 
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toMatchObject({ commentId: 40031, floor: 31, hot: undefined, pinned: undefined });
   });
 
   it('rejects a floor-only NodeSeek exact target backed only by a synthesized floor', async () => {
-    const payload = encodeNodeSeekPostData({
-      postId: 852808,
-      title: 'NodeSeek topic',
-      comments: [nodeSeekComment(40031, 'user-31', '')]
-    });
-
+    const script = embeddedComments([nodeSeekComment(40031, 'user-31', '')]);
     await expect(
       readNodeSeekPage('852808', {
-        fetcher: vi.fn(async () =>
-          htmlAt(
-            `<script>${payload}</script><a class="post-title" href="/post-852808-4">NodeSeek topic</a>`,
-            'https://www.nodeseek.com/post-852808-4'
-          )
-        ),
+        fetcher: vi.fn(async () => replyPage(4, '', script)),
         order: 'oldest',
         position: { kind: 'target', target: { floor: 31, pageHint: 4 } }
       })
@@ -1783,10 +1686,9 @@ describe('Android local sources', () => {
   it('keeps an author-only first NodeSeek reply on a later page', async () => {
     const result = await readNodeSeekPage('852808', {
       fetcher: vi.fn(async () =>
-        htmlAt(
-          `<a class="post-title" href="/post-852808-2">NodeSeek topic</a>
-           <li class="content-item"><a href="/space/11" class="author-name">user-11</a><article class="post-content"></article></li>`,
-          'https://www.nodeseek.com/post-852808-2'
+        replyPage(
+          2,
+          '<li class="content-item"><a href="/space/11" class="author-name">user-11</a><article class="post-content"></article></li>'
         )
       ),
       order: 'oldest',
@@ -1810,16 +1712,11 @@ describe('Android local sources', () => {
               )
             ]
           : [nodeSeekComment(40011, 'user-11', 'reply 11')];
-      return encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments });
+      return embeddedComments(comments);
     };
     const fetcher = vi.fn(async (input: string) => {
       const page = input.includes('/post-852808-2') ? 2 : 1;
-      return htmlAt(
-        `<script>${embedded(page)}</script><a class="post-title" href="/post-852808-${page}">NodeSeek topic</a>${
-          page === 1 ? '<div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>' : ''
-        }`,
-        `https://www.nodeseek.com/post-852808-${page}`
-      );
+      return replyPage(page, page === 1 ? nextToSecond : '', embedded(page));
     });
 
     const first = await readNodeSeekPage('852808', { fetcher, order: 'oldest' });
@@ -1834,30 +1731,13 @@ describe('Android local sources', () => {
   });
 
   it('rejects an empty NodeSeek ordinary cursor window', async () => {
-    const payload = encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments: [] });
-    const fetcher = vi.fn(async () =>
-      htmlAt(
-        `<script>${payload}</script><a class="post-title" href="/post-852808-4">NodeSeek topic</a>`,
-        'https://www.nodeseek.com/post-852808-4'
-      )
-    );
-
-    await expect(
-      readNodeSeekPage('852808', { fetcher, order: 'oldest', position: { kind: 'cursor', page: 4, offset: 30 } })
-    ).rejects.toThrow('回复窗口为空');
+    await expect(readFourthPage('', embeddedComments([]))).rejects.toThrow('回复窗口为空');
   });
 
   it('keeps an empty record selected by the embedded NodeSeek comment collection', async () => {
-    const payload = encodeNodeSeekPostData({
-      postId: 852808,
-      postPage: 1,
-      replyCount: 5,
-      title: 'NodeSeek topic',
-      comments: [nodeSeekComment(1, 'op', 'body'), {}]
-    });
-
+    const script = embeddedComments([nodeSeekComment(1, 'op', 'body'), {}], { postPage: 1, replyCount: 5 });
     const result = await readNodeSeekPage('852808', {
-      fetcher: vi.fn(async () => htmlAt(`<script>${payload}</script>`, 'https://www.nodeseek.com/post-852808-1')),
+      fetcher: vi.fn(async () => htmlAt(script, 'https://www.nodeseek.com/post-852808-1')),
       order: 'oldest',
       replyCount: 5
     });
@@ -1867,41 +1747,22 @@ describe('Android local sources', () => {
   });
 
   it.each([
-    ['with a continuation', '<div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>'],
+    ['with a continuation', nextToSecond],
     ['without an authoritative zero count', '']
   ])('rejects an empty first NodeSeek window %s', async (_case, pager) => {
-    const payload = encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments: [] });
-    const html = `<script>${payload}</script><a class="post-title" href="/post-852808-1">NodeSeek topic</a>${pager}`;
-    const fetcher = vi.fn(async () => htmlAt(html, 'https://www.nodeseek.com/post-852808-1'));
+    const fetcher = vi.fn(async () => replyPage(1, pager, embeddedComments([])));
     await expect(readNodeSeekPage('852808', { fetcher, order: 'oldest' })).rejects.toThrow('回复窗口为空');
   });
 
   it('rejects an empty oldest NodeSeek page before filling from its continuation', async () => {
-    const payload = (comments: unknown[]) =>
-      encodeNodeSeekPostData({ postId: 852808, title: 'NodeSeek topic', comments });
-
-    await expect(
-      readNodeSeekPage('852808', {
-        fetcher: vi.fn(async (input: string) =>
-          input.includes('/post-852808-2')
-            ? htmlAt(
-                `<script>${payload([
-                  { commentId: 40011, floorIndex: 11, poster: { name: 'user-11' }, markdown: 'reply 11' }
-                ])}</script><a class="post-title" href="/post-852808-2">NodeSeek topic</a>`,
-                'https://www.nodeseek.com/post-852808-2'
-              )
-            : htmlAt(
-                `<script>${payload([])}</script>
-                 <a class="post-title" href="/post-852808-1">NodeSeek topic</a>
-                 <div class="nsk-pager"><a href="/post-852808-2" rel="next">2</a></div>`,
-                'https://www.nodeseek.com/post-852808-1'
-              )
-        ),
-        order: 'oldest',
-        limit: 20,
-        fillPages: true
-      })
-    ).rejects.toThrow('回复窗口为空');
+    const fetcher = vi.fn(async (input: string) =>
+      input.includes('/post-852808-2')
+        ? replyPage(2, '', embeddedComments([nodeSeekComment(40011, 'user-11', 'reply 11', { floorIndex: 11 })]))
+        : replyPage(1, nextToSecond, embeddedComments([]))
+    );
+    await expect(readNodeSeekPage('852808', { fetcher, order: 'oldest', limit: 20, fillPages: true })).rejects.toThrow(
+      '回复窗口为空'
+    );
   });
 
   it('accepts an origin-confirmed adjacent page even when the previous reply count is stale', async () => {
@@ -1921,10 +1782,7 @@ describe('Android local sources', () => {
   });
 
   it('follows the real full-page boundary shape without refetching a stale count first', async () => {
-    const requestedPages: number[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-861053-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
+    const { requestedPages, fetcher } = topicPages(861053, (page) => {
       const floors = page === 1 ? Array.from({ length: 10 }, (_, index) => index + 1) : [11, 12, 13, 14];
       return htmlAt(
         `
@@ -2011,32 +1869,29 @@ describe('Android local sources', () => {
   it('does not treat an unconfirmed adjacent page as a stale reply count', async () => {
     const fetcher = htmlFetcher(`<h1>NodeSeek topic</h1>${replyRows(floorRange(31, 10), 40000)}`);
 
-    const error = await readNodeSeekPage('852808', {
-      fetcher,
-      order: 'newest',
-      position: { kind: 'cursor', page: 4, offset: 30 },
-      replyCount: 35
-    }).then(
-      () => null,
-      (reason: unknown) => reason
+    await expectUnconfirmedPage(
+      readNodeSeekPage('852808', {
+        fetcher,
+        order: 'newest',
+        position: { kind: 'cursor', page: 4, offset: 30 },
+        replyCount: 35
+      })
     );
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain('未确认请求的回复页');
-    expect((error as { reason?: unknown }).reason).toBeUndefined();
   });
 
   function nodeSeekTailFetcher(tailFloors: number[], pager: string, requestedPages: number[] = []) {
-    return vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-852806-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
-      const floors = page === 1 ? Array.from({ length: 10 }, (_, index) => index + 1) : tailFloors;
-      return html(`
+    return topicPages(
+      852806,
+      (page) => {
+        const floors = page === 1 ? floorRange(1, 10) : tailFloors;
+        return html(`
           <a class="post-title" href="/post-852806-${page}">NodeSeek topic</a>
           ${replyRows(floors, 20000)}
           ${page === 1 ? pager : ''}
         `);
-    });
+      },
+      requestedPages
+    ).fetcher;
   }
 
   it('accepts a self-proving NodeSeek tail when the supplied count is stale', async () => {
@@ -2088,10 +1943,7 @@ describe('Android local sources', () => {
   });
 
   it('stops after one NodeSeek tail jump instead of crawling a next-only pager', async () => {
-    const requestedPages: number[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const page = Number(input.match(/post-852806-(\d+)/)?.[1] || 1);
-      requestedPages.push(page);
+    const { requestedPages, fetcher } = topicPages(852806, (page) => {
       return html(
         `<a class="post-title" href="/post-852806-${page}">NodeSeek topic</a>` +
           replyRows(floorRange((page - 1) * 10 + 1, 10), 20000) +
@@ -2176,32 +2028,34 @@ describe('Android local sources', () => {
     expect(replies.items).toMatchObject([{ commentId: 77, floor: 7 }]);
   });
 
-  it('does not fill normal NodeSeek replies from following origin pages', async () => {
-    const fetcher = twoPageReplyFetcher();
-
-    const replies = await readNodeSeekPage('723704', { fetcher, order: 'oldest', limit: 30 });
-
-    expect(replies.items.map((item) => item.author)).toEqual(
-      Array.from({ length: 10 }, (_, index) => `reply ${index + 1}`)
-    );
-    expect(replies.hasMore).toBe(true);
-    expect(replies.nextPage).toBe(2);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('fills NodeSeek replies from following origin pages only when requested', async () => {
-    const fetcher = twoPageReplyFetcher();
-
-    const replies = await readNodeSeekPage('723704', { fetcher, order: 'oldest', limit: 30, fillPages: true });
-
-    expect(replies.items.map((item) => item.author)).toEqual([
-      ...Array.from({ length: 10 }, (_, index) => `reply ${index + 1}`),
-      'reply 11',
-      'reply 12'
+  it.each([
+    ['does not fill normal NodeSeek replies from following origin pages', {}, 10, true, 1],
+    ['fills NodeSeek replies from following origin pages only when requested', { fillPages: true }, 12, false, 2]
+  ] as const)('%s', async (_name, options, authorCount, hasMore, requests) => {
+    const topic = { postId: 723704, title: 'NodeSeek topic' };
+    const script = (comments: unknown[]) => `<script>${encodeNodeSeekPostData({ ...topic, comments })}</script>`;
+    const rows = floorRange(1, 12).map((i) => ({ poster: { name: `reply ${i}` }, markdown: `回复 ${i}` }));
+    const opening = { poster: { name: 'alice' }, markdown: '正文' };
+    const first = `
+        ${script([opening, ...rows.slice(0, 10)])}
+        <div class="nsk-pager" role="navigation" aria-label="pagination">
+          <a href="/post-723704-2" rel="next">2</a>
+        </div>
+      `;
+    const fetcher = routeFetcher([
+      ['/post-723704-2', html(script(rows.slice(10)))],
+      [/.*/, html(first)]
     ]);
-    expect(replies.items.at(-1)).toMatchObject({ floor: 12, contentHtml: expect.stringContaining('回复 12') });
-    expect(replies.hasMore).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    const result = await readNodeSeekPage('723704', { fetcher, order: 'oldest', limit: 30, ...options });
+
+    const authors = Array.from({ length: authorCount }, (_, i) => `reply ${i + 1}`);
+    expect(result.items.map((item) => item.author)).toEqual(authors);
+    if (!hasMore)
+      expect(result.items.at(-1)).toMatchObject({ floor: 12, contentHtml: expect.stringContaining('回复 12') });
+    expect(result.hasMore).toBe(hasMore);
+    if (hasMore) expect(result.nextPage).toBe(2);
+    expect(fetcher).toHaveBeenCalledTimes(requests);
   });
 
   it('prefers rendered NodeSeek topic content over stale embedded postData while keeping edit metadata', async () => {
@@ -2593,135 +2447,63 @@ describe('Android local sources', () => {
     expect(profile).toMatchObject({ topicCount: 0, replyCount: 0, postCount: 0 });
   });
 
-  it('stops NodeSeek user topics when the known total fits on the current page', async () => {
-    const fetcher = routeFetcher([
-      memberStatsRoute(7, 'newbie', { nPost: 1, nComment: 0 }),
-      ['/api/content/list-discussions', jsonResponse({ discussions: [{ post_id: 101, title: 'Only topic' }] })]
-    ]);
+  for (const cursorType of ['topics', 'replies'] as const) {
+    const replies = cursorType === 'replies';
+    const endpoint = replies ? '/api/content/list-comments' : '/api/content/list-discussions';
+    const cursorKey = replies ? 'nextRepliesCursor' : 'nextTopicsCursor';
+    const stats = (total: number) => (replies ? { nPost: 0, nComment: total } : { nPost: total, nComment: 0 });
 
-    const profile = await readNodeSeekUser('7', { cursorType: 'topics', fetcher });
+    function activityPage(length: number, page = 1) {
+      const rows = Array.from({ length }, (_, index) => {
+        const post_id = (page - 1) * 15 + index + 1;
+        return replies
+          ? { post_id, title: `Reply topic ${post_id}`, floor_id: index + 1 }
+          : { post_id, title: `Topic ${post_id}` };
+      });
+      return jsonResponse(replies ? { comments: rows } : { discussions: rows });
+    }
 
-    expect(profile).toMatchObject({
-      hasMoreTopics: false,
-      nextTopicsCursor: null
+    it(`stops NodeSeek user ${cursorType} when the known total fits on the current page`, async () => {
+      const response = replies
+        ? { comments: [{ post_id: 101, title: 'Only reply topic', floor_id: 1 }] }
+        : { discussions: [{ post_id: 101, title: 'Only topic' }] };
+      const fetcher = routeFetcher([memberStatsRoute(7, 'newbie', stats(1)), [endpoint, jsonResponse(response)]]);
+      const profile = await readNodeSeekUser('7', { cursorType, fetcher });
+      expect(profile).toMatchObject({ [cursorKey]: null });
     });
-  });
 
-  it('stops NodeSeek user replies when the known total fits on the current page', async () => {
-    const fetcher = routeFetcher([
-      memberStatsRoute(7, 'newbie', { nPost: 0, nComment: 1 }),
-      [
-        '/api/content/list-comments',
-        jsonResponse({ comments: [{ post_id: 101, title: 'Only reply topic', floor_id: 1 }] })
-      ]
-    ]);
-
-    const profile = await readNodeSeekUser('7', { cursorType: 'replies', fetcher });
-
-    expect(profile).toMatchObject({
-      hasMoreReplies: false,
-      nextRepliesCursor: null
-    });
-  });
-
-  it('continues and then stops NodeSeek user topics from the known total', async () => {
-    const fetcher = routeFetcher([
-      memberStatsRoute(7, 'member', { nPost: 16, nComment: 0 }),
-      [
-        '/api/content/list-discussions',
-        (input) => {
-          const page = Number(new URL(input).searchParams.get('page'));
-          const length = page === 1 ? 15 : 1;
-          return jsonResponse({
-            discussions: Array.from({ length }, (_, index) => ({
-              post_id: (page - 1) * 15 + index + 1,
-              title: `Topic ${(page - 1) * 15 + index + 1}`
-            }))
-          });
-        }
-      ]
-    ]);
-
-    const first = await readNodeSeekUser('7', { cursorType: 'topics', fetcher });
-    const second = await readNodeSeekUser('7', { cursor: '2', cursorType: 'topics', fetcher });
-
-    expect(first).toMatchObject({ hasMoreTopics: true, nextTopicsCursor: '2' });
-    expect(second).toMatchObject({ hasMoreTopics: false, nextTopicsCursor: null });
-  });
-
-  it('continues and then stops NodeSeek user replies from the known total', async () => {
-    const fetcher = routeFetcher([
-      memberStatsRoute(7, 'member', { nPost: 0, nComment: 16 }),
-      [
-        '/api/content/list-comments',
-        (input) => {
-          const page = Number(new URL(input).searchParams.get('page'));
-          const length = page === 1 ? 15 : 1;
-          return jsonResponse({
-            comments: Array.from({ length }, (_, index) => ({
-              post_id: (page - 1) * 15 + index + 1,
-              title: `Reply topic ${(page - 1) * 15 + index + 1}`,
-              floor_id: index + 1
-            }))
-          });
-        }
-      ]
-    ]);
-
-    const first = await readNodeSeekUser('7', { cursorType: 'replies', fetcher });
-    const second = await readNodeSeekUser('7', { cursor: '2', cursorType: 'replies', fetcher });
-
-    expect(first).toMatchObject({ hasMoreReplies: true, nextRepliesCursor: '2' });
-    expect(second).toMatchObject({ hasMoreReplies: false, nextRepliesCursor: null });
-  });
-
-  it.each([
-    [14, false, null],
-    [15, true, '2']
-  ])(
-    'falls back to the raw NodeSeek topic page size when the total is absent: %i rows',
-    async (length, hasMore, cursor) => {
+    it(`continues and then stops NodeSeek user ${cursorType} from the known total`, async () => {
       const fetcher = routeFetcher([
-        ['/api/account/getInfo/7', jsonResponse({ success: true, detail: { member_id: 7, member_name: 'member' } })],
+        memberStatsRoute(7, 'member', stats(16)),
         [
-          '/api/content/list-discussions',
-          jsonResponse({
-            discussions: Array.from({ length }, (_, index) => ({ post_id: index + 1, title: `Topic ${index + 1}` }))
-          })
+          endpoint,
+          (input) => {
+            const page = Number(new URL(input).searchParams.get('page'));
+            return activityPage(page === 1 ? 15 : 1, page);
+          }
         ]
       ]);
+      const first = await readNodeSeekUser('7', { cursorType, fetcher });
+      const second = await readNodeSeekUser('7', { cursor: '2', cursorType, fetcher });
+      expect(first).toMatchObject({ [cursorKey]: '2' });
+      expect(second).toMatchObject({ [cursorKey]: null });
+    });
 
-      const profile = await readNodeSeekUser('7', { cursorType: 'topics', fetcher });
-
-      expect(profile).toMatchObject({ hasMoreTopics: hasMore, nextTopicsCursor: cursor });
-    }
-  );
-
-  it.each([
-    [14, false, null],
-    [15, true, '2']
-  ])(
-    'falls back to the raw NodeSeek reply page size when the total is absent: %i rows',
-    async (length, hasMore, cursor) => {
-      const fetcher = routeFetcher([
-        ['/api/account/getInfo/7', jsonResponse({ success: true, detail: { member_id: 7, member_name: 'member' } })],
-        [
-          '/api/content/list-comments',
-          jsonResponse({
-            comments: Array.from({ length }, (_, index) => ({
-              post_id: index + 1,
-              title: `Reply topic ${index + 1}`,
-              floor_id: index + 1
-            }))
-          })
-        ]
-      ]);
-
-      const profile = await readNodeSeekUser('7', { cursorType: 'replies', fetcher });
-
-      expect(profile).toMatchObject({ hasMoreReplies: hasMore, nextRepliesCursor: cursor });
-    }
-  );
+    it.each([
+      [14, null],
+      [15, '2']
+    ] as const)(
+      `falls back to the raw NodeSeek ${replies ? 'reply' : 'topic'} page size when the total is absent: %i rows`,
+      async (length, cursor) => {
+        const fetcher = routeFetcher([
+          ['/api/account/getInfo/7', jsonResponse({ success: true, detail: { member_id: 7, member_name: 'member' } })],
+          [endpoint, activityPage(length)]
+        ]);
+        const profile = await readNodeSeekUser('7', { cursorType, fetcher });
+        expect(profile).toMatchObject({ [cursorKey]: cursor });
+      }
+    );
+  }
 
   it('does not continue from full NodeSeek user pages with no parseable rows', async () => {
     const profileData = jsonResponse({ success: true, detail: { member_id: 7, member_name: 'member' } });
@@ -2737,8 +2519,8 @@ describe('Android local sources', () => {
     const topics = await readNodeSeekUser('7', { cursorType: 'topics', fetcher: topicsFetcher });
     const replies = await readNodeSeekUser('7', { cursorType: 'replies', fetcher: repliesFetcher });
 
-    expect(topics).toMatchObject({ topics: [], hasMoreTopics: false, nextTopicsCursor: null });
-    expect(replies).toMatchObject({ replies: [], hasMoreReplies: false, nextRepliesCursor: null });
+    expect(topics).toMatchObject({ topics: [], nextTopicsCursor: null });
+    expect(replies).toMatchObject({ replies: [], nextRepliesCursor: null });
   });
 
   it('resolves the exact NodeSeek username from the complete candidate list', async () => {
@@ -2948,12 +2730,13 @@ describe('Android local sources', () => {
     expect(topic.lastReplyAt).toBeUndefined();
   });
 
+  function searchRoute(param: string, rows: string) {
+    return [(input: string) => input.includes('/search?') && input.includes(param), html(postListHtml(rows))] as const;
+  }
+
   it('searches NodeSeek through its site search instead of filtering the latest Android feed', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('q=GPT'),
-        html(postListHtml(searchRowHtml(202, 'GPT 全站旧帖', FULL_SEARCH_INFO)))
-      ],
+      searchRoute('q=GPT', searchRowHtml(202, 'GPT 全站旧帖', FULL_SEARCH_INFO)),
       [/.*/, html(postListHtml('<li><a href="/post-101-1">latest only</a></li>'))]
     ]);
 
@@ -2976,10 +2759,7 @@ describe('Android local sources', () => {
 
   it('uses the current NodeSeek q search parameter for short terms like GPT', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('q=GPT'),
-        html(postListHtml(searchRowHtml(606, 'GPT current search result', FULL_SEARCH_INFO)))
-      ],
+      searchRoute('q=GPT', searchRowHtml(606, 'GPT current search result', FULL_SEARCH_INFO)),
       [(input) => input.includes('/search?') && input.includes('keyword=GPT'), html('<div>搜索词太短😭</div>')],
       unexpectedRoute()
     ]);
@@ -3029,10 +2809,7 @@ describe('Android local sources', () => {
 
   it('keeps NodeSeek site search enabled for short AI terms', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('q=AI'),
-        html(postListHtml(searchRowHtml(808, 'AI current search result')))
-      ],
+      searchRoute('q=AI', searchRowHtml(808, 'AI current search result')),
       unexpectedRoute()
     ]);
 
@@ -3044,15 +2821,11 @@ describe('Android local sources', () => {
 
   it('keeps official NodeSeek search results even when they do not contain the full query text', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('q=%E5%AE%89%E5%8D%93%E6%89%8B%E6%9C%BA%E5%85%8D'),
-        html(
-          postListHtml(
-            searchRowHtml(701, '安卓手机免 root 教程') +
-              searchRowHtml(702, '怎么把别的手机短信转发过来？', '<time datetime="2026-05-22T00:00:00.000Z"></time>')
-          )
-        )
-      ],
+      searchRoute(
+        'q=%E5%AE%89%E5%8D%93%E6%89%8B%E6%9C%BA%E5%85%8D',
+        searchRowHtml(701, '安卓手机免 root 教程') +
+          searchRowHtml(702, '怎么把别的手机短信转发过来？', '<time datetime="2026-05-22T00:00:00.000Z"></time>')
+      ),
       unexpectedRoute()
     ]);
 
@@ -3074,10 +2847,7 @@ describe('Android local sources', () => {
     const latestPayload = encodeNodeSeekPayload({
       rotateTopics: [nodeSeekRotatingTopic(303, 'xyz latest incidental match', 'alice', '2026-05-21T00:00:00.000Z')]
     });
-    const fetcher = routeFetcher([
-      [(input) => input.includes('/search?') && input.includes('q=xyz'), html(postListHtml(''))],
-      [/.*/, html(`<script>${latestPayload}</script>`)]
-    ]);
+    const fetcher = routeFetcher([searchRoute('q=xyz', ''), [/.*/, html(`<script>${latestPayload}</script>`)]]);
 
     const search = await searchNodeSeek('xyz', fetcher);
 
@@ -3192,14 +2962,8 @@ describe('Android local sources', () => {
 
   it('does not request another NodeSeek search page when no next link exists', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('page=2'),
-        html(postListHtml('<li><a href="/post-909-1">GPT unrelated second page</a></li>'))
-      ],
-      [
-        (input) => input.includes('/search?') && input.includes('q=GPT'),
-        html(postListHtml(searchRowHtml(202, 'GPT single page result', FULL_SEARCH_INFO)))
-      ],
+      searchRoute('page=2', '<li><a href="/post-909-1">GPT unrelated second page</a></li>'),
+      searchRoute('q=GPT', searchRowHtml(202, 'GPT single page result', FULL_SEARCH_INFO)),
       unexpectedRoute()
     ]);
 
@@ -3213,14 +2977,10 @@ describe('Android local sources', () => {
 
   it('reports and reads the next NodeSeek search page', async () => {
     const fetcher = routeFetcher([
-      [
-        (input) => input.includes('/search?') && input.includes('page=2'),
-        html(
-          postListHtml(
-            searchRowHtml(203, 'GPT second page result', '<time datetime="2026-05-20T00:00:00.000Z"></time>')
-          )
-        )
-      ],
+      searchRoute(
+        'page=2',
+        searchRowHtml(203, 'GPT second page result', '<time datetime="2026-05-20T00:00:00.000Z"></time>')
+      ),
       [
         /.*/,
         html(
@@ -3787,17 +3547,17 @@ describe('Android local sources', () => {
 async function readNodeSeekUser(
   id: string,
   { cursorType, ...options }: Parameters<typeof getNodeSeekUserDetails>[1] & { cursorType?: 'topics' | 'replies' } = {}
-): Promise<
-  import('@/domain/forum/models').UserDetails &
-    Partial<import('@/domain/forum/models').UserTopicsPage> &
-    import('@/domain/forum/models').UserRepliesPage
-> {
+) {
   const profile = await getNodeSeekUserDetails(id, options);
-  if (cursorType === 'topics') return { ...profile, ...(await getNodeSeekUserTopics(profile, options)) };
-  if (cursorType === 'replies') return { ...profile, ...(await getNodeSeekUserReplies(profile, options)) };
   const [topics, replies] = await Promise.all([
-    getNodeSeekUserTopics(profile, options),
-    getNodeSeekUserReplies(profile, options)
+    cursorType !== 'replies' ? getNodeSeekUserTopics(profile, options) : undefined,
+    cursorType !== 'topics' ? getNodeSeekUserReplies(profile, options) : undefined
   ]);
-  return { ...profile, ...topics, ...replies };
+  return {
+    ...profile,
+    topics: topics?.items,
+    nextTopicsCursor: topics?.nextCursor,
+    replies: replies?.items,
+    nextRepliesCursor: replies?.nextCursor
+  };
 }

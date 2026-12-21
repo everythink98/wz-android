@@ -8,13 +8,11 @@ import com.bumptech.glide.load.Options
 import com.bumptech.glide.load.data.DataFetcher
 import com.bumptech.glide.load.model.LazyHeaders
 import com.facebook.react.bridge.BridgeReactContext
-import com.facebook.react.bridge.Promise
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
 import expo.modules.image.okhttp.GlideUrlWrapper
 import expo.modules.image.records.SourceMap
 import java.io.IOException
 import java.io.InputStream
-import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -176,14 +174,13 @@ class NetworkUserAgentTest {
     val done = CountDownLatch(1)
     val result = AtomicReference<BridgeResult>()
     val calls = AtomicInteger()
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      if (method.name == "resolve" || method.name == "reject") {
+    val promise = observePromise { method, args ->
+      if (method == "resolve" || method == "reject") {
         calls.incrementAndGet()
-        result.set(BridgeResult(method.name, args.orEmpty().toList()))
+        result.set(BridgeResult(method, args))
         done.countDown()
       }
-      null
-    } as Promise
+    }
     module.getDefaultWebViewUserAgent(promise)
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
     while (!done.await(5, TimeUnit.MILLISECONDS) && System.nanoTime() < deadline) shadowOf(Looper.getMainLooper()).idle()

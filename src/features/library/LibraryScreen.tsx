@@ -1,7 +1,17 @@
 import { verticalPopupPosition } from '@/ui/controls/popupPlacement';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createLibraryStyles, type LibraryStyles } from './styles';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type RefObject
+} from 'react';
 import {
   AppState,
   Platform,
@@ -180,6 +190,8 @@ const LibraryViewportList = memo(function LibraryViewportList({
 
 export const LibraryScreen = memo(function LibraryScreen({
   active,
+  switching = false,
+  onCancelSwitch,
   isCurrentVisit,
   libraryTab,
   sourceFilter,
@@ -209,6 +221,8 @@ export const LibraryScreen = memo(function LibraryScreen({
   onTabChange
 }: {
   active: boolean;
+  switching?: boolean;
+  onCancelSwitch?: () => void;
   isCurrentVisit?: () => boolean;
   sourceFilter: FeedSource;
   categoryFilter: string;
@@ -291,6 +305,7 @@ export const LibraryScreen = memo(function LibraryScreen({
   const [historyAnchor, setHistoryAnchor] = useState<{ key: string; scope: string }>();
   useEffect(() => setHistoryAnchor(undefined), [enabledMembershipKey]);
   const openTopic = useLatestCallback((topic: Topic) => {
+    if (isCurrentVisit?.() === false) return;
     if (libraryTab === 'history') setHistoryAnchor({ key: topicKey(topic), scope: positionScope });
     onOpenTopic(topic);
   });
@@ -328,22 +343,33 @@ export const LibraryScreen = memo(function LibraryScreen({
       if (scrollRef.current === activeListRef.current) scrollRef.current = null;
     };
   }, [libraryTab, scrollRef]);
-  const changeLibraryTab = useLatestCallback((value: string) => {
-    if (value === libraryTab) return;
-    const nextTab = value as LibraryTab;
+  const previousSelection = useRef({ libraryTab, sourceFilter, categoryFilter });
+  useLayoutEffect(() => {
+    const previous = previousSelection.current;
+    previousSelection.current = { libraryTab, sourceFilter, categoryFilter };
+    if (
+      previous.libraryTab === libraryTab &&
+      previous.sourceFilter === sourceFilter &&
+      previous.categoryFilter === categoryFilter
+    )
+      return;
     setHistoryAnchor(undefined);
+    scrollLibraryToTop(libraryTab);
+    if (previous.libraryTab === libraryTab) return;
+    const frame = requestAnimationFrame(() => scrollLibraryToTop(libraryTab));
+    return () => cancelAnimationFrame(frame);
+  }, [libraryTab, sourceFilter, categoryFilter, scrollLibraryToTop]);
+  const changeLibraryTab = useLatestCallback((value: string) => {
+    if (value === libraryTab) return onCancelSwitch?.();
+    const nextTab = value as LibraryTab;
     setMountedTabs((current) => (current.includes(nextTab) ? current : [...current, nextTab]));
     closeCategoryMenu();
-    scrollLibraryToTop(nextTab);
     onTabChange(nextTab);
-    requestAnimationFrame(() => scrollLibraryToTop(nextTab));
   });
   const changeSourceFilter = useLatestCallback((value: string) => {
-    if (value === sourceFilter) return;
-    setHistoryAnchor(undefined);
+    if (value === sourceFilter) return onCancelSwitch?.();
     closeCategoryMenu();
     onSourceFilter(value as FeedSource);
-    scrollLibraryToTop(libraryTab);
   });
   const openCategoryMenu = useCallback(
     (tab: 'favorites' | 'history') => {
@@ -388,12 +414,10 @@ export const LibraryScreen = memo(function LibraryScreen({
     ]
   );
   const selectCategory = useLatestCallback((value: string) => {
-    if (!active || isCurrentVisit?.() === false) return;
+    if (!active || (!switching && isCurrentVisit?.() === false)) return;
     closeCategoryMenu();
-    if (value === categoryFilter) return;
-    setHistoryAnchor(undefined);
+    if (value === categoryFilter) return onCancelSwitch?.();
     onCategoryFilter(value);
-    scrollLibraryToTop(libraryTab);
   });
   // The toolbar stays mounted. The visit changes when the route, filters or app focus changes.
   const dialogVisit = useMemo(() => ({ libraryTab, isCurrentVisit }), [libraryTab, isCurrentVisit]);
@@ -484,6 +508,9 @@ export const LibraryScreen = memo(function LibraryScreen({
     ({ item }) => renderTopicItem(item, 'history'),
     [renderTopicItem]
   );
+  const openUser = useLatestCallback((user: UserReference) => {
+    if (isCurrentVisit?.() !== false) onOpenUser(user);
+  });
   const renderUserItem = useCallback(
     ({ index, item }: { index: number; item: FollowedUserRecord }) => (
       <View style={styles.libraryUserRow}>
@@ -491,7 +518,7 @@ export const LibraryScreen = memo(function LibraryScreen({
           testID={index === 0 ? 'library-user-first' : undefined}
           accessibilityRole="button"
           style={[styles.menuButton, styles.libraryUserButton]}
-          onPress={() => onOpenUser(item.user)}
+          onPress={() => openUser(item.user)}
         >
           <Avatar
             contentSource={item.user.source}
@@ -518,7 +545,7 @@ export const LibraryScreen = memo(function LibraryScreen({
         </View>
       </View>
     ),
-    [sourceFilter, onOpenUser, removeUser, styles]
+    [sourceFilter, openUser, removeUser, styles]
   );
 
   const renderHeader = useCallback(
@@ -545,7 +572,14 @@ export const LibraryScreen = memo(function LibraryScreen({
               />
             </View>
             {viewportTab === 'history' && historyCountToClear > 0 ? (
-              <AppButton compact icon={Trash2} label="清空历史" variant="ghost" onPress={confirmClearHistory} />
+              <AppButton
+                compact
+                disabled={switching}
+                icon={Trash2}
+                label="清空历史"
+                variant="ghost"
+                onPress={confirmClearHistory}
+              />
             ) : null}
           </View>
           <View testID="library-filters" style={styles.toolbarRow}>
@@ -630,6 +664,7 @@ export const LibraryScreen = memo(function LibraryScreen({
       sourceItems,
       styles,
       theme,
+      switching,
       historyCountToClear
     ]
   );

@@ -1,3 +1,5 @@
+import { inactiveReading } from '../../helpers/reading';
+import { testReadAccess } from '../../helpers/readPlans';
 import { nativeHostMocks } from '../nativeHostMocks';
 jest.mock('@/platform/storage/readerDataStore', () => ({
   queryReaderCategories: jest.fn(async () => []),
@@ -14,6 +16,7 @@ import { DefaultTheme } from '@react-navigation/native';
 import React from 'react';
 import { BackHandler, Linking, Pressable, Text } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
+import { placeholderRoutes } from './placeholderRoutes';
 import { AppNavigator } from '@/app/AppNavigator';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { useContentSourceQueryCleanup } from '@/app/useContentSourceQueryCleanup';
@@ -43,14 +46,14 @@ import { SearchRouteRuntimeProvider, type SearchRouteRuntimeValue } from '@/feat
 import { useSearchController } from '@/features/search/useSearchController';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import type { ReadGateway } from '@/sources/readGateway';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { pressTestIds, pressTexts, act, fireEvent, render, waitFor } from '../render';
 import { createAppStyles } from '@/app/styles';
-import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { testForumUser } from '../../helpers/topicFixtures';
+import { disableYaohuo, disabledTopic, moreAccountServices, moreUtilityServices } from './sourceNavigationFixture';
 
 jest.mock('react-native-webview', () => ({ WebView: () => null }));
 jest.mock('@/features/feed/useFeedController', () => ({ useFeedController: jest.fn() }));
@@ -74,9 +77,6 @@ jest.mock('@/features/more/useBackupStatusController', () => ({
 }));
 jest.mock('@/features/more/useDiagnosticLogController', () => ({
   useDiagnosticLogController: () => ({ diagnosticBusy: false, exportDiagnosticLogFile: jest.fn() })
-}));
-jest.mock('@/features/more/useReaderSettingsController', () => ({
-  useReaderSettingsController: () => ({ updateSettings: jest.fn() })
 }));
 
 function mockManagementEntry(label: string, onPress: () => void) {
@@ -222,20 +222,7 @@ function mockMoreScreen({
 jest.mock('@/features/more/MoreScreen', () => ({ MoreScreen: mockMoreScreen }));
 
 const readerData = createEmptyReaderData();
-const disabledTopicReaderData = {
-  ...readerData,
-  settings: {
-    ...readerData.settings,
-    contentSources: readerData.settings.contentSources.map((preference) =>
-      preference.source === 'yaohuo' ? { ...preference, enabled: false } : preference
-    )
-  }
-};
-const disabledTopic: Topic = createTestTopic('yaohuo', '42', {
-  title: '停用来源主题',
-  createdAt: '2026-01-01T00:00:00.000Z',
-  replyCount: 0
-});
+const disabledTopicReaderData = disableYaohuo(readerData);
 const theme = createTheme(readerData.settings);
 const styles = createAppStyles(
   theme,
@@ -244,29 +231,31 @@ const styles = createAppStyles(
 );
 const topicStateIndex = createTopicListItemStateIndex(readerData);
 const readGateway = {
+  reading: inactiveReading(),
+  getReadingBatch: async () => [],
   getCategories: async () => ({ items: [], errors: {} }),
   getFeed: async () => emptyFeed,
-  getReadPlan: (...[source, operation]: Parameters<ReadGateway['getReadPlan']>) => ({
+  ...testReadAccess((source, operation) => ({
     source,
     operation,
     state: 'ready',
+    sessionEpoch: 0,
+    lane: 'public',
+    transport: 'native-no-cookie',
     cacheScope: 'public:test'
-  })
+  }))
 } as unknown as ReadGateway;
 const emptyFeed: FeedResponse = { items: [], errors: {}, hasMore: false, nextPage: null };
 const sessionViewModels = projectTestAccountSessions(createSiteSessionStates());
 
 const feedRuntime = {
   enabledSources: readerData.settings.contentSources.filter((entry) => entry.enabled).map((entry) => entry.source),
-  enabledSourcesKey: 'v2ex,linuxdo,nodeseek,yaohuo',
   account: {
-    linuxDoVerificationVisible: false,
-    nodeSeekVerificationVisible: false,
-    yaohuoVerificationVisible: false,
+    accountSurfaceActive: false,
     readGateway,
     requestNodeSeekVerification: jest.fn(),
-    sessionEpochs: initialForumSessionEpochs,
     showLinuxDoVerification: jest.fn(),
+    requestYaohuoVerification: jest.fn(() => true),
     showYaohuoLogin: jest.fn()
   },
   catalogCategories: [],
@@ -280,6 +269,8 @@ const searchRuntime = {
   enabledSources: feedRuntime.enabledSources,
   account: {
     ...feedRuntime.account,
+    linuxDoVerificationVisible: false,
+    readGateway,
     reconcileAccountStatus: jest.fn(async () => ({ status: 'stale' as const })),
     sessionViewModels
   },
@@ -288,6 +279,7 @@ const searchRuntime = {
   topicStateIndex
 } as SearchRouteRuntimeValue;
 const libraryRuntime = {
+  readingGateway: readGateway,
   enabledSources: [],
   notify: jest.fn(),
   reader: {
@@ -306,47 +298,14 @@ const moreRuntime = {
       command: (command: Parameters<MoreRouteRuntimeValue['account']['center']['command']>[0]) => {
         if (command.type === 'open-user') pushUserRoute(command.user, command.initialTab);
       },
-      openCredits: (currency: Parameters<MoreRouteRuntimeValue['account']['center']['openCredits']>[0]) => {
-        openNodeSeekCreditsRoute({ identityKey: 'nodeseek:7', userId: '7', currency });
-      },
+      openCredits: openNodeSeekCreditsRoute,
       openLinuxDoStore: jest.fn(),
-      openLinuxDoCredit: () => {
-        openLinuxDoCreditRoute({ identityKey: 'linuxdo:7', userId: '7', username: 'alice' });
-      },
-      linuxDoCredit: {
-        open: jest.fn(async () => undefined),
-        connectSilently: jest.fn(async () => undefined),
-        busy: false
-      } satisfies MoreRouteRuntimeValue['account']['center']['linuxDoCredit'],
-      linuxDoLevel: {
-        refresh: jest.fn(),
-        profile: null,
-        error: '',
-        busy: false
-      } satisfies MoreRouteRuntimeValue['account']['center']['linuxDoLevel'],
-      nodeImageKey: {
-        authorize: jest.fn(),
-        clear: jest.fn(),
-        save: jest.fn(async () => false),
-        authorized: false,
-        saved: false,
-        busy: false
-      },
-      nodeSeek: { checkIn: jest.fn(), observeBoard: jest.fn(), state: { kind: 'idle' }, busy: false }
+      openLinuxDoCredit: openLinuxDoCreditRoute,
+      ...moreAccountServices()
     }
   },
   library: { open: openLibraryRoute },
-  diagnostics: { getCurrentScreen: () => 'more', metadata: {} },
-  notify: jest.fn(),
-  notifications: {},
-  proxy: {},
-  reader: {
-    commit: jest.fn(),
-    data: readerData,
-    importBackup: jest.fn(async () => undefined),
-    exportBackup: jest.fn(async () => '{}')
-  },
-  update: {}
+  ...moreUtilityServices(readerData.settings)
 } as unknown as MoreRouteRuntimeValue;
 
 function FeedTab() {
@@ -415,7 +374,10 @@ function Navigator({
   const [client] = React.useState(
     () => queryClient ?? new QueryClient({ defaultOptions: { queries: { gcTime: 0, retry: false } } })
   );
-  const onReady = useAppDeepLinkNavigation(linking);
+  const onReady = useAppDeepLinkNavigation(linking, undefined, {
+    onDiscourseAuthRedirect: () => undefined,
+    onInitialUrlRead: () => undefined
+  });
   return (
     <QueryClientProvider client={client}>
       <SourceQueryCleanup runtime={feedRuntimeValue} />
@@ -424,20 +386,13 @@ function Navigator({
           moreBadgeState="none"
           navigationTheme={DefaultTheme}
           FeedRouteComponent={FeedTab}
-          getTopicComposerRoute={() => EmptyRoute}
-          getLibraryRoute={() => LibraryTab}
-          getMoreRoute={() => MoreTab}
-          getNotificationDetailRoute={() => EmptyRoute}
-          getNotificationSettingsRoute={() => EmptyRoute}
-          getNotificationsRoute={() => EmptyRoute}
-          getReadingSettingsRoute={() => EmptyRoute}
-          getNetworkSettingsRoute={() => EmptyRoute}
-          getNodeSeekCreditsRoute={() => EmptyRoute}
-          getLinuxDoStoreRoute={() => EmptyRoute}
-          getLinuxDoCreditRoute={() => EmptyRoute}
-          getSearchRoute={() => SearchTab}
-          getTopicRoute={() => TopicScreen}
-          getUserRoute={() => EmptyRoute}
+          loaders={{
+            ...placeholderRoutes(EmptyRoute),
+            Library: () => LibraryTab,
+            more: () => MoreTab,
+            search: () => SearchTab,
+            Topic: () => TopicScreen
+          }}
           styles={styles}
           theme={theme}
           onReady={onReady}
@@ -449,7 +404,7 @@ function Navigator({
 }
 
 function SourceQueryCleanup({ runtime }: { runtime: FeedRouteRuntimeValue }) {
-  useContentSourceQueryCleanup(runtime.enabledSources, runtime.enabledSourcesKey);
+  useContentSourceQueryCleanup(runtime.enabledSources);
   return null;
 }
 
@@ -487,14 +442,38 @@ async function renderNavigatorWithLinking() {
   const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
   const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
   await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-  return {
-    addEventListener,
-    emitUrl: (url: string) => {
-      const [[, onUrl]] = addEventListener.mock.calls;
-      onUrl({ url });
-    },
-    view
+  const emitTopicLink = () => {
+    const [[, onUrl]] = addEventListener.mock.calls;
+    onUrl({ url: disabledTopic.url });
   };
+  const openLinkedTopic = () => {
+    emitTopicLink();
+    expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+  };
+  return { addEventListener, openLinkedTopic, emitTopicLink, view };
+}
+
+async function withLinkedList(
+  screen: 'feed' | 'search',
+  run: (context: Awaited<ReturnType<typeof renderNavigatorWithLinking>>) => Promise<void>
+) {
+  mockRealListScreen = screen;
+  if (screen === 'feed') mockUseRealFeedController();
+  else mockUseRealSearchController();
+  const context = await renderNavigatorWithLinking();
+  try {
+    await run(context);
+  } finally {
+    await context.view.unmount();
+  }
+}
+
+async function expectSourcesOpen(view: Awaited<ReturnType<typeof render>>) {
+  await waitFor(() => {
+    expect(navigationRef.getCurrentRoute()?.name).toBe('more');
+    expect(view.getByText('内容源面板已展开')).toBeTruthy();
+  });
+  await waitFor(() => expect(navigationRef.getCurrentRoute()?.params).toEqual({}));
 }
 
 describe('content-source management navigation', () => {
@@ -545,9 +524,9 @@ describe('content-source management navigation', () => {
           destination === 'user'
             ? account.center.command({ type: 'open-user', user })
             : destination === 'credits'
-              ? account.center.openCredits('coin')
+              ? account.center.openCredits({ userId: '7', currency: 'coin' })
               : destination === 'ldc'
-                ? account.center.openLinuxDoCredit()
+                ? account.center.openLinuxDoCredit({ userId: '7' })
                 : library.open('favorites');
         await act(() => {
           open();
@@ -645,7 +624,7 @@ describe('content-source management navigation', () => {
       const measure = jest
         .spyOn(nativeHostMocks.view, 'measureInWindow')
         .mockImplementation((callback) => callback(40, 200, 180, 36));
-      const { emitUrl, view } = await renderNavigatorWithLinking();
+      const { openLinkedTopic, view } = await renderNavigatorWithLinking();
       const systemBack = () =>
         [...handlers]
           .reverse()
@@ -658,8 +637,7 @@ describe('content-source management navigation', () => {
         await waitFor(() => expect(isExpanded()).toBe(true));
 
         await act(async () => {
-          emitUrl(disabledTopic.url);
-          expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+          openLinkedTopic();
           expect(systemBack()).toBe(true);
         });
         expect(navigationRef.getCurrentRoute()?.name).toBe('more');
@@ -699,11 +677,7 @@ describe('content-source management navigation', () => {
 
     await fireEvent.press(view.getByLabelText(`${label}管理内容源`));
 
-    await waitFor(() => {
-      expect(navigationRef.getCurrentRoute()?.name).toBe('more');
-      expect(view.getByText('内容源面板已展开')).toBeTruthy();
-    });
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.params).toEqual({}));
+    await expectSourcesOpen(view);
     await fireEvent.press(view.getByLabelText('收起内容源'));
     if (tab === 'library') {
       await act(async () => navigationRef.navigate('Library'));
@@ -786,7 +760,9 @@ describe('content-source management navigation', () => {
 
     async function openHome(getFeed: ReadGateway['getFeed']) {
       const runtime = { ...feedRuntime, account: { ...feedRuntime.account, readGateway: { ...readGateway, getFeed } } };
-      return render(<Navigator feedRuntimeValue={runtime} queryClient={client} />);
+      const view = await render(<Navigator feedRuntimeValue={runtime} queryClient={client} />);
+      await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
+      return view;
     }
 
     it.each([
@@ -803,7 +779,6 @@ describe('content-source management navigation', () => {
           .mockResolvedValueOnce({ items: [second], errors: {}, hasMore: true, nextPage: 3, nextCursor: 'continue' })
           .mockResolvedValue({ ...emptyFeed, items: [latest] });
         const view = await openHome(getFeed);
-        await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
         await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
         await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
         mockFeedOffset = offset;
@@ -832,7 +807,6 @@ describe('content-source management navigation', () => {
         .mockReturnValueOnce(delayed.promise)
         .mockResolvedValue({ ...emptyFeed, items: [second] });
       const view = await openHome(getFeed);
-      await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
       await backgroundFor(31 * minute);
       expect(getFeed).toHaveBeenCalledTimes(2);
       expect(view.getByText(first.title)).toBeTruthy();
@@ -852,7 +826,6 @@ describe('content-source management navigation', () => {
         .mockRejectedValueOnce(new Error('offline'))
         .mockResolvedValue({ ...emptyFeed, items: [latest] });
       const view = await openHome(getFeed);
-      await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
       await fireEvent.press(view.getByTestId('feed-test-select-v2ex'));
       await waitFor(() =>
         expect(client.getQueryCache().find({ queryKey: ['forum', 'v2ex', 'feed'], exact: false })?.state.status).toBe(
@@ -895,13 +868,10 @@ describe('content-source management navigation', () => {
       ...feedRuntime,
       account: { ...feedRuntime.account, readGateway: { ...readGateway, getFeed } }
     };
-    const { enabledSources, enabledSourcesKey } = projectContentSourcePreferences(
-      disabledTopicReaderData.settings.contentSources
-    );
+    const { enabledSources } = projectContentSourcePreferences(disabledTopicReaderData.settings.contentSources);
     const disabledRuntime = {
       ...initialRuntime,
       enabledSources,
-      enabledSourcesKey,
       reader: { data: disabledTopicReaderData, loaded: true }
     };
     const view = await render(<Navigator feedRuntimeValue={initialRuntime} />);
@@ -980,24 +950,14 @@ describe('content-source management navigation', () => {
 
     await fireEvent.press(view.getByLabelText('管理内容源'));
 
-    await waitFor(() => {
-      expect(navigationRef.getCurrentRoute()?.name).toBe('more');
-      expect(view.getByText('内容源面板已展开')).toBeTruthy();
-    });
-    await waitFor(() => expect(navigationRef.getCurrentRoute()?.params).toEqual({}));
+    await expectSourcesOpen(view);
   });
 
   it.each([true, false])('changes Feed source only for a focused tab press (leave: %s)', async (leave) => {
-    mockRealListScreen = 'feed';
-    mockUseRealFeedController();
-    const { emitUrl, view } = await renderNavigatorWithLinking();
-    try {
+    await withLinkedList('feed', async ({ openLinkedTopic, view }) => {
       expect(view.getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
       await act(async () => {
-        if (leave) {
-          emitUrl(disabledTopic.url);
-          expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
-        }
+        if (leave) openLinkedTopic();
         await fireEvent.press(view.getByTestId('feed-source-v2ex', { includeHiddenElements: true }));
       });
       if (leave) await act(() => navigationRef.goBack());
@@ -1007,18 +967,13 @@ describe('content-source management navigation', () => {
         await fireEvent.press(view.getByTestId('feed-source-v2ex'));
         expect(view.getByTestId('feed-source-v2ex').props.accessibilityState).toMatchObject({ selected: true });
       }
-    } finally {
-      await view.unmount();
-    }
+    });
   });
 
   it.each(['open', 'queued-option'] as const)(
     'retires a %s feed filter menu when a warm link opens a topic',
     async (mode) => {
-      mockRealListScreen = 'feed';
-      mockUseRealFeedController();
-      const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
-      try {
+      await withLinkedList('feed', async ({ addEventListener, emitTopicLink, view }) => {
         await pressTestIds(view, 'feed-source-v2ex', 'feed-list-filter');
         await fireEvent.press(view.getByLabelText('最新'));
         await fireEvent.press(view.getByTestId('feed-list-filter'));
@@ -1026,7 +981,7 @@ describe('content-source management navigation', () => {
 
         expect(addEventListener).toHaveBeenCalledTimes(1);
         await act(async () => {
-          emitUrl(disabledTopic.url);
+          emitTopicLink();
           if (mode === 'queued-option') {
             expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
             await fireEvent.press(view.getByLabelText('最热', { includeHiddenElements: true }));
@@ -1041,19 +996,14 @@ describe('content-source management navigation', () => {
         await fireEvent.press(view.getByTestId('feed-list-filter'));
         await fireEvent.press(view.getByLabelText('最热'));
         expect(view.getByTestId('feed-list-filter').props.accessibilityValue).toEqual({ text: '最热' });
-      } finally {
-        await view.unmount();
-      }
+      });
     }
   );
 
   it.each(['open', 'queued-apply'] as const)(
     'retires a %s search filter draft when a warm link opens a topic',
     async (mode) => {
-      mockRealListScreen = 'search';
-      mockUseRealSearchController();
-      const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
-      try {
+      await withLinkedList('search', async ({ addEventListener, emitTopicLink, view }) => {
         await pressTestIds(view, 'main-tab-search', 'search-source-v2ex');
         await fireEvent.changeText(view.getByPlaceholderText('输入关键词'), '回到搜索');
         await fireEvent.press(view.getByTestId('search-filter-trigger'));
@@ -1068,7 +1018,7 @@ describe('content-source management navigation', () => {
 
         expect(addEventListener).toHaveBeenCalledTimes(1);
         await act(async () => {
-          emitUrl(disabledTopic.url);
+          emitTopicLink();
           if (mode === 'queued-apply') {
             expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
             await fireEvent.press(view.getByText('确认筛选', { includeHiddenElements: true }));
@@ -1083,9 +1033,7 @@ describe('content-source management navigation', () => {
         await fireEvent.press(view.getByLabelText('打开搜索筛选，当前相关'));
         expect(view.getByRole('radio', { name: '相关', checked: true })).toBeTruthy();
         expect(view.queryByTestId('search-filter-node-query')).toBeNull();
-      } finally {
-        await view.unmount();
-      }
+      });
     }
   );
 
@@ -1102,7 +1050,7 @@ describe('content-source management navigation', () => {
     const saved = '已有搜索';
     const query = '新搜索';
     await AsyncStorage.setItem(historyKey, JSON.stringify([saved]));
-    const { emitUrl, view } = await renderNavigatorWithLinking();
+    const { openLinkedTopic, view } = await renderNavigatorWithLinking();
     try {
       await fireEvent.press(view.getByTestId('main-tab-search'));
       await fireEvent(view.getByTestId('search-screen'), 'layout', {
@@ -1112,10 +1060,7 @@ describe('content-source management navigation', () => {
       if (action === 'submit') await fireEvent.changeText(view.getByPlaceholderText('输入关键词'), query);
 
       await act(async () => {
-        if (leave) {
-          emitUrl(disabledTopic.url);
-          expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
-        }
+        if (leave) openLinkedTopic();
         if (action === 'submit') {
           await fireEvent(view.getByPlaceholderText('输入关键词', { includeHiddenElements: true }), 'submitEditing', {
             nativeEvent: { text: query }
@@ -1143,45 +1088,31 @@ describe('content-source management navigation', () => {
   });
 
   it.each([true, false])('selects the search source only while focused (leave: %s)', async (leave) => {
-    mockRealListScreen = 'search';
-    mockUseRealSearchController();
-    const { emitUrl, view } = await renderNavigatorWithLinking();
-    try {
+    await withLinkedList('search', async ({ openLinkedTopic, view }) => {
       await fireEvent.press(view.getByTestId('main-tab-search'));
       expect(view.getByTestId('search-source-all').props.accessibilityState.selected).toBe(true);
       await act(async () => {
-        if (leave) {
-          emitUrl(disabledTopic.url);
-          expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
-        }
+        if (leave) openLinkedTopic();
         await fireEvent.press(view.getByTestId('search-source-v2ex', { includeHiddenElements: true }));
       });
       if (leave) await act(() => navigationRef.goBack());
       expect(view.getByTestId('search-source-v2ex').props.accessibilityState.selected).toBe(!leave);
       expect(view.getByTestId('search-source-all').props.accessibilityState.selected).toBe(leave);
-    } finally {
-      await view.unmount();
-    }
+    });
   });
 
   it('keeps the selected feed reading filter when a tap arrives after a warm link opens a topic', async () => {
-    mockRealListScreen = 'feed';
-    mockUseRealFeedController();
-    const { emitUrl, view } = await renderNavigatorWithLinking();
-    try {
+    await withLinkedList('feed', async ({ openLinkedTopic, view }) => {
       expect(view.getByLabelText('未读')).toBeTruthy();
       await act(async () => {
-        emitUrl(disabledTopic.url);
-        expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        openLinkedTopic();
         await fireEvent.press(view.getByLabelText('未读', { includeHiddenElements: true }));
       });
       await act(() => navigationRef.goBack());
       expect(view.queryByLabelText('未读，已选择')).toBeNull();
       await fireEvent.press(view.getByLabelText('未读'));
       expect(view.getByLabelText('未读，已选择')).toBeTruthy();
-    } finally {
-      await view.unmount();
-    }
+    });
   });
 
   it('discards a queued library category select after a warm link opens a topic', async () => {
@@ -1190,7 +1121,7 @@ describe('content-source management navigation', () => {
     const measure = jest
       .spyOn(nativeHostMocks.view, 'measureInWindow')
       .mockImplementation((callback) => callback(40, 200, 180, 44));
-    const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
+    const { addEventListener, openLinkedTopic, view } = await renderNavigatorWithLinking();
     try {
       await act(() => {
         openLibraryRoute('favorites');
@@ -1202,8 +1133,7 @@ describe('content-source management navigation', () => {
 
       expect(addEventListener).toHaveBeenCalledTimes(1);
       await act(async () => {
-        emitUrl(disabledTopic.url);
-        expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        openLinkedTopic();
         await fireEvent.press(view.getByRole('menuitem', { name: '问与答', includeHiddenElements: true }));
       });
       expect(view.queryByLabelText('关闭分类菜单', { includeHiddenElements: true })).toBeNull();
@@ -1212,7 +1142,7 @@ describe('content-source management navigation', () => {
       expect(view.getByTestId('library-category-menu-button').props.accessibilityLabel).toBe(categoryLabel);
       await fireEvent.press(view.getByLabelText(categoryLabel));
       await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-      expect(view.getByLabelText('分类：问与答')).toBeTruthy();
+      await waitFor(() => expect(view.getByLabelText('分类：问与答')).toBeTruthy());
     } finally {
       measure.mockRestore();
       await view.unmount();
@@ -1247,7 +1177,7 @@ describe('content-source management navigation', () => {
       const commit = jest.mocked(reader.commit);
       commit.mockClear();
       const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => {});
-      const { emitUrl, view } = await renderNavigatorWithLinking();
+      const { emitTopicLink, view } = await renderNavigatorWithLinking();
       const requestConfirmation = async () => {
         await fireEvent.press(view.getByLabelText(button));
         const confirm = alert.mock.calls.at(-1)?.[2]?.find((item) => item.style === 'destructive')?.onPress;
@@ -1261,7 +1191,7 @@ describe('content-source management navigation', () => {
         await waitFor(() => expect(view.getByLabelText(button)).toBeTruthy());
         const previousConfirm = await requestConfirmation();
 
-        await act(async () => emitUrl(disabledTopic.url));
+        await act(async () => emitTopicLink());
         await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Topic'));
         await act(() => previousConfirm());
         expect(commit).not.toHaveBeenCalled();
@@ -1297,13 +1227,12 @@ describe('content-source management navigation', () => {
     });
     const commit = jest.mocked(libraryRuntimeWithSources.reader.commit);
     commit.mockClear();
-    const { emitUrl, view } = await renderNavigatorWithLinking();
+    const { openLinkedTopic, view } = await renderNavigatorWithLinking();
     try {
       await act(() => openLibraryRoute('history'));
       await waitFor(() => expect(view.getByLabelText('删除')).toBeTruthy());
       await act(async () => {
-        emitUrl(disabledTopic.url);
-        expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        openLinkedTopic();
         await fireEvent.press(view.getByLabelText('删除', { includeHiddenElements: true }));
       });
       expect(commit).not.toHaveBeenCalled();

@@ -19,6 +19,14 @@ import type { CredentialSite } from '@/domain/session/sessionContracts';
 
 const secureStore = SecureStore as typeof SecureStore & { __store: Map<string, string> };
 
+function credential(prefix: string) {
+  return { account: prefix + '-account', password: prefix + '-password' };
+}
+
+function storedSummary() {
+  return JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!);
+}
+
 function seedLegacyCredential() {
   secureStore.__store.set(
     'site-login-credential.nodeseek.summary',
@@ -34,8 +42,7 @@ function seedLegacyCredential() {
     JSON.stringify({
       version: 1,
       site: 'nodeseek',
-      account: 'legacy-account',
-      password: 'legacy-password',
+      ...credential('legacy'),
       updatedAt: 1
     })
   );
@@ -68,10 +75,7 @@ describe('credential vault', () => {
   it('isolates all three sites and keeps summaries free of accounts and passwords', async () => {
     const sites: CredentialSite[] = ['nodeseek', 'linuxdo', 'yaohuo'];
     for (const site of sites) {
-      await credentialVault.save(site, {
-        account: `${site}-private-account`,
-        password: `${site}-private-password`
-      });
+      await credentialVault.save(site, credential(site + '-private'));
     }
 
     for (const site of sites) {
@@ -115,33 +119,22 @@ describe('credential vault', () => {
   it('continues to read credentials saved before value slots were introduced', async () => {
     seedLegacyCredential();
 
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
-      account: 'legacy-account',
-      password: 'legacy-password'
-    });
+    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('legacy'));
   });
 
   it('requires explicit confirmation before falling back to device encryption', async () => {
     vi.mocked(SecureStore.canUseBiometricAuthentication).mockReturnValue(false);
 
-    await expect(
-      credentialVault.save('linuxdo', {
-        account: 'alice',
-        password: 'secret'
-      })
-    ).rejects.toMatchObject({
+    const input = { account: 'alice', password: 'secret' };
+    await expect(credentialVault.save('linuxdo', { ...input })).rejects.toMatchObject({
       code: 'biometric-unavailable',
       message: '当前设备无法使用用户身份认证，请确认后再使用本机加密保存'
     });
     expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
 
-    await expect(
-      credentialVault.save('linuxdo', {
-        account: 'alice',
-        password: 'secret',
-        allowUnprotected: true
-      })
-    ).resolves.toMatchObject({ protection: 'device' });
+    await expect(credentialVault.save('linuxdo', { ...input, allowUnprotected: true })).resolves.toMatchObject({
+      protection: 'device'
+    });
     expect(SecureStore.setItemAsync).toHaveBeenCalledWith(
       'site-login-credential.linuxdo.value.0',
       expect.any(String),
@@ -207,62 +200,39 @@ describe('credential vault', () => {
   it('removes a partially written secret when summary persistence fails', async () => {
     failSummaryWrite('summary write failed');
 
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'private-account',
-        password: 'private-password'
-      })
-    ).rejects.toThrow('summary write failed');
+    await expect(credentialVault.save('nodeseek', credential('private'))).rejects.toThrow('summary write failed');
 
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
     expect(secureStore.__store.has('site-login-credential.nodeseek.summary')).toBe(false);
   });
 
   it('preserves the previous credential when an update fails before switching slots', async () => {
-    await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
+    await credentialVault.save('nodeseek', credential('old'));
     vi.mocked(SecureStore.setItemAsync)
       .mockImplementationOnce(storeValue)
       .mockRejectedValueOnce(new Error('summary write failed'));
 
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'new-account',
-        password: 'new-password'
-      })
-    ).rejects.toThrow('summary write failed');
+    await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('summary write failed');
 
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
-      account: 'old-account',
-      password: 'old-password'
-    });
+    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('old'));
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.1')).toBe(false);
   });
 
   it('commits an update and retries old-slot cleanup without reporting a false failure', async () => {
-    await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
+    await credentialVault.save('nodeseek', credential('old'));
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('cleanup failed'));
 
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'new-account',
-        password: 'new-password'
-      })
-    ).resolves.toMatchObject({ state: 'saved' });
+    await expect(credentialVault.save('nodeseek', credential('new'))).resolves.toMatchObject({ state: 'saved' });
 
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).toMatchObject({
+    expect(storedSummary()).toMatchObject({
       slot: 1,
       cleanupSlots: [0]
     });
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(true);
 
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
-      account: 'new-account',
-      password: 'new-password'
-    });
+    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('new'));
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).not.toHaveProperty(
-      'cleanupSlots'
-    );
+    expect(storedSummary()).not.toHaveProperty('cleanupSlots');
   });
 
   it('retains every pending cleanup across consecutive updates', async () => {
@@ -277,7 +247,7 @@ describe('credential vault', () => {
     await credentialVault.save('nodeseek', { account: 'account-1', password: 'password-1' });
     await credentialVault.save('nodeseek', { account: 'account-2', password: 'password-2' });
 
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).toMatchObject({
+    expect(storedSummary()).toMatchObject({
       slot: 1,
       cleanupSlots: ['legacy', 0]
     });
@@ -286,9 +256,9 @@ describe('credential vault', () => {
   });
 
   it('retains pending cleanup when the active credential becomes invalidated', async () => {
-    await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
+    await credentialVault.save('nodeseek', credential('old'));
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('cleanup failed'));
-    await credentialVault.save('nodeseek', { account: 'new-account', password: 'new-password' });
+    await credentialVault.save('nodeseek', credential('new'));
     secureStore.__store.delete('site-login-credential.nodeseek.value.1');
     vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
       if (key === 'site-login-credential.nodeseek.value.0' || key === 'site-login-credential.nodeseek.value.1') {
@@ -299,7 +269,7 @@ describe('credential vault', () => {
 
     await expect(credentialVault.readForFill('nodeseek')).rejects.toMatchObject({ code: 'invalidated' });
 
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).toMatchObject({
+    expect(storedSummary()).toMatchObject({
       state: 'invalidated',
       cleanupSlots: [0, 1]
     });
@@ -310,23 +280,16 @@ describe('credential vault', () => {
     });
     await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'invalidated' });
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(false);
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).not.toHaveProperty(
-      'cleanupSlots'
-    );
+    expect(storedSummary()).not.toHaveProperty('cleanupSlots');
   });
 
   it('keeps invalidated metadata when rollback cannot delete the secret', async () => {
     failSummaryWrite('summary write failed');
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('cleanup failed'));
 
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'private-account',
-        password: 'private-password'
-      })
-    ).rejects.toThrow('清理未完成');
+    await expect(credentialVault.save('nodeseek', credential('private'))).rejects.toThrow('清理未完成');
 
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).toMatchObject({
+    expect(storedSummary()).toMatchObject({
       state: 'invalidated',
       cleanupSlots: [0]
     });
@@ -335,31 +298,21 @@ describe('credential vault', () => {
   });
 
   it('tracks a staged update when switching the summary and rollback cleanup both fail', async () => {
-    await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
+    await credentialVault.save('nodeseek', credential('old'));
     failSummaryWrite('summary switch failed');
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('rollback cleanup failed'));
 
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'new-account',
-        password: 'new-password'
-      })
-    ).rejects.toThrow('清理未完成');
+    await expect(credentialVault.save('nodeseek', credential('new'))).rejects.toThrow('清理未完成');
 
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).toMatchObject({
+    expect(storedSummary()).toMatchObject({
       slot: 0,
       cleanupSlots: [1]
     });
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.1')).toBe(true);
 
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
-      account: 'old-account',
-      password: 'old-password'
-    });
+    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('old'));
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.1')).toBe(false);
-    expect(JSON.parse(secureStore.__store.get('site-login-credential.nodeseek.summary')!)).not.toHaveProperty(
-      'cleanupSlots'
-    );
+    expect(storedSummary()).not.toHaveProperty('cleanupSlots');
   });
 
   it('serializes cleanup metadata writes with a concurrent save', async () => {
@@ -380,8 +333,7 @@ describe('credential vault', () => {
       JSON.stringify({
         version: 1,
         site: 'nodeseek',
-        account: 'old-account',
-        password: 'old-password',
+        ...credential('old'),
         updatedAt: 1
       })
     );
@@ -396,7 +348,7 @@ describe('credential vault', () => {
 
     const loading = credentialVault.getSummary('nodeseek');
     await vi.waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalledTimes(1));
-    const saving = credentialVault.save('nodeseek', { account: 'new-account', password: 'new-password' });
+    const saving = credentialVault.save('nodeseek', credential('new'));
     await Promise.resolve();
     expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
 
@@ -404,10 +356,7 @@ describe('credential vault', () => {
     await loading;
     await saving;
 
-    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
-      account: 'new-account',
-      password: 'new-password'
-    });
+    await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject(credential('new'));
   });
 
   it('deletes an orphaned value even when its summary is missing', async () => {
@@ -440,19 +389,11 @@ describe('credential vault', () => {
     expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(true);
   });
 
-  it('rejects empty and oversized values before writing', async () => {
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: ' ',
-        password: 'secret'
-      })
-    ).rejects.toMatchObject({ code: 'invalid-input' });
-    await expect(
-      credentialVault.save('nodeseek', {
-        account: 'alice',
-        password: '密'.repeat(1000)
-      })
-    ).rejects.toMatchObject({ code: 'invalid-input' });
+  it.each([
+    ['empty account', { account: ' ', password: 'secret' }],
+    ['oversized password', { account: 'alice', password: '密'.repeat(1000) }]
+  ] as const)('rejects an %s before writing', async (_case, input) => {
+    await expect(credentialVault.save('nodeseek', input)).rejects.toMatchObject({ code: 'invalid-input' });
     expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
   });
 });

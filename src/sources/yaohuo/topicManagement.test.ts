@@ -1,3 +1,4 @@
+import { prepareRequestToSend } from '@/platform/network/request';
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 import {
@@ -32,6 +33,7 @@ const reply = (url: string) => new Response(null, { status: 302, headers: { Loca
 function scenario(...responses: Response[]) {
   const calls: { url: string; init: RequestInit }[] = [];
   const fetcher: Fetcher = async (url, init = {}) => {
+    prepareRequestToSend(init);
     calls.push({ url, init });
     const response = responses.shift();
     if (!response) throw Error('Unexpected request');
@@ -40,7 +42,12 @@ function scenario(...responses: Response[]) {
   return {
     calls,
     run: (target: YaohuoTopicOperation, password?: string) =>
-      submitYaohuoTopicOperation(target, password, { fetcher, userAgent: 'test', authorId: '42' })
+      submitYaohuoTopicOperation(target, password, {
+        fetcher,
+        userAgent: 'test',
+        authorId: '42',
+        assertCurrent: () => {}
+      })
   };
 }
 
@@ -54,7 +61,7 @@ describe('Yaohuo native owner actions (WRITE-07)', () => {
       const response = new Response(url === managementUrl ? managementHtml() : passwordForm(url));
       return Object.defineProperty(response, 'url', { value: actual });
     };
-    const options = { fetcher, userAgent: 'test', authorId: '42' };
+    const options = { fetcher, userAgent: 'test', authorId: '42', assertCurrent: () => {} };
     expect(await loadYaohuoTopicManagement(managementPage, '42', options)).toEqual([end.action, del.action]);
     for (const target of [end, del])
       expect(await submitYaohuoTopicOperation(target, undefined, options)).toBe('password');

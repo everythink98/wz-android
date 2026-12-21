@@ -4,7 +4,8 @@ import { compatibleImageRequestIdentity } from './compatibleImageSources';
 
 const OriginalImageUpgradeContext = createContext(true);
 const MAX_DISPLAY_REVISIONS = 512;
-const displayRevisions = new Map<string, number>();
+// A count can restart at one after eviction. The record identifies the actual successful display.
+const displayRevisions = new Map<string, Readonly<{ revision: number }>>();
 const displayListeners = new Map<string, Set<() => void>>();
 
 function pruneDisplayRevisions() {
@@ -24,12 +25,11 @@ function pruneDisplayRevisions() {
 }
 
 function promoteDisplayRevision(identity: string) {
-  const revision = displayRevisions.get(identity) || 0;
-  if (revision) {
+  const display = displayRevisions.get(identity);
+  if (display) {
     displayRevisions.delete(identity);
-    displayRevisions.set(identity, revision);
+    displayRevisions.set(identity, display);
   }
-  return revision;
 }
 
 export function OriginalImageUpgradeBoundary({ children, enabled }: { children: ReactNode; enabled: boolean }) {
@@ -54,9 +54,9 @@ export function markOriginalImageDisplayed(identity: string) {
     return;
   }
   const alreadyOverCapacity = displayRevisions.size > MAX_DISPLAY_REVISIONS;
-  const revision = (displayRevisions.get(identity) || 0) + 1;
+  const revision = originalImageDisplayRevision(identity) + 1;
   displayRevisions.delete(identity);
-  displayRevisions.set(identity, revision);
+  displayRevisions.set(identity, { revision });
   // An over-capacity map contains only subscribed identities; only this update can introduce an unprotected one.
   if (alreadyOverCapacity) {
     if (!displayListeners.has(identity)) displayRevisions.delete(identity);
@@ -66,8 +66,12 @@ export function markOriginalImageDisplayed(identity: string) {
   displayListeners.get(identity)?.forEach((listener) => listener());
 }
 
+export function lastOriginalImageDisplay(identity: string) {
+  return displayRevisions.get(identity);
+}
+
 export function originalImageDisplayRevision(identity: string) {
-  return identity ? displayRevisions.get(identity) || 0 : 0;
+  return lastOriginalImageDisplay(identity)?.revision ?? 0;
 }
 
 export function subscribeOriginalImageIdentity(identity: string, listener: () => void) {

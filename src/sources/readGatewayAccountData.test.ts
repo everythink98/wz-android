@@ -1,3 +1,5 @@
+import { inactiveReadingDependencies } from '../../tests/helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { describe, expect, it, vi } from 'vitest';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { browserFetchIntentFromInit, withNativeForumReadIntent } from '@/platform/network/browserFetchIntent';
@@ -39,16 +41,33 @@ const session = (overrides: Partial<SessionRuntimeSnapshot> = {}) =>
     ...overrides
   });
 
+function accountGateway(
+  fetcher: Fetcher,
+  options: {
+    anonymousFetcher?: Fetcher;
+    snapshot?: () => SessionRuntimeSnapshot;
+    userAgent?: string;
+  } = {}
+) {
+  return createReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
+    fetcher,
+    anonymousFetcher: options.anonymousFetcher ?? fetcher,
+    nodeSeekUserAgent: () => options.userAgent ?? 'test',
+    readSessionRuntimeSnapshot: options.snapshot ?? (() => session())
+  });
+}
+
 describe('managed private account data', () => {
   it('uses managed transport and the business User request owner for income records', async () => {
     const fetcher = vi.fn<Fetcher>(async () => Response.json({ success: true, data: [], total: 0 }));
     const anonymousFetcher = vi.fn();
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher,
-      nodeSeekUserAgent: () => 'test-UA',
-      readSessionRuntimeSnapshot: () => session()
-    });
+    const gateway = accountGateway(fetcher, { anonymousFetcher, userAgent: 'test-UA' });
     expect(
       await gateway.getNodeSeekCredits({ userId: '7' }, { plan: gateway.getReadPlan('nodeseek', 'account-data') })
     ).toMatchObject({
@@ -67,12 +86,7 @@ describe('managed private account data', () => {
   it('reads the private Stardust keyset ledger with the shared User transport and captured scope', async () => {
     const fetcher = vi.fn<Fetcher>(async () => Response.json(stardustPayload));
     const anonymousFetcher = vi.fn();
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => session()
-    });
+    const gateway = accountGateway(fetcher, { anonymousFetcher });
     expect(
       await gateway.getNodeSeekStardustCredits(
         { userId: '7', beforeId: 100 },
@@ -97,12 +111,7 @@ describe('managed private account data', () => {
     const fetcher = textFetcher(
       '<div class="myfile-page"><span class="chip-id">ID:7</span><span class="user-nickname">alice</span></div>'
     );
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher: fetcher,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => session({ source: 'yaohuo', identityKey: 'yaohuo:7' })
-    });
+    const gateway = accountGateway(fetcher, { snapshot: () => session({ source: 'yaohuo', identityKey: 'yaohuo:7' }) });
     expect(await gateway.getYaohuoAccountOverview({ userId: '7' })).toMatchObject({ source: 'yaohuo', userId: '7' });
     expect(browserFetchIntentFromInit(fetcher.mock.calls[0]?.[1])).toEqual({ owner: 'user', priority: 'foreground' });
   });
@@ -110,17 +119,12 @@ describe('managed private account data', () => {
   it.each([
     { authenticated: false, identityKey: 'nodeseek:anonymous', identityTrust: 'none' as const },
     { identityTrust: 'unknown' as const },
-    { authSurfaceOpen: true },
+    { sessionTransitionPending: true },
     { sourceEnabled: false }
   ])('blocks a private board without sending a public fallback: %j', async (state) => {
     const fetcher = vi.fn();
     const anonymousFetcher = vi.fn();
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => session(state)
-    });
+    const gateway = accountGateway(fetcher, { anonymousFetcher, snapshot: () => session(state) });
     await expect(gateway.getNodeSeekAttendanceBoard({ userId: '7' })).rejects.toBeInstanceOf(Error);
     await expect(gateway.getNodeSeekStardustCredits({ userId: '7' })).rejects.toBeInstanceOf(Error);
     expect(fetcher).not.toHaveBeenCalled();
@@ -129,12 +133,7 @@ describe('managed private account data', () => {
 
   it('rejects stale cached scope and a different requested account before sending', async () => {
     const fetcher = vi.fn();
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher: fetcher,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => session()
-    });
+    const gateway = accountGateway(fetcher);
     await expect(
       gateway.getNodeSeekCredits(
         { userId: '7' },
@@ -157,12 +156,7 @@ describe('managed private account data', () => {
     async (currency) => {
       let current = session();
       const fetcher = vi.fn();
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        nodeSeekUserAgent: () => 'test',
-        readSessionRuntimeSnapshot: () => current
-      });
+      const gateway = accountGateway(fetcher, { snapshot: () => current });
       const request =
         currency === 'coin'
           ? gateway.getNodeSeekCredits({ userId: '7' })
@@ -194,9 +188,14 @@ describe('managed private account data', () => {
       return nativeFetcher(input, prepareRequestToSend(withNativeForumReadIntent(input, init)));
     };
     const gateway = createReadGateway({
+      ...inactiveReadingDependencies(),
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
+      pendingLinuxDoReadRecheck: () => undefined,
+      beforeRequest: async () => undefined,
       fetcher: networkProxyFetcher,
       anonymousFetcher: nativeFetcher,
-      getEnabledSources: () => (sourceEnabled ? ['nodeseek'] : []),
+      getVisibleContentSources: () => (sourceEnabled ? ['nodeseek'] : []),
       nodeSeekUserAgent: () => 'test',
       readSessionRuntimeSnapshot: () => current
     });
@@ -211,7 +210,7 @@ describe('managed private account data', () => {
     expect(nativeFetcher).not.toHaveBeenCalled();
     if (change === 'identity') current = session({ identityKey: 'nodeseek:8' });
     if (change === 'epoch') current = session({ sessionEpoch: 5 });
-    if (change === 'auth-surface') current = session({ authSurfaceOpen: true });
+    if (change === 'auth-surface') current = session({ sessionTransitionPending: true });
     if (change === 'source-disabled') {
       sourceEnabled = false;
       current = session({ sourceEnabled: false });
@@ -243,12 +242,7 @@ describe('managed private account data', () => {
         };
         return response;
       });
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        nodeSeekUserAgent: () => 'test',
-        readSessionRuntimeSnapshot: () => current
-      });
+      const gateway = accountGateway(fetcher, { snapshot: () => current });
       await expect(
         currency === 'coin'
           ? gateway.getNodeSeekCredits({ userId: '7' })
@@ -264,12 +258,7 @@ describe('managed private account data', () => {
       headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' }
     });
     const anonymousFetcher = vi.fn();
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: () => session()
-    });
+    const gateway = accountGateway(fetcher, { anonymousFetcher });
     await expect(gateway.getNodeSeekStardustCredits({ userId: '7' })).rejects.toMatchObject({
       source: 'nodeseek',
       reason: 'cloudflare'

@@ -24,6 +24,7 @@ vi.mock('expo-blur', () => ({ BlurTargetView: 'BlurTargetView', BlurView: 'BlurV
 vi.mock('react-native-safe-area-context', () => ({ SafeAreaInsetsContext: null }));
 
 vi.mock('react-native', () => ({
+  PixelRatio: { get: () => 410 / 160 },
   Platform: {
     OS: 'android',
     select: (options: Record<string, unknown>) => options.android ?? options.default
@@ -145,6 +146,15 @@ describe('Android reader theme safety rails', () => {
     expect(styles.appearanceChoiceRow.minHeight).toBeGreaterThanOrEqual(48);
     expect(styles.appearanceDropdownItem.minHeight).toBeGreaterThanOrEqual(48);
     expect(styles.appearanceSlider.height).toBeGreaterThanOrEqual(48);
+  });
+
+  it('keeps the entire content-source drag target inside the row at 410 dpi (MORE-05)', () => {
+    const styles = createMoreScreenStyles(createTheme(settings), settings);
+    const scale = 410 / 160;
+    const inset = styles.morePageInset.paddingHorizontal + styles.contentSourceRow.marginHorizontal;
+    expect(inset * scale).toBe(62);
+    expect(styles.contentSourceDragHandle.width * scale).toBeGreaterThanOrEqual(123);
+    expect(styles.contentSourceDragHandle.height * scale).toBeGreaterThanOrEqual(123);
   });
 
   it('applies reader type scale and link color to notification content', () => {

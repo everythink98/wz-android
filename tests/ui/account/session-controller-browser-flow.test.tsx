@@ -1,3 +1,4 @@
+import { queryPlan } from '../../helpers/readPlans';
 import { casePairs } from '../../helpers/casePairs';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -44,20 +45,36 @@ jest.mock('@/platform/network/networkProxy', () => ({
     mockRecoverReadNetworkRuntime(source, expectedGeneration, options)
 }));
 
+function challengeResponse() {
+  return new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+}
+
+function sessionDefaults(defaultFetcher: typeof fetch) {
+  return {
+    refreshAnonymousUserAgent: async () => undefined,
+    onSiteSessionEvent: () => true,
+    commitLinuxDoWebViewUserAgent: jest.fn(),
+    commitNodeSeekWebViewUserAgent: jest.fn(),
+    defaultFetcher,
+    forumSessionEpochsRef: { current: initialForumSessionEpochs },
+    nodeSeekRecoveryThreshold: 1,
+    notify: jest.fn()
+  } satisfies Partial<Parameters<typeof useSessionController>[0]>;
+}
+
+function browserFetcher(session: ReturnType<typeof useSessionController>, site: 'nodeseek' | 'linuxdo') {
+  return site === 'nodeseek' ? session.nodeSeekFetchWithWebViewFallback : session.forumFetchWithWebViewFallback;
+}
+
 function renderSessionController(
-  defaultFetcher: typeof fetch,
-  onSiteSessionEvent: (event: ScopedSiteSessionEvent) => void = jest.fn()
+  defaultFetcher: typeof fetch = jest.fn(async () => challengeResponse()),
+  onSiteSessionEvent: (event: ScopedSiteSessionEvent) => boolean = () => true
 ) {
   return renderHook(() =>
     useSessionController({
-      commitLinuxDoWebViewUserAgent: jest.fn(),
-      commitNodeSeekWebViewUserAgent: jest.fn(),
-      defaultFetcher,
-      forumSessionEpochsRef: { current: initialForumSessionEpochs },
+      ...sessionDefaults(defaultFetcher),
       linuxDoBrowserWebViewRef: { current: null },
       nodeSeekBrowserWebViewRef: { current: null },
-      nodeSeekRecoveryThreshold: 1,
-      notify: jest.fn(),
       onSiteSessionEvent
     })
   );
@@ -85,7 +102,9 @@ describe('session controller browser flow', () => {
   it('retains the confirmed account snapshot when the forum epoch advances', async () => {
     const hook = await renderSessionController(jest.fn(async () => new Response('{}')));
     const accountKey = accountQueryKeys.snapshot('nodeseek');
-    const categories = forumQueryKeys.categories('nodeseek', hook.result.current.forumSessionEpochs);
+    const categories = forumQueryKeys.categories(
+      queryPlan('nodeseek', 'categories', '', hook.result.current.forumSessionEpochs.nodeseek)
+    );
     const snapshot = {
       ...createAccountSessionSnapshot('nodeseek'),
       status: 'logged-in',
@@ -112,13 +131,8 @@ describe('session controller browser flow', () => {
     'retires active and queued %s work when its controller unmounts',
     async (site) => {
       jest.useFakeTimers();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
-      );
-      const fetcher =
-        site === 'nodeseek'
-          ? hook.result.current.nodeSeekFetchWithWebViewFallback
-          : hook.result.current.forumFetchWithWebViewFallback;
+      const hook = await renderSessionController();
+      const fetcher = browserFetcher(hook.result.current, site);
       const baseUrl = site === 'nodeseek' ? 'https://www.nodeseek.com' : 'https://linux.do';
       const settled: string[] = [];
       const request = (index: number) =>
@@ -150,13 +164,8 @@ describe('session controller browser flow', () => {
     'rejects a captured %s browser fetcher after its controller unmounts',
     async (site) => {
       jest.useFakeTimers();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
-      );
-      const fetcher =
-        site === 'nodeseek'
-          ? hook.result.current.nodeSeekFetchWithWebViewFallback
-          : hook.result.current.forumFetchWithWebViewFallback;
+      const hook = await renderSessionController();
+      const fetcher = browserFetcher(hook.result.current, site);
       const url = site === 'nodeseek' ? 'https://www.nodeseek.com/' : 'https://linux.do/latest.json';
       let settled: string | undefined;
       let request: Promise<void> = Promise.resolve();
@@ -194,15 +203,10 @@ describe('session controller browser flow', () => {
         added: jest.spyOn(signal, 'addEventListener'),
         removed: jest.spyOn(signal, 'removeEventListener')
       }));
-      const defaultFetcher = jest.fn(
-        async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
-      );
+      const defaultFetcher = jest.fn(async () => challengeResponse());
       const hook = await renderHook(() =>
         useSessionController({
-          commitLinuxDoWebViewUserAgent: jest.fn(),
-          commitNodeSeekWebViewUserAgent: jest.fn(),
-          defaultFetcher,
-          forumSessionEpochsRef: { current: initialForumSessionEpochs },
+          ...sessionDefaults(defaultFetcher),
           linuxDoBrowserWebViewRef: {
             current: {
               stopLoading: () => {
@@ -216,9 +220,7 @@ describe('session controller browser flow', () => {
                 throw nodeSeekError;
               }
             }
-          },
-          nodeSeekRecoveryThreshold: 1,
-          notify: jest.fn()
+          }
         })
       );
       const settled: Error[] = [];
@@ -226,10 +228,7 @@ describe('session controller browser flow', () => {
       try {
         await act(async () => {
           requests = controllers.map((controller, index) => {
-            const fetcher =
-              index < 2
-                ? hook.result.current.nodeSeekFetchWithWebViewFallback
-                : hook.result.current.forumFetchWithWebViewFallback;
+            const fetcher = browserFetcher(hook.result.current, index < 2 ? 'nodeseek' : 'linuxdo');
             const base = index < 2 ? 'https://www.nodeseek.com' : 'https://linux.do';
             return fetcher(`${base}/request-${index}`, { signal: controller.signal }).catch((error: Error) => {
               settled.push(error);
@@ -283,9 +282,7 @@ describe('session controller browser flow', () => {
     async (site) => {
       const firstNative = Promise.withResolvers<Response>();
       const defaultFetcher = jest.fn<typeof fetch>(async (input) =>
-        String(input).includes('effect=1')
-          ? firstNative.promise
-          : new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+        String(input).includes('effect=1') ? firstNative.promise : challengeResponse()
       );
       const url = site === 'nodeseek' ? 'https://www.nodeseek.com/post-1-1' : 'https://linux.do/latest.json';
       const requests: Promise<Response | Error>[] = [];
@@ -296,17 +293,11 @@ describe('session controller browser flow', () => {
       const latest = createRef<ReturnType<typeof useSessionController>>();
       function Session() {
         const session = useSessionController({
-          commitLinuxDoWebViewUserAgent: jest.fn(),
-          commitNodeSeekWebViewUserAgent: jest.fn(),
-          defaultFetcher,
-          forumSessionEpochsRef: { current: initialForumSessionEpochs },
+          ...sessionDefaults(defaultFetcher),
           linuxDoBrowserWebViewRef,
-          nodeSeekBrowserWebViewRef,
-          nodeSeekRecoveryThreshold: 1,
-          notify: jest.fn()
+          nodeSeekBrowserWebViewRef
         });
-        const fetcher =
-          site === 'nodeseek' ? session.nodeSeekFetchWithWebViewFallback : session.forumFetchWithWebViewFallback;
+        const fetcher = browserFetcher(session, site);
         React.useLayoutEffect(() => {
           latest.current = session;
         });
@@ -330,9 +321,7 @@ describe('session controller browser flow', () => {
         if (!session) throw new Error('Session did not mount');
         const current = session.hiddenBrowserFetchRequests[site === 'nodeseek' ? 'nodeSeek' : 'linuxDo'];
         expect(current).not.toBeNull();
-        await act(async () =>
-          firstNative.resolve(new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
-        );
+        await act(async () => firstNative.resolve(challengeResponse()));
         expect(retiredResult).toEqual(expect.objectContaining({ message: '请求已取消' }));
         const body = site === 'nodeseek' ? '<main>fresh document</main>' : '{}';
         await act(async () => {
@@ -380,10 +369,7 @@ describe('session controller browser flow', () => {
       let current = true;
       let settled: Response | Error | undefined;
       const browser = site === 'linuxdo' ? 'linuxDo' : 'nodeSeek';
-      const siteFetcher =
-        site === 'linuxdo'
-          ? hook.result.current.forumFetchWithWebViewFallback
-          : hook.result.current.nodeSeekFetchWithWebViewFallback;
+      const siteFetcher = browserFetcher(hook.result.current, site);
       const fetcher = withRequestBeforeSend(siteFetcher, () => {
         if (!current) throw stale;
       });
@@ -403,7 +389,7 @@ describe('session controller browser flow', () => {
         expect(defaultFetcher).toHaveBeenCalledTimes(1);
         await act(async () => {
           current = false;
-          direct.resolve(new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
+          direct.resolve(challengeResponse());
         });
         await waitFor(() => expect(settled || hook.result.current.hiddenBrowserFetchRequests[browser]).toBeTruthy());
 
@@ -422,7 +408,7 @@ describe('session controller browser flow', () => {
     async (site, change) => {
       const defaultFetcher = jest.fn<typeof fetch>(async (_url, init) => {
         prepareRequestToSend(init);
-        return new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+        return challengeResponse();
       });
       const hook = await renderSessionController(defaultFetcher);
       const controllers = Array.from({ length: 3 }, () => new AbortController());
@@ -432,10 +418,7 @@ describe('session controller browser flow', () => {
           : `https://www.nodeseek.com/api/notification/${part}`
       );
       const browser = site === 'linuxdo' ? 'linuxDo' : 'nodeSeek';
-      const siteFetcher =
-        site === 'linuxdo'
-          ? hook.result.current.forumFetchWithWebViewFallback
-          : hook.result.current.nodeSeekFetchWithWebViewFallback;
+      const siteFetcher = browserFetcher(hook.result.current, site);
       const complete = async (body: string) => {
         const active = hook.result.current.hiddenBrowserFetchRequests[browser]!;
         if (site === 'linuxdo') await hook.result.current.completeLinuxDoBrowserFetch({ ...active, body });
@@ -596,9 +579,7 @@ describe('session controller browser flow', () => {
   it.each([403, 404])(
     'uses the current NodeSeek document status after an earlier %i and ignores late events from an old request',
     async (initialStatus) => {
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
-      );
+      const hook = await renderSessionController();
       const bridge = await renderHook(() =>
         useHiddenBrowserFetchController({
           completeLinuxDoBrowserFetch: hook.result.current.completeLinuxDoBrowserFetch,
@@ -685,9 +666,7 @@ describe('session controller browser flow', () => {
 
   it('drains repeated two-site browser bursts by priority without timing out queued or canceled work', async () => {
     jest.useFakeTimers();
-    const defaultFetcher = jest.fn<typeof fetch>(
-      async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
-    );
+    const defaultFetcher = jest.fn<typeof fetch>(async () => challengeResponse());
     const hook = await renderSessionController(defaultFetcher);
     const sources = ['nodeseek', 'linuxdo'] as const;
     const controllers: AbortController[] = [];
@@ -792,9 +771,9 @@ describe('session controller browser flow', () => {
   });
 
   it('cancels active and queued LinuxDo challenge fallback work at handoff without changing account identity', async () => {
-    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
+    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => boolean>(() => true);
     const hook = await renderSessionController(
-      jest.fn(async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })),
+      jest.fn(async () => challengeResponse()),
       onSiteSessionEvent
     );
     const epoch = hook.result.current.forumSessionEpochs.linuxdo;
@@ -889,13 +868,19 @@ describe('session controller browser flow', () => {
     clearManagedLoginCookies: NonNullable<ManagedCookieNativeModule['clearManagedLoginCookies']>
   ) {
     NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
-    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
+    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => boolean>(() => true);
     const hook = await renderSessionController(
       jest.fn(async () => new Response('{}')),
       onSiteSessionEvent
     );
-    return { hook, onSiteSessionEvent, clear: () => hook.result.current.clearManagedLoginState(source) };
+    return { hook, onSiteSessionEvent, clear: () => hook.result.current.clearManagedLoginState(source, () => true) };
   }
+
+  it('does not report logout success if the account no longer accepts the clear', async () => {
+    const { clear, onSiteSessionEvent } = await renderClearSession('nodeseek', async () => true);
+    onSiteSessionEvent.mockImplementationOnce(() => false);
+    await actAndWait(() => expect(clear()).resolves.toBe(false));
+  });
 
   async function startLegacyCleanup(source: SessionSite) {
     const cleanup = Promise.withResolvers<void>();
@@ -963,7 +948,7 @@ describe('session controller browser flow', () => {
       ...NativeModules.NetworkProxyModule,
       clearManagedLoginCookies: jest.fn(async () => true)
     };
-    const events = jest.fn<(event: ScopedSiteSessionEvent) => void>();
+    const events = jest.fn<(event: ScopedSiteSessionEvent) => boolean>(() => true);
     const hook = await renderSessionController(
       jest.fn(async () => {
         throw new TypeError('Network request failed');
@@ -977,7 +962,7 @@ describe('session controller browser flow', () => {
       );
       await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.url).toBe(url));
       const documentId = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!.id;
-      await actAndWait(() => hook.result.current.clearManagedLoginState('nodeseek'));
+      await actAndWait(() => hook.result.current.clearManagedLoginState('nodeseek', () => true));
       await actAndWait(() =>
         hook.result.current.completeNodeSeekBrowserFetch({ id: documentId, url, html: '<main>fixture</main>' })
       );

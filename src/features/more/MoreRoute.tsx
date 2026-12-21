@@ -14,7 +14,6 @@ import { MoreScreen } from './MoreScreen';
 
 import { useBackupStatusController } from './useBackupStatusController';
 import { useDiagnosticLogController } from './useDiagnosticLogController';
-import { useReaderSettingsController } from './useReaderSettingsController';
 import { useCloseOnBack } from './useCloseOnBack';
 
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -39,7 +38,6 @@ export function MoreRoute() {
   const [contentSourcesExpanded, setContentSourcesExpanded] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   useScrollToTop(scrollRef);
-  const { updateSettings } = useReaderSettingsController({ commitReaderData: runtime.reader.commit });
   const { backupOperation, exportBackupFile, importBackupFile } = useBackupStatusController({
     notify: runtime.notify,
     importBackup: runtime.reader.importBackup,
@@ -137,17 +135,17 @@ export function MoreRoute() {
         )
       },
       settings: {
-        value: runtime.reader.data.settings,
+        value: runtime.reader.settings,
         visible: showSettingsPanel,
         changeVisible: setShowSettingsPanel,
-        update: updateSettings
+        update: runtime.reader.updateSettings
       }
     }),
     [
       runtime.library,
       navigation,
       runtime.reader.status,
-      runtime.reader.data.settings,
+      runtime.reader.settings,
       backupOperation,
       exportBackupFile,
       importBackupFile,
@@ -155,7 +153,7 @@ export function MoreRoute() {
       exportDiagnosticLogFile,
       proxy,
       showSettingsPanel,
-      updateSettings,
+      runtime.reader.updateSettings,
       isCurrentVisit
     ]
   );

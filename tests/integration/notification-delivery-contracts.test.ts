@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { unexpectedFetch } from '../helpers/unexpectedFetch';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { captureDiagnosticEvents } from '../helpers/diagnosticEvents';
 
 const native = vi.hoisted(() => ({
@@ -63,6 +64,27 @@ beforeEach(() => {
   });
 });
 
+afterEach(() => {
+  if (vi.isFakeTimers()) vi.useRealTimers();
+  setDiagnosticWriter(null);
+});
+
+function chatFetcher(reply: (url: URL, init?: RequestInit) => Response | Promise<Response>): Fetcher {
+  // The worker catches transport errors. A broken fixture must still fail its own test.
+  const errors: unknown[] = [];
+  onTestFinished(() => {
+    if (errors.length) throw errors[0];
+  });
+  return async (input, init) => {
+    try {
+      return await reply(new URL(input), init);
+    } catch (error) {
+      errors.push(error);
+      throw error;
+    }
+  };
+}
+
 const chatSource = 'linuxdo';
 const chatIdentity = 'linuxdo:alice';
 const chatTime = '2026-12-04T08:00:00.000Z';
@@ -111,9 +133,11 @@ const chatDirectory = (
     muted?: boolean;
     headCreatedAt?: string;
     readThrough?: number;
-  }[]
+  }[],
+  unread_thread_overview?: Record<number, Record<number, string | null>>
 ) =>
   Response.json({
+    unread_thread_overview,
     direct_message_channels: channels.map(({ id, head, muted, headCreatedAt, readThrough = 0 }) => ({
       id,
       last_message: { id: head, created_at: headCreatedAt },
@@ -126,11 +150,51 @@ const chatDirectory = (
       )
     }
   });
-const chatPage = (messages: (ReturnType<typeof chatMessage> & { thread_id?: number })[], more = false) =>
+const threadMessage = (id: number, createdAt: string | null = chatTime, threadId = 7, channelId = 71) => ({
+  ...chatMessage(id, channelId, createdAt),
+  thread_id: threadId
+});
+
+type ChatMessage = ReturnType<typeof chatMessage> & { thread_id?: number };
+const threadPage = (messages: ChatMessage[], more = false) =>
+  Response.json({ messages, meta: { can_load_more_future: more } });
+const chatPage = (messages: ChatMessage[], more = false) =>
   Response.json({ messages, meta: { can_load_more_past: more } });
-const forumNotifications = (
-  ...notifications: { id: number; notification_type: number; data?: object; created_at?: string }[]
-) => Response.json({ notifications, total_rows_notifications: notifications.length });
+const targetMessageId = (url: URL) => url.searchParams.get('target_message_id');
+
+function threadTarget(url: URL) {
+  expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
+  return targetMessageId(url);
+}
+
+function threadNotification(id: number, messageId: number, created_at?: string, threadId = 7, channelId = 71) {
+  return {
+    id,
+    notification_type: 40,
+    created_at,
+    data: { chat_channel_id: channelId, chat_thread_id: threadId, chat_message_id: messageId }
+  };
+}
+
+type ChatNotice = { id: number; notification_type: number; data?: object; created_at?: string };
+function noticePage(
+  notifications: ChatNotice[],
+  { total = notifications.length, date }: { total?: number; date?: string } = {}
+) {
+  return Response.json(
+    { notifications, total_rows_notifications: total },
+    date === undefined ? {} : { headers: { Date: date } }
+  );
+}
+const forumNotifications = (...notifications: ChatNotice[]) => noticePage(notifications);
+
+const idsFrom = (from: number, length = 90) => Array.from({ length }, (_, i) => from + i);
+const observedChannel = (id: number, time?: string) => ({
+  phase: 'observed' as const,
+  bounded: true,
+  threadActivity: false,
+  anchor: { orderedIds: [id], ...(time ? { latestCreatedAtMs: Date.parse(time) } : {}) }
+});
 
 it('skips inbox requests when the Android message channel is disabled for an otherwise enabled account', async () => {
   await seedChatDelivery();
@@ -146,50 +210,33 @@ it.each(['old', 'deleted'] as const)(
     await seedChatDelivery();
     const confirmed: string[] = [];
     let poll = 0;
-    const threadNotice = {
-      id: 551,
-      notification_type: 40,
-      created_at: nextChatTime,
-      data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 100 }
-    };
+    const threadNotice = threadNotification(551, 100, nextChatTime);
     const reply = { id: 552, notification_type: 2, created_at: nextChatTime };
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
         const notifications = poll === 0 ? [] : poll === 1 ? [reply, threadNotice] : [reply];
-        return Response.json(
-          { notifications, total_rows_notifications: notifications.length },
-          { headers: { Date: 'Fri, 04 Dec 2026 08:00:00 GMT' } }
-        );
+        return noticePage(notifications, { date: 'Fri, 04 Dec 2026 08:00:00 GMT' });
       }
       if (url.pathname === '/chat/api/me/channels') {
         return chatDirectory([{ id: 71, head: 90, unread: 0, mentions: poll < 2 ? 1 : 0 }]);
       }
-      expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-      confirmed.push(url.searchParams.get('target_message_id') ?? '');
+      confirmed.push(threadTarget(url) ?? '');
       if (poll === 1) return new Response('{}', { status: 503 });
-      return Response.json({
-        messages: [
-          {
-            ...chatMessage(100, 71),
-            thread_id: 7,
-            ...(outcome === 'deleted' ? { deleted_at: nextChatTime } : {})
-          }
-        ]
-      });
-    };
+      const message = threadMessage(100);
+      return Response.json({ messages: [outcome === 'deleted' ? { ...message, deleted_at: nextChatTime } : message] });
+    });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     poll = 1;
     native.present.mockRejectedValueOnce(new Error('native unavailable'));
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 1 });
+    expectDelivery(await runChatDelivery(fetcher), 0, 1);
     expect(confirmed).toEqual(['100']);
     expect((await readChatLedger()).deliveredIds).toEqual([]);
     poll = 2;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(confirmed).toEqual(['100', '100']);
     expect((await readChatLedger()).deliveredIds).toEqual(expect.arrayContaining(['552', 'chat-message:100']));
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(confirmed).toHaveLength(2);
   }
 );
@@ -199,26 +246,25 @@ it.each(['page limit', 'page failure'])(
   async (scenario) => {
     await seedChatDelivery();
     let head = 100;
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') return forumNotifications();
       if (url.pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head, unread: 101 }]);
       expect(url.pathname).toBe('/chat/api/channels/71/messages');
-      const anchor = Number(url.searchParams.get('target_message_id'));
+      const anchor = Number(targetMessageId(url));
       if (head === 191 && anchor && scenario === 'page failure') return new Response('{}', { status: 503 });
       const last = anchor ? anchor - 1 : head;
       return chatPage(
-        Array.from({ length: 30 }, (_, index) => chatMessage(last - 29 + index, 71)),
+        idsFrom(last - 29, 30).map((id) => chatMessage(id, 71)),
         true
       );
-    };
+    });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     head = 191;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:191');
     head = 101;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(native.present).toHaveBeenCalledTimes(1);
   }
 );
@@ -233,40 +279,18 @@ it.each(['main stream', 'completed thread', 'untracked thread'] as const)(
     const later = '2026-12-04T10:00:02.000Z';
     const confirmed: string[] = [];
     let baseline = true;
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
-        const notifications =
-          baseline || isMain
-            ? []
-            : [
-                {
-                  id: 551,
-                  notification_type: 40,
-                  created_at: later,
-                  data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 103 }
-                }
-              ];
-        return Response.json(
-          { notifications, total_rows_notifications: notifications.length },
-          { headers: { Date: 'Fri, 04 Dec 2026 10:00:01 GMT' } }
-        );
+        const notifications = baseline || isMain ? [] : [threadNotification(551, 103, later)];
+        return noticePage(notifications, { date: 'Fri, 04 Dec 2026 10:00:01 GMT' });
       }
       if (url.pathname === '/chat/api/me/channels') {
-        const directory = await chatDirectory([
-          {
-            id: 71,
-            head: 105,
-            headCreatedAt: earlier,
-            unread: isMain ? 1 : 0,
-            mentions: isMain ? 0 : 1
-          }
-        ]).json();
-        return Response.json(
-          baseline && tracked ? { ...directory, unread_thread_overview: { 71: { 7: earlier } } } : directory
+        return chatDirectory(
+          [{ id: 71, head: 105, headCreatedAt: earlier, unread: isMain ? 1 : 0, mentions: isMain ? 0 : 1 }],
+          baseline && tracked ? { 71: { 7: earlier } } : undefined
         );
       }
-      const cursor = url.searchParams.get('target_message_id');
+      const cursor = targetMessageId(url);
       if (isMain) {
         expect(url.pathname).toBe('/chat/api/channels/71/messages');
         const id = cursor === '105' ? 104 : cursor === '104' ? 102 : 105;
@@ -276,15 +300,12 @@ it.each(['main stream', 'completed thread', 'untracked thread'] as const)(
       }
       expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
       if (!baseline) confirmed.push(cursor ?? '');
-      return Response.json({
-        messages: [{ ...chatMessage(baseline ? 105 : 103, 71, baseline ? earlier : later), thread_id: 7 }],
-        meta: { can_load_more_future: false }
-      });
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+      return threadPage([threadMessage(baseline ? 105 : 103, baseline ? earlier : later)]);
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     baseline = false;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(confirmed).toEqual(isMain ? [] : ['103']);
     expect(native.present).toHaveBeenCalledTimes(1);
   }
@@ -296,36 +317,25 @@ it.each([undefined, '2040', '2040-02-30T08:00:00Z'])(
     await seedChatDelivery();
     const reply = { id: 551, notification_type: 2, created_at };
     const older = Array.from({ length: 58 }, (_, index) => ({ id: index + 1, notification_type: 5 }));
-    const thread = {
-      id: 552,
-      notification_type: 40,
-      created_at: chatTime,
-      data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 100 }
-    };
+    const thread = threadNotification(552, 100, chatTime);
     let poll = 0;
     const directoryRead = vi.fn(() => chatDirectory([]));
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/chat/api/me/channels') return directoryRead();
       expect(url.pathname).toBe('/notifications');
       if (poll > 0) return forumNotifications(reply, thread);
       const first = Number(url.searchParams.get('offset')) === 0;
-      return Response.json(
-        {
-          notifications: first
-            ? [reply, ...older]
-            : [thread, { id: 553, notification_type: 5, created_at: nextChatTime }],
-          total_rows_notifications: 61
-        },
-        first ? {} : { headers: { Date: 'Fri, 04 Dec 2026 08:00:01 GMT' } }
+      return noticePage(
+        first ? [reply, ...older] : [thread, { id: 553, notification_type: 5, created_at: nextChatTime }],
+        { total: 61, date: first ? undefined : 'Fri, 04 Dec 2026 08:00:01 GMT' }
       );
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect((await readChatLedger()).deliveredIds).toEqual(['551']);
     expect((await readChatLedger()).chat).toBeUndefined();
     expect(directoryRead).not.toHaveBeenCalled();
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect((await readChatLedger()).deliveredIds).toContain('chat-message:100');
     expect(directoryRead).toHaveBeenCalledTimes(1);
   }
@@ -334,20 +344,19 @@ it.each([undefined, '2040', '2040-02-30T08:00:00Z'])(
 it.each([95, 90, 'missing'] as const)(
   'resolves a retained channel target using the zero-unread directory marker %s',
   async (readThrough) => {
-    const anchor = { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) };
+    const channel = observedChannel(90, chatTime);
     await seedChatBaseline({
-      channels: { 71: { phase: 'observed', anchor, bounded: true, threadActivity: false } },
+      channels: { 71: channel },
       pending: [
         {
           target: { kind: 'channel', channelId: '71', messageId: 95 },
-          rule: { kind: 'after-baseline', anchor },
+          rule: { kind: 'after-baseline', anchor: channel.anchor },
           seenInChannel: true
         }
       ]
     });
     const historyRead = vi.fn(() => chatPage([chatMessage(90, 71), chatMessage(95, 71, nextChatTime)]));
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') return forumNotifications();
       if (url.pathname === '/chat/api/me/channels') {
         if (readThrough === 'missing') {
@@ -361,9 +370,9 @@ it.each([95, 90, 'missing'] as const)(
       }
       expect(url.pathname).toBe('/chat/api/channels/71/messages');
       return historyRead();
-    };
+    });
     const original = await readChatLedger();
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: readThrough === 90 ? 1 : 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), readThrough === 90 ? 1 : 0);
     expect(historyRead).toHaveBeenCalledTimes(readThrough === 90 ? 1 : 0);
     const saved = await readChatLedger();
     if (readThrough === 'missing') {
@@ -379,22 +388,12 @@ it.each([95, 90, 'missing'] as const)(
 it.each([90, 95])(
   'uses channel history for a pending broadcast with zero unread and read marker %s',
   async (marker) => {
-    await seedChatBaseline({
-      channels: {
-        71: {
-          phase: 'observed',
-          bounded: true,
-          threadActivity: false,
-          anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
-        }
-      }
-    });
-    const broadcast = { ...chatMessage(95, 71), thread_id: 7 };
+    await seedChatBaseline({ channels: { 71: observedChannel(90, chatTime) } });
+    const broadcast = threadMessage(95);
     let retry = false;
     const channelReads = vi.fn();
     const threadReads = vi.fn();
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') return forumNotifications();
       if (url.pathname === '/chat/api/me/channels') {
         return chatDirectory([{ id: 71, head: 95, unread: retry ? 0 : 1, readThrough: retry ? marker : 0 }]);
@@ -409,13 +408,13 @@ it.each([90, 95])(
       expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
       threadReads();
       return chatPage([broadcast]);
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect((await readChatLedger()).chat?.pending).toHaveLength(1);
     expect(channelReads).toHaveBeenCalledTimes(2);
     const exactReads = threadReads.mock.calls.length;
     retry = true;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: marker === 90 ? 1 : 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), marker === 90 ? 1 : 0);
     expect(channelReads).toHaveBeenCalledTimes(marker === 90 ? 3 : 2);
     expect(threadReads).toHaveBeenCalledTimes(exactReads);
     const ledger = await readChatLedger();
@@ -444,19 +443,18 @@ it.each(['sourceAllowed', 'privateAccessAllowed'] as const)(
       return notificationWorkerStore.record(...args);
     });
     let allowed = true;
-    const fetcher: Fetcher = async (input) => {
-      const { pathname } = new URL(input);
+    const fetcher = chatFetcher(({ pathname }) => {
       if (pathname === '/notifications') return forumNotifications();
       if (pathname === '/chat/api/me/channels') return chatDirectory([{ id: 72, head: 940, unread: 1 }]);
       expect(pathname).toBe('/chat/api/channels/72/messages');
       return chatPage([chatMessage(940, 72)]);
-    };
+    });
     const poll = runChatDelivery(fetcher, { [guard]: () => allowed, store: { ...notificationWorkerStore, record } });
     await queued.promise;
     allowed = false;
     release.resolve();
     await holder;
-    expect(await poll).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await poll, 0);
     expect(await readChatLedger()).toEqual(original);
   }
 );
@@ -469,8 +467,7 @@ it.each([
   await seedChatDelivery(pending ? { chat: chatBaseline({ channels: { 72: { phase: 'pending' } } }) } : {});
   let directoryIncomplete = true;
   const history = vi.fn(() => chatPage([chatMessage(940, 72)]));
-  const fetcher: Fetcher = async (input) => {
-    const { pathname } = new URL(input);
+  const fetcher = chatFetcher(({ pathname }) => {
     if (pathname === '/notifications') return forumNotifications();
     if (pathname === '/chat/api/me/channels') {
       if (!directoryIncomplete) return chatDirectory([{ id: 72, head: 940, unread: 1 }]);
@@ -488,11 +485,11 @@ it.each([
     }
     expect(pathname).toBe('/chat/api/channels/72/messages');
     return history();
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(history).not.toHaveBeenCalled();
   directoryIncomplete = false;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).deliveredIds).toContain('chat-message:940');
   expect(native.present).not.toHaveBeenCalled();
 });
@@ -503,23 +500,21 @@ it('uses the thread chronology of a broadcast reply even without an inbox notice
   });
   const confirmed: string[] = [];
   let head = 105;
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') return forumNotifications();
     if (url.pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head, unread: 1 }]);
     if (url.pathname === '/chat/api/channels/71/messages') {
-      const broadcast = { ...chatMessage(head, 71, null), thread_id: 7 };
+      const broadcast = threadMessage(head, null);
       return chatPage([broadcast]);
     }
-    expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-    confirmed.push(url.searchParams.get('target_message_id') ?? '');
-    return Response.json({ messages: [105, 106].map((id) => ({ ...chatMessage(id, 71, null), thread_id: 7 })) });
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    confirmed.push(threadTarget(url) ?? '');
+    return Response.json({ messages: [105, 106].map((id) => threadMessage(id, null)) });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(confirmed).toEqual([]);
   head = 106;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1 });
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(confirmed).toEqual(['106']);
   expect(native.present).toHaveBeenCalledTimes(1);
 });
@@ -532,12 +527,7 @@ it.each(['history', 'duplicate notices', 'overlapping pages', 'incomplete thread
     const noticeProvidesThread = scenario === 'duplicate notices' || scenario === 'overlapping pages';
     await seedChatBaseline({
       channels: {
-        71: {
-          phase: 'observed',
-          bounded: true,
-          threadActivity: false,
-          anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
-        }
+        71: observedChannel(90, chatTime)
       },
       threads: {
         '71:7': threadPending
@@ -549,50 +539,43 @@ it.each(['history', 'duplicate notices', 'overlapping pages', 'incomplete thread
       }
     });
     let poll = 0;
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
         if (poll !== 1 || !noticeProvidesThread) return forumNotifications();
         const data = { chat_channel_id: 71, chat_message_id: 106 };
         if (scenario === 'overlapping pages') {
           const row = url.searchParams.get('offset') === '1' ? { ...data, chat_thread_id: 7 } : data;
-          return Response.json({
-            notifications: [{ id: 551, notification_type: 29, data: row }],
-            total_rows_notifications: 2
-          });
+          return noticePage([{ id: 551, notification_type: 29, data: row }], { total: 2 });
         }
-        return forumNotifications(
-          { id: 551, notification_type: 40, data: { ...data, chat_thread_id: 7 } },
-          { id: 552, notification_type: 29, data }
-        );
+        return forumNotifications(threadNotification(551, 106), { id: 552, notification_type: 29, data });
       }
       if (url.pathname === '/chat/api/me/channels') {
-        const directory = chatDirectory([{ id: 71, head: 106, unread: Number(poll < 2) }]);
-        return threadPending && poll >= 2
-          ? Response.json({ ...(await directory.json()), unread_thread_overview: { 71: { 7: null } } })
-          : directory;
+        return chatDirectory(
+          [{ id: 71, head: 106, unread: Number(poll < 2) }],
+          threadPending && poll >= 2 ? { 71: { 7: null } } : undefined
+        );
       }
       if (url.pathname === '/chat/api/channels/71/messages') {
         if (poll === 0) return chatPage([chatMessage(106, 71, null)]);
         if (poll === 1 && !noticeProvidesThread) {
-          return chatPage([{ ...chatMessage(106, 71, oldReply ? nextChatTime : null), thread_id: 7 }]);
+          return chatPage([threadMessage(106, oldReply ? nextChatTime : null)]);
         }
         return chatPage([]);
       }
       expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
       if (url.searchParams.has('fetch_from_last_message')) {
-        return Response.json({ messages: [chatMessage(105, 71, null)], meta: { can_load_more_future: false } });
+        return threadPage([chatMessage(105, 71, null)]);
       }
-      expect(url.searchParams.get('target_message_id')).toBe('106');
+      expect(targetMessageId(url)).toBe('106');
       if (poll === 1) return new Response('{}', { status: 503 });
-      return chatPage([105, 106].map((id) => ({ ...chatMessage(id, 71, null), thread_id: 7 })));
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+      return chatPage([105, 106].map((id) => threadMessage(id, null)));
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: oldReply ? 0 : 1 });
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    expectDelivery(await runChatDelivery(fetcher), oldReply ? 0 : 1);
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect((await readChatLedger()).chat?.pending).toEqual([]);
   }
 );
@@ -607,20 +590,17 @@ it.each([
   'uses the channel read marker only for a verified broadcast (broadcast: %s, thread learned later: %s, early read marker: %s)',
   async (broadcast, threadLearnedLater, earlyReadMarker) => {
     await seedChatBaseline({
-      channels: threadLearnedLater
-        ? { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } }
-        : {},
+      channels: threadLearnedLater ? { 71: observedChannel(90) } : {},
       threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105] } } }
     });
     let retry = false;
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
         if (retry && !threadLearnedLater) return forumNotifications();
         const data = { chat_channel_id: 71, chat_message_id: 106 };
         return !retry && threadLearnedLater
           ? forumNotifications({ id: 551, notification_type: 29, data })
-          : forumNotifications({ id: 552, notification_type: 40, data: { ...data, chat_thread_id: 7 } });
+          : forumNotifications(threadNotification(552, 106));
       }
       if (url.pathname === '/chat/api/me/channels') {
         return chatDirectory([
@@ -634,11 +614,11 @@ it.each([
       }
       expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
       if (!retry) return new Response('{}', { status: 503 });
-      return chatPage([105, 106].map((id) => ({ ...chatMessage(id, 71, null), thread_id: 7 })));
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+      return chatPage([105, 106].map((id) => threadMessage(id, null)));
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     retry = true;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: broadcast ? 0 : 1 });
+    expectDelivery(await runChatDelivery(fetcher), broadcast ? 0 : 1);
     expect((await readChatLedger()).deliveredIds).toContain('chat-message:106');
     expect((await readChatLedger()).chat?.pending).toEqual([]);
   }
@@ -646,18 +626,17 @@ it.each([
 
 it('keeps an old thread reply quiet when an unrelated native digest fails', async () => {
   await seedChatBaseline({
-    channels: { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } },
+    channels: { 71: observedChannel(90) },
     threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105, 106] } } }
   });
   let poll = 0;
   const data = { chat_channel_id: 71, chat_message_id: 106 };
   const reply = { id: 550, notification_type: 2 };
-  const fetcher: Fetcher = async (input) => {
-    const { pathname } = new URL(input);
+  const fetcher = chatFetcher(({ pathname }) => {
     if (pathname === '/notifications') {
       if (poll === 0) return forumNotifications({ id: 551, notification_type: 29, data });
       if (poll === 1) {
-        return forumNotifications(reply, { id: 552, notification_type: 40, data: { ...data, chat_thread_id: 7 } });
+        return forumNotifications(reply, threadNotification(552, 106));
       }
       return forumNotifications(reply);
     }
@@ -666,14 +645,14 @@ it('keeps an old thread reply quiet when an unrelated native digest fails', asyn
     return poll === 0
       ? new Response('{}', { status: 503 })
       : chatPage([90, 106].map((id) => chatMessage(id, 71, null)));
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   poll++;
   native.present.mockRejectedValueOnce(new Error('native unavailable'));
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 1 });
+  expectDelivery(await runChatDelivery(fetcher), 0, 1);
   expect((await readChatLedger()).deliveredIds).toEqual([]);
   poll++;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
   expect((await readChatLedger()).deliveredIds).toEqual(expect.arrayContaining(['550', 'chat-message:106']));
 });
 
@@ -683,84 +662,58 @@ it('uses newly verified channel order for a waiting untracked broadcast', async 
     chat: chatBaseline({
       window: { kind: 'complete', firstPageTimeMs: Date.parse(chatTime) },
       channels: {
-        71: {
-          phase: 'observed',
-          bounded: true,
-          threadActivity: false,
-          anchor: { orderedIds: [105], latestCreatedAtMs: Date.parse(latest) }
-        }
+        71: observedChannel(105, latest)
       }
     }),
     deliveredIds: ['chat-message:105']
   });
   let retry = false;
-  const fetcher: Fetcher = async (input) => {
-    const { pathname } = new URL(input);
-    if (pathname === '/notifications')
-      return forumNotifications({
-        id: 551,
-        notification_type: 40,
-        data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 106 }
-      });
+  const fetcher = chatFetcher(({ pathname }) => {
+    if (pathname === '/notifications') return forumNotifications(threadNotification(551, 106));
     if (pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 105, unread: 2 }]);
     if (retry && pathname === '/chat/api/channels/71/messages') {
-      return chatPage([{ ...chatMessage(106, 71, nextChatTime), thread_id: 7 }, chatMessage(105, 71, latest)]);
+      return chatPage([threadMessage(106, nextChatTime), chatMessage(105, 71, latest)]);
     }
     return new Response('{}', { status: 503 });
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   retry = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).deliveredIds).toContain('chat-message:106');
   expect(native.present).not.toHaveBeenCalled();
 });
 
 it('applies the truncated baseline cutoff to untracked broadcast replies', async () => {
   await seedChatBaseline({ window: { kind: 'truncated', firstPageTimeMs: Date.parse(nextChatTime) } });
-  const fetcher: Fetcher = async (input) => {
-    const { pathname } = new URL(input);
+  const fetcher = chatFetcher(({ pathname }) => {
     if (pathname === '/notifications') return forumNotifications();
     if (pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 106, unread: 1 }]);
     expect(pathname).toBe('/chat/api/channels/71/messages');
-    return chatPage([{ ...chatMessage(106, 71), thread_id: 7 }]);
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    return chatPage([threadMessage(106)]);
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).deliveredIds).toContain('chat-message:106');
 });
 
 it('uses the previous anchors to settle old notices in the same round a long thread finishes', async () => {
-  const idsFrom = (from: number) => Array.from({ length: 90 }, (_, i) => from + i);
   await seedChatBaseline({
     threads: { '71:7': { phase: 'pending', cursor: 190, anchor: { orderedIds: idsFrom(101) } } }
   });
   const requests: number[] = [];
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
-    if (url.pathname === '/notifications')
-      return forumNotifications({
-        id: 551,
-        notification_type: 40,
-        data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 104 }
-      });
+  const fetcher = chatFetcher((url) => {
+    if (url.pathname === '/notifications') return forumNotifications(threadNotification(551, 104));
     if (url.pathname === '/chat/api/me/channels') {
-      return Response.json({
-        ...(await chatDirectory([{ id: 71, head: 280, unread: 0, mentions: 1 }]).json()),
-        unread_thread_overview: { 71: { 7: null } }
-      });
+      return chatDirectory([{ id: 71, head: 280, unread: 0, mentions: 1 }], { 71: { 7: null } });
     }
-    expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-    const cursor = Number(url.searchParams.get('target_message_id'));
+    const cursor = Number(threadTarget(url));
     requests.push(cursor);
     if (cursor === 104) return new Response('{}', { status: 404 });
-    return Response.json({
-      messages: Array.from({ length: 30 }, (_, index) => ({
-        ...chatMessage(cursor + index + 1, 71, null),
-        thread_id: 7
-      })),
-      meta: { can_load_more_future: cursor < 250 }
-    });
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    return threadPage(
+      idsFrom(cursor + 1, 30).map((id) => threadMessage(id, null)),
+      cursor < 250
+    );
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(requests).toEqual([190, 220, 250]);
   const ledger = await readChatLedger();
   expect(ledger.chat?.threads['71:7']).toMatchObject({ phase: 'observed', anchor: { orderedIds: idsFrom(191) } });
@@ -771,8 +724,7 @@ it('uses the previous anchors to settle old notices in the same round a long thr
 it('keeps a repeatedly observed chat ID within the bounded delivery ledger', async () => {
   await seedChatBaseline();
   let poll = 0;
-  const fetcher: Fetcher = async (input) => {
-    const { pathname } = new URL(input);
+  const fetcher = chatFetcher(({ pathname }) => {
     if (pathname === '/notifications')
       return poll > 0 && poll < 5
         ? forumNotifications(...Array.from({ length: 50 }, (_, i) => ({ id: poll * 1000 + i, notification_type: 2 })))
@@ -780,10 +732,10 @@ it('keeps a repeatedly observed chat ID within the bounded delivery ledger', asy
     if (pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 106, unread: 1 }]);
     expect(pathname).toBe('/chat/api/channels/71/messages');
     return chatPage([chatMessage(106, 71)]);
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1 });
-  for (poll = 1; poll <= 4; poll++) expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 50 });
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 1);
+  for (poll = 1; poll <= 4; poll++) expectDelivery(await runChatDelivery(fetcher), 50);
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(native.present).toHaveBeenCalledTimes(5);
   const { deliveredIds } = await readChatLedger();
   expect(deliveredIds).toHaveLength(200);
@@ -799,8 +751,7 @@ it('keeps an observed delivery ID even when its message falls outside the new ca
   ];
   await seedChatDelivery({ chat: chatBaseline(), deliveredIds });
   let retry = false;
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') return forumNotifications({ id: 800, notification_type: 2 });
     if (url.pathname === '/chat/api/me/channels') {
       return chatDirectory([
@@ -811,12 +762,16 @@ it('keeps an observed delivery ID even when its message falls outside the new ca
     if (url.pathname === '/chat/api/channels/71/messages') return chatPage([chatMessage(106, 71)]);
     expect(url.pathname).toBe('/chat/api/channels/72/messages');
     return url.searchParams.has('target_message_id') ? chatPage(newer.slice(0, 30)) : chatPage(newer.slice(30), true);
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 1);
   retry = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).deliveredIds).toHaveLength(200);
 });
+
+function expectDelivery(result: Awaited<ReturnType<typeof runChatDelivery>>, delivered: number, failedSources = 0) {
+  expect(result).toMatchObject({ delivered, failedSources });
+}
 
 function runChatDelivery(
   fetcher: Fetcher,
@@ -828,6 +783,7 @@ function runChatDelivery(
   > = {}
 ) {
   return runNotificationBackgroundWorker({
+    privateAccessAllowed: () => true,
     sources: [chatSource],
     sourceAllowed: () => true,
     network: {
@@ -849,31 +805,24 @@ function runChatDelivery(
 it.each([29, 32, 33, 31])('keeps type %i with an unusable chat message ID out of delivery', async (type) => {
   await seedChatDelivery();
   const events = captureDiagnosticEvents();
-  try {
-    const fetcher: Fetcher = async (input) => {
-      const { pathname } = new URL(input);
-      if (pathname === '/chat/api/me/channels') return chatDirectory([]);
-      expect(pathname).toBe('/notifications');
-      return forumNotifications({
-        id: 551,
-        notification_type: type,
-        data: { ...(type === 31 ? { chat_channel_id: 71 } : {}), chat_message_id: '9007199254740992' }
-      });
-    };
+  const fetcher = chatFetcher(({ pathname }) => {
+    if (pathname === '/chat/api/me/channels') return chatDirectory([]);
+    expect(pathname).toBe('/notifications');
+    return forumNotifications({
+      id: 551,
+      notification_type: type,
+      data: { ...(type === 31 ? { chat_channel_id: 71 } : {}), chat_message_id: '9007199254740992' }
+    });
+  });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
-    expect(native.present).not.toHaveBeenCalled();
-    expect((await readChatLedger()).deliveredIds).not.toContain('551');
-    const partial = events.some(
-      (event) =>
-        event.operation === 'notification-delivery' &&
-        event.outcome === 'partial' &&
-        event.reason === 'invalid_response'
-    );
-    expect(partial).toBe(type !== 31);
-  } finally {
-    setDiagnosticWriter(null);
-  }
+  expectDelivery(await runChatDelivery(fetcher), 0);
+  expect(native.present).not.toHaveBeenCalled();
+  expect((await readChatLedger()).deliveredIds).not.toContain('551');
+  const partial = events.some(
+    (event) =>
+      event.operation === 'notification-delivery' && event.outcome === 'partial' && event.reason === 'invalid_response'
+  );
+  expect(partial).toBe(type !== 31);
 });
 
 it.each([undefined, 2, 3] as const)(
@@ -888,15 +837,14 @@ it.each([undefined, 2, 3] as const)(
     });
     native.storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(old));
     let oldest = 39;
-    const fetcher = async (input: string) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       switch (url.pathname) {
         case '/notifications':
           return forumNotifications({ id: 550, notification_type: 2 });
         case '/chat/api/me/channels':
           return chatDirectory([{ id: 71, head: oldest + 30, unread: 31 }]);
         case '/chat/api/channels/71/messages':
-          return url.searchParams.get('target_message_id') === String(oldest + 1)
+          return targetMessageId(url) === String(oldest + 1)
             ? chatPage([chatMessage(oldest, 71), chatMessage(oldest + 1, 71)])
             : chatPage(
                 Array.from({ length: 30 }, (_, index) => chatMessage(oldest + 1 + index, 71)),
@@ -905,17 +853,17 @@ it.each([undefined, 2, 3] as const)(
         default:
           throw new Error(`Unexpected fixture request ${url.pathname}`);
       }
-    };
+    });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(native.present.mock.calls[0]).toContain('站内消息发表了回复');
     expect(await readChatLedger()).toMatchObject({
       chat: { version: 4, window: { kind: 'complete' } },
       deliveredIds: expect.arrayContaining(['550', 'chat-message:39'])
     });
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     oldest = 70;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 31, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 31);
     expect((await readChatLedger()).deliveredIds).toContain('chat-message:70');
   }
 );
@@ -926,12 +874,8 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
     await seedChatDelivery();
     const baselineTime = '2026-12-04T08:02:00.000Z';
     const oldReplyTime = '2026-12-04T08:01:31.000Z';
-    const replyNotice = (id: number) => ({
-      id,
-      notification_type: 40,
-      data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: id },
-      created_at: id === 101 ? oldReplyTime : '2026-12-04T08:03:00.000Z'
-    });
+    const replyNotice = (id: number) =>
+      threadNotification(id, id, id === 101 ? oldReplyTime : '2026-12-04T08:03:00.000Z');
     const olderNotifications = Array.from({ length: 60 }, (_, index) => ({
       id: index + 1,
       notification_type: 5,
@@ -940,8 +884,7 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
     const confirmations: string[] = [];
     const baselineOffsets: number[] = [];
     let poll = 0;
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher(async (url) => {
       if (url.pathname === '/chat/api/me/channels') {
         const directory = chatDirectory([{ id: 71, head: 90, unread: 0 }]);
         if (clock !== 'response body') return directory;
@@ -954,34 +897,23 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
         if (poll === 0) {
           const offset = Number(url.searchParams.get('offset'));
           baselineOffsets.push(offset);
-          return Response.json(
-            {
-              notifications:
-                offset === 0 ? olderNotifications.slice(0, 59) : [olderNotifications[59], replyNotice(101)],
-              total_rows_notifications: 61
-            },
+          const date =
             clock === 'response body'
-              ? {}
-              : {
-                  headers: {
-                    Date:
-                      clock === 'invalid HTTP Date'
-                        ? '2040'
-                        : offset === 0
-                          ? 'Fri, 04 Dec 2026 08:02:00 GMT'
-                          : 'Fri, 04 Dec 2026 08:04:00 GMT'
-                  }
-                }
+              ? undefined
+              : clock === 'invalid HTTP Date'
+                ? '2040'
+                : offset === 0
+                  ? 'Fri, 04 Dec 2026 08:02:00 GMT'
+                  : 'Fri, 04 Dec 2026 08:04:00 GMT';
+          return noticePage(
+            offset === 0 ? olderNotifications.slice(0, 59) : [olderNotifications[59], replyNotice(101)],
+            { total: 61, date }
           );
         }
         const notifications = poll === 1 ? [replyNotice(101)] : [replyNotice(103), replyNotice(102)];
-        return Response.json(
-          { notifications, total_rows_notifications: notifications.length },
-          { headers: { Date: 'Fri, 04 Dec 2026 08:04:00 GMT' } }
-        );
+        return noticePage(notifications, { date: 'Fri, 04 Dec 2026 08:04:00 GMT' });
       }
-      expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-      const messageId = url.searchParams.get('target_message_id')!;
+      const messageId = threadTarget(url)!;
       confirmations.push(messageId);
       const createdAt =
         messageId === '101'
@@ -989,19 +921,19 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
           : messageId === '102'
             ? '2026-12-04T08:02:00.900Z'
             : '2026-12-04T08:02:01.000Z';
-      return Response.json({ messages: [{ ...chatMessage(Number(messageId), 71, createdAt), thread_id: 7 }] });
-    };
+      return Response.json({ messages: [threadMessage(Number(messageId), createdAt)] });
+    });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(baselineOffsets).toEqual([0, 59]);
     expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:101');
     poll = 1;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(confirmations).toEqual(['101']);
     expect((await readChatLedger()).deliveredIds).toContain('chat-message:101');
     expect(native.present).not.toHaveBeenCalled();
     poll = 2;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(confirmations).toEqual(['101', '103', '102']);
     expect(native.present).toHaveBeenCalledTimes(1);
     expect(await readChatLedger()).toMatchObject({
@@ -1009,7 +941,7 @@ it.each(['HTTP Date', 'response body', 'invalid HTTP Date'])(
       deliveredIds: expect.arrayContaining(['chat-message:102', 'chat-message:103'])
     });
 
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(confirmations).toEqual(['101', '103', '102']);
   }
 );
@@ -1019,16 +951,10 @@ it('absorbs a delayed thread notification after the baseline finds the reply bey
   let delayedNotice = false;
   let channelRead = false;
   const threadRequests: Record<string, string>[] = [];
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') {
       return delayedNotice
-        ? forumNotifications({
-            id: 550,
-            notification_type: 40,
-            data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 102 },
-            created_at: '2026-12-04T10:00:05Z'
-          })
+        ? forumNotifications(threadNotification(550, 102, '2026-12-04T10:00:05Z'))
         : forumNotifications();
     }
     if (url.pathname === '/chat/api/me/channels')
@@ -1042,15 +968,13 @@ it('absorbs a delayed thread notification after the baseline finds the reply bey
     expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
     threadRequests.push(Object.fromEntries(url.searchParams));
     const first = url.searchParams.has('fetch_from_last_message');
-    return Response.json({
-      messages: [
-        { ...chatMessage(first ? 101 : 102, 71, first ? '2026-12-04T10:00:00Z' : '2026-12-04T10:00:01Z'), thread_id: 7 }
-      ],
-      meta: { can_load_more_future: first }
-    });
-  };
+    return threadPage(
+      [threadMessage(first ? 101 : 102, first ? '2026-12-04T10:00:00Z' : '2026-12-04T10:00:01Z')],
+      first
+    );
+  });
 
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(threadRequests).toEqual([
     { fetch_from_last_message: 'true', direction: 'future', page_size: '30' },
     { target_message_id: '101', direction: 'future', page_size: '30' }
@@ -1061,10 +985,10 @@ it('absorbs a delayed thread notification after the baseline finds the reply bey
   };
   expect(await readChatLedger()).toMatchObject({ chat: { threads: { '71:7': boundary } } });
   channelRead = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.channels).toEqual({});
   delayedNotice = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(await readChatLedger()).toMatchObject({
     chat: { threads: { '71:7': boundary } },
     deliveredIds: ['chat-message:102']
@@ -1085,55 +1009,37 @@ it('delivers a verified thread reply while the 61st channel waits for its first 
   let laterMessage = false;
   let threadNotices = false;
   const confirmations: string[] = [];
-  const fetcher = async (input: string) => {
-    const { pathname, searchParams } = new URL(input);
+  const fetcher = chatFetcher(({ pathname, searchParams }) => {
     if (pathname === '/notifications')
       return threadNotices
-        ? forumNotifications(
-            ...[1201, 1202].map((id) => ({
-              id: id + 10000,
-              notification_type: 40,
-              created_at: nextChatTime,
-              data: { chat_channel_id: 61, chat_thread_id: 7, chat_message_id: id }
-            }))
-          )
+        ? forumNotifications(...[1201, 1202].map((id) => threadNotification(id + 10000, id, nextChatTime, 7, 61)))
         : forumNotifications();
-    if (pathname === '/chat/api/me/channels')
-      return Response.json({
-        ...(await chatDirectory(channels).json()),
-        unread_thread_overview: { 61: { 7: chatTime } }
-      });
+    if (pathname === '/chat/api/me/channels') return chatDirectory(channels, { 61: { 7: chatTime } });
     if (pathname === '/chat/api/channels/61/threads/7/messages') {
       const target = searchParams.get('target_message_id');
       if (target) confirmations.push(target);
-      return Response.json({
-        messages: [
-          {
-            ...chatMessage(target ? Number(target) : 1201, 61, target === '1202' ? nextChatTime : chatTime),
-            thread_id: 7
-          }
-        ],
-        meta: { can_load_more_future: false }
-      });
+      return threadPage([
+        threadMessage(target ? Number(target) : 1201, target === '1202' ? nextChatTime : chatTime, 7, 61)
+      ]);
     }
     const channel = channels.find(({ id }) => pathname === `/chat/api/channels/${id}/messages`);
     if (!channel) throw new Error(`Unexpected fixture request ${pathname}`);
     const messages = [chatMessage(channel.head, channel.id)];
     if (laterMessage && channel === lastChannel) messages.push(chatMessage(1001, 61, nextChatTime));
     return chatPage(messages);
-  };
+  });
 
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat).toMatchObject({
     channels: { 61: { phase: 'pending' } },
     threads: { '61:7': { phase: 'observed', anchor: { orderedIds: [1201] } } }
   });
   threadNotices = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
   expect(confirmations).toEqual(['1202']);
   expect((await readChatLedger()).chat?.channels['61']).toEqual({ phase: 'pending' });
   channels[0]!.unread = 0;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(await readChatLedger()).toMatchObject({
     chat: { channels: { 61: { phase: 'observed' } } },
     deliveredIds: expect.arrayContaining(['chat-message:940'])
@@ -1141,7 +1047,7 @@ it('delivers a verified thread reply while the 61st channel waits for its first 
   expect(native.present).toHaveBeenCalledTimes(1);
   laterMessage = true;
   lastChannel.unread = 2;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
   expect(native.present).toHaveBeenCalledTimes(2);
   expect((await readChatLedger()).deliveredIds).toContain('chat-message:1001');
 });
@@ -1149,8 +1055,7 @@ it('delivers a verified thread reply while the 61st channel waits for its first 
 it('preserves a row-capped boundary for muted and mention-only channels', async () => {
   await seedChatDelivery();
   const channel = { id: 71, head: 90, unread: 90, muted: false, mentions: 0 };
-  const fetcher = async (input: string) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') {
       return channel.muted
         ? forumNotifications({
@@ -1163,15 +1068,15 @@ it('preserves a row-capped boundary for muted and mention-only channels', async 
     }
     if (url.pathname === '/chat/api/me/channels') return chatDirectory([channel]);
     expect(url.pathname).toBe('/chat/api/channels/71/messages');
-    const target = Number(url.searchParams.get('target_message_id'));
+    const target = Number(targetMessageId(url));
     const start = target ? target - 30 : 61;
     return chatPage(
-      Array.from({ length: 30 }, (_, index) => chatMessage(start + index, 71)),
+      idsFrom(start, 30).map((id) => chatMessage(id, 71)),
       start > 1
     );
-  };
+  });
 
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   const saved = await readChatLedger();
   expect(saved.chat?.channels).toEqual({
     71: {
@@ -1180,7 +1085,7 @@ it('preserves a row-capped boundary for muted and mention-only channels', async 
       threadActivity: false,
       anchor: {
         latestCreatedAtMs: Date.parse(chatTime),
-        orderedIds: Array.from({ length: 90 }, (_, index) => index + 1)
+        orderedIds: idsFrom(1)
       }
     }
   });
@@ -1188,15 +1093,15 @@ it('preserves a row-capped boundary for muted and mention-only channels', async 
   expect(saved.deliveredIds.at(-1)).toBe('chat-message:31');
   channel.muted = true;
   channel.unread = 0;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.channels).toEqual(saved.chat?.channels);
   expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:91');
   channel.muted = false;
   channel.mentions = 1;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.channels).toEqual(saved.chat?.channels);
   channel.mentions = 0;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.channels).toEqual({});
   expect(native.present).not.toHaveBeenCalled();
 });
@@ -1215,47 +1120,33 @@ it.each(['sibling thread tail', 'channel head'])(
     const siblingTail = '2026-12-04T08:00:05Z';
     let poll = 0;
     const confirmed: number[] = [];
-    const note = (id: number, thread: number, created_at: string) => ({
-      id: id + 10000,
-      notification_type: 40,
-      created_at,
-      data: { chat_channel_id: 71, chat_thread_id: thread, chat_message_id: id }
-    });
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const note = (id: number, thread: number, created_at: string) =>
+      threadNotification(id + 10000, id, created_at, thread);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
         if (poll) return forumNotifications(note(1190, 8, laterReply), note(1201, 7, siblingTail));
-        return Response.json(
-          {
-            notifications: url.searchParams.has('offset') ? older.slice(59) : older.slice(0, 59),
-            total_rows_notifications: 61
-          },
-          { headers: { Date: cutoffDate } }
-        );
+        return noticePage(url.searchParams.has('offset') ? older.slice(59) : older.slice(0, 59), {
+          total: 61,
+          date: cutoffDate
+        });
       }
       if (url.pathname === '/chat/api/me/channels') {
         const channel =
           observation === 'channel head'
             ? { id: 71, head: 1202, unread: 0, headCreatedAt: siblingTail }
             : { id: 71, head: 90, unread: 0 };
-        return Response.json({
-          ...(await chatDirectory([channel]).json()),
-          unread_thread_overview: { 71: { 7: siblingTail } }
-        });
+        return chatDirectory([channel], { 71: { 7: siblingTail } });
       }
       if (url.pathname === '/chat/api/channels/71/threads/7/messages')
-        return Response.json({
-          messages: [{ ...chatMessage(1201, 71, siblingTail), thread_id: 7 }],
-          meta: { can_load_more_future: false }
-        });
+        return threadPage([threadMessage(1201, siblingTail)]);
       expect(url.pathname).toBe('/chat/api/channels/71/threads/8/messages');
-      const id = Number(url.searchParams.get('target_message_id'));
+      const id = Number(targetMessageId(url));
       confirmed.push(id);
-      return Response.json({ messages: [{ ...chatMessage(id, 71, laterReply), thread_id: 8 }] });
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+      return Response.json({ messages: [threadMessage(id, laterReply, 8)] });
+    });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(confirmed).toEqual([1190]);
     expect((await readChatLedger()).deliveredIds).toEqual(
       expect.arrayContaining(['chat-message:1190', 'chat-message:1201'])
@@ -1270,61 +1161,50 @@ it.each(['page limit', 'page failure', 'deleted cursor'] as const)(
     let poll = 0;
     const newTime = '2026-12-04T08:00:02Z';
     const seen: string[] = [];
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
         return poll === 0 || poll === 2
           ? forumNotifications()
-          : forumNotifications({
-              id: poll === 1 ? 551 : 552,
-              notification_type: 40,
-              created_at: poll === 1 ? nextChatTime : newTime,
-              data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: poll === 1 ? 104 : 105 }
-            });
+          : forumNotifications(
+              threadNotification(poll === 1 ? 551 : 552, poll === 1 ? 104 : 105, poll === 1 ? nextChatTime : newTime)
+            );
       }
       if (url.pathname === '/chat/api/me/channels') {
-        return Response.json({
-          ...(await chatDirectory([{ id: 71, head: 90, unread: 0, mentions: 1 }]).json()),
-          unread_thread_overview: { 71: poll === 1 ? { 8: chatTime } : { 7: chatTime, 8: chatTime } }
+        return chatDirectory([{ id: 71, head: 90, unread: 0, mentions: 1 }], {
+          71: poll === 1 ? { 8: chatTime } : { 7: chatTime, 8: chatTime }
         });
       }
       if (url.pathname === '/chat/api/channels/71/threads/8/messages') {
-        return Response.json({
-          messages: [{ ...chatMessage(201, 71), thread_id: 8 }],
-          meta: { can_load_more_future: false }
-        });
+        return threadPage([threadMessage(201, chatTime, 8)]);
       }
-      expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-      const cursor = url.searchParams.get('target_message_id');
+      const cursor = threadTarget(url);
       seen.push(cursor ?? 'tail');
       if (scenario === 'page failure' && poll === 0 && cursor) return new Response('{}', { status: 503 });
       if (scenario === 'deleted cursor' && poll === 2 && cursor === '103') {
         return new Response('{}', { status: 404 });
       }
       const messageId = poll === 0 ? (cursor ? Number(cursor) + 1 : 101) : poll < 3 ? 104 : 105;
-      return Response.json({
-        messages: [
-          { ...chatMessage(messageId, 71, poll === 0 ? chatTime : poll < 3 ? nextChatTime : newTime), thread_id: 7 }
-        ],
-        meta: { can_load_more_future: poll === 0 }
-      });
-    };
+      return threadPage(
+        [threadMessage(messageId, poll === 0 ? chatTime : poll < 3 ? nextChatTime : newTime)],
+        poll === 0
+      );
+    });
     const prior = scenario === 'page failure' ? ['tail', '101'] : ['tail', '101', '102'];
     const cursor = scenario === 'page failure' ? 101 : 103;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(seen).toEqual(prior);
     expect((await readChatLedger()).chat?.threads).toMatchObject({
       '71:7': { phase: 'pending', cursor },
       '71:8': { phase: 'observed', anchor: { orderedIds: [201] } }
     });
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(seen).toEqual(prior);
     expect((await readChatLedger()).chat?.threads['71:7']).toMatchObject({ phase: 'pending', cursor });
     expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:104');
     expect((await readChatLedger()).chat?.pending).toMatchObject([{ target: { messageId: 104 } }]);
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 0);
     const resumed = [...prior, String(cursor), ...(scenario === 'deleted cursor' ? ['tail'] : [])];
     expect(seen).toEqual(resumed);
     expect((await readChatLedger()).chat?.threads['71:7']).toMatchObject({
@@ -1334,8 +1214,8 @@ it.each(['page limit', 'page failure', 'deleted cursor'] as const)(
     expect((await readChatLedger()).deliveredIds).toContain('chat-message:104');
     expect((await readChatLedger()).chat?.pending).toEqual([]);
     poll++;
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
+    expectDelivery(await runChatDelivery(fetcher), 0);
     expect(seen).toEqual([...resumed, '105']);
     expect(native.present).toHaveBeenCalledTimes(1);
   }
@@ -1345,42 +1225,27 @@ it('retains a reply while its incomplete thread has no anchor', async () => {
   await seedChatDelivery();
   const targets: string[] = [];
   let poll = 0;
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') {
-      return poll !== 1
-        ? forumNotifications()
-        : forumNotifications({
-            id: 551,
-            notification_type: 40,
-            created_at: nextChatTime,
-            data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 104 }
-          });
+      return poll !== 1 ? forumNotifications() : forumNotifications(threadNotification(551, 104, nextChatTime));
     }
     if (url.pathname === '/chat/api/me/channels') {
-      return Response.json({
-        ...(await chatDirectory([{ id: 71, head: 90, unread: 0, mentions: 1 }]).json()),
-        unread_thread_overview: poll === 1 ? {} : { 71: { 7: null } }
-      });
+      return chatDirectory([{ id: 71, head: 90, unread: 0, mentions: 1 }], poll === 1 ? {} : { 71: { 7: null } });
     }
-    expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-    const target = url.searchParams.get('target_message_id');
+    const target = threadTarget(url);
     targets.push(target ?? 'tail');
     if (poll === 0) return new Response('{}', { status: 503 });
-    return Response.json({
-      messages: [{ ...chatMessage(target ? 104 : 103, 71, target ? nextChatTime : chatTime), thread_id: 7 }],
-      meta: { can_load_more_future: false }
-    });
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    return threadPage([threadMessage(target ? 104 : 103, target ? nextChatTime : chatTime)]);
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.threads['71:7']).toEqual({ phase: 'pending' });
   poll++;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.pending).toMatchObject([{ target: { messageId: 104 } }]);
   poll++;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
   expect((await readChatLedger()).chat?.pending).toEqual([]);
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(targets).toEqual(['tail', 'tail', '104']);
 });
 
@@ -1396,53 +1261,38 @@ it.each(['new', 'already waiting', 'later tail includes the reply', 'proved by c
     const tailIncludesReply = scenario === 'later tail includes the reply';
     const provedByHistory = scenario === 'proved by channel history';
     const requests: string[] = [];
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications') {
-        return poll > 0 || provedByHistory
-          ? forumNotifications()
-          : forumNotifications({
-              id: 551,
-              notification_type: 40,
-              data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: 106 }
-            });
+        return poll > 0 || provedByHistory ? forumNotifications() : forumNotifications(threadNotification(551, 106));
       }
       if (url.pathname === '/chat/api/me/channels') {
-        return Response.json({
-          ...(await chatDirectory([
-            { id: 71, head: provedByHistory ? 106 : 90, unread: provedByHistory ? 1 : 0, mentions: 1 }
-          ]).json()),
-          unread_thread_overview:
-            poll === 0 || (poll === 1 && (tailIncludesReply || provedByHistory)) ? { 71: { 7: null } } : {}
-        });
+        return chatDirectory(
+          [{ id: 71, head: provedByHistory ? 106 : 90, unread: provedByHistory ? 1 : 0, mentions: 1 }],
+          poll === 0 || (poll === 1 && (tailIncludesReply || provedByHistory)) ? { 71: { 7: null } } : {}
+        );
       }
       if (provedByHistory && url.pathname === '/chat/api/channels/71/messages') {
-        return poll === 1
-          ? new Response('{}', { status: 503 })
-          : chatPage([{ ...chatMessage(106, 71, nextChatTime), thread_id: 7 }]);
+        return poll === 1 ? new Response('{}', { status: 503 }) : chatPage([threadMessage(106, nextChatTime)]);
       }
-      expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-      const id = url.searchParams.get('target_message_id');
+      const id = threadTarget(url);
       requests.push(id ?? 'tail');
       if (id && poll === 1 && tailIncludesReply) return new Response('{}', { status: 503 });
-      return Response.json({
-        messages: (id || poll === 1 ? [105, 106] : [105]).map((messageId) => ({
-          ...chatMessage(messageId, 71, provedByHistory ? (messageId === 105 ? chatTime : nextChatTime) : null),
-          thread_id: 7
-        })),
-        meta: { can_load_more_future: false }
-      });
-    };
+      return threadPage(
+        (id || poll === 1 ? [105, 106] : [105]).map((messageId) =>
+          threadMessage(messageId, provedByHistory ? (messageId === 105 ? chatTime : nextChatTime) : null)
+        )
+      );
+    });
     native.present.mockRejectedValueOnce(new Error('native unavailable'));
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 1 });
+    expectDelivery(await runChatDelivery(fetcher), 0, 1);
     expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:106');
     poll++;
     if (tailIncludesReply) {
-      expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+      expectDelivery(await runChatDelivery(fetcher), 0);
       poll++;
     }
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+    expectDelivery(await runChatDelivery(fetcher), 1);
+    expectDelivery(await runChatDelivery(fetcher), 0);
     const expectedRequests = provedByHistory
       ? ['tail', 'tail', '106']
       : tailIncludesReply
@@ -1456,23 +1306,18 @@ it.each(['new', 'already waiting', 'later tail includes the reply', 'proved by c
 it('preserves a resumed thread cursor that was previously observed outside the anchor window', async () => {
   await seedChatBaseline({
     threads: {
-      '71:7': { phase: 'pending', cursor: 90, anchor: { orderedIds: Array.from({ length: 90 }, (_, i) => i + 1) } },
+      '71:7': { phase: 'pending', cursor: 90, anchor: { orderedIds: idsFrom(1) } },
       '71:8': { phase: 'observed', anchor: { orderedIds: [201] } }
     }
   });
   const targets: string[] = [];
   let allowResume = false;
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') return forumNotifications();
     if (url.pathname === '/chat/api/me/channels') {
-      return Response.json({
-        ...(await chatDirectory([{ id: 71, head: 100, unread: 0, mentions: 1 }]).json()),
-        unread_thread_overview: { 71: { 7: null } }
-      });
+      return chatDirectory([{ id: 71, head: 100, unread: 0, mentions: 1 }], { 71: { 7: null } });
     }
-    expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-    const target = url.searchParams.get('target_message_id');
+    const target = threadTarget(url);
     targets.push(target ?? 'tail');
     if (target === '90') return new Response('{}', { status: 404 });
     if (target === '1' && !allowResume) return new Response('{}', { status: 503 });
@@ -1480,19 +1325,19 @@ it('preserves a resumed thread cursor that was previously observed outside the a
       target === null
         ? [chatMessage(91, 71, '2026-12-04T07:59:58Z'), chatMessage(92, 71, '2026-12-04T07:59:59Z'), chatMessage(1, 71)]
         : [chatMessage(2, 71, nextChatTime)];
-    return Response.json({
-      messages: messages.map((message) => ({ ...message, thread_id: 7 })),
-      meta: { can_load_more_future: target === null }
-    });
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+    return threadPage(
+      messages.map((message) => ({ ...message, thread_id: 7 })),
+      target === null
+    );
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(targets).toEqual(['90', 'tail', '1']);
   expect((await readChatLedger()).chat?.threads).toMatchObject({
     '71:7': { phase: 'pending', cursor: 1 },
     '71:8': { phase: 'observed', anchor: { orderedIds: [201] } }
   });
   allowResume = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect(targets).toEqual(['90', 'tail', '1', '1']);
   expect((await readChatLedger()).chat?.threads['71:7']?.phase).toBe('observed');
 });
@@ -1508,31 +1353,19 @@ it.each([false, true])(
     const confirmed: number[] = [];
     const notices = includeDeleted ? [89, 100, 102] : [89, 102];
     const deleted = { ...chatMessage(100, 71, nextChatTime), thread_id: 7, deleted_at: nextChatTime };
-    const fetcher: Fetcher = async (input) => {
-      const url = new URL(input);
+    const fetcher = chatFetcher((url) => {
       if (url.pathname === '/notifications')
-        return forumNotifications(
-          ...notices.map((id) => ({
-            id: id + 10000,
-            notification_type: 40,
-            created_at: nextChatTime,
-            data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: id }
-          }))
-        );
+        return forumNotifications(...notices.map((id) => threadNotification(id + 10000, id, nextChatTime)));
       if (url.pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 100, unread: 1 }]);
       if (url.pathname === '/chat/api/channels/71/messages')
         return chatPage(includeDeleted ? [chatMessage(90, 71), deleted] : [chatMessage(90, 71)]);
-      expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-      const id = Number(url.searchParams.get('target_message_id'));
+      const id = Number(threadTarget(url));
       confirmed.push(id);
       return Response.json({
-        messages: [
-          { ...chatMessage(89, 71), thread_id: 7 },
-          id === 100 ? deleted : { ...chatMessage(id, 71, nextChatTime), thread_id: 7 }
-        ]
+        messages: [threadMessage(89), id === 100 ? deleted : threadMessage(id, nextChatTime)]
       });
-    };
-    expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
+    });
+    expectDelivery(await runChatDelivery(fetcher), 1);
     expect(confirmed).toEqual(includeDeleted ? [100, 102] : [102]);
     expect((await readChatLedger()).deliveredIds).toEqual(
       expect.arrayContaining(['chat-message:89', 'chat-message:102'])
@@ -1552,12 +1385,11 @@ it('delivers after a surviving main-stream anchor when the baseline has no oldes
         ...(id === 21 || id === 91 ? { created_at: null } : {})
       };
     });
-  const fetcher: Fetcher = async (input) => {
-    const url = new URL(input);
+  const fetcher = chatFetcher((url) => {
     if (url.pathname === '/notifications') return forumNotifications();
     if (url.pathname === '/chat/api/me/channels') return chatDirectory([channel]);
     expect(url.pathname).toBe('/chat/api/channels/71/messages');
-    switch (url.searchParams.get('target_message_id')) {
+    switch (targetMessageId(url)) {
       case '68':
         return chatPage(history(45, 68), true);
       case '45':
@@ -1565,114 +1397,98 @@ it('delivers after a surviving main-stream anchor when the baseline has no oldes
       default:
         return chatPage(history(68, steady ? 91 : 90), true);
     }
-  };
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  });
+  expectDelivery(await runChatDelivery(fetcher), 0);
   expect((await readChatLedger()).chat?.channels[71]).toMatchObject({ phase: 'observed', bounded: true });
   steady = true;
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
-  expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 0, failedSources: 0 });
+  expectDelivery(await runChatDelivery(fetcher), 1);
+  expectDelivery(await runChatDelivery(fetcher), 0);
 });
 
 it.each(['fast channel scan', 'consecutive slow channel scans', 'foreground rows'] as const)(
   'confirms and delivers a non-inline thread message with %s',
   async (scenario) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    try {
-      const slow = scenario === 'consecutive slow channel scans';
-      const boundary = {
-        phase: 'observed' as const,
-        bounded: true,
-        threadActivity: false,
-        anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
-      };
-      await seedChatBaseline({
-        window: { kind: 'complete', firstPageTimeMs: Date.parse(chatTime) },
-        channels: { 71: boundary }
-      });
-      let messageId = 91;
-      const channelAborted = vi.fn();
-      const threadStarted = vi.fn();
-      const fetcher: Fetcher = async (input, init) => {
-        const url = new URL(input);
-        if (url.pathname === '/notifications')
-          return forumNotifications({
-            id: messageId,
-            notification_type: 40,
-            data: { chat_channel_id: 71, chat_thread_id: 7, chat_message_id: messageId },
-            created_at: chatTime
-          });
-        if (url.pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 90, unread: 1 }]);
-        if (url.pathname === '/chat/api/channels/71/messages') {
-          if (slow) {
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, 11_500);
-              init?.signal?.addEventListener(
-                'abort',
-                () => {
-                  clearTimeout(timer);
-                  channelAborted(performance.now());
-                  resolve();
-                },
-                { once: true }
-              );
-            });
-          }
-          return chatPage([chatMessage(90, 71)]);
-        }
-        expect(url.pathname).toBe('/chat/api/channels/71/threads/7/messages');
-        expect(url.searchParams.get('target_message_id')).toBe(String(messageId));
-        threadStarted(performance.now());
-        if (slow) await new Promise<void>((resolve) => setTimeout(resolve, 1500));
-        return Response.json({ messages: [{ ...chatMessage(messageId, 71, nextChatTime), thread_id: 7 }] });
-      };
-
-      for (const id of slow ? [91, 92] : [91]) {
-        messageId = id;
-        const started = performance.now();
-        const commitAt = vi.fn();
-        const record = vi.fn<typeof notificationWorkerStore.record>((...args) => {
-          commitAt(performance.now());
-          return notificationWorkerStore.record(...args);
-        });
-        const round = runChatDelivery(fetcher, {
-          deadlineMs: 22_000,
-          store: { ...notificationWorkerStore, record },
-          ...(scenario === 'foreground rows'
-            ? {
-                flow: 'foreground',
-                foregroundRows: () => [
-                  {
-                    source: chatSource,
-                    id: String(id),
-                    kind: 'chat',
-                    unread: true,
-                    actor: { name: '' },
-                    createdAt: chatTime,
-                    chatMessageId: String(id),
-                    chatChannelId: '71',
-                    chatThreadId: '7',
-                    chatTargetKind: 'thread'
-                  }
-                ]
-              }
-            : {})
-        });
-        await vi.advanceTimersByTimeAsync(slow ? 11_500 : 0);
-        if (!record.mock.calls.length) await vi.advanceTimersByTimeAsync(11_000);
-        expect(await round).toMatchObject({ delivered: 1, failedSources: 0 });
-        expect(threadStarted).toHaveBeenLastCalledWith(started + (slow ? 10_000 : 0));
-        expect(commitAt).toHaveBeenLastCalledWith(started + (slow ? 11_500 : 0));
+    const slow = scenario === 'consecutive slow channel scans';
+    const boundary = observedChannel(90, chatTime);
+    await seedChatBaseline({
+      window: { kind: 'complete', firstPageTimeMs: Date.parse(chatTime) },
+      channels: { 71: boundary }
+    });
+    let messageId = 91;
+    const channelAborted = vi.fn();
+    const threadStarted = vi.fn();
+    const fetcher = chatFetcher(async (url, init) => {
+      if (url.pathname === '/notifications')
+        return forumNotifications(threadNotification(messageId, messageId, chatTime));
+      if (url.pathname === '/chat/api/me/channels') return chatDirectory([{ id: 71, head: 90, unread: 1 }]);
+      if (url.pathname === '/chat/api/channels/71/messages') {
         if (slow) {
-          expect(channelAborted).toHaveBeenLastCalledWith(started + 10_000);
-          expect(record.mock.calls[0]?.[3].chat?.channels.size).toBe(0);
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 11_500);
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                channelAborted(performance.now());
+                resolve();
+              },
+              { once: true }
+            );
+          });
         }
-        expect((await readChatLedger()).chat?.channels).toEqual({ 71: boundary });
-        expect((await readChatLedger()).deliveredIds).toContain(`chat-message:${id}`);
+        return chatPage([chatMessage(90, 71)]);
       }
-      expect(native.present).toHaveBeenCalledTimes(slow ? 2 : 1);
-    } finally {
-      vi.useRealTimers();
+      expect(threadTarget(url)).toBe(String(messageId));
+      threadStarted(performance.now());
+      if (slow) await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+      return Response.json({ messages: [threadMessage(messageId, nextChatTime)] });
+    });
+
+    for (const id of slow ? [91, 92] : [91]) {
+      messageId = id;
+      const started = performance.now();
+      const commitAt = vi.fn();
+      const record = vi.fn<typeof notificationWorkerStore.record>((...args) => {
+        commitAt(performance.now());
+        return notificationWorkerStore.record(...args);
+      });
+      const round = runChatDelivery(fetcher, {
+        deadlineMs: 22_000,
+        store: { ...notificationWorkerStore, record },
+        ...(scenario === 'foreground rows'
+          ? {
+              flow: 'foreground',
+              foregroundRows: () => [
+                {
+                  source: chatSource,
+                  id: String(id),
+                  kind: 'chat',
+                  unread: true,
+                  actor: { name: '' },
+                  createdAt: chatTime,
+                  chatMessageId: String(id),
+                  chatChannelId: '71',
+                  chatThreadId: '7',
+                  chatTargetKind: 'thread'
+                }
+              ]
+            }
+          : {})
+      });
+      await vi.advanceTimersByTimeAsync(slow ? 11_500 : 0);
+      if (!record.mock.calls.length) await vi.advanceTimersByTimeAsync(11_000);
+      expect(await round).toMatchObject({ delivered: 1, failedSources: 0 });
+      expect(threadStarted).toHaveBeenLastCalledWith(started + (slow ? 10_000 : 0));
+      expect(commitAt).toHaveBeenLastCalledWith(started + (slow ? 11_500 : 0));
+      if (slow) {
+        expect(channelAborted).toHaveBeenLastCalledWith(started + 10_000);
+        expect(record.mock.calls[0]?.[3].chat?.channels.size).toBe(0);
+      }
+      expect((await readChatLedger()).chat?.channels).toEqual({ 71: boundary });
+      expect((await readChatLedger()).deliveredIds).toContain(`chat-message:${id}`);
     }
+    expect(native.present).toHaveBeenCalledTimes(slow ? 2 : 1);
   }
 );
 
@@ -1687,18 +1503,7 @@ it.each([
 ])(
   'leaves chat baseline uninitialized with $label and delivers each new incoming message once',
   async ({ invalidTracking, invalidOverview }) => {
-    const source = 'linuxdo';
-    const identityKey = 'linuxdo:alice';
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources[source] = {
-      ...state.sources[source],
-      intentEnabled: true,
-      identityKey,
-      baselineReady: true,
-      deliveredIds: ['550']
-    };
-    await saveNotificationState(state);
+    await seedChatDelivery({ deliveredIds: ['550'] });
     const message = (id: number, userId: number) => ({
       id,
       chat_channel_id: 71,
@@ -1716,8 +1521,7 @@ it.each([
       data: { chat_channel_id: 71, chat_message_id: messageId }
     });
     const notifications: ReturnType<typeof chatNotice>[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const path = new URL(input).pathname;
+    const fetcher = chatFetcher(({ pathname: path }) => {
       if (path === '/chat/api/me/channels') {
         return Response.json({
           direct_message_channels: [
@@ -1731,22 +1535,20 @@ it.each([
         });
       }
       if (path === '/chat/api/channels/71/messages') {
-        return Response.json({ messages, meta: { can_load_more_past: false } });
+        return chatPage(messages);
       }
       expect(path).toBe('/notifications');
-      return Response.json({ notifications, total_rows_notifications: notifications.length });
+      return noticePage(notifications);
     });
     const run = (flow: 'foreground' | 'background') => runChatDelivery(fetcher, { flow });
 
     expect(await run('foreground')).toMatchObject({ delivered: 0, failedSources: 0 });
-    expect((await loadNotificationState()).sources[source].chat).toBeUndefined();
+    expect((await readChatLedger()).chat).toBeUndefined();
     validTracking = true;
     expect(await run('foreground')).toMatchObject({ delivered: 0, failedSources: 0 });
-    expect((await loadNotificationState()).sources[source].chat).toMatchObject({ version: 4 });
+    expect((await readChatLedger()).chat).toMatchObject({ version: 4 });
     expect(native.present).not.toHaveBeenCalled();
-    expect((await loadNotificationState()).sources[source].deliveredIds).toEqual(
-      expect.arrayContaining(['550', 'chat-message:101'])
-    );
+    expect((await readChatLedger()).deliveredIds).toEqual(expect.arrayContaining(['550', 'chat-message:101']));
 
     messages = [...messages, message(102, 9), message(103, 7)];
     notifications.push(chatNotice(551, 29, 102));
@@ -1756,7 +1558,7 @@ it.each([
     expect(native.present.mock.calls[0]?.join(' ')).not.toContain('Private conversation text');
     expect(await run('foreground')).toMatchObject({ delivered: 0, failedSources: 0 });
     expect(native.present).toHaveBeenCalledTimes(1);
-    expect((await loadNotificationState()).sources[source].deliveredIds).not.toContain('chat-message:103');
+    expect((await readChatLedger()).deliveredIds).not.toContain('chat-message:103');
 
     notifications.push(chatNotice(552, 40, 104));
     expect(await run('foreground')).toMatchObject({ delivered: 1, failedSources: 0 });
@@ -1771,80 +1573,102 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
   'protects ordinary notification delivery when %s',
   async (scenario) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    try {
-      const source = 'linuxdo';
-      const identityKey = 'linuxdo:alice';
-      const initial = defaultNotificationState();
-      initial.globalEnabled = true;
-      initial.sources[source] = { ...initial.sources[source], identityKey, intentEnabled: true, baselineReady: true };
-      await saveNotificationState(initial);
-      const ordinary: ForumNotification = informationNotification({
-        source,
-        id: '1',
-        actor: { name: 'bob' },
-        title: 'Reply',
-        unread: true
-      });
-      const pageStarted = Promise.withResolvers<void>();
-      const pendingPage = Promise.withResolvers<void>();
-      const chatStarted = Promise.withResolvers<void>();
-      const readDirectory = vi.fn<typeof linuxDoNotificationAdapter.chatDelivery.readDirectory>((_access) => {
-        chatStarted.resolve();
-        return new Promise<never>(() => {});
-      });
-      const record = vi.fn(notificationWorkerStore.record);
-      const round = runNotificationBackgroundWorker({
-        sources: [source],
-        sourceAllowed: () => true,
-        network: {
-          restoreProxy: async () => undefined,
-          probeAccess: async () => ({ identityKey, userId: 'alice' }),
-          listPage: async () => {
-            pageStarted.resolve();
-            if (scenario === 'reserve already reached') await pendingPage.promise;
-            return completeNotificationPage([ordinary]);
-          }
-        },
-        chat: {
-          reader: { ...linuxDoNotificationAdapter.chatDelivery, readDirectory },
-          remember: notificationWorkerStore.rememberChatDeliveryWork
-        },
-        store: { ...notificationWorkerStore, record },
-        system: notificationWorkerSystem
-      });
-      await pageStarted.promise;
-      if (scenario === 'reserve already reached') {
-        await vi.advanceTimersByTimeAsync(45_000);
-        pendingPage.resolve();
-      } else {
-        await chatStarted.promise;
-      }
-      if (scenario === 'account switches') await resetNotificationSourceIdentity(source, 'linuxdo:bob');
-      const beforeDelivery = await loadNotificationState();
-      await vi.advanceTimersByTimeAsync(50_000);
-      if (scenario === 'account switches') {
-        expect(await round).toMatchObject({ status: 'success', delivered: 0 });
-        expectNoCalls({ record, present: native.present });
-        expect(await loadNotificationState()).toEqual(beforeDelivery);
-      } else {
-        expect(await round).toMatchObject({ status: 'success', delivered: 1 });
-        expectCalledOnce({ present: native.present, record });
-        expect(record.mock.calls[0]?.[3].chat?.directory).toBeUndefined();
-        const committed = (await loadNotificationState()).sources[source];
-        expect(committed.chat).toBeUndefined();
-        expect(committed.deliveredIds).toEqual(['1']);
-      }
-      if (scenario === 'reserve already reached') expect(readDirectory).not.toHaveBeenCalled();
-      else expect(readDirectory.mock.calls[0]?.[0].signal?.aborted).toBe(true);
-    } finally {
-      vi.useRealTimers();
+    const source = chatSource;
+    const identityKey = chatIdentity;
+    await seedChatDelivery();
+    const ordinary: ForumNotification = informationNotification({
+      source,
+      id: '1',
+      actor: { name: 'bob' },
+      title: 'Reply',
+      unread: true
+    });
+    const pageStarted = Promise.withResolvers<void>();
+    const pendingPage = Promise.withResolvers<void>();
+    const chatStarted = Promise.withResolvers<void>();
+    const readDirectory = vi.fn<typeof linuxDoNotificationAdapter.chatDelivery.readDirectory>((_access) => {
+      chatStarted.resolve();
+      return new Promise<never>(() => {});
+    });
+    const record = vi.fn(notificationWorkerStore.record);
+    const round = runNotificationBackgroundWorker({
+      privateAccessAllowed: () => true,
+      sources: [source],
+      sourceAllowed: () => true,
+      network: {
+        restoreProxy: async () => undefined,
+        probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey, userId: 'alice' }),
+        listPage: async () => {
+          pageStarted.resolve();
+          if (scenario === 'reserve already reached') await pendingPage.promise;
+          return completeNotificationPage([ordinary]);
+        }
+      },
+      chat: {
+        reader: { ...linuxDoNotificationAdapter.chatDelivery, readDirectory },
+        remember: notificationWorkerStore.rememberChatDeliveryWork
+      },
+      store: { ...notificationWorkerStore, record },
+      system: notificationWorkerSystem
+    });
+    await pageStarted.promise;
+    if (scenario === 'reserve already reached') {
+      await vi.advanceTimersByTimeAsync(45_000);
+      pendingPage.resolve();
+    } else {
+      await chatStarted.promise;
     }
+    if (scenario === 'account switches') await resetNotificationSourceIdentity(source, 'linuxdo:bob');
+    const beforeDelivery = await loadNotificationState();
+    await vi.advanceTimersByTimeAsync(50_000);
+    if (scenario === 'account switches') {
+      expect(await round).toMatchObject({ status: 'success', delivered: 0 });
+      expectNoCalls({ record, present: native.present });
+      expect(await loadNotificationState()).toEqual(beforeDelivery);
+    } else {
+      expect(await round).toMatchObject({ status: 'success', delivered: 1 });
+      expectCalledOnce({ present: native.present, record });
+      expect(record.mock.calls[0]?.[3].chat?.directory).toBeUndefined();
+      const committed = (await loadNotificationState()).sources[source];
+      expect(committed.chat).toBeUndefined();
+      expect(committed.deliveredIds).toEqual(['1']);
+    }
+    if (scenario === 'reserve already reached') expect(readDirectory).not.toHaveBeenCalled();
+    else expect(readDirectory.mock.calls[0]?.[0].signal?.aborted).toBe(true);
   }
 );
 
 describe('notification delivery settlement', () => {
-  const item = (id: string): ForumNotification =>
-    informationNotification({ source: 'nodeseek', id, actor: { name: '甲' }, title: '回复', unread: true });
+  const item = (id: string, unread = true, title = '回复'): ForumNotification =>
+    informationNotification({ source: 'nodeseek', id, actor: { name: '甲' }, title, unread });
+
+  function nodeSeekWorker(
+    listPage: NotificationWorkerDependencies['network']['listPage'],
+    userId = '7'
+  ): NotificationWorkerDependencies {
+    return {
+      privateAccessAllowed: () => true,
+      sources: ['nodeseek'],
+      sourceAllowed: () => true,
+      network: {
+        restoreProxy: async () => undefined,
+        probeAccess: async () => ({ fetcher: unexpectedFetch, identityKey: `nodeseek:${userId}`, userId }),
+        listPage
+      },
+      store: notificationWorkerStore,
+      system: notificationWorkerSystem
+    };
+  }
+
+  async function seedDeliveryBeforeSwitch(previous: string) {
+    const identityKey = 'nodeseek:7';
+    const state = defaultNotificationState();
+    state.globalEnabled = true;
+    state.hasOptedIn = true;
+    state.sources.nodeseek = { intentEnabled: true, identityKey, baselineReady: true, deliveredIds: [previous] };
+    await saveNotificationState(state);
+    return identityKey;
+  }
   async function delivery(pages: NotificationPage[], baselineReady = false) {
     const state = defaultNotificationState();
     state.globalEnabled = true;
@@ -1859,14 +1683,7 @@ describe('notification delivery settlement', () => {
     const listPage = vi.fn(async (_source, _access, _signal, cursor?: string | null) => pages[Number(cursor) || 0]);
     const run = () =>
       runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed: () => true,
-        network: {
-          restoreProxy: async () => undefined,
-          probeAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7' }),
-          listPage
-        },
-        store: notificationWorkerStore,
+        ...nodeSeekWorker(listPage),
         system: {
           permissionGranted: async () => true,
           reconcileDigests: async () => undefined,
@@ -2009,26 +1826,14 @@ describe('notification delivery settlement', () => {
   it.each(['global switch', 'source switch', 'content source cleanup', 'identity round trip'] as const)(
     'requires a fresh quiet baseline when a scan crosses a %s',
     async (change) => {
-      const identityKey = 'nodeseek:7';
-      const state = defaultNotificationState();
-      state.globalEnabled = true;
-      state.hasOptedIn = true;
-      state.sources.nodeseek = { intentEnabled: true, identityKey, baselineReady: true, deliveredIds: ['before'] };
-      await saveNotificationState(state);
+      const identityKey = await seedDeliveryBeforeSwitch('before');
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<NotificationPage>();
       const page = (id: string): NotificationPage => completeNotificationPage([item(id)]);
       const run = (listPage: () => Promise<NotificationPage>) =>
         runNotificationBackgroundWorker({
-          sources: ['nodeseek'],
-          sourceAllowed: async () => true,
-          network: {
-            restoreProxy: async () => undefined,
-            probeAccess: async () => ({ identityKey, userId: '7' }),
-            listPage
-          },
-          store: notificationWorkerStore,
-          system: notificationWorkerSystem
+          ...nodeSeekWorker(listPage),
+          sourceAllowed: async () => true
         });
       const oldRound = run(() => {
         entered.resolve();
@@ -2069,12 +1874,7 @@ describe('notification delivery settlement', () => {
   it.each(['closing during the final account check', 'reopening during channel preparation'] as const)(
     'does not present an obsolete digest after %s',
     async (scenario) => {
-      const identityKey = 'nodeseek:7';
-      const state = defaultNotificationState();
-      state.globalEnabled = true;
-      state.hasOptedIn = true;
-      state.sources.nodeseek = { intentEnabled: true, identityKey, baselineReady: true, deliveredIds: ['old'] };
-      await saveNotificationState(state);
+      await seedDeliveryBeforeSwitch('old');
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const pause = async () => {
@@ -2088,19 +1888,12 @@ describe('notification delivery settlement', () => {
         channelReady = true;
       });
       const running = runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
+        ...nodeSeekWorker(async () => completeNotificationPage([item('new')])),
         sourceAllowed: async () => true,
         privateAccessAllowed: async () => {
           if (channelReady && !reopen) await pause();
           return true;
-        },
-        network: {
-          restoreProxy: async () => undefined,
-          probeAccess: async () => ({ identityKey, userId: '7' }),
-          listPage: async () => completeNotificationPage([item('new')])
-        },
-        store: notificationWorkerStore,
-        system: notificationWorkerSystem
+        }
       });
       try {
         await entered.promise;
@@ -2133,31 +1926,10 @@ describe('notification delivery settlement', () => {
       state.sources.nodeseek = { ...state.sources.nodeseek, intentEnabled: true, identityKey };
       await saveNotificationState(state);
       await recordNotificationSnapshot('nodeseek', identityKey, total, '2026-09-16T00:00:00.000Z');
-      const result = await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed: () => true,
-        network: {
-          restoreProxy: async () => undefined,
-          probeAccess: async () => ({ identityKey, userId: '7' }),
-          listPage: async () => ({
-            quality: 'complete' as const,
-            items: Array.from({ length: scanned }, (_, index) =>
-              informationNotification({
-                source: 'nodeseek' as const,
-                id: String(index),
-                kind: 'reply' as const,
-                actor: { name: '甲' },
-                title: '回复',
-                unread
-              })
-            ),
-            cursor: scanned === 60 ? 'next' : null,
-            hasMore: scanned === 60
-          })
-        },
-        store: notificationWorkerStore,
-        system: notificationWorkerSystem
-      });
+      const rows = Array.from({ length: scanned }, (_, index) => item(String(index), unread));
+      const result = await runNotificationBackgroundWorker(
+        nodeSeekWorker(async () => completeNotificationPage(rows, scanned === 60 ? 'next' : null))
+      );
       expect(result.status).toBe('success');
       expect((await loadNotificationState()).sources.nodeseek.unreadCount).toBe(total);
     }
@@ -2234,29 +2006,12 @@ describe('notification delivery settlement', () => {
     let drained = false;
     let accountCurrent = true;
     const dependencies: NotificationWorkerDependencies = {
-      sources: ['nodeseek'],
-      sourceAllowed: () => true,
+      ...nodeSeekWorker(async () => completeNotificationPage([item('new', true, '新回复')]), stage),
       privateAccessAllowed: () => accountCurrent,
       deadlineMs: 10,
       captureDeliverySettlement: (settlement) => {
         settlements.push(settlement);
-      },
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess: async () => ({ identityKey, userId: stage }),
-        listPage: async () =>
-          completeNotificationPage([
-            informationNotification({
-              source: 'nodeseek',
-              id: 'new',
-              actor: { name: '甲' },
-              title: '新回复',
-              unread: true
-            })
-          ])
-      },
-      store: notificationWorkerStore,
-      system: notificationWorkerSystem
+      }
     };
     const first = runNotificationBackgroundWorker(dependencies);
     let second: ReturnType<typeof runNotificationBackgroundWorker> | undefined;
@@ -2309,7 +2064,6 @@ describe('notification delivery settlement', () => {
       releaseCleanup.resolve();
       await vi.runAllTimersAsync();
       await Promise.all([first, second, ...settlements]);
-      vi.useRealTimers();
     }
   });
 });

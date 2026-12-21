@@ -3,7 +3,7 @@ import { createTestSiteSessionViewModel } from '../../../../tests/helpers/accoun
 import type { TopicDetail } from '@/domain/forum/models';
 import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
 import { decideTopicAction, topicActionDecisionMessage } from './topicActionDecision';
-import { testForumUser } from '../../../../tests/helpers/topicFixtures';
+import { createTestTopic, testForumUser } from '../../../../tests/helpers/topicFixtures';
 
 const topic = { source: 'linuxdo', id: '42', canCreatePost: true } as TopicDetail;
 const loggedIn = createTestSiteSessionViewModel('linuxdo', {
@@ -19,7 +19,7 @@ describe('topic action decision', () => {
       current.preparedContent = prepareForumContentHtml(current.contentHtml, { role: 'opening', source: topic.source });
     const reply = (account = loggedIn) => decideTopicAction({ topic: current, action: 'reply', account }).reason;
     expect(reply()).toBe('allowed');
-    expect(reply({ ...loggedIn, canWrite: false })).toBe('login-required');
+    expect(reply({ ...loggedIn, hasConfirmedAccount: false })).toBe('login-required');
     current.contentHtml = '<p>权限不足</p>';
     expect(reply()).toBe('object-forbidden');
     delete current.accessRequirement;
@@ -31,19 +31,14 @@ describe('topic action decision', () => {
   });
 
   it('allows reading confirmation on a closed linux.do topic through the same account and object guards', () => {
-    expect(decideTopicAction({ account: loggedIn, action: 'policy', topic: { ...topic, closed: true } }).allowed).toBe(
-      true
-    );
-    expect(decideTopicAction({ account: loggedIn, action: 'policy', topic, objectAllowed: false }).reason).toBe(
-      'object-forbidden'
-    );
-    expect(decideTopicAction({ account: { ...loggedIn, canWrite: false }, action: 'policy', topic }).reason).toBe(
+    const policy = { account: loggedIn, action: 'policy', topic } as const;
+    expect(decideTopicAction({ ...policy, topic: { ...topic, closed: true } }).allowed).toBe(true);
+    expect(decideTopicAction({ ...policy, objectAllowed: false }).reason).toBe('object-forbidden');
+    expect(decideTopicAction({ ...policy, account: { ...loggedIn, hasConfirmedAccount: false } }).reason).toBe(
       'login-required'
     );
     for (const source of ['nodeseek', 'yaohuo', 'v2ex'] as const) {
-      expect(decideTopicAction({ account: loggedIn, action: 'policy', topic: { ...topic, source } }).reason).toBe(
-        'unsupported'
-      );
+      expect(decideTopicAction({ ...policy, topic: { ...topic, source } }).reason, source).toBe('unsupported');
     }
   });
   it.each([
@@ -65,38 +60,24 @@ describe('topic action decision', () => {
       currentUser: testForumUser('nodeseek', '42', 'alice')
     });
     const lockedNs: TopicDetail = {
-      source: 'nodeseek',
-      id: '601',
-      title: 'Locked',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-601-1',
-      createdAt: '',
+      ...createTestTopic('nodeseek', '601', { title: 'Locked' }),
       contentHtml: '<p>body</p>',
       closed: true,
       replies: []
     };
-    const editDecision = decideTopicAction({
-      account: nsLoggedIn,
-      action: 'edit',
-      topic: lockedNs,
-      reply: { author: 'alice', contentHtml: '<p>r</p>', createdAt: '', commentId: 10 }
-    });
-    expect(editDecision.allowed).toBe(false);
-    expect(decideTopicAction({ account: nsLoggedIn, action: 'like', topic: lockedNs }).allowed).toBe(true);
-    expect(decideTopicAction({ account: nsLoggedIn, action: 'bookmark', topic: lockedNs }).allowed).toBe(true);
-    expect(
-      decideTopicAction({
-        account: nsLoggedIn,
-        action: 'edit',
-        topic: lockedNs,
-        reply: { author: 'alice', contentHtml: '<p>r</p>', createdAt: '', commentId: 10, canEdit: true }
-      }).allowed
-    ).toBe(true);
+    const target = { account: nsLoggedIn, topic: lockedNs };
+    const reply = { author: 'alice', contentHtml: '<p>r</p>', createdAt: '', commentId: 10 };
+    const edit = { ...target, action: 'edit-reply', reply } as const;
+    expect(decideTopicAction(edit).allowed).toBe(false);
+    for (const action of ['like', 'bookmark'] as const) {
+      expect(decideTopicAction({ ...target, action }).allowed, action).toBe(true);
+    }
+    expect(decideTopicAction({ ...edit, reply: { ...reply, canEdit: true } }).allowed).toBe(true);
   });
   it.each([
     ['unsupported', { topic: { ...topic, source: 'v2ex' } }],
     ['login-required', { account: createTestSiteSessionViewModel('linuxdo') }],
-    ['identity-unavailable', { account: { ...loggedIn, canWrite: false, identityTrust: 'unknown' } }],
+    ['identity-unavailable', { account: { ...loggedIn, hasConfirmedAccount: false, identityTrust: 'unknown' } }],
     ['object-forbidden', { account: loggedIn, objectAllowed: false }],
     ['missing-target', { account: loggedIn, targetPresent: false }],
     ['already-complete', { account: loggedIn, alreadyComplete: true }],
@@ -117,7 +98,7 @@ describe('topic action decision', () => {
 
   it('explains terminal unknown without claiming that the user logged out', () => {
     const decision = decideTopicAction({
-      account: { ...loggedIn, canWrite: false, identityTrust: 'unknown' },
+      account: { ...loggedIn, hasConfirmedAccount: false, identityTrust: 'unknown' },
       action: 'reply',
       topic
     });

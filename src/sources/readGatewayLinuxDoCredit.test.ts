@@ -1,3 +1,5 @@
+import { inactiveReadingDependencies } from '../../tests/helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { describe, expect, it, vi } from 'vitest';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { Fetcher } from '@/platform/network/request';
@@ -32,6 +34,10 @@ function setup(fetcher: Fetcher, current = () => session()) {
   const onSessionExpired = vi.fn();
   const requestAccountRecheck = vi.fn();
   const gateway = createReadGateway({
+    ...inactiveReadingDependencies(),
+    pendingLinuxDoReadRecheck: () => undefined,
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: vi.fn(),
     nodeSeekUserAgent: () => 'NS-UA',
@@ -76,7 +82,7 @@ describe('LinuxDo Credit managed reads', () => {
   it.each([
     { authenticated: false, identityKey: 'linuxdo:anonymous', identityTrust: 'none' as const },
     { identityTrust: 'unknown' as const },
-    { authSurfaceOpen: true },
+    { sessionTransitionPending: true },
     { sourceEnabled: false },
     { identityKey: 'linuxdo:bob' }
   ])('sends nothing for an unavailable owner: %j', async (state) => {

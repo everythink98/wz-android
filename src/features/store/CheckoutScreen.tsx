@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ChevronRight, Minus, Plus, Store, Ticket } from 'lucide-react-native';
-import { storePurchaseBlock } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
@@ -12,7 +11,7 @@ import { OrderAmounts } from './OrderAmounts';
 import { useStore } from './StoreContext';
 import { StoreImage } from './StoreImage';
 import { createOrderStyles } from './orderStyles';
-import { chosenCoupon, useCheckout } from './useCheckout';
+import { checkoutAvailability, useCheckout } from './useCheckout';
 
 export function CheckoutScreen({ productId }: { productId: string }) {
   const { scope, user, status } = useStore();
@@ -24,7 +23,8 @@ export function CheckoutScreen({ productId }: { productId: string }) {
 function CheckoutView({ productId }: { productId: string }) {
   const { styles, theme } = useReaderThemeStyles(createOrderStyles);
   const { active, user, status, replace } = useStore();
-  const { state, reload, setQuantity, selectCoupon, submit, lookup, retry, confirmClear } = useCheckout(productId);
+  const { state, terms, reload, setQuantity, selectCoupon, submit, lookup, retry, confirmClear } =
+    useCheckout(productId);
   const [sheet, setSheet] = useState<'quantity' | 'coupon'>();
   const close = () => setSheet(undefined);
   useEffect(() => {
@@ -101,19 +101,10 @@ function CheckoutView({ productId }: { productId: string }) {
 
   const { product, quantity } = state;
   const quote = 'quote' in state ? state.quote : undefined;
-  const coupon = 'quote' in state ? chosenCoupon(state) : undefined;
-  const amount = coupon?.payableAmount ?? quote?.productSubtotal;
-  const limit = Math.min(product.maxQuantity ?? 0, quote?.remainingQuantity ?? Infinity);
+  const coupon = terms?.coupon;
+  const amount = terms?.intent.expectedAmount;
+  const { limit, block } = checkoutAvailability(state, { user, status });
   const busy = state.phase !== 'editing' && state.phase !== 'quote-failed';
-  const block =
-    storePurchaseBlock(product, user, status) ||
-    (!status?.features.couponClaim
-      ? '暂时无法核价'
-      : limit === 0
-        ? '暂无可兑换数量，请稍后重新核价。'
-        : quantity > limit
-          ? '超出本次可兑换数量，请调整数量。'
-          : undefined);
   const notice = block || (state.phase === 'editing' ? state.message : undefined);
   return (
     <View style={styles.screen}>

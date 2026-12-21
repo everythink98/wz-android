@@ -12,7 +12,7 @@ type Lease = ReturnType<typeof useTopicBodyMediaLease>;
 function Probe({ id, slot, observe }: { id: number; slot: number; observe: (slot: number, lease: Lease) => void }) {
   const lease = useTopicBodyMediaLease({
     automaticRetry: false,
-    kind: slot === 0 ? 'original' : 'base',
+    kind: slot === 0 ? 'original' : slot < 4 ? 'base' : 'nativeSticker',
     requestIdentity: `synthetic-image-${id}`
   });
   useEffect(() => {
@@ -25,6 +25,7 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
   jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] });
   const leases = new Map<number, Lease>();
   const observe = (slot: number, lease: Lease) => leases.set(slot, lease);
+  const nearbyStickers = () => [...leases].flatMap(([slot, lease]) => (slot >= 4 && lease.admitted ? [lease] : []));
   const finished = jest.fn<void, [TopicBodyMediaAggregate]>();
   const session = {
     networkMediaCount: 4_080,
@@ -36,6 +37,7 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
     <TopicBodyMediaCoordinatorProvider
       active={active}
       paused={false}
+      visibleRowKeys={[`row-${window}-0`]}
       viewportRowKeys={Array.from({ length: 4 }, (_, index) => `row-${window}-${index}`)}
       diagnosticSession={session}
       onDiagnosticFinish={finished}
@@ -58,8 +60,7 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
       const stale = [...leases.values()];
       await view.rerender(tree(window));
       const before = [...leases.values()];
-      expect(before.filter((lease) => lease.admitted).length).toBeGreaterThan(0);
-      expect(before.filter((lease) => lease.admitted).length).toBeLessThanOrEqual(8);
+      expect(before.filter((lease) => lease.admitted)).toHaveLength(4);
       await view.rerender(tree(window));
       expect([...leases.values()]).toEqual(before);
 
@@ -76,6 +77,13 @@ it('keeps media permits and timers bounded through eight thousand recycled regis
       await act(() => {
         for (const lease of before) if (lease.admitted) lease.settle('displayed');
       });
+      // Visible images have settled. Nearby stickers keep their attachments while waiting to play.
+      expect(nearbyStickers()).toHaveLength(4);
+      await act(() => {
+        for (const lease of nearbyStickers()) lease.settle('displayed');
+      });
+      expect(nearbyStickers()).toHaveLength(8);
+      expect(nearbyStickers().every((lease) => !lease.playing)).toBe(true);
       expect([...leases.values()].every((lease) => lease.failure === null)).toBe(true);
     }
     await view.rerender(tree(101, false));

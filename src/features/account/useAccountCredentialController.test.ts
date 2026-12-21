@@ -1,3 +1,4 @@
+import type { WebViewMessageEvent } from 'react-native-webview';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -37,13 +38,43 @@ function createController(overrides: Partial<Parameters<typeof useAccountCredent
   const controller = useAccountCredentialController({
     changeLinuxDoPanel: vi.fn(() => true),
     changeNodeSeekLoginPanel: vi.fn(),
+    canPrepareCredentialFill: () => true,
     openCustomLogin: vi.fn(() => true),
     notify,
-    refreshAccountStatus: vi.fn(async () => undefined),
     webViewBlockMessage: '',
     ...overrides
   });
   return { controller, notify };
+}
+
+type Site = 'nodeseek' | 'linuxdo' | 'yaohuo';
+const saveCommand = {
+  type: 'save-credential',
+  site: 'nodeseek',
+  account: 'private-account',
+  password: 'private-password'
+} as const;
+const saved = (site: Site) => ({ site, state: 'saved', hasCredential: true, protection: 'biometric' }) as const;
+const missing = (site: Site) => ({ site, state: 'missing', hasCredential: false, protection: null }) as const;
+
+function delaySummaries(summary: typeof missing | typeof saved) {
+  const pending = Promise.withResolvers<void>();
+  mocks.getSummary.mockImplementation(async (site: Site) => {
+    await pending.promise;
+    return summary(site);
+  });
+  return pending.resolve;
+}
+
+function probeFirstAttempt(controller: ReturnType<typeof createController>['controller']) {
+  const url = LOGIN_FORM_ADAPTERS.nodeseek.loginUrl;
+  return controller.handleCredentialLoginFormMessage(
+    webViewMessage(
+      { type: 'login-form-probe', site: 'nodeseek', attempt: 1, ok: true, url },
+      url
+    ) as WebViewMessageEvent,
+    () => ({ injectJavaScript: vi.fn() })
+  );
 }
 
 afterEach(() => {
@@ -52,15 +83,22 @@ afterEach(() => {
 });
 
 describe('account credential controller ownership', () => {
+  it.each(['logout-site', 'verify-site'] as const)(
+    'ignores misrouted %s commands without touching the vault',
+    async (type) => {
+      const { controller } = createController();
+      // @ts-expect-error A misrouted account command must also be harmless at runtime.
+      await controller.writeCredential({ type, site: 'nodeseek' });
+      expect(mocks.delete).not.toHaveBeenCalled();
+      expect(mocks.save).not.toHaveBeenCalled();
+    }
+  );
+
   it.each(['save', 'delete'] as const)(
     'preserves a synchronous credential %s failure and retires older summary reads',
     async (mode) => {
       const failure = new Error('synchronous storage failure');
-      const pending = Promise.withResolvers<void>();
-      mocks.getSummary.mockImplementation(async (site: 'nodeseek' | 'linuxdo' | 'yaohuo') => {
-        await pending.promise;
-        return { site, state: 'missing', hasCredential: false, protection: null };
-      });
+      const release = delaySummaries(missing);
       mocks[mode].mockImplementationOnce(() => {
         throw failure;
       });
@@ -69,13 +107,13 @@ describe('account credential controller ownership', () => {
       const reload = controller.reloadCredentialSummaries();
       try {
         await expect(
-          controller.handleAccountCenterCommand(
+          controller.writeCredential(
             mode === 'save'
               ? { type: 'save-credential', site: 'nodeseek', account: 'local-fixture', password: 'local-fixture' }
               : { type: 'delete-credential', site: 'nodeseek' }
           )
         ).rejects.toBe(failure);
-        pending.resolve();
+        release();
         await expect(reload).resolves.toBe(false);
         expect(events).toEqual(
           expect.arrayContaining([
@@ -84,7 +122,7 @@ describe('account credential controller ownership', () => {
           ])
         );
       } finally {
-        pending.resolve();
+        release();
       }
     }
   );
@@ -94,19 +132,7 @@ describe('account credential controller ownership', () => {
     controller.openAccountLogin('nodeseek', true);
 
     controller.finishCredentialFillForLoginFailure('nodeseek', 1, 'timeout');
-    const handled = controller.handleCredentialLoginFormMessage(
-      webViewMessage(
-        {
-          type: 'login-form-probe',
-          site: 'nodeseek',
-          attempt: 1,
-          ok: true,
-          url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-        },
-        LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-      ) as never,
-      () => ({ injectJavaScript: vi.fn() })
-    );
+    const handled = probeFirstAttempt(controller);
     await Promise.resolve();
 
     expect(handled).toBe(true);
@@ -136,19 +162,7 @@ describe('account credential controller ownership', () => {
     controller.openAccountLogin('nodeseek', true);
     controller.openAccountLogin('nodeseek', true);
 
-    controller.handleCredentialLoginFormMessage(
-      webViewMessage(
-        {
-          type: 'login-form-probe',
-          site: 'nodeseek',
-          attempt: 1,
-          ok: true,
-          url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-        },
-        LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-      ) as never,
-      () => ({ injectJavaScript: vi.fn() })
-    );
+    expect(probeFirstAttempt(controller)).toBe(true);
     await Promise.resolve();
 
     expect(mocks.readForFill).not.toHaveBeenCalled();
@@ -175,59 +189,25 @@ describe('account credential controller ownership', () => {
   });
 
   it('does not let a later summary reload suppress a completed save', async () => {
-    let resolveSave!: (value: {
-      site: 'nodeseek';
-      state: 'saved';
-      hasCredential: true;
-      protection: 'biometric';
-    }) => void;
-    mocks.save.mockReturnValue(
-      new Promise((resolve) => {
-        resolveSave = resolve;
-      })
-    );
-    mocks.getSummary.mockImplementation(async (site: 'nodeseek' | 'linuxdo' | 'yaohuo') => ({
-      site,
-      state: 'missing',
-      hasCredential: false,
-      protection: null
-    }));
+    const pending = Promise.withResolvers<ReturnType<typeof saved>>();
+    mocks.save.mockReturnValue(pending.promise);
+    mocks.getSummary.mockImplementation(async (site: Site) => missing(site));
     const { controller, notify } = createController();
 
-    const save = controller.handleAccountCenterCommand({
-      type: 'save-credential',
-      site: 'nodeseek',
-      account: 'private-account',
-      password: 'private-password'
-    });
+    const save = controller.writeCredential({ ...saveCommand });
     await controller.reloadCredentialSummaries();
-    resolveSave({
-      site: 'nodeseek',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'biometric'
-    });
+    pending.resolve(saved('nodeseek'));
     await save;
 
     expect(notify).toHaveBeenCalledWith('登录信息已安全保存。');
   });
 
   it('records summary apply before finishing a credential save', async () => {
-    mocks.save.mockResolvedValue({
-      site: 'nodeseek',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'biometric'
-    });
+    mocks.save.mockResolvedValue(saved('nodeseek'));
     const events = captureDiagnosticEvents();
     const { controller } = createController();
 
-    await controller.handleAccountCenterCommand({
-      type: 'save-credential',
-      site: 'nodeseek',
-      account: 'private-account',
-      password: 'private-password'
-    });
+    await controller.writeCredential({ ...saveCommand });
 
     expect(events.filter((event) => event.operation === 'save').map((event) => event.phase)).toEqual([
       'intent',
@@ -245,7 +225,7 @@ describe('account credential controller ownership', () => {
     const { controller } = createController();
 
     await expect(
-      controller.handleAccountCenterCommand({
+      controller.writeCredential({
         type: 'save-credential',
         site: 'nodeseek',
         account: 'PRIVATE_ACCOUNT_VALUE',
@@ -263,75 +243,26 @@ describe('account credential controller ownership', () => {
     expect(JSON.stringify(events)).not.toMatch(/PRIVATE_ACCOUNT_VALUE|PRIVATE_PASSWORD_VALUE|User canceled/);
   });
 
-  it('drops an older summary reload that finishes after a save', async () => {
-    const resolvers: ((value: {
-      site: 'nodeseek' | 'linuxdo' | 'yaohuo';
-      state: 'missing';
-      hasCredential: false;
-      protection: null;
-    }) => void)[] = [];
-    mocks.getSummary.mockImplementation(
-      (_site: 'nodeseek' | 'linuxdo' | 'yaohuo') =>
-        new Promise((resolve) => {
-          resolvers.push((value) => resolve(value));
-        })
-    );
-    mocks.save.mockResolvedValue({
-      site: 'nodeseek',
-      state: 'saved',
-      hasCredential: true,
-      protection: 'biometric'
-    });
+  it.each(['save', 'delete'] as const)('drops an older summary reload that finishes after a %s', async (mode) => {
+    const release = delaySummaries(mode === 'save' ? missing : saved);
+    if (mode === 'save') mocks.save.mockResolvedValue(saved('nodeseek'));
+    else mocks.delete.mockResolvedValue(undefined);
     const events = captureDiagnosticEvents();
     const { controller } = createController();
-
     const oldReload = controller.reloadCredentialSummaries();
-    await controller.handleAccountCenterCommand({
-      type: 'save-credential',
-      site: 'nodeseek',
-      account: 'private-account',
-      password: 'private-password'
-    });
-    (['nodeseek', 'linuxdo', 'yaohuo'] as const).forEach((site, index) => {
-      resolvers[index]?.({ site, state: 'missing', hasCredential: false, protection: null });
-    });
-
+    try {
+      if (mode === 'delete') mocks.getSummary.mockImplementation(async (site: Site) => missing(site));
+      await controller.writeCredential(
+        mode === 'save' ? { ...saveCommand } : { type: 'delete-credential', site: 'nodeseek' }
+      );
+    } finally {
+      release();
+    }
     await expect(oldReload).resolves.toBe(false);
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ operation: 'load-summary', phase: 'finish', outcome: 'stale' })
       ])
     );
-  });
-
-  it('drops an older summary reload that finishes after a delete', async () => {
-    const resolvers: ((value: {
-      site: 'nodeseek' | 'linuxdo' | 'yaohuo';
-      state: 'saved';
-      hasCredential: true;
-      protection: 'biometric';
-    }) => void)[] = [];
-    mocks.getSummary.mockImplementation(
-      (_site: 'nodeseek' | 'linuxdo' | 'yaohuo') =>
-        new Promise((resolve) => {
-          resolvers.push((value) => resolve(value));
-        })
-    );
-    mocks.delete.mockResolvedValue(undefined);
-    const { controller } = createController();
-
-    const oldReload = controller.reloadCredentialSummaries();
-    mocks.getSummary.mockImplementation(async (site: 'nodeseek' | 'linuxdo' | 'yaohuo') => ({
-      site,
-      state: 'missing',
-      hasCredential: false,
-      protection: null
-    }));
-    await controller.handleAccountCenterCommand({ type: 'delete-credential', site: 'nodeseek' });
-    (['nodeseek', 'linuxdo', 'yaohuo'] as const).forEach((site, index) => {
-      resolvers[index]?.({ site, state: 'saved', hasCredential: true, protection: 'biometric' });
-    });
-
-    await expect(oldReload).resolves.toBe(false);
   });
 });

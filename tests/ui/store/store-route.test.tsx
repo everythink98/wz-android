@@ -20,6 +20,8 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 import { act, fireEvent, pressTexts, render, waitFor } from '../render';
+import { renderStorePage } from './renderStorePage';
+import { mockPhoto } from './storePhotoMock';
 
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(async () => null) }));
 jest.mock('expo', () => {
@@ -31,17 +33,7 @@ jest.mock('expo', () => {
   };
 });
 jest.mock('react-native-webview', () => require('../webViewMock').createWebViewMock());
-const mockPhoto = jest.fn();
-jest.mock('expo-image', () => {
-  const { createElement } = require('react') as typeof import('react');
-  const { View } = require('react-native') as typeof import('react-native');
-  return {
-    Image: (props: Record<string, unknown>) => {
-      mockPhoto(props.recyclingKey);
-      return createElement(View, { ...props, testID: 'store-photo' });
-    }
-  };
-});
+jest.mock('expo-image', () => require('./storePhotoMock'));
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const page = { page: 1, total: 1, totalPages: 1 };
@@ -106,7 +98,21 @@ const productWithCatalogLink: Fetcher = async (url) =>
     ? reply({ product: { ...product, description: '[更多杯子](https://ldcstore.com/search?q=mug)' } })
     : reply(shop(url));
 
-function fixture(target: StoreDestination, loggedIn = true) {
+function forumSession(loggedIn = true) {
+  const forum = createAccountSessionSnapshot('linuxdo');
+  return createAccountSessionViewModel(
+    loggedIn
+      ? {
+          ...forum,
+          status: 'logged-in',
+          identityTrust: 'confirmed',
+          currentUser: testForumUser('linuxdo', 'alice', 'alice')
+        }
+      : { ...forum, identityTrust: 'none' }
+  );
+}
+
+function fixture(target: StoreDestination, state: 'guest' | 'forum' | 'restored' = 'forum') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   const navigation = createNavigationContainerRef<RootStackParamList>();
   const fetcher = jest.fn<Fetcher>(async (url) => reply(shop(url)));
@@ -120,28 +126,18 @@ function fixture(target: StoreDestination, loggedIn = true) {
     fetcher: connected
   };
   const access = {
-    restore: jest.fn<StoreAccess['restore']>().mockResolvedValue(null),
+    restore: jest.fn<StoreAccess['restore']>().mockResolvedValue(state === 'restored' ? session : null),
     connect: jest.fn<StoreAccess['connect']>().mockResolvedValue(session),
     disconnect: jest.fn<StoreAccess['disconnect']>().mockResolvedValue(undefined),
     pay: jest.fn<StoreAccess['pay']>()
   };
-  const forum = createAccountSessionSnapshot('linuxdo');
   const runtime: StoreRouteRuntimeValue = {
     active: true,
     enabled: true,
     access,
-    login: jest.fn(),
+    accountCommand: jest.fn(),
     sessionEpoch: 3,
-    session: createAccountSessionViewModel(
-      loggedIn
-        ? {
-            ...forum,
-            status: 'logged-in',
-            identityTrust: 'confirmed',
-            currentUser: testForumUser('linuxdo', 'alice', 'alice')
-          }
-        : { ...forum, identityTrust: 'none' }
-    ),
+    session: forumSession(state !== 'guest'),
     fetcher,
     notify: jest.fn()
   };
@@ -166,10 +162,40 @@ function fixture(target: StoreDestination, loggedIn = true) {
   return { client, navigation, fetcher, connected, access, runtime, tree, session, searches };
 }
 
+type Fixture = ReturnType<typeof fixture>;
+
+function connectionProbe({ client, runtime }: Fixture) {
+  let connection!: ReturnType<typeof useStoreConnection>;
+  function Probe() {
+    connection = useStoreConnection('account', true, () => {});
+    return null;
+  }
+  return {
+    current: () => connection,
+    tree: (
+      <QueryClientProvider client={client}>
+        <StoreRouteRuntimeProvider value={runtime}>
+          <Probe />
+        </StoreRouteRuntimeProvider>
+      </QueryClientProvider>
+    )
+  };
+}
+
+function reopenStore(navigation: Fixture['navigation'], key: string, params: StoreDestination) {
+  return act(async () => navigation.resetRoot({ index: 0, routes: [{ key, name: 'LinuxDoStore', params }] }));
+}
+
+async function changeCatalogSearch(view: Awaited<ReturnType<typeof render>>, next: string) {
+  if (next) {
+    await fireEvent.changeText(view.getByLabelText('搜索商品'), next);
+    await fireEvent.press(view.getByLabelText('提交商品搜索'));
+  } else await fireEvent.press(view.getByLabelText('清空商品搜索'));
+}
+
 async function openLinkedCatalog(query?: string) {
-  const context = fixture({ kind: 'catalog', query });
-  const { tree, access, session, connected } = context;
-  access.restore.mockResolvedValue(session);
+  const context = fixture({ kind: 'catalog', query }, 'restored');
+  const { tree, connected } = context;
   connected.mockImplementation(productWithCatalogLink);
   const view = await render(tree());
   await fireEvent.press(await view.findByText('陶瓷杯'));
@@ -179,7 +205,7 @@ async function openLinkedCatalog(query?: string) {
 }
 
 async function startGuestLoginFromSearch() {
-  const context = fixture({ kind: 'catalog' }, false);
+  const context = fixture({ kind: 'catalog' }, 'guest');
   const { tree, runtime, navigation } = context;
   const view = await render(tree());
   await pressTexts(view, '先逛逛');
@@ -187,7 +213,8 @@ async function startGuestLoginFromSearch() {
   await fireEvent.changeText(view.getByLabelText('搜索商品'), '蓝色杯子');
   await fireEvent.press(view.getByLabelText('提交商品搜索'));
   await pressTexts(view, '连接士多', '登录 L 站');
-  expect(runtime.login).toHaveBeenCalledTimes(1);
+  expect(runtime.accountCommand).toHaveBeenCalledTimes(1);
+  expect(runtime.accountCommand).toHaveBeenCalledWith({ type: 'open-login', site: 'linuxdo', origin: 'route' });
   expect(navigation.getRootState()?.routes[0].params).not.toHaveProperty('query');
   return { ...context, view };
 }
@@ -239,11 +266,18 @@ async function openCashier(pause?: 'credit' | 'proxy') {
     const currentUser = epoch === runtime.sessionEpoch ? user : testForumUser('linuxdo', '35', 'bob');
     const owner = { source: 'linuxdo' as const, identityKey: 'linuxdo:' + currentUser.id, sessionEpoch: epoch };
     const { access, panel } = useStoreAccess({
+      pendingHandoff: () => undefined,
       appActive: active,
       fetcher,
       gateway: { getLinuxDoForumIdentity: async () => identity, getLinuxDoCreditAccount: credit },
       currentUser: () => currentUser,
-      runtime: () => ({ ...owner, authenticated: true, identityTrust: 'confirmed', authSurfaceOpen: open }),
+      runtime: () => ({
+        ...owner,
+        sourceEnabled: true,
+        authenticated: true,
+        identityTrust: 'confirmed',
+        sessionTransitionPending: open
+      }),
       beginSurface: () => {
         open = true;
         return { ...owner, surface: 'linuxdo-store', generation: 1 };
@@ -408,8 +442,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('已打开的订单在同一账号失去确认时隐藏，核对后回到原订单', async () => {
-    const { tree, access, connected, runtime, session } = fixture({ kind: 'orders' });
-    access.restore.mockResolvedValue(session);
+    const { tree, connected, runtime } = fixture({ kind: 'orders' }, 'restored');
     const order = { orderNo: 'O1', productType: 'normal', productName: '陶瓷杯', status: 'pending', amount: 30 };
     connected.mockImplementation(async (url) => {
       const path = new URL(url).pathname;
@@ -420,10 +453,13 @@ describe('LD 士多原生路由', () => {
     const view = await render(tree());
     await fireEvent.press(await view.findByText('陶瓷杯'));
     await view.findByLabelText('刷新订单');
-    await view.rerender(tree({ session: { ...runtime.session, identityTrust: 'unknown', canWrite: false } }));
+    await view.rerender(
+      tree({ session: { ...runtime.session, identityTrust: 'unknown', hasConfirmedAccount: false } })
+    );
     expect(view.queryByText('陶瓷杯')).toBeNull();
     await pressTexts(view, '核对 L 站账号');
-    expect(runtime.login).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledWith({ type: 'check-site', site: 'linuxdo' });
     await view.rerender(tree());
     await view.findByLabelText('刷新订单');
     expect(view.getByText('陶瓷杯')).toBeTruthy();
@@ -433,26 +469,18 @@ describe('LD 士多原生路由', () => {
   it('恢复被取消只让当前页回到访客状态，下次进入仍会恢复并提示真实错误', async () => {
     const { tree, access, runtime, navigation } = fixture({ kind: 'personal' });
     access.restore.mockRejectedValueOnce(new RequestCanceledError()).mockRejectedValueOnce(new Error('offline'));
-    const view = await render(tree());
-    await view.findByText('连接士多');
+    const view = await renderStorePage(tree(), '连接士多');
     expect(view.queryByText('连接 LD 士多')).toBeNull();
     expect(runtime.notify).not.toHaveBeenCalled();
-    await act(async () =>
-      navigation.resetRoot({
-        index: 0,
-        routes: [{ key: 'again', name: 'LinuxDoStore', params: { kind: 'personal' } }]
-      })
-    );
+    await reopenStore(navigation, 'again', { kind: 'personal' });
     await view.findByText('连接 LD 士多');
     expect(access.restore).toHaveBeenCalledTimes(2);
     expect(runtime.notify).toHaveBeenCalledWith('请稍后重新连接 LD 士多');
   });
 
   it('账号需要验证时，恢复按钮使用与验证操作一致的文案', async () => {
-    const { tree, access, runtime, session } = fixture({ kind: 'personal' });
-    access.restore.mockResolvedValue(session);
-    const view = await render(tree());
-    await view.findByText('@alice');
+    const { tree, runtime } = fixture({ kind: 'personal' }, 'restored');
+    const view = await renderStorePage(tree(), '@alice');
     const verification = createAccountSessionViewModel({
       ...createAccountSessionSnapshot('linuxdo'),
       currentUser: runtime.session.currentUser,
@@ -460,19 +488,22 @@ describe('LD 士多原生路由', () => {
     });
     await view.rerender(tree({ session: verification }));
     await pressTexts(view, '验证 L 站账号');
-    expect(runtime.login).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledWith({ type: 'open-linuxdo-verification' });
   });
 
   it.each([3, 4])('从搜索核对已知 L 站账号后，按原词恢复查询（会话 %s）', async (sessionEpoch) => {
-    const { tree, access, connected, runtime, session } = fixture({ kind: 'catalog' });
-    access.restore.mockResolvedValue(session);
-    const view = await render(tree({ session: { ...runtime.session, identityTrust: 'unknown', canWrite: false } }));
+    const { tree, access, connected, runtime } = fixture({ kind: 'catalog' }, 'restored');
+    const view = await render(
+      tree({ session: { ...runtime.session, identityTrust: 'unknown', hasConfirmedAccount: false } })
+    );
     await pressTexts(view, '先逛逛');
     await fireEvent.press(await view.findByLabelText('展开商品搜索'));
     await fireEvent.changeText(view.getByLabelText('搜索商品'), '蓝色杯子');
     await fireEvent.press(view.getByLabelText('提交商品搜索'));
     await pressTexts(view, '连接士多', '核对 L 站账号');
-    expect(runtime.login).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledTimes(1);
+    expect(runtime.accountCommand).toHaveBeenCalledWith({ type: 'check-site', site: 'linuxdo' });
     expect(access.restore).not.toHaveBeenCalled();
     await view.rerender(tree({ sessionEpoch }));
     await waitFor(() =>
@@ -484,30 +515,17 @@ describe('LD 士多原生路由', () => {
   });
 
   it('严格模式重挂载后，当前会话仍能恢复并在离开时取消', async () => {
-    const { client, access, session, runtime } = fixture({ kind: 'catalog' });
-    access.restore.mockResolvedValue(session);
-    let connection!: ReturnType<typeof useStoreConnection>;
-    function Probe() {
-      connection = useStoreConnection('account', true, () => {});
-      return null;
-    }
+    const context = fixture({ kind: 'catalog' }, 'restored');
+    const probe = connectionProbe(context);
     const root = createRoot({ isStrictMode: true });
     try {
-      await act(async () =>
-        root.render(
-          <QueryClientProvider client={client}>
-            <StoreRouteRuntimeProvider value={runtime}>
-              <Probe />
-            </StoreRouteRuntimeProvider>
-          </QueryClientProvider>
-        )
-      );
-      expect(connection.lifetime.aborted).toBe(false);
-      expect(connection.session).toBe(session);
+      await act(async () => root.render(probe.tree));
+      expect(probe.current().lifetime.aborted).toBe(false);
+      expect(probe.current().session).toBe(context.session);
     } finally {
       await act(async () => root.unmount());
     }
-    expect(connection.lifetime.aborted).toBe(true);
+    expect(probe.current().lifetime.aborted).toBe(true);
   });
 
   it.each(['页面被覆盖后到期', '处理到期时离开'])(
@@ -546,24 +564,14 @@ describe('LD 士多原生路由', () => {
   );
 
   it('主动断开期间到达的多个过期回调不会再删凭据或覆盖游客选择', async () => {
-    const { client, access, session, runtime } = fixture({ kind: 'personal' });
-    access.restore.mockResolvedValue(session);
+    const context = fixture({ kind: 'personal' }, 'restored');
+    const { access, session, runtime } = context;
     const deletion = Promise.withResolvers<void>();
     access.disconnect.mockReturnValue(deletion.promise);
-    let connection!: ReturnType<typeof useStoreConnection>;
-    function Probe() {
-      connection = useStoreConnection('account', true, () => {});
-      return null;
-    }
-    await render(
-      <QueryClientProvider client={client}>
-        <StoreRouteRuntimeProvider value={runtime}>
-          <Probe />
-        </StoreRouteRuntimeProvider>
-      </QueryClientProvider>
-    );
-    await waitFor(() => expect(connection.session).toBe(session));
-    const { expire, disconnect } = connection;
+    const probe = connectionProbe(context);
+    await render(probe.tree);
+    await waitFor(() => expect(probe.current().session).toBe(session));
+    const { expire, disconnect } = probe.current();
     await act(async () => {
       void disconnect();
       expire();
@@ -571,7 +579,7 @@ describe('LD 士多原生路由', () => {
       deletion.resolve();
     });
     expect(access.disconnect).toHaveBeenCalledTimes(1);
-    expect(connection.phase).toBe('guest');
+    expect(probe.current().phase).toBe('guest');
     expect(runtime.notify).toHaveBeenCalledTimes(1);
     expect(runtime.notify).toHaveBeenCalledWith('已断开士多连接');
   });
@@ -600,18 +608,11 @@ describe('LD 士多原生路由', () => {
       return session;
     });
     access.disconnect.mockReturnValueOnce(deletion.promise);
-    const view = await render(tree());
-    await view.findByText('@alice');
+    const view = await renderStorePage(tree(), '@alice');
     await pressTexts(view, '断开连接', '断开');
     await view.findByText('正在断开士多连接');
     if (changed) await view.rerender(tree({ sessionEpoch: runtime.sessionEpoch + 1 }));
-    else
-      await act(async () =>
-        navigation.resetRoot({
-          index: 0,
-          routes: [{ key: 'reopened', name: 'LinuxDoStore', params: { kind: 'personal' } }]
-        })
-      );
+    else await reopenStore(navigation, 'reopened', { kind: 'personal' });
     expect(access.restore.mock.calls[0]![0].aborted).toBe(true);
     const error = new StoreError('无法移除本机 LD 士多授权，请重试');
     await act(async () => deletion.reject(error));
@@ -621,12 +622,10 @@ describe('LD 士多原生路由', () => {
   });
 
   it('断开失败后仍可重试移除同一份授权', async () => {
-    const { tree, access, session } = fixture({ kind: 'personal' });
-    access.restore.mockResolvedValue(session);
+    const { tree, access } = fixture({ kind: 'personal' }, 'restored');
     const deletion = Promise.withResolvers<void>();
     access.disconnect.mockReturnValueOnce(deletion.promise);
-    const view = await render(tree());
-    await view.findByText('@alice');
+    const view = await renderStorePage(tree(), '@alice');
     await pressTexts(view, '断开连接', '断开');
     expect(access.disconnect).toHaveBeenCalledTimes(1);
     expect(view.queryByText('尚未连接士多')).toBeNull();
@@ -673,8 +672,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('商品翻页不重绘已有图片，下拉刷新才重试失败的封面', async () => {
-    const { tree, access, session, connected } = fixture({ kind: 'catalog' });
-    access.restore.mockResolvedValue(session);
+    const { tree, connected } = fixture({ kind: 'catalog' }, 'restored');
     connected.mockImplementation(async (url) => {
       const { pathname, searchParams } = new URL(url);
       if (!pathname.endsWith('/products')) return reply(shop(url));
@@ -689,8 +687,7 @@ describe('LD 士多原生路由', () => {
         pagination: { page: next ? 2 : 1, total: 3, totalPages: 2 }
       });
     });
-    const view = await render(tree());
-    await view.findByText('加载更多商品');
+    const view = await renderStorePage(tree(), '加载更多商品');
     await fireEvent(view.getAllByTestId('store-photo')[0], 'error', { error: 'unavailable' });
     expect(view.getAllByTestId('store-photo')).toHaveLength(1);
     mockPhoto.mockClear();
@@ -703,8 +700,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('商品封面加载失败后移除无效的大图入口，商品说明和兑换仍可用', async () => {
-    const { tree, access, session, connected } = fixture({ kind: 'product', productId: '8721' });
-    access.restore.mockResolvedValue(session);
+    const { tree, connected } = fixture({ kind: 'product', productId: '8721' }, 'restored');
     connected.mockImplementation(async (url) =>
       reply(
         url.endsWith('/products/8721')
@@ -726,8 +722,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it.each(['商品说明', '商家网站'])('%s的外链确认随页面失活关闭', async (source) => {
-    const { tree, access, session, connected } = fixture({ kind: 'product', productId: '8721' });
-    access.restore.mockResolvedValue(session);
+    const { tree, connected } = fixture({ kind: 'product', productId: '8721' }, 'restored');
     connected.mockImplementation(async (url) => {
       if (url.endsWith('/external-link')) return reply({ paymentLink: 'https://seller.example/item' });
       if (url.endsWith('/products/8721'))
@@ -745,10 +740,8 @@ describe('LD 士多原生路由', () => {
   });
 
   it('商品更新失败保留说明，重新核实价格库存前不允许兑换', async () => {
-    const { tree, access, session, connected } = fixture({ kind: 'product', productId: '8721' });
-    access.restore.mockResolvedValue(session);
-    const view = await render(tree());
-    await view.findByText('手感很好');
+    const { tree, connected } = fixture({ kind: 'product', productId: '8721' }, 'restored');
+    const view = await renderStorePage(tree(), '手感很好');
     expect(view.getByText('立即兑换')).toBeTruthy();
     connected.mockImplementation(async (url) => {
       if (url.endsWith('/products/8721')) throw new TypeError('Network request failed');
@@ -767,9 +760,10 @@ describe('LD 士多原生路由', () => {
   it.each(['isVerifying', 'loggingOut'] as const)(
     '初次进入时等待论坛状态确定，不闪现连接提示（%s）',
     async (activity) => {
-      const { tree, runtime, access, session } = fixture({ kind: 'catalog' });
-      access.restore.mockResolvedValue(session);
-      const view = await render(tree({ session: { ...runtime.session, canWrite: false, [activity]: true } }));
+      const { tree, runtime, access } = fixture({ kind: 'catalog' }, 'restored');
+      const view = await render(
+        tree({ session: { ...runtime.session, hasConfirmedAccount: false, [activity]: true } })
+      );
       expect(view.queryByText('连接 LD 士多')).toBeNull();
       expect(access.restore).not.toHaveBeenCalled();
       await view.rerender(tree());
@@ -792,8 +786,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it.each(['切后台', '打开主题'])('%s时撤销首屏读取，快速返回后重新读取且不接收上次访问的回包', async (away) => {
-    const { tree, access, session, connected, navigation } = fixture({ kind: 'catalog' });
-    access.restore.mockResolvedValue(session);
+    const { tree, access, connected, navigation } = fixture({ kind: 'catalog' }, 'restored');
     const first = Promise.withResolvers<Response>();
     const requests: RequestInit[] = [];
     connected.mockImplementation(async (url, init) => {
@@ -822,8 +815,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('切后台后回到买家订单，上一轮读取迟到的 401 不会让新页面掉线', async () => {
-    const { tree, access, session, connected } = fixture({ kind: 'orders' });
-    access.restore.mockResolvedValue(session);
+    const { tree, access, connected } = fixture({ kind: 'orders' }, 'restored');
     const first = Promise.withResolvers<Response>();
     const order = { orderNo: 'O1', productType: 'normal', productName: '陶瓷杯', status: 'pending', amount: 30 };
     connected.mockReturnValueOnce(first.promise).mockResolvedValue(reply({ orders: [order], pagination: page }));
@@ -841,13 +833,11 @@ describe('LD 士多原生路由', () => {
   });
 
   it('商品列表暂时关闭时可以原地重试服务状态', async () => {
-    const { tree, fetcher, access, session } = fixture({ kind: 'catalog' });
-    access.restore.mockResolvedValue(session);
+    const { tree, fetcher } = fixture({ kind: 'catalog' }, 'restored');
     fetcher.mockResolvedValueOnce(
       reply({ mode: 'maintenance', features: { publicBrowse: false, productListRead: false } })
     );
-    const view = await render(tree());
-    await view.findByText('重新加载');
+    const view = await renderStorePage(tree(), '重新加载');
     await pressTexts(view, '重新加载');
     await view.findByText('陶瓷杯');
   });
@@ -864,10 +854,7 @@ describe('LD 士多原生路由', () => {
 
   it.each(['', '替代词'])('子目录修改链接搜索为「%s」，换号不发送原词或上一账号的搜索', async (next) => {
     const { tree, access, session, searches, runtime, navigation, view } = await openLinkedCatalog();
-    if (next) {
-      await fireEvent.changeText(view.getByLabelText('搜索商品'), next);
-      await fireEvent.press(view.getByLabelText('提交商品搜索'));
-    } else await fireEvent.press(view.getByLabelText('清空商品搜索'));
+    await changeCatalogSearch(view, next);
     await waitFor(() => expect(searches()).toEqual(['', 'mug', next]));
     access.restore.mockResolvedValue({ ...session, uid: '56', username: 'bob' });
     await view.rerender(
@@ -882,8 +869,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('入口清空链接搜索后，停用再启用并切换会话不再消费原词', async () => {
-    const { tree, access, session, searches, navigation } = fixture({ kind: 'catalog', query: 'cup' });
-    access.restore.mockResolvedValue(session);
+    const { tree, searches, navigation } = fixture({ kind: 'catalog', query: 'cup' }, 'restored');
     const view = await render(tree());
     await fireEvent.press(await view.findByLabelText('清空商品搜索'));
     await waitFor(() => expect(searches()).toEqual(['cup', '']));
@@ -905,10 +891,8 @@ describe('LD 士多原生路由', () => {
       { transition: '核对后换号', recheck: true, switchUser: true, sessionEpoch: 4 },
       { transition: '直接换号', recheck: false, switchUser: true, sessionEpoch: 4 }
     ])('$transition 时只为主动核对的原账号恢复搜索', async ({ recheck, switchUser, sessionEpoch }) => {
-      const { tree, access, session, searches, connected, runtime } = fixture({ kind: 'catalog' });
-      access.restore.mockResolvedValue(session);
-      const view = await render(tree());
-      await view.findByText('陶瓷杯');
+      const { tree, access, session, searches, connected, runtime } = fixture({ kind: 'catalog' }, 'restored');
+      const view = await renderStorePage(tree(), '陶瓷杯');
       await fireEvent.press(view.getByLabelText('展开商品搜索'));
       await fireEvent.changeText(view.getByLabelText('搜索商品'), '杯子');
       if (expired)
@@ -919,9 +903,11 @@ describe('LD 士多原生路由', () => {
       if (expired) await view.findByText('先逛逛');
       await waitFor(() => expect(searches()).toEqual(['', '杯子']));
       expect(access.disconnect).toHaveBeenCalledTimes(expired ? 1 : 0);
-      await view.rerender(tree({ session: { ...runtime.session, identityTrust: 'unknown', canWrite: false } }));
+      await view.rerender(
+        tree({ session: { ...runtime.session, identityTrust: 'unknown', hasConfirmedAccount: false } })
+      );
       if (recheck) await pressTexts(view, '核对 L 站账号');
-      expect(runtime.login).toHaveBeenCalledTimes(recheck ? 1 : 0);
+      expect(runtime.accountCommand).toHaveBeenCalledTimes(recheck ? 1 : 0);
       connected.mockImplementation(async (url) => reply(shop(url)));
       if (switchUser) {
         access.restore.mockResolvedValue({ ...session, uid: '56', username: 'bob' });
@@ -947,7 +933,9 @@ describe('LD 士多原生路由', () => {
 
   it('在子目录核对账号且会话未变时，当前目录与首页都保留各自的搜索', async () => {
     const { tree, runtime, navigation, view } = await openLinkedCatalog('杯子');
-    await view.rerender(tree({ session: { ...runtime.session, identityTrust: 'unknown', canWrite: false } }));
+    await view.rerender(
+      tree({ session: { ...runtime.session, identityTrust: 'unknown', hasConfirmedAccount: false } })
+    );
     await pressTexts(view, '核对 L 站账号');
     await view.rerender(tree());
     expect((await view.findByLabelText('搜索商品')).props.value).toBe('mug');
@@ -958,11 +946,11 @@ describe('LD 士多原生路由', () => {
   });
 
   it('游客从主题搜索链接直接登录时仅向首次核实的身份交接查询', async () => {
-    const { tree, access, session, searches } = fixture({ kind: 'catalog', query: 'termA' }, false);
+    const { tree, access, session, searches } = fixture({ kind: 'catalog', query: 'termA' }, 'guest');
     const view = await render(tree());
     await pressTexts(view, '登录 L 站');
     access.restore.mockResolvedValue(session);
-    const signedIn = fixture({ kind: 'catalog' }).runtime.session;
+    const signedIn = forumSession();
     await view.rerender(tree({ session: signedIn, sessionEpoch: 4 }));
     await view.findByText('陶瓷杯');
     expect(searches()).toEqual(['termA']);
@@ -972,7 +960,7 @@ describe('LD 士多原生路由', () => {
   });
 
   it('游客从子目录发起登录只交接当前目录的搜索，返回首页不会重发', async () => {
-    const { tree, access, session, fetcher, searches, navigation } = fixture({ kind: 'catalog' }, false);
+    const { tree, access, session, fetcher, searches, navigation } = fixture({ kind: 'catalog' }, 'guest');
     fetcher.mockImplementation(productWithCatalogLink);
     const view = await render(tree());
     await pressTexts(view, '先逛逛');
@@ -980,7 +968,7 @@ describe('LD 士多原生路由', () => {
     await fireEvent.press(await view.findByText('更多杯子'));
     await pressTexts(view, '连接士多', '登录 L 站');
     access.restore.mockResolvedValue(session);
-    await view.rerender(tree({ session: fixture({ kind: 'catalog' }).runtime.session, sessionEpoch: 4 }));
+    await view.rerender(tree({ session: forumSession(), sessionEpoch: 4 }));
     await view.findByText('陶瓷杯');
     expect(searches()).toEqual(['mug']);
     await act(async () => navigation.goBack());
@@ -993,7 +981,7 @@ describe('LD 士多原生路由', () => {
   it('游客从搜索进入论坛登录时，换到已核实的论坛身份后仍保留本次查询', async () => {
     const { tree, access, session, connected, navigation, view } = await startGuestLoginFromSearch();
     access.restore.mockResolvedValue(session);
-    const signedIn = fixture({ kind: 'catalog' }).runtime.session;
+    const signedIn = forumSession();
     await view.rerender(tree({ session: signedIn, sessionEpoch: 4 }));
     await waitFor(() =>
       expect(connected.mock.calls.some(([url]) => new URL(url).searchParams.get('search') === '蓝色杯子')).toBe(true)
@@ -1007,7 +995,7 @@ describe('LD 士多原生路由', () => {
     await fireEvent.press(await view.findByLabelText('清空商品搜索'));
     await view.findByText('陶瓷杯');
     access.restore.mockResolvedValue(session);
-    await view.rerender(tree({ session: fixture({ kind: 'catalog' }).runtime.session, sessionEpoch: 4 }));
+    await view.rerender(tree({ session: forumSession(), sessionEpoch: 4 }));
     await view.findByText('陶瓷杯');
     expect(connected.mock.calls.some(([url]) => new URL(url).pathname.endsWith('/products'))).toBe(true);
     expect(connected.mock.calls.some(([url]) => new URL(url).searchParams.has('search'))).toBe(false);
@@ -1022,19 +1010,16 @@ describe('LD 士多原生路由', () => {
   )('游客登录成功后修改搜索为「$next」，$transition 不再提交旧关键词', async ({ next, transition }) => {
     const { tree, access, session, searches: queries, view } = await startGuestLoginFromSearch();
     access.restore.mockResolvedValue(session);
-    const signedIn = { session: fixture({ kind: 'catalog' }).runtime.session, sessionEpoch: 4 };
+    const signedIn = { session: forumSession(), sessionEpoch: 4 };
     await view.rerender(tree(signedIn));
     await waitFor(() => expect(queries()).toEqual(['蓝色杯子']));
-    if (next) {
-      await fireEvent.changeText(view.getByLabelText('搜索商品'), next);
-      await fireEvent.press(view.getByLabelText('提交商品搜索'));
-    } else await fireEvent.press(view.getByLabelText('清空商品搜索'));
+    await changeCatalogSearch(view, next);
     await waitFor(() => expect(queries()).toEqual(['蓝色杯子', next]));
     if (transition === '同一账号重新核对') {
       await view.rerender(
         tree({
           ...signedIn,
-          session: { ...signedIn.session, identityTrust: 'unknown', canWrite: false }
+          session: { ...signedIn.session, identityTrust: 'unknown', hasConfirmedAccount: false }
         })
       );
       await pressTexts(view, '核对 L 站账号');
@@ -1055,10 +1040,22 @@ describe('LD 士多原生路由', () => {
     expect(queries()).toEqual(['蓝色杯子', next, transition === '同一账号重新核对' ? next : '']);
   });
 
-  it('同一账号选择游客后重进不再等待授权恢复，主动连接后恢复核对', async () => {
+  it('关闭连接提示只取消这次连接，下一次进入仍为当前账号检查授权', async () => {
     const { tree, navigation, access, session } = fixture({ kind: 'catalog' });
     const view = await render(tree());
-    await view.findByText('先逛逛');
+    await fireEvent.press(await view.findByLabelText('关闭连接提示'));
+    expect(view.queryByText('先逛逛')).toBeNull();
+    expect(access.connect).not.toHaveBeenCalled();
+    access.restore.mockResolvedValue(session);
+    await reopenStore(navigation, 'another-entry', { kind: 'product', productId: '8721' });
+    expect(await view.findByText('立即兑换')).toBeTruthy();
+    expect(access.restore).toHaveBeenCalledTimes(2);
+    expect(access.connect).not.toHaveBeenCalled();
+  });
+
+  it('同一账号选择游客后重进不再等待授权恢复，主动连接后恢复核对', async () => {
+    const { tree, navigation, access, session } = fixture({ kind: 'catalog' });
+    const view = await renderStorePage(tree(), '先逛逛');
     await pressTexts(view, '先逛逛');
     const reopen = (key: string) =>
       act(async () =>
@@ -1082,24 +1079,18 @@ describe('LD 士多原生路由', () => {
   });
 
   it('同一会话选过先逛逛后再次进入不打断浏览，仍能主动连接', async () => {
-    const { tree, navigation, runtime } = fixture({ kind: 'catalog' }, false);
+    const { tree, navigation, runtime } = fixture({ kind: 'catalog' }, 'guest');
     const view = await render(tree());
     await pressTexts(view, '先逛逛');
-    await act(async () =>
-      navigation.resetRoot({
-        index: 0,
-        routes: [{ key: 'another-entry', name: 'LinuxDoStore', params: { kind: 'product', productId: '8721' } }]
-      })
-    );
+    await reopenStore(navigation, 'another-entry', { kind: 'product', productId: '8721' });
     expect(await view.findByText('连接后兑换')).toBeTruthy();
     expect(view.queryByText('先逛逛')).toBeNull();
     await pressTexts(view, '连接后兑换');
     expect(view.getByText('先逛逛')).toBeTruthy();
-    expect(runtime.login).not.toHaveBeenCalled();
+    expect(runtime.accountCommand).not.toHaveBeenCalled();
   });
   it('收藏与补货只在点击后各发一次，随后通过商品与订阅查询核对状态', async () => {
-    const { tree, connected, access, session } = fixture({ kind: 'product', productId: '8721' });
-    access.restore.mockResolvedValue(session);
+    const { tree, connected } = fixture({ kind: 'product', productId: '8721' }, 'restored');
     const changes: string[] = [];
     connected.mockImplementation(async (url, init) => {
       const endpoint = new URL(url).pathname.split('/').at(-1)!;
@@ -1112,8 +1103,7 @@ describe('LD 士多原生路由', () => {
         });
       return reply(shop(url));
     });
-    const view = await render(tree());
-    await view.findByText('到货提醒');
+    const view = await renderStorePage(tree(), '到货提醒');
     expect(changes).toEqual([]);
     await pressTexts(view, '收藏');
     expect(await view.findByText('取消收藏')).toBeTruthy();
@@ -1122,7 +1112,7 @@ describe('LD 士多原生路由', () => {
     expect(changes).toEqual(['favorite', 'restock-subscription']);
   });
   it('跳过授权，浏览商品与评价，返回后仍保留商品列表', async () => {
-    const { tree, navigation, access } = fixture({ kind: 'catalog' }, false);
+    const { tree, navigation, access } = fixture({ kind: 'catalog' }, 'guest');
     const view = await render(tree());
     await pressTexts(view, '先逛逛');
     await fireEvent.press(await view.findByText('陶瓷杯'));
@@ -1163,8 +1153,7 @@ describe('LD 士多原生路由', () => {
     expect(connected).not.toHaveBeenCalled();
   });
   it('士多 401 移除私有查询，只提示重新连接，不更改论坛账号', async () => {
-    const { tree, access, session, connected, runtime, client } = fixture({ kind: 'product', productId: '8721' });
-    access.restore.mockResolvedValue(session);
+    const { tree, access, connected, runtime, client } = fixture({ kind: 'product', productId: '8721' }, 'restored');
     connected.mockResolvedValue(reply({}, 401));
     const view = await render(tree());
     await waitFor(() => expect(access.disconnect).toHaveBeenCalledTimes(1));
@@ -1175,7 +1164,7 @@ describe('LD 士多原生路由', () => {
         .getAll()
         .some((query) => String(query.queryKey[3]).includes('"34"'))
     ).toBe(false);
-    expect(runtime.login).not.toHaveBeenCalled();
+    expect(runtime.accountCommand).not.toHaveBeenCalled();
   });
   it('停用 linux.do 时不开始恢复、读取或连接', async () => {
     const { tree, fetcher, access } = fixture({ kind: 'catalog' });

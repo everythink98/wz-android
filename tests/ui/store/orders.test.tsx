@@ -6,6 +6,7 @@ import { OrdersScreen } from '@/features/store/OrdersScreen';
 import { OrderDetailScreen } from '@/features/store/OrderDetailScreen';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, pressLabels, render, waitFor } from '../render';
+import { renderStorePage } from './renderStorePage';
 import { orderFixture, orderPage } from './orderFixture';
 
 jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
@@ -52,8 +53,7 @@ describe('store orders', () => {
       orders: [pending, { ...pending, orderNo: 'O2', quantity: 2, amount: 30 }]
     });
     const list = () => orderPage(<OrdersScreen />);
-    const view = await render(list());
-    await view.findByText('30 LDC');
+    const view = await renderStorePage(list(), '30 LDC');
     await fireEvent.press(view.getByLabelText(/计时器.*2 件.*30 LDC/));
     expect(mockStore.open).toHaveBeenCalledWith({ kind: 'order', orderNo: 'O2' });
     mockStore.active = false;
@@ -69,8 +69,7 @@ describe('store orders', () => {
     orders
       .mockResolvedValueOnce({ orders: [pending], nextPage: 2 })
       .mockResolvedValue({ orders: [{ ...pending, orderNo: 'O2', productName: '时钟' }] });
-    const view = await render(orderPage(<OrdersScreen />));
-    await view.findByText('订单待核对');
+    const view = await renderStorePage(orderPage(<OrdersScreen />), '订单待核对');
     await fireEvent.press(view.getByText('去核对'));
     expect(mockStore.open).toHaveBeenCalledWith({ kind: 'checkout', productId: '8' });
     await pressLabels(view, '加载更多');
@@ -83,8 +82,7 @@ describe('store orders', () => {
     const { order, paymentUrl, refreshOrder } = mockStore.gateway;
     const closed = Promise.withResolvers<void>();
     mockStore.pay.mockReturnValue(closed.promise);
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     expect(paymentUrl).not.toHaveBeenCalled();
     await pressLabels(view, '继续支付', '继续支付');
     expect(paymentUrl).toHaveBeenCalledWith('O1', expect.anything(), 15);
@@ -117,8 +115,7 @@ describe('store orders', () => {
   it('does not refresh an order under expired credentials after an action was rejected', async () => {
     const { order, refreshOrder } = mockStore.gateway;
     refreshOrder.mockRejectedValueOnce(new StoreError('士多授权过期', 'AUTH_EXPIRED', 401));
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     await pressLabels(view, '核对支付状态');
     expect(order).toHaveBeenCalledTimes(1);
     expect(view.queryByLabelText('继续支付')).toBeNull();
@@ -134,8 +131,7 @@ describe('store orders', () => {
       canCancel: false
     });
     refreshOrder.mockRejectedValueOnce(new StoreError('暂时无法核对支付状态'));
-    const view = await render(detail());
-    await view.findByText('支付中');
+    const view = await renderStorePage(detail(), '支付中');
     await pressLabels(view, '核对支付状态');
     expect(order).toHaveBeenCalledTimes(2);
     expect(view.getByText('暂时无法核对支付状态')).toBeTruthy();
@@ -149,8 +145,7 @@ describe('store orders', () => {
     mockStore.pay.mockImplementationOnce(async () => {
       current = false;
     });
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     await pressLabels(view, '继续支付');
     expect(view.getByLabelText('刷新订单')).toBeEnabled();
     expect(view.queryByLabelText('继续支付')).toBeNull();
@@ -169,8 +164,7 @@ describe('store orders', () => {
       if (!signal.aborted) onMounted?.();
       return cashier.promise;
     });
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     await pressLabels(view, '继续支付');
     mockStore.owned = false;
     mockStore.active = false;
@@ -190,8 +184,7 @@ describe('store orders', () => {
     const { paymentUrl, cancelOrder } = mockStore.gateway;
     const link = Promise.withResolvers<string>();
     paymentUrl.mockReturnValue(link.promise);
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     await pressLabels(view, '继续支付');
     mockStore.active = false;
     await view.rerender(detail());
@@ -213,8 +206,7 @@ describe('store orders', () => {
 
   it('cancels only after confirmation and never replays a lost cancellation receipt', async () => {
     const { order, cancelOrder } = mockStore.gateway;
-    const view = await render(detail());
-    await view.findByText('待支付');
+    const view = await renderStorePage(detail(), '待支付');
     await pressLabels(view, '取消订单', '保留订单');
     expect(cancelOrder).not.toHaveBeenCalled();
     cancelOrder.mockRejectedValue(new StoreError('响应中断', '', 0, true));
@@ -236,8 +228,7 @@ describe('store orders', () => {
 
   it('keeps fulfillment out of query storage and hidden until requested, then hides it again on refresh and backgrounding', async () => {
     mockStore.gateway.order.mockResolvedValue(delivered);
-    const view = await render(detail());
-    await view.findByText('查看内容');
+    const view = await renderStorePage(detail(), '查看内容');
     expect(view.queryByText('收货样例')).toBeNull();
     expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
     await pressLabels(view, '查看内容', '复制收货内容');
@@ -260,8 +251,7 @@ describe('store orders', () => {
   it('dismisses long delivery text without leaving the order and copies the exact original only on request', async () => {
     const content = '第一行\n  保留空格\n' + '演示内容\n'.repeat(50);
     mockStore.gateway.order.mockResolvedValue({ ...delivered, deliveryContent: content, productSubtotal: 15 });
-    const view = await render(detail());
-    await view.findByText('查看内容');
+    const view = await renderStorePage(detail(), '查看内容');
     expect(view.getAllByText('15 LDC')).toHaveLength(1);
     await pressLabels(view, '查看内容');
     expect(view.getByTestId('modal-sheet')).toBeTruthy();
@@ -277,8 +267,7 @@ describe('store orders', () => {
   it('keeps delivery visible for a copy retry and hides it after success', async () => {
     mockStore.gateway.order.mockResolvedValue(delivered);
     jest.mocked(Clipboard.setStringAsync).mockRejectedValueOnce(new Error('clipboard unavailable'));
-    const view = await render(detail());
-    await view.findByText('查看内容');
+    const view = await renderStorePage(detail(), '查看内容');
     await pressLabels(view, '查看内容', '复制收货内容');
     expect(mockStore.notify).toHaveBeenCalledWith('复制失败，请重试');
     expect(view.getByText('收货样例')).toBeTruthy();
@@ -291,8 +280,7 @@ describe('store orders', () => {
     mockStore.gateway.order.mockResolvedValue(delivered);
     const copied = Promise.withResolvers<boolean>();
     jest.mocked(Clipboard.setStringAsync).mockReturnValueOnce(copied.promise);
-    const view = await render(detail());
-    await view.findByText('查看内容');
+    const view = await renderStorePage(detail(), '查看内容');
     await pressLabels(view, '查看内容', '复制收货内容');
     await fireEvent(view.getByTestId('modal-sheet'), 'requestClose');
     expect(view.queryByText('收货样例')).toBeNull();
@@ -313,8 +301,7 @@ describe('store orders', () => {
       refundStatus: 'requested',
       statusLabel: '退款中'
     });
-    const view = await render(detail());
-    await view.findByText('等待卖家处理');
+    const view = await renderStorePage(detail(), '等待卖家处理');
     expect(view.queryByLabelText('查看内容')).toBeNull();
     await pressLabels(view, '前往士多处理售后');
     expect(mockStore.openExternal).toHaveBeenCalledWith('https://ldcstore.com/order/O1?role=buyer');
@@ -333,5 +320,29 @@ describe('store orders', () => {
     expect(view.queryByLabelText('继续支付')).toBeNull();
     expect(view.queryByLabelText('核对支付状态')).toBeNull();
     expect(view.queryByLabelText('取消订单')).toBeNull();
+  });
+
+  it('rechecks a changed store policy at cancellation confirmation and before opening the cashier', async () => {
+    const { cancelOrder, order, paymentUrl } = mockStore.gateway;
+    const link = Promise.withResolvers<string>();
+    paymentUrl.mockReturnValueOnce(link.promise);
+    const view = await renderStorePage(detail(), '待支付');
+    await pressLabels(view, '取消订单');
+    const features = { ...mockStore.status.features, orderCancel: false };
+    mockStore = { ...mockStore, status: { features } };
+    await view.rerender(detail());
+    await pressLabels(view, '确认取消');
+    expect(cancelOrder).not.toHaveBeenCalled();
+    expect(view.queryByLabelText('取消订单')).toBeNull();
+
+    await pressLabels(view, '继续支付');
+    expect(paymentUrl).toHaveBeenCalledTimes(1);
+    mockStore = { ...mockStore, status: { features: { ...features, orderPayment: false } } };
+    await view.rerender(detail());
+    await act(async () => link.resolve('https://credit.linux.do/'));
+    await waitFor(() => expect(order).toHaveBeenCalledTimes(2));
+    expect(mockStore.pay).not.toHaveBeenCalled();
+    expect(view.queryByLabelText('继续支付')).toBeNull();
+    expect(view.queryByLabelText('核对支付状态')).toBeNull();
   });
 });

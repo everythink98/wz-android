@@ -1,11 +1,11 @@
-import type { SourceErrorInfo } from '@/domain/forum/models';
+import type { FeedCursor, SourceErrorInfo } from '@/domain/forum/models';
 import type { PagePosition } from '@/domain/forum/pagination';
 
 export type FeedVerificationReceipt = {
   scope: string;
   at: number;
   error?: SourceErrorInfo;
-  nextParam?: PagePosition;
+  nextParam?: PagePosition<FeedCursor>;
   promptAt?: number;
 };
 

@@ -84,6 +84,7 @@ describe('notification image preview descriptors', () => {
     });
     const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1), {
       contentSource: 'linuxdo',
+      readLane: 'authenticated' as const,
       sessionIdentity: 'linuxdo:7'
     });
     expect(catalog.items.map((item) => item.alt)).toEqual(['第一张说明', '第二张说明']);
@@ -105,6 +106,7 @@ describe('notification image preview descriptors', () => {
     ]);
     const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1), {
       contentSource: 'linuxdo',
+      readLane: 'authenticated' as const,
       sessionIdentity: 'linuxdo:7',
       referrer: { documentUrl: 'https://linux.do/t/201' }
     });

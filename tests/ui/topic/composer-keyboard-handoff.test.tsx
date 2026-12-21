@@ -23,17 +23,22 @@ describe('Composer keyboard handoff', () => {
   });
   const advance = () => act(() => frames.splice(0).forEach((callback) => callback(0)));
 
-  it('waits for native control completion before checking two ready UI frames', async () => {
+  async function renderHandoff(isReady: boolean) {
     const native = Promise.withResolvers<void>();
     const hideKeyboard = jest.fn((_signal?: AbortSignal) => native.promise);
     let wait!: () => Promise<void>;
-    function Harness() {
-      const ready = useRef({ value: true } as SharedValue<boolean>).current;
+    function Harness({ active = true }: { active?: boolean }) {
+      const ready = useRef({ value: isReady } as SharedValue<boolean>).current;
       const host = useRef({ hideKeyboard });
-      wait = useKeyboardHandoff(ready, true, host);
+      wait = useKeyboardHandoff(ready, active, host);
       return <Text>正文</Text>;
     }
     const view = await render(<Harness />);
+    return { view, native, wait, hideKeyboard, close: () => view.rerender(<Harness active={false} />) };
+  }
+
+  it('waits for native control completion before checking two ready UI frames', async () => {
+    const { view, native, wait, hideKeyboard } = await renderHandoff(true);
     const opened = jest.fn();
     const waiting = wait().then(opened);
     try {
@@ -56,24 +61,11 @@ describe('Composer keyboard handoff', () => {
     'cancels native control and rejects a pending %s handoff',
     async (end) => {
       jest.useFakeTimers();
-      const native = Promise.withResolvers<void>();
-      let signal!: AbortSignal;
-      const hideKeyboard = jest.fn((next?: AbortSignal) => {
-        signal = next!;
-        return native.promise;
-      });
-      let wait!: () => Promise<void>;
-      function Harness({ active = true }: { active?: boolean }) {
-        const ready = useRef({ value: false } as SharedValue<boolean>).current;
-        const host = useRef({ hideKeyboard });
-        wait = useKeyboardHandoff(ready, active, host);
-        return <Text>正文</Text>;
-      }
       const subscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
-      const view = await render(<Harness />);
+      const { view, native, wait, hideKeyboard, close } = await renderHandoff(false);
       const waiting = wait();
       const rejected = expect(waiting).rejects.toThrow();
-      if (end === 'close') await view.rerender(<Harness active={false} />);
+      if (end === 'close') await close();
       else if (end === 'unmount') await view.unmount();
       else if (end === 'background')
         await act(() =>
@@ -86,7 +78,7 @@ describe('Composer keyboard handoff', () => {
         );
       else await act(() => jest.advanceTimersByTime(2500));
       await rejected;
-      expect(signal?.aborted).toBe(true);
+      expect(hideKeyboard.mock.lastCall?.[0]?.aborted).toBe(true);
       await act(() => native.resolve());
       expect(frames).toHaveLength(0);
     }

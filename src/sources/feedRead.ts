@@ -9,13 +9,16 @@ import {
 } from '@/sources/linuxdo/feedReadingEvidence';
 import { getLinuxDoCategories, getLinuxDoFeed, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 import { isDiscourseSource, sourceValues } from '@/domain/forum/sourceCatalog';
-import { balanceTopicsBySource } from '@/domain/forum/feed';
+import { balanceTopicsBySource, hasFeedContinuation } from '@/domain/forum/feed';
 import { nextPagePosition, pagePosition, type PagePosition } from '@/domain/forum/pagination';
 import type {
   CategoriesResponse,
   Category,
   DiscourseFeedFilter,
+  AggregateFeedCursor,
+  FeedCursor,
   FeedResponse,
+  FeedSourcePosition,
   FeedSource,
   NodeSeekFeedFilter,
   Source,
@@ -25,11 +28,10 @@ import type {
 } from '@/domain/forum/models';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
-  REQUEST_CANCELED_MESSAGE,
+  RequestCanceledError,
   type Fetcher,
   type RequestOptions
 } from '@/platform/network/request';
-import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { isRecord, sortTopicsByTime } from '@/domain/forum/html';
@@ -43,6 +45,7 @@ import {
   unsupportedSourceRead,
   collectSourceResults,
   READ_PREPARATION_BUDGET_MS,
+  prepareReadUserAgent,
   readWithinAggregateSourceBudget,
   unavailableSourceRead,
   type ReadPreparation
@@ -59,7 +62,7 @@ type AggregateReadOptions = RequestOptions & {
   unavailableSources?: readonly Source[];
 };
 
-type AllFeedCursorWire = {
+type LegacyAggregatePosition = {
   bind?: string;
   buffers?: Partial<Record<Source, Topic[]>>;
   nextPages?: Partial<Record<Source, number | null>>;
@@ -68,14 +71,7 @@ type AllFeedCursorWire = {
   manualSources?: Source[];
 };
 
-type AllFeedSourceState = {
-  source: Source;
-  buffer: Topic[];
-  continuation?: PagePosition;
-  manualContinuation?: true;
-};
-
-type AggregateFeedSourcePlan = Readonly<AllFeedSourceState> &
+type AggregateFeedSourcePlan = Readonly<FeedSourcePosition> &
   ({ kind: 'buffer-only' } | { kind: 'fetch'; request: PagePosition });
 
 function aggregateFeedCursorBinding(
@@ -129,134 +125,83 @@ function isCursorTopic(value: unknown, source: Source): value is Topic {
   );
 }
 
-const ORIGINAL_PAGE_CURSOR = 'original-page:';
-
-function deliverOriginalPage(result: FeedResponse, page: number, limit: number, binding: string): FeedResponse {
+function deliverOriginalPage(result: FeedResponse<string>, page: number, limit: number, binding: string): FeedResponse {
   if (result.items.length <= limit) return result;
-  return copySourceDiagnosticSummary(
+  return copySourceDiagnosticSummary<FeedResponse>(
     {
+      ...result,
       items: result.items.slice(0, limit),
-      ...(result.carouselTopics?.length ? { carouselTopics: result.carouselTopics } : {}),
-      errors: result.errors,
       hasMore: true,
       nextPage: page,
-      nextCursor:
-        ORIGINAL_PAGE_CURSOR +
-        JSON.stringify({
-          binding,
-          page,
-          items: result.items.slice(limit),
-          nextPage: result.nextPage,
-          nextCursor: result.nextCursor
-        })
+      nextCursor: {
+        kind: 'remainder',
+        binding,
+        page,
+        items: result.items.slice(limit),
+        next: nextPagePosition(result, { page })
+      }
     },
     result
   );
 }
 
-function readOriginalPageRemainder(
+// Old page numbers can still be supplied by a restored caller. Unbound input never owns rows or pins.
+function legacyAggregatePosition(
   cursor: string,
-  {
-    source,
-    page,
-    binding
-  }: {
-    source: Source;
-    page: number;
-    binding: string;
-  }
-): FeedResponse | undefined {
+  sources: readonly Source[],
+  binding: string
+): AggregateFeedCursor | undefined {
   try {
-    const decoded: unknown = JSON.parse(cursor.slice(ORIGINAL_PAGE_CURSOR.length));
-    if (!isRecord(decoded) || decoded.binding !== binding || decoded.page !== page || !Array.isArray(decoded.items))
-      return;
-    const items = decoded.items.filter((item): item is Topic => isCursorTopic(item, source));
-    if (!items.length || items.length !== decoded.items.length) return;
-    const nextPage =
-      typeof decoded.nextPage === 'number' && Number.isSafeInteger(decoded.nextPage) && decoded.nextPage > page
-        ? decoded.nextPage
-        : null;
+    const data = JSON.parse(decodeURIComponent(cursor)) as LegacyAggregatePosition;
+    if (!isRecord(data) || ('bind' in data && data.bind !== binding)) return;
+    const bound = data.bind === binding;
+    const states = sources.map<FeedSourcePosition>((source) => {
+      const token = data.sourceCursors?.[source];
+      const continuation = pagePosition(data.nextPages?.[source], typeof token === 'string' ? token : undefined);
+      const rows = data.buffers?.[source];
+      return {
+        source,
+        continuation,
+        buffer: bound && Array.isArray(rows) ? rows : [],
+        ...(bound && continuation && Array.isArray(data.manualSources) && data.manualSources.includes(source)
+          ? { manualContinuation: true }
+          : {})
+      };
+    });
+    if (!bound && !states.some((state) => state.continuation)) return;
     return {
-      items,
-      errors: {},
-      hasMore: nextPage !== null,
-      nextPage,
-      nextCursor: nextPage !== null && typeof decoded.nextCursor === 'string' ? decoded.nextCursor : null
+      kind: 'aggregate',
+      binding,
+      states,
+      pinnedKeys: bound && Array.isArray(data.pinnedTopicKeys) ? data.pinnedTopicKeys : []
     };
   } catch {
     return;
   }
 }
 
-function decodeAllFeedCursor(cursor: string | undefined, sources: readonly Source[], binding: string) {
-  const empty = (restart = false) => ({
-    sourceStates: sources.map<AllFeedSourceState>((source) => ({ source, buffer: [] })),
-    pinnedKeys: new Set<string>(),
-    restart
-  });
-  if (!cursor) return empty();
-  try {
-    const parsed = JSON.parse(decodeURIComponent(cursor)) as AllFeedCursorWire;
-    if (!isRecord(parsed) || ('bind' in parsed && parsed.bind !== binding)) return empty(true);
-    const bound = parsed.bind === binding;
-    const pinnedKeys = new Set(
-      bound && Array.isArray(parsed.pinnedTopicKeys)
-        ? parsed.pinnedTopicKeys.filter(
-            (key) => typeof key === 'string' && sources.some((source) => key.startsWith(`${source}:`))
-          )
-        : []
-    );
-    const sourceStates = sources.map<AllFeedSourceState>((source) => {
-      const buffer = parsed.buffers?.[source];
-      const items = bound && Array.isArray(buffer) ? buffer.filter((topic) => isCursorTopic(topic, source)) : [];
-      const sourceCursor = parsed.sourceCursors?.[source];
-      const continuation = pagePosition(
-        parsed.nextPages?.[source],
-        typeof sourceCursor === 'string' ? sourceCursor : undefined
-      );
-      const manualContinuation =
-        bound && continuation && Array.isArray(parsed.manualSources) && parsed.manualSources.includes(source);
-      return {
-        source,
-        buffer: excludePinnedTopics(items, pinnedKeys).map(stripLinuxDoTopicReading),
-        continuation,
-        ...(manualContinuation ? { manualContinuation: true } : {})
-      };
-    });
-    return { sourceStates, pinnedKeys, restart: !bound && !sourceStates.some((state) => state.continuation) };
-  } catch {
-    return empty(true);
-  }
-}
-
-function encodeAllFeedCursor(states: readonly AllFeedSourceState[], pinnedKeys: ReadonlySet<string>, binding: string) {
-  const buffers: Partial<Record<Source, Topic[]>> = {};
-  const nextPages: Partial<Record<Source, number | null>> = {};
-  const sourceCursors: Partial<Record<Source, string | null>> = {};
-  const manualSources: Source[] = [];
-  for (const { source, buffer, continuation, manualContinuation } of states) {
-    if (buffer.length) {
-      buffers[source] = buffer.map(stripLinuxDoTopicReading);
-    }
-    if (continuation) {
-      nextPages[source] = continuation.page;
-      if (continuation.cursor) sourceCursors[source] = continuation.cursor;
-      if (manualContinuation) manualSources.push(source);
-    }
-  }
-  if (!Object.keys(buffers).length && !Object.keys(nextPages).length && !Object.keys(sourceCursors).length) {
-    return undefined;
-  }
-  return encodeURIComponent(
-    JSON.stringify({
-      bind: binding,
-      buffers,
-      nextPages,
-      sourceCursors,
-      pinnedTopicKeys: pinnedKeys.size ? [...pinnedKeys] : undefined,
-      manualSources: manualSources.length ? manualSources : undefined
-    })
+function aggregatePosition(cursor: FeedCursor | undefined, sources: readonly Source[], binding: string) {
+  const position = typeof cursor === 'string' ? legacyAggregatePosition(cursor, sources, binding) : cursor;
+  if (
+    position?.kind !== 'aggregate' ||
+    position.binding !== binding ||
+    position.states.length !== sources.length ||
+    position.states.some((state, index) => state.source !== sources[index])
+  )
+    return;
+  const pinnedKeys = new Set(
+    position.pinnedKeys.filter(
+      (key) => typeof key === 'string' && sources.some((source) => key.startsWith(source + ':'))
+    )
   );
+  const states = position.states.map((state) => ({
+    ...state,
+    buffer: excludePinnedTopics(
+      state.buffer.filter((topic) => isCursorTopic(topic, state.source)),
+      pinnedKeys
+    ).map(stripLinuxDoTopicReading)
+  }));
+  return { states, pinnedKeys };
 }
 
 function includedAggregateSources(includedSources: readonly Source[] | undefined, sources: readonly Source[]) {
@@ -283,7 +228,7 @@ function readSourceFeed({
   authenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
-}): Promise<FeedResponse> {
+}): Promise<FeedResponse<string>> {
   const { category, cursor, fetcher, limit, page, signal, timeoutMs } = options;
   if (isDiscourseSource(source)) {
     return getLinuxDoFeed({
@@ -342,7 +287,7 @@ export async function getFeed({
   source: FeedSource;
   page?: number;
   limit?: number;
-  cursor?: string;
+  cursor?: FeedCursor;
   category?: string;
   categories?: readonly Category[];
   feedFilter?: SourceFeedFilter;
@@ -353,7 +298,7 @@ export async function getFeed({
     authenticated: nodeSeekAuthenticated,
     page,
     limit,
-    cursor,
+    cursor: typeof cursor === 'string' ? cursor : undefined,
     category,
     categories,
     yaohuoScope: aggregateFeedScopes?.yaohuo,
@@ -378,13 +323,13 @@ export async function getFeed({
           category,
           feedFilter
         );
-        const { sourceStates, pinnedKeys, restart } = decodeAllFeedCursor(cursor, sources, binding);
-        const currentPage = restart ? 1 : page;
-        const continuing = Boolean(cursor) && !restart;
+        const resumed = aggregatePosition(cursor, sources, binding);
+        const sourceStates = resumed?.states ?? sources.map<FeedSourcePosition>((source) => ({ source, buffer: [] }));
+        const pinnedKeys = new Set(resumed?.pinnedKeys);
+        const currentPage = cursor && !resumed ? 1 : page;
+        const continuing = Boolean(resumed);
         const bufferedItems = sourceStates.flatMap((state) => state.buffer);
-        const hasRetryableCursor = Boolean(
-          continuing && sourceStates.some((state) => state.buffer.length || state.continuation)
-        );
+        const hasRetryableCursor = continuing && hasFeedContinuation(sourceStates);
         const plans = sourceStates.map<AggregateFeedSourcePlan>((state) => {
           const { continuation } = state;
           if (continuing && (!continuation || state.buffer.length >= limit)) {
@@ -400,17 +345,12 @@ export async function getFeed({
         let visibleItems: Topic[] = [];
         const previewLimit = Math.floor(limit / Math.max(1, sources.length));
         const results = await Promise.allSettled(
-          plans.map((plan): Promise<FeedResponse> => {
+          plans.map((plan): Promise<FeedResponse<string>> => {
             const item = plan.source;
             if (plan.kind === 'buffer-only') {
               return Promise.resolve({ items: [], errors: {} });
             }
             const startedAt = Date.now();
-            const userAgent = item === 'nodeseek' ? nodeSeekUserAgent : discourseAuth?.userAgent;
-            const prepare =
-              item !== 'v2ex' && (item === 'yaohuo' || !userAgent?.trim())
-                ? (preparationSignal: AbortSignal) => resolveWebViewUserAgent(undefined, preparationSignal)
-                : undefined;
             return readWithinAggregateSourceBudget(
               item,
               signal,
@@ -432,7 +372,12 @@ export async function getFeed({
                   ? runForumSourceReadAttempt(item, sourceFetcher, readSource, () => !sourceSignal.aborted)
                   : readSource(sourceFetcher);
               },
-              { prepare, preparation, trace: diagnosticTrace, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }
+              {
+                prepare: prepareReadUserAgent(item, 'feed', nodeSeekUserAgent, discourseAuth?.userAgent),
+                preparation,
+                trace: diagnosticTrace,
+                timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+              }
             ).then(
               (value) => {
                 if (
@@ -482,7 +427,7 @@ export async function getFeed({
             );
           })
         );
-        if (signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+        if (signal?.aborted) throw new RequestCanceledError();
         const { errors, facts, fulfilled } = collectSourceResults(results, sources);
         const incomingItems = fulfilled.flatMap((response) => response.items);
         const incomingUpdates = fulfilled.flatMap((response) => response.topicUpdates ?? []);
@@ -523,9 +468,9 @@ export async function getFeed({
           if (matchedUpdateKeys.has(key)) continue;
           forwardedTopicUpdates.push(update);
         }
-        const nextStates = plans.map<AllFeedSourceState>((plan, index) => {
+        const nextStates = plans.map<FeedSourcePosition>((plan, index) => {
           const result = results[index];
-          const buffer = nextBuffers[plan.source] ?? [];
+          const buffer = nextBuffers[plan.source]?.map(stripLinuxDoTopicReading) ?? [];
           if (result?.status === 'fulfilled') {
             const continuation =
               plan.kind === 'fetch' ? nextPagePosition(result.value, plan.request) : plan.continuation;
@@ -553,7 +498,9 @@ export async function getFeed({
                 : undefined
           };
         });
-        const nextCursor = encodeAllFeedCursor(nextStates, pinnedKeys, binding);
+        const nextCursor: AggregateFeedCursor | undefined = hasFeedContinuation(nextStates)
+          ? { kind: 'aggregate', binding, states: nextStates, pinnedKeys: [...pinnedKeys] }
+          : undefined;
         // Draining a full buffer does not consume the protected source position.
         const manualContinuation = nextStates.some(
           (state) => state.manualContinuation && state.continuation && state.buffer.length < limit
@@ -583,7 +530,14 @@ export async function getFeed({
           candidateCount: selected.length + facts.droppedCount,
           validCount: selected.length,
           hasRepeatedCursor:
-            facts.hasRepeatedCursor || response.nextPage === currentPage || response.nextCursor === cursor,
+            facts.hasRepeatedCursor ||
+            (continuing &&
+              !selected.length &&
+              nextStates.every(
+                (state, index) =>
+                  state.continuation?.page === sourceStates[index]?.continuation?.page &&
+                  state.continuation?.cursor === sourceStates[index]?.continuation?.cursor
+              )),
           isExpectedEmpty:
             selected.length === 0 &&
             (candidates.length > unpinnedCandidates.length ||
@@ -604,12 +558,29 @@ export async function getFeed({
         feedFilter
       )
     : '';
-  const hasRemainder = cursor?.startsWith(ORIGINAL_PAGE_CURSOR);
-  if (hasRemainder) {
-    const remainder = keepsOriginalPage && cursor && readOriginalPageRemainder(cursor, { source, page, binding });
-    if (remainder) return deliverOriginalPage(remainder, page, limit, binding);
+  if (cursor && typeof cursor !== 'string') {
+    if (
+      keepsOriginalPage &&
+      cursor.kind === 'remainder' &&
+      cursor.binding === binding &&
+      cursor.page === page &&
+      cursor.items.length &&
+      cursor.items.every((topic) => isCursorTopic(topic, source))
+    ) {
+      return deliverOriginalPage(
+        {
+          items: cursor.items,
+          errors: {},
+          hasMore: Boolean(cursor.next),
+          nextPage: cursor.next?.page ?? null,
+          nextCursor: cursor.next?.cursor ?? null
+        },
+        page,
+        limit,
+        binding
+      );
+    }
     options.page = 1;
-    options.cursor = undefined;
   }
   const result = await readSourceFeed({ ...options, source, mode: 'direct', discourseAuth, feedFilter });
   return keepsOriginalPage ? deliverOriginalPage(result, options.page, limit, binding) : result;
@@ -636,13 +607,8 @@ export async function getCategories({
   yaohuoLocalCategories?: boolean;
 } = {}): Promise<CategoriesResponse> {
   const readSourceCategories = (item: Source, sourceFetcher: Fetcher): Promise<CategoriesResponse> => {
-    if (signal?.aborted) return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));
+    if (signal?.aborted) return Promise.reject(new RequestCanceledError());
     if (unavailableSources?.includes(item)) return unavailableSourceRead(item);
-    const userAgent = item === 'nodeseek' ? nodeSeekUserAgent : discourseAuth?.userAgent;
-    const prepare =
-      (item === 'nodeseek' || item === 'linuxdo') && !userAgent?.trim()
-        ? (preparationSignal: AbortSignal) => resolveWebViewUserAgent(undefined, preparationSignal)
-        : undefined;
     return readWithinAggregateSourceBudget(
       item,
       signal,
@@ -663,7 +629,11 @@ export async function getCategories({
           ? runForumSourceReadAttempt(item, sourceFetcher, readSource, () => !sourceSignal.aborted)
           : readSource(sourceFetcher);
       },
-      { prepare, preparation, trace: diagnosticTrace }
+      {
+        prepare: prepareReadUserAgent(item, 'categories', nodeSeekUserAgent, discourseAuth?.userAgent),
+        preparation,
+        trace: diagnosticTrace
+      }
     );
   };
   if (source === 'all') {
@@ -676,7 +646,7 @@ export async function getCategories({
             readSourceCategories(item, fetcherForSource ? scopeFetcher(fetcherForSource(item)) : aggregateFetcher)
           )
         );
-        if (signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+        if (signal?.aborted) throw new RequestCanceledError();
         const { errors, facts, fulfilled } = collectSourceResults(results, sources);
         const items = fulfilled.flatMap((response) => response.items);
         return mergeSourceDiagnosticSummaries({ items, errors }, 'aggregate-categories', fulfilled, {
@@ -702,7 +672,7 @@ export function getSourceCategories({
   signal,
   timeoutMs
 }: NonNullable<Parameters<typeof getCategories>[0]> & { source: Source }): Promise<CategoriesResponse> {
-  if (signal?.aborted) return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));
+  if (signal?.aborted) return Promise.reject(new RequestCanceledError());
   if (source === 'yaohuo')
     return getYaohuoCategoriesDirect(fetcher, { signal, timeoutMs, localOnly: yaohuoLocalCategories });
   if (isDiscourseSource(source)) {

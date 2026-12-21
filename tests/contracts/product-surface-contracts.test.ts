@@ -2,19 +2,14 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   defaultFeedFilters,
   feedFilterItems,
   feedFilterMenuGroupsFor,
   feedReadingFilterItems
 } from '@/domain/forum/feedOptions';
-import {
-  forumReadOperationIsPublic,
-  resolveForumReadPlan,
-  type ForumReadOperation,
-  type ForumReadSession
-} from '@/domain/forum/readPlan';
+import { forumReadOperationIsPublic, resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
 import { DEFAULT_SEARCH_FILTERS, defaultSearchFilterForSource } from '@/domain/forum/searchFilters';
 import {
   isFeedFilterSource,
@@ -30,13 +25,10 @@ import {
   type Source,
   type TopicActionCapability
 } from '@/domain/forum/sourceCatalog';
-import {
-  ALL_CAPABILITY_IDS,
-  APP_CAPABILITY_IDS,
-  CAPABILITY_FAMILIES,
-  RELEASE_CAPABILITY_IDS
-} from './capabilities.mjs';
+import { accountQueryKeys } from '@/platform/query/serverState';
+import { ALL_CAPABILITY_IDS, APP_CAPABILITY_IDS, RELEASE_CAPABILITY_IDS } from './capabilities.mjs';
 import capabilitiesJson from './capabilities.json';
+import type { AppCapabilityId, ReleaseCapabilityId } from './capabilities';
 import { createSessionRuntimeSnapshot } from '../helpers/accountSessions';
 
 const rootDir = path.resolve(__dirname, '../..');
@@ -102,101 +94,77 @@ function extractNavigatorScreenNames(sourceFile: ts.SourceFile, navigatorPrefix:
   return names;
 }
 
-function extractJsxPropNames(sourceFile: ts.SourceFile, componentName: string) {
-  const props: string[] = [];
-  const visit = (node: ts.Node) => {
-    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      if (node.tagName.getText(sourceFile) === componentName) {
-        for (const attr of node.attributes.properties) {
-          if (ts.isJsxAttribute(attr) && ts.isIdentifier(attr.name)) props.push(attr.name.text);
-        }
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return props;
-}
+const publicSites = ['v2ex', 'linuxdo', 'nodeseek'] as const;
+const PUBLIC_READS: Record<ForumReadOperation, readonly Source[]> = {
+  categories: publicSites,
+  feed: publicSites,
+  search: publicSites,
+  topic: publicSites,
+  replies: publicSites,
+  reply: publicSites,
+  emoji: ['linuxdo'],
+  'interaction-config': ['linuxdo'],
+  'topic-creation-context': [],
+  'topic-edit-context': [],
+  'user-profile': publicSites,
+  'user-resolution': [],
+  'search-tags': [],
+  'search-users': [],
+  'semantic-search': [],
+  'account-data': [],
+  level: []
+};
 
-function extractDtsTupleLiterals(sourceFile: ts.SourceFile, constName: string) {
-  const literals: string[] = [];
-  for (const statement of sourceFile.statements) {
-    if (!ts.isVariableStatement(statement)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (!ts.isIdentifier(declaration.name) || declaration.name.text !== constName) continue;
-      const typeNode = declaration.type;
-      const tupleNode =
-        typeNode && ts.isTypeOperatorNode(typeNode) && ts.isTupleTypeNode(typeNode.type)
-          ? typeNode.type
-          : typeNode && ts.isTupleTypeNode(typeNode)
-            ? typeNode
-            : null;
-      if (!tupleNode) continue;
-      for (const element of tupleNode.elements) {
-        if (ts.isLiteralTypeNode(element) && ts.isStringLiteral(element.literal)) {
-          literals.push(element.literal.text);
-        }
-      }
-    }
-  }
-  return literals;
-}
-
-const ALL_READ_OPERATIONS: readonly ForumReadOperation[] = [
-  'categories',
-  'feed',
-  'search',
-  'topic',
-  'replies',
-  'reply',
-  'emoji',
-  'interaction-config',
-  'topic-creation-context',
-  'topic-edit-context',
-  'user-profile',
-  'user-resolution',
-  'search-tags',
-  'search-users',
-  'semantic-search',
-  'account-data',
-  'level'
-];
-
-const ALL_TOPIC_ACTIONS: readonly TopicActionCapability[] = [
-  'reply',
-  'like',
-  'boost',
-  'bookmark',
-  'edit',
-  'delete',
-  'vote',
-  'manage-poll',
-  'upload',
-  'pay'
-];
+const writingSites = ['linuxdo', 'nodeseek', 'yaohuo'] as const;
+const limitedReads: Partial<Record<ForumReadOperation, readonly Source[]>> = {
+  emoji: ['linuxdo'],
+  'interaction-config': ['linuxdo'],
+  'topic-creation-context': ['linuxdo'],
+  'topic-edit-context': writingSites,
+  'user-resolution': ['nodeseek'],
+  'search-tags': ['linuxdo'],
+  'search-users': ['linuxdo'],
+  'semantic-search': ['linuxdo'],
+  'account-data': writingSites,
+  level: ['linuxdo']
+};
+const TOPIC_ACTIONS: Record<TopicActionCapability, readonly Source[]> = {
+  'create-topic': writingSites,
+  reply: writingSites,
+  like: ['linuxdo', 'nodeseek'],
+  boost: ['linuxdo'],
+  bookmark: writingSites,
+  'edit-topic': writingSites,
+  'delete-topic': ['yaohuo'],
+  'edit-reply': ['linuxdo', 'nodeseek'],
+  'delete-reply': ['linuxdo', 'yaohuo'],
+  vote: writingSites,
+  'manage-poll': ['nodeseek'],
+  upload: writingSites,
+  pay: ['nodeseek']
+};
 
 describe('capability registry contracts', () => {
   it('keeps JSON, ESM runtime, and TypeScript declaration capability lists identical and valid', () => {
-    expect(APP_CAPABILITY_IDS).toEqual(capabilitiesJson.app);
-    expect(RELEASE_CAPABILITY_IDS).toEqual(capabilitiesJson.release);
-    expect(ALL_CAPABILITY_IDS).toEqual([...capabilitiesJson.app, ...capabilitiesJson.release]);
+    expect(APP_CAPABILITY_IDS).toEqual(Object.keys(capabilitiesJson.app));
+    expect(RELEASE_CAPABILITY_IDS).toEqual(Object.keys(capabilitiesJson.release));
+    expect(ALL_CAPABILITY_IDS).toEqual([
+      ...Object.keys(capabilitiesJson.app),
+      ...Object.keys(capabilitiesJson.release)
+    ]);
     expect(new Set(ALL_CAPABILITY_IDS).size).toBe(ALL_CAPABILITY_IDS.length);
     expect(ALL_CAPABILITY_IDS.every((id) => /^[A-Z]+-\d{2}$/.test(id))).toBe(true);
     expect(APP_CAPABILITY_IDS.every((id) => !id.startsWith('RELEASE-'))).toBe(true);
     expect(RELEASE_CAPABILITY_IDS.every((id) => id.startsWith('RELEASE-'))).toBe(true);
-    expect(CAPABILITY_FAMILIES.length).toBeGreaterThan(0);
-
-    const dtsFile = parseSourceFile('tests', 'contracts', 'capabilities.d.ts');
-    expect(extractDtsTupleLiterals(dtsFile, 'APP_CAPABILITY_IDS')).toEqual(APP_CAPABILITY_IDS);
-    expect(extractDtsTupleLiterals(dtsFile, 'RELEASE_CAPABILITY_IDS')).toEqual(RELEASE_CAPABILITY_IDS);
+    expectTypeOf<AppCapabilityId>().toEqualTypeOf<keyof typeof capabilitiesJson.app>();
+    expectTypeOf<ReleaseCapabilityId>().toEqualTypeOf<keyof typeof capabilitiesJson.release>();
   });
 });
 
 describe('navigation route wiring contracts', () => {
-  it('wires every MainTabParamList and RootStackParamList route in AppNavigator and AppRoutes', () => {
+  it('wires every MainTabParamList and RootStackParamList route in AppNavigator', () => {
     const routeTypesFile = parseSourceFile('src', 'ui', 'navigation', 'appRouteTypes.ts');
     const navigatorFile = parseSourceFile('src', 'app', 'AppNavigator.tsx');
-    const routesFile = parseSourceFile('src', 'app', 'AppRoutes.tsx');
 
     const tabParamKeys = extractTypeLiteralKeys(routeTypesFile, 'MainTabParamList').sort();
     const stackParamKeys = extractTypeLiteralKeys(routeTypesFile, 'RootStackParamList').sort();
@@ -207,19 +175,6 @@ describe('navigation route wiring contracts', () => {
     expect(stackParamKeys.length).toBeGreaterThan(0);
     expect(mountedTabScreens).toEqual(tabParamKeys);
     expect(mountedStackScreens).toEqual(stackParamKeys);
-
-    const appNavigatorProps = new Set(extractJsxPropNames(routesFile, 'AppNavigator'));
-    expect(appNavigatorProps.has('FeedRouteComponent')).toBe(true);
-    for (const tab of tabParamKeys) {
-      if (tab === 'feed') continue;
-      const expectedProp = `get${tab[0]!.toUpperCase()}${tab.slice(1)}Route`;
-      expect(appNavigatorProps.has(expectedProp)).toBe(true);
-    }
-    for (const stackRoute of stackParamKeys) {
-      if (stackRoute === 'MainTabs') continue;
-      const expectedProp = `get${stackRoute}Route`;
-      expect(appNavigatorProps.has(expectedProp)).toBe(true);
-    }
   });
 });
 
@@ -261,70 +216,72 @@ describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions 
   });
 
   it('enforces readPlan public/private boundaries and blocks every disabled source across all operations', () => {
+    const operations = Object.keys(PUBLIC_READS) as ForumReadOperation[];
     for (const source of sourceValues) {
-      for (const operation of ALL_READ_OPERATIONS) {
-        const disabledPlan = resolveForumReadPlan(source, operation, false);
-        expect(disabledPlan).toMatchObject({ state: 'blocked', reason: 'source-disabled' });
-      }
-    }
-
-    // V2EX is strictly public read-only without cookies.
-    for (const operation of ALL_READ_OPERATIONS) {
-      const plan = resolveForumReadPlan('v2ex', operation, true);
-      if (forumReadOperationIsPublic('v2ex', operation)) {
-        expect(plan).toMatchObject({ state: 'ready', lane: 'public', transport: 'native-no-cookie' });
-      } else {
-        expect(plan).toMatchObject({ state: 'blocked', reason: 'capability-unavailable' });
-      }
-    }
-
-    // Unauthenticated linux.do and NodeSeek search must never issue scraping requests (transport: 'none').
-    for (const source of ['linuxdo', 'nodeseek'] as const satisfies readonly Source[]) {
-      expect(resolveForumReadPlan(source, 'feed', true)).toMatchObject({
-        state: 'blocked',
-        reason: 'identity-pending'
-      });
-      const anonymousSession: ForumReadSession = createSessionRuntimeSnapshot(source, {
-        identityKey: '',
-        identityTrust: 'confirmed'
-      });
-      expect(resolveForumReadPlan(source, 'search', true, anonymousSession)).toMatchObject({
-        state: 'ready',
-        lane: 'public',
-        transport: 'none',
-        cacheScope: 'public:omit'
-      });
-      expect(resolveForumReadPlan(source, 'feed', true, anonymousSession)).toMatchObject({
-        state: 'ready',
-        lane: 'public',
-        transport: 'native-clearance-only',
-        cacheScope: 'public:omit'
-      });
-      expect(resolveForumReadPlan(source, 'account-data', true, anonymousSession)).toMatchObject({
-        state: 'blocked',
-        reason: 'login-required'
-      });
-    }
-
-    // Yaohuo has zero remote public read operations (local categories only when unauthenticated).
-    const yaohuoAnonymous: ForumReadSession = createSessionRuntimeSnapshot('yaohuo', {
-      identityKey: '',
-      identityTrust: 'confirmed'
-    });
-    for (const operation of ALL_READ_OPERATIONS) {
-      expect(forumReadOperationIsPublic('yaohuo', operation)).toBe(false);
-      if (operation === 'categories') {
-        expect(resolveForumReadPlan('yaohuo', operation, true, yaohuoAnonymous)).toMatchObject({
-          state: 'ready',
-          lane: 'local',
-          transport: 'none'
-        });
-      } else {
-        expect(resolveForumReadPlan('yaohuo', operation, true, yaohuoAnonymous)).toMatchObject({
+      const anonymous =
+        source === 'v2ex'
+          ? undefined
+          : createSessionRuntimeSnapshot(source, {
+              identityKey: '',
+              identityTrust: 'confirmed'
+            });
+      for (const operation of operations) {
+        const isPublic = PUBLIC_READS[operation].includes(source);
+        expect(forumReadOperationIsPublic(source, operation)).toBe(isPublic);
+        expect(resolveForumReadPlan(source, operation, false)).toMatchObject({
           state: 'blocked',
-          reason: 'login-required'
+          reason: 'source-disabled'
         });
+
+        const plan = resolveForumReadPlan(source, operation, true, anonymous);
+        if (limitedReads[operation]?.includes(source) === false) {
+          expect(plan).toMatchObject({ state: 'blocked', reason: 'capability-unavailable' });
+          if (source !== 'v2ex') {
+            const confirmed = createSessionRuntimeSnapshot(source, { authenticated: true, identityTrust: 'confirmed' });
+            expect(resolveForumReadPlan(source, operation, true, confirmed)).toMatchObject({
+              state: 'blocked',
+              reason: 'capability-unavailable'
+            });
+          }
+          continue;
+        }
+        if (operation === 'reply' && (source === 'nodeseek' || source === 'v2ex')) {
+          expect(plan).toMatchObject({ state: 'ready', lane: 'local', transport: 'none', cacheScope: 'public:omit' });
+          continue;
+        }
+        if (source === 'yaohuo' && operation === 'categories') {
+          expect(plan).toMatchObject({ state: 'ready', lane: 'local', transport: 'none', cacheScope: 'local' });
+          continue;
+        }
+        if (source !== 'v2ex') {
+          expect(resolveForumReadPlan(source, operation, true)).toMatchObject({
+            state: 'blocked',
+            reason: 'identity-pending'
+          });
+        }
+        if (isPublic) {
+          expect(plan).toMatchObject({
+            state: 'ready',
+            lane: 'public',
+            transport:
+              source === 'v2ex' ? 'native-no-cookie' : operation === 'search' ? 'none' : 'native-clearance-only',
+            cacheScope: 'public:omit'
+          });
+        } else {
+          expect(plan).toMatchObject({
+            state: 'blocked',
+            reason: 'login-required'
+          });
+        }
       }
+    }
+  });
+
+  it('keeps Account snapshots keyed only by source across sessions', () => {
+    expectTypeOf<Parameters<typeof accountQueryKeys.snapshot>['length']>().toEqualTypeOf<1>();
+    for (const source of sessionSources) {
+      const key: readonly ['account', Source, 'snapshot'] = accountQueryKeys.snapshot(source);
+      expect(key).toEqual(['account', source, 'snapshot']);
     }
   });
 
@@ -333,20 +290,17 @@ describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions 
     expect(isSessionSource('v2ex')).toBe(false);
     expect(isNotificationSource('v2ex')).toBe(false);
     expect(isTopicCreationSource('v2ex')).toBe(false);
-    for (const action of ALL_TOPIC_ACTIONS) {
-      expect(sourceSupportsTopicAction('v2ex', action)).toBe(false);
+    for (const action of Object.keys(TOPIC_ACTIONS) as TopicActionCapability[]) {
+      for (const source of sourceValues) {
+        expect(sourceSupportsTopicAction(source, action)).toBe(TOPIC_ACTIONS[action].includes(source));
+      }
     }
 
-    // All managed-session sources support topic creation, replies, and notifications.
+    expect(new Set(sessionSources)).toEqual(new Set(writingSites));
     expect(sessionSources).toEqual(notificationSources);
     for (const source of sessionSources) {
       expect(isTopicCreationSource(source)).toBe(true);
-      expect(sourceSupportsTopicAction(source, 'reply')).toBe(true);
     }
-
-    // Unconfirmed upstream mutations stay deliberately omitted.
-    expect(sourceSupportsTopicAction('nodeseek', 'delete')).toBe(false);
-    expect(sourceSupportsTopicAction('yaohuo', 'edit')).toBe(false);
   });
 });
 

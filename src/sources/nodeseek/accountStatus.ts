@@ -4,9 +4,9 @@ import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import { summarizeCookieHeader } from '@/platform/network/cookieHeaderNames';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { isCanceledRequest } from '@/platform/network/errors';
-import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { managedCookieHeaderOrThrow, type ManagedCookieReadResult } from '@/platform/network/managedCookies';
-import { siteSessionStateFromEvents, type AccountStatusObservation } from '@/domain/session/siteSessionState';
+import { checkedSiteSession, type AccountStatusObservation } from '@/domain/session/siteSessionState';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
@@ -32,7 +32,7 @@ export async function readNodeSeekAccountStatus({
   let cookieSummary: string[] = [];
   try {
     const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.nodeseek));
-    if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (signal.aborted) throw new RequestCanceledError();
     const summary = summarizeCookieHeader(cookieHeader);
     cookieSummary = summary.names;
     markDiagnosticStage(trace, 'credential', { source: 'nodeseek', hasCredential: summary.count > 0 });
@@ -49,20 +49,11 @@ export async function readNodeSeekAccountStatus({
       nodeSeekUserAgent: userAgent,
       signal
     });
-    if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+    if (signal.aborted) throw new RequestCanceledError();
     finishDiagnosticTrace(trace, 'success', { source: 'nodeseek' });
     return {
       ...(homepage && homepage.userId === currentUser.id ? { nodeSeekHomepage: homepage } : {}),
-      session: siteSessionStateFromEvents('nodeseek', [
-        {
-          type: 'cookie-loaded',
-          cookieSummary,
-          hasVerification: summary.count > 0,
-          loggedIn: Boolean(currentUser),
-          currentUser,
-          at: new Date().toISOString()
-        }
-      ])
+      session: checkedSiteSession('nodeseek', { cookieSummary, hasVerification: summary.count > 0, currentUser })
     };
   } catch (error) {
     const canceled = signal.aborted || isCanceledRequest(error);
@@ -70,20 +61,15 @@ export async function readNodeSeekAccountStatus({
     if (sourceError?.kind === 'login-expired') {
       finishDiagnosticTrace(trace, 'success', { source: 'nodeseek', state: 'expired', reason: 'login_required' });
       return {
-        session: siteSessionStateFromEvents('nodeseek', [
-          {
-            type: 'cookie-loaded',
-            cookieSummary,
-            hasVerification:
-              cookieSummary.length > 0 &&
-              error instanceof Error &&
-              'confirmedGuestPage' in error &&
-              error.confirmedGuestPage === true,
-            loggedIn: false,
-            currentUser: null,
-            at: new Date().toISOString()
-          }
-        ])
+        session: checkedSiteSession('nodeseek', {
+          cookieSummary,
+          hasVerification:
+            cookieSummary.length > 0 &&
+            error instanceof Error &&
+            'confirmedGuestPage' in error &&
+            error.confirmedGuestPage === true,
+          currentUser: null
+        })
       };
     }
     finishDiagnosticTrace(trace, canceled ? 'canceled' : 'failure', {

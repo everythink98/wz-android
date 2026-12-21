@@ -184,6 +184,7 @@ describe('NodeImage authorization flow', () => {
 
   const runtime = {
     identityKey: 'nodeseek:42',
+    sourceEnabled: true,
     identityTrust: 'confirmed' as const,
     sessionEpoch: 3
   };

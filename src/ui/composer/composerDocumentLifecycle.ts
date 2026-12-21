@@ -1,11 +1,27 @@
 import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
-import type { ComposerHostMessage, ComposerInitPayload } from './structuredComposerBridge';
+import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import {
+  nextComposerRequestId,
+  type ComposerEditorMessage,
+  type ComposerHostMessage,
+  type ComposerInitPayload
+} from './structuredComposerBridge';
 
 export class ComposerNotReadyError extends Error {
   constructor() {
     super('编辑器尚未就绪');
   }
 }
+
+export type SnapshotPurpose = { submit: string } | { close: AbortSignal } | 'draft';
+type SnapshotResponse = Extract<ComposerEditorMessage, { type: 'SNAPSHOT' | 'SNAPSHOT_METADATA' }>;
+type SnapshotFailure = 'timeout' | 'canceled' | 'renderer_gone' | 'superseded' | 'stale' | 'invalid_response';
+type SnapshotRequest = {
+  base?: { id: string; markdown: string };
+  purpose?: SnapshotPurpose;
+  resolve(snapshot: ComposerSnapshot): void;
+  reject(reason: SnapshotFailure, message: string, revision?: number): void;
+};
 
 type Draft = Pick<ComposerSnapshot, 'markdown' | 'pendingNodeSeekPolls'>;
 type Replacement = { onReady(): void };
@@ -74,6 +90,10 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
   });
   let snapshot = view();
   const belongsTo = (intentKey: string) => installed?.intentKey === intentKey;
+  const requests = new Map<string, SnapshotRequest>();
+  function retireRequests(reason: 'canceled' | 'renderer_gone' | 'superseded', message: string) {
+    for (const request of requests.values()) request.reject(reason, message);
+  }
   return {
     get snapshot() {
       return snapshot;
@@ -106,6 +126,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
     apply(event: ComposerDocumentEvent) {
       if (typeof event !== 'string') {
         epoch++;
+        retireRequests('superseded', 'payload' in event ? '编辑文档已切换，请重试' : '编辑器正在重载');
         if ('payload' in event) {
           phase = ready() ? 'loading-retained' : 'loading';
           installed = install(event);
@@ -140,6 +161,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
           case 'submitted':
             // Retire the sent document before an in-flight autosave can restore it.
             epoch++;
+            retireRequests('superseded', '编辑文档已切换，请重试');
             phase = 'submitted';
             break;
           case 'initialization-timeout':
@@ -149,6 +171,7 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
           case 'renderer-gone':
             epoch++;
             webViewKey++;
+            retireRequests('renderer_gone', '编辑器进程已退出');
             phase = 'gone';
             break;
         }
@@ -161,20 +184,111 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
         snapshot = view();
       return snapshot;
     },
-    setRevision(revision: number) {
-      if (installed) installed.revision = revision;
+    close() {
+      retireRequests('canceled', '编辑器已关闭');
     },
-    get confirmedText() {
-      return installed?.confirmedRequestId
-        ? { id: installed.confirmedRequestId, markdown: installed.confirmed.markdown }
-        : undefined;
+    observeRevision(revision: number, pending?: (value: boolean) => void) {
+      if (!installed || revision < installed.revision) return false;
+      if (!revision || revision > installed.revision) pending?.(revision > 0);
+      installed.revision = revision;
+      return true;
     },
-    confirm(snapshot: ComposerSnapshot, requestId?: string) {
+    requestSnapshot(
+      intentKey: string,
+      site: ComposerInitPayload['site'],
+      send: (message: ComposerHostMessage) => void,
+      purpose?: SnapshotPurpose
+    ) {
+      const trace = beginDiagnosticTrace('webview', 'composer-snapshot', {
+        site,
+        isReady: ready(),
+        revision: installed?.revision ?? 0
+      });
+      const signal = typeof purpose === 'object' && 'close' in purpose ? purpose.close : undefined;
+      // During INIT the editor can already accept input before READY reaches the host.
+      if (
+        !installed ||
+        !belongsTo(intentKey) ||
+        (signal ? phase === 'gone' || phase === 'submitted' : phase !== 'ready')
+      ) {
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
+        return Promise.reject(new ComposerNotReadyError());
+      }
+      const submission = typeof purpose === 'object' && 'submit' in purpose ? purpose.submit : undefined;
+      const requestId = submission ?? nextComposerRequestId('native');
+      // A metadata response must refer to this request's original text, even if another response arrived first.
+      const base =
+        !signal && !submission && installed.confirmedRequestId
+          ? { id: installed.confirmedRequestId, markdown: installed.confirmed.markdown }
+          : undefined;
+      return new Promise<ComposerSnapshot>((resolve, reject) => {
+        const timer = setTimeout(() => request.reject('timeout', '无法取得最新正文，草稿已保留'), 1500);
+        const cancel = () => request.reject('canceled', '已取消本次草稿交付');
+        function finish() {
+          if (!requests.delete(requestId)) return false;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', cancel);
+          return true;
+        }
+        const request: SnapshotRequest = {
+          base,
+          purpose,
+          resolve(body) {
+            if (!finish()) return;
+            finishDiagnosticTrace(trace, 'success', { revision: body.revision });
+            resolve(body);
+          },
+          reject(reason, message, revision) {
+            if (!finish()) return;
+            const outcome =
+              reason === 'canceled' ? 'canceled' : reason === 'superseded' || reason === 'stale' ? 'stale' : 'failure';
+            finishDiagnosticTrace(trace, outcome, { reason, ...(revision !== undefined && { revision }) });
+            reject(new Error(message));
+          }
+        };
+        requests.set(requestId, request);
+        if (signal?.aborted) return cancel();
+        signal?.addEventListener('abort', cancel, { once: true });
+        send({
+          type: 'REQUEST_SNAPSHOT',
+          payload: {
+            requestId,
+            ...(signal && { closeDocumentEpoch: epoch }),
+            ...(submission && { submission: { documentEpoch: epoch } }),
+            ...(base && { markdownFrom: base.id })
+          }
+        });
+      });
+    },
+    reportSnapshotError(requestId: string, message: string) {
+      const request = requests.get(requestId);
+      if (!request) return false;
+      request.reject('invalid_response', message);
+      return !(typeof request.purpose === 'object' && 'close' in request.purpose);
+    },
+    receiveSnapshot(response: SnapshotResponse, publish: (body: ComposerSnapshot) => void) {
       if (!installed) return;
+      const { requestId } = response.payload;
+      const request = requestId ? requests.get(requestId) : undefined;
+      if (requestId && !request) return;
+      const body =
+        response.type === 'SNAPSHOT'
+          ? response.payload.snapshot
+          : request?.base?.id === response.payload.markdownFrom
+            ? { ...response.payload.snapshot, markdown: request.base.markdown }
+            : undefined;
+      if (!body) return 'invalid' as const;
+      if (body.revision < installed.revision) {
+        request?.reject('stale', '编辑器返回了过期正文，请重试', body.revision);
+        return;
+      }
       installed.confirmedRequestId = requestId;
-      installed.confirmed = { markdown: snapshot.markdown, pendingNodeSeekPolls: snapshot.pendingNodeSeekPolls };
-      installed.lastSent = snapshot.markdown;
-      installed.revision = snapshot.revision;
+      installed.confirmed = { markdown: body.markdown, pendingNodeSeekPolls: body.pendingNodeSeekPolls };
+      installed.lastSent = body.markdown;
+      installed.revision = body.revision;
+      if (request?.purpose !== 'draft') publish(body);
+      request?.resolve(body);
+      return body;
     },
     initialPayload(intentKey: string, payload: ComposerInitPayload, preferredMode: ComposerInitPayload['mode']) {
       if (recovery?.intentKey !== intentKey) return payload;

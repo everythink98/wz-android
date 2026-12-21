@@ -18,6 +18,7 @@ import {
   createClosestElementLookup,
   escapeHtmlAttribute,
   escapeHtmlText,
+  escapeQuotedHtmlTagDelimiters,
   forumNodeText,
   htmlElementAttribute,
   htmlElementAttributes,
@@ -49,8 +50,7 @@ import { isDiscourseSource, sourceCatalog } from './sourceCatalog';
 import {
   markNodeSeekReplyReferenceNodes,
   markV2exReplyReferenceNodes,
-  normalizeForumUserMentionNodes,
-  normalizeRenderableHtml
+  normalizeForumUserMentionNodes
 } from './topicContentHtml';
 import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
 import {
@@ -236,7 +236,7 @@ type ForumHtmlSemanticRowBase = ForumSemanticRowBase & {
   readonly inlineImages?: number;
 };
 
-export type CompiledForumContentRow =
+type ForumRow<Poll> =
   | (ForumSemanticRowBase & { readonly slides: readonly [string, ...string[]]; readonly type: 'imageGallery' })
   | (ForumHtmlSemanticRowBase & {
       readonly type: 'richText';
@@ -276,10 +276,10 @@ export type CompiledForumContentRow =
       readonly tabs: readonly { readonly id: string; readonly title: string }[];
       readonly type: 'terminalReportHeader';
     })
-  | (ForumSemanticRowBase & { readonly poll: TopicPoll; readonly type: 'poll' })
+  | (ForumSemanticRowBase & Poll & { readonly type: 'poll' })
   | (ForumSemanticRowBase & { readonly quote: QuotedPostMetadata; readonly type: 'quote' });
 
-export function forumContentRowPlainText(row: CompiledForumContentRow) {
+export function forumContentRowPlainText(row: Pick<ForumSemanticRowBase, 'selectionToken'>) {
   const token: ForumSelectionTokenPayload = JSON.parse(row.selectionToken);
   let text = token.prefix.map((run) => run.text).join('');
   for (const owner of token.owners) {
@@ -293,25 +293,29 @@ export function forumContentRowPlainText(row: CompiledForumContentRow) {
   return text.trim();
 }
 
-export type CompiledForumContent = {
+type ForumContent<Row> = {
   materializationBudget: ForumContentMaterializationBudget;
   previewImages: readonly ForumImagePreviewDescriptor[];
-  rows: readonly CompiledForumContentRow[];
+  rows: readonly Row[];
 };
+type LayoutRow = ForumRow<{ readonly pollIndex: number }>;
+export type ForumContentLayout = ForumContent<LayoutRow>;
+export type CompiledForumContentRow = ForumRow<{ readonly poll: TopicPoll }>;
+export type CompiledForumContent = ForumContent<CompiledForumContentRow>;
 
 export type PreparedReply = Reply & {
-  preparedContent: PreparedForumContent<CompiledForumContent>;
-  preparedSignature?: PreparedForumContent<CompiledForumContent>;
+  preparedContent: PreparedForumContent<ForumContentLayout>;
+  preparedSignature?: PreparedForumContent<ForumContentLayout>;
 };
 
 export type PreparedTopicDetail = TopicDetail & {
-  preparedContent: PreparedForumContent<CompiledForumContent>;
+  preparedContent: PreparedForumContent<ForumContentLayout>;
   replies: PreparedReply[];
 };
 
 export type PreparedRepliesResponse = RepliesResponse & { items: PreparedReply[] };
 
-const EMPTY_COMPILED_FORUM_CONTENT: CompiledForumContent = {
+const EMPTY_COMPILED_FORUM_CONTENT: ForumContent<never> = {
   materializationBudget: { metrics: null, regionCount: 0 },
   previewImages: [],
   rows: []
@@ -412,15 +416,6 @@ function normalizedCodeRuns(node: PlanningNode) {
   return runs;
 }
 
-function sourceSemanticNodes(nodes: readonly PlanningNode[], role: ForumContentCompileRole) {
-  if (role === 'opening' || nodes.length !== 1) return nodes;
-  const shell = nodes[0];
-  const classes = nodeAttribute(shell, 'class').split(/\s+/);
-  return nodeTagName(shell) === 'div' && classes.includes(FORUM_COMPACT_CONTENT_CLASS)
-    ? (shell.childNodes || []).filter(planningNodeHasContent)
-    : nodes;
-}
-
 type FragmentMetrics = {
   domNodes: number;
   // A subset of mediaSlots. These attachments follow the text and still count towards markup limits.
@@ -491,12 +486,7 @@ function fragmentFromMetrics(
   };
 }
 
-type TypedForumContentDirective = { type: 'poll'; poll?: TopicPoll } | { type: 'quote'; quote: QuotedPostMetadata };
-
-type PlannedCompileSegment =
-  | { type: 'html'; fragment: HtmlFragment }
-  | { type: 'poll'; poll: TopicPoll }
-  | { type: 'quote'; quote: QuotedPostMetadata };
+type TypedForumContentDirective = { type: 'poll'; pollIndex?: number } | { type: 'quote'; quote: QuotedPostMetadata };
 
 function rawNodeAttribute(node: PlanningNode | null | undefined, name: string) {
   return htmlElementAttribute(node, name) ?? '';
@@ -995,21 +985,20 @@ function stripCompilerOwnedAttributes(html: string, preserveNavigation = false) 
 }
 
 // Site callbacks may insert children under a void tag. Inspect the tree, not its serialized HTML.
-function indexContentElements(body: HTMLElement | null, stripOwned = false) {
+function indexContentElements(body: HTMLElement) {
   const asides: HTMLElement[] = [];
   let links = false;
   let media = false;
-  if (body)
-    walkHtmlElements(body, (node, tag) => {
-      if (tag === 'aside') asides.push(node);
-      if (tag === 'a') links = true;
-      if (tag === 'img' || tag === FORUM_STICKER_TAG || tag === FORUM_VIDEO_STICKER_TAG) media = true;
-      if (stripOwned && node.rawAttrs) {
-        for (const name of Object.keys(node.rawAttributes)) {
-          if (/^data-(?:wz|forum-reply)-/i.test(name)) node.removeAttribute(name);
-        }
+  walkHtmlElements(body, (node, tag) => {
+    if (tag === 'aside') asides.push(node);
+    if (tag === 'a') links = true;
+    if (tag === 'img' || tag === FORUM_STICKER_TAG || tag === FORUM_VIDEO_STICKER_TAG) media = true;
+    if (node.rawAttrs && /data-(?:wz|forum-reply)-/i.test(node.rawAttrs)) {
+      for (const name of Object.keys(node.rawAttributes)) {
+        if (/^data-(?:wz|forum-reply)-/i.test(name)) node.removeAttribute(name);
       }
-    });
+    }
+  });
   return { asides, links, media: media || asides.length > 0 };
 }
 
@@ -1351,33 +1340,6 @@ function fragmentNode(
   });
 }
 
-function htmlCompileSegment(fragment: HtmlFragment): PlannedCompileSegment {
-  return { fragment, type: 'html' };
-}
-
-function packAdjacentCompileHtml(
-  segments: readonly PlannedCompileSegment[],
-  reserved?: Pick<HtmlFragment, 'domNodes' | 'serializedChars'>
-) {
-  const packed: PlannedCompileSegment[] = [];
-  let pending: HtmlFragment[] = [];
-  const flush = () => {
-    if (!pending.length) return;
-    packed.push(...packFragments(pending, reserved).map(htmlCompileSegment));
-    pending = [];
-  };
-  segments.forEach((segment) => {
-    if (segment.type === 'html') {
-      pending.push(segment.fragment);
-      return;
-    }
-    flush();
-    packed.push(segment);
-  });
-  flush();
-  return packed;
-}
-
 const VIDEO_ELEMENT = `<${FORUM_VIDEO_TAG}\\b([^>]*)>(?:(?!<\\/${FORUM_VIDEO_TAG}\\b)[\\s\\S])*<\\/${FORUM_VIDEO_TAG}\\s*>`;
 const DIRECT_VIDEO = new RegExp(`^${VIDEO_ELEMENT}$`, 'i');
 const COMPACT_VIDEO = new RegExp(
@@ -1408,45 +1370,50 @@ function compileRoleIncludesPolls(role: ForumContentCompileRole, source: Source)
   return true;
 }
 
+function pollMarkerAttribute(source: Source) {
+  return isDiscourseSource(source) ? 'name' : source === 'nodeseek' ? 'id' : null;
+}
+
 function forumPollMarker(source: Source, pollList: readonly TopicPoll[]) {
-  const attribute = isDiscourseSource(source) ? 'name' : source === 'nodeseek' ? 'id' : null;
+  const attribute = pollMarkerAttribute(source);
   if (!attribute) return null;
-  let polls: Map<string, TopicPoll> | undefined;
-  for (const poll of pollList) {
+  let polls: Map<string, number> | undefined;
+  for (const [index, poll] of pollList.entries()) {
     const key = poll[attribute];
-    if (key) (polls ??= new Map()).set(key, poll);
+    if (key) (polls ??= new Map()).set(key, index);
   }
   const tag = attribute === 'name' ? FORUM_DISCOURSE_POLL_TAG : FORUM_NODESEEK_POLL_TAG;
   return { attribute, polls, tag };
 }
 
-function compileFallbackSegments({
-  clean,
-  pollList,
-  source
-}: {
-  clean: string;
-  pollList: readonly TopicPoll[];
-  source: Source;
-}) {
+function compileFallbackRows(clean: string, pollList: readonly TopicPoll[], source: Source) {
   const marker = forumPollMarker(source, pollList);
-  let matchedPolls: Set<TopicPoll> | undefined;
-  const segments: PlannedCompileSegment[] = [];
+  let matchedPolls: Set<number> | undefined;
+  const rows: LayoutRow[] = [];
+  const pending: HtmlFragment[] = [];
+  const rowBase = (networkMediaCount: number) =>
+    semanticRowBase({ index: 0, length: 1, networkMediaCount, semanticId: `fallback-${rows.length}` });
   const appendHtml = (value: string) => {
     if (!value.trim()) return;
-    planForumContentFallback(value).forEach((row) => {
-      const structure = fallbackStructureMetrics(row.html);
-      segments.push(
-        htmlCompileSegment({
-          domNodes: structure.domNodes,
-          html: row.html,
-          inlineImages: 0,
-          mediaSlots: row.mediaSlots,
-          serializedChars: row.html.length,
-          textChars: row.html.replace(/<[^>]+>/g, '').length
-        })
-      );
-    });
+    for (const { html, mediaSlots } of planForumContentFallback(value)) {
+      pending.push({
+        domNodes: fallbackStructureMetrics(html).domNodes,
+        html,
+        inlineImages: 0,
+        mediaSlots,
+        serializedChars: html.length,
+        textChars: html.replace(/<[^>]+>/g, '').length
+      });
+    }
+  };
+  const flushHtml = () => {
+    for (const fragment of packFragments(pending)) {
+      const html = stripCompilerOwnedAttributes(fragment.html);
+      const base = { ...rowBase(fragment.mediaSlots), html };
+      const video = standaloneForumVideo(html);
+      rows.push(video ? { ...base, ...video, type: 'video' } : { ...base, type: 'richText' });
+    }
+    pending.length = 0;
   };
   if (!marker) {
     appendHtml(clean);
@@ -1456,19 +1423,21 @@ function compileFallbackSegments({
     let match: RegExpExecArray | null;
     while ((match = markerPattern.exec(clean))) {
       appendHtml(clean.slice(consumedLength, match.index));
-      const poll = marker.polls?.get(fallbackAttribute(match[0], marker.attribute));
-      if (poll) {
-        (matchedPolls ??= new Set()).add(poll);
-        segments.push({ poll, type: 'poll' });
+      const pollIndex = marker.polls?.get(fallbackAttribute(match[0], marker.attribute));
+      if (pollIndex !== undefined) {
+        (matchedPolls ??= new Set()).add(pollIndex);
+        flushHtml();
+        rows.push({ ...rowBase(0), pollIndex, type: 'poll' });
       }
       consumedLength = markerPattern.lastIndex;
     }
     appendHtml(clean.slice(consumedLength));
   }
-  for (const poll of pollList) {
-    if (!matchedPolls?.has(poll)) segments.push({ poll, type: 'poll' });
+  flushHtml();
+  for (let pollIndex = 0; pollIndex < pollList.length; pollIndex++) {
+    if (!matchedPolls?.has(pollIndex)) rows.push({ ...rowBase(0), pollIndex, type: 'poll' });
   }
-  return packAdjacentCompileHtml(segments);
+  return rows;
 }
 
 function renderedHtmlMediaSlots(html: string) {
@@ -1697,18 +1666,14 @@ function frameForRow(
   return { ...seed, part } as ForumContentAncestorFrame;
 }
 
-function prependAncestorFrame(
-  rows: readonly CompiledForumContentRow[],
-  seed: ForumContentAncestorFrameSeed,
-  followsHeader = false
-) {
-  return rows.map((row, index): CompiledForumContentRow => ({
+function prependAncestorFrame(rows: readonly LayoutRow[], seed: ForumContentAncestorFrameSeed, followsHeader = false) {
+  return rows.map((row, index): LayoutRow => ({
     ...row,
     ancestorFrames: [frameForRow(seed, index, rows.length, followsHeader), ...row.ancestorFrames]
   }));
 }
 
-function semanticRowMetrics(row: CompiledForumContentRow): NodeMetrics | null {
+function semanticRowMetrics(row: LayoutRow): NodeMetrics | null {
   if (row.type !== 'codeBlock')
     return 'html' in row
       ? nodeMetricsFromRenderedHtml(row.html, 'content', row.inlineImages, row.networkMediaCount)
@@ -1726,8 +1691,8 @@ function semanticRowMetrics(row: CompiledForumContentRow): NodeMetrics | null {
 function codeRowsForNode(
   node: PlanningNode,
   nodePath: string,
-  variant?: Extract<CompiledForumContentRow, { type: 'codeBlock' }>['variant']
-): CompiledForumContentRow[] | null {
+  variant?: Extract<LayoutRow, { type: 'codeBlock' }>['variant']
+): LayoutRow[] | null {
   const normalizedRuns = normalizedCodeRuns(node);
   const ownerRuns = variant
     ? normalizedRuns.map((run) => ({ ...run, text: run.text.replace(/\u00a0/g, ' ') }))
@@ -1892,11 +1857,7 @@ function nextTableSegment(
   return null;
 }
 
-function tableRowsForNode(
-  node: PlanningNode,
-  nodePath: string,
-  analysis: NodeAnalysis
-): CompiledForumContentRow[] | null {
+function tableRowsForNode(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): LayoutRow[] | null {
   const rows = semanticTableRows(node, analysis);
   if (!rows.length) return [];
   const segments = [];
@@ -1918,7 +1879,7 @@ function tableRowsForNode(
   }));
 }
 
-function compilerNoticeRow(nodePath: string): Extract<CompiledForumContentRow, { type: 'richText' }> {
+function compilerNoticeRow(nodePath: string): Extract<LayoutRow, { type: 'richText' }> {
   const semanticId = `node-${nodePath}-notice`;
   return {
     ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
@@ -1964,7 +1925,7 @@ function plainSemanticRows(
   const groups = packFragments(fragments, reserve);
   const semanticId = `node-${entries[0].path}`;
   const hasProseWrapper = wrappers.some(({ node }) => isProseTag(nodeTagName(node)));
-  return groups.map((group, index): CompiledForumContentRow => {
+  return groups.map((group, index): LayoutRow => {
     // Keep compiler-owned dynamic-image ids until materialization has produced
     // every deterministic media variant. They are stripped below before any
     // row reaches a renderer.
@@ -2006,7 +1967,7 @@ function plainSemanticRows(
   });
 }
 
-function semanticDirectiveRow(directive: TypedForumContentDirective, nodePath: string): CompiledForumContentRow[] {
+function semanticDirectiveRow(directive: TypedForumContentDirective, nodePath: string): LayoutRow[] {
   const semanticId = `node-${nodePath}`;
   const base = semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId });
   if (directive.type === 'quote') {
@@ -2019,10 +1980,10 @@ function semanticDirectiveRow(directive: TypedForumContentDirective, nodePath: s
       }
     ];
   }
-  return directive.poll ? [{ ...base, poll: directive.poll, type: 'poll' }] : [];
+  return directive.pollIndex === undefined ? [] : [{ ...base, pollIndex: directive.pollIndex, type: 'poll' }];
 }
 
-function typedRowsInSubtree(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): CompiledForumContentRow[] {
+function typedRowsInSubtree(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): LayoutRow[] {
   const directive = analysis.get(node)?.directive;
   if (directive) return semanticDirectiveRow(directive, nodePath);
   return (node.childNodes || []).flatMap((child, index) => typedRowsInSubtree(child, `${nodePath}.${index}`, analysis));
@@ -2043,8 +2004,8 @@ function createBlockCodeClassifier() {
     if (nodeTagName(node) !== 'code') return false;
     const parent = node.parentNode;
     const parentTag = parent && nodeTagName(parent);
-    if (!parent || !parentTag) return true;
-    if (!/^(?:article|blockquote|body|details|div|li|section)$/.test(parentTag)) return false;
+    if (!parent) return true;
+    if (parentTag && !/^(?:article|blockquote|body|details|div|li|section)$/.test(parentTag)) return false;
     hasSingleChild ??= new WeakMap();
     let single = hasSingleChild.get(parent);
     if (single === undefined) {
@@ -2099,8 +2060,8 @@ function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string
 }
 
 function appendDisclosureRows(
-  rows: CompiledForumContentRow[],
-  body: readonly CompiledForumContentRow[],
+  rows: LayoutRow[],
+  body: readonly LayoutRow[],
   title: PlanningNode | undefined,
   analysis: NodeAnalysis,
   frame: Extract<ForumContentAncestorFrameSeed, { kind: 'callout' | 'details' }>
@@ -2132,7 +2093,7 @@ function terminalReportRows(
   nodePath: string,
   wrappers: readonly SemanticHtmlWrapper[],
   context: SemanticCompileContext
-): CompiledForumContentRow[] {
+): LayoutRow[] {
   const childEntries = semanticChildren(node.childNodes, nodePath);
   const tabEntries = childEntries.filter((entry) => nodeTagName(entry.node) === FORUM_TERMINAL_TAB_TAG);
   if (!tabEntries.length) return [compilerNoticeRow(nodePath)];
@@ -2183,19 +2144,17 @@ function terminalReportRows(
       true
     );
   });
-  const headerRows = headerTabGroups.map(
-    (headerTabs, index): Extract<CompiledForumContentRow, { type: 'terminalReportHeader' }> => ({
-      ...semanticRowBase({
-        index,
-        length: headerTabGroups.length,
-        networkMediaCount: 0,
-        semanticId: reportSemanticId
-      }),
-      defaultTabId: tabs[0].id,
-      tabs: headerTabs,
-      type: 'terminalReportHeader'
-    })
-  );
+  const headerRows = headerTabGroups.map((headerTabs, index): Extract<LayoutRow, { type: 'terminalReportHeader' }> => ({
+    ...semanticRowBase({
+      index,
+      length: headerTabGroups.length,
+      networkMediaCount: 0,
+      semanticId: reportSemanticId
+    }),
+    defaultTabId: tabs[0].id,
+    tabs: headerTabs,
+    type: 'terminalReportHeader'
+  }));
   const unexpectedRows = childEntries.flatMap((entry) =>
     nodeTagName(entry.node) !== FORUM_TERMINAL_TAB_TAG && planningNodeHasContent(entry.node)
       ? [compilerNoticeRow(entry.path)]
@@ -2208,8 +2167,8 @@ function compileSemanticEntries(
   entries: readonly SemanticCompileEntry[],
   wrappers: readonly SemanticHtmlWrapper[],
   context: SemanticCompileContext
-): CompiledForumContentRow[] {
-  const rows: CompiledForumContentRow[] = [];
+): LayoutRow[] {
+  const rows: LayoutRow[] = [];
   let plainStart = 0;
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
@@ -2321,7 +2280,7 @@ function compileSemanticEntries(
       const parsedStart = Number.parseInt(nodeAttribute(node, 'start'), 10);
       const start = Number.isNaN(parsedStart) ? 1 : parsedStart;
       let nextMarker = start;
-      const listRows: CompiledForumContentRow[] = [];
+      const listRows: LayoutRow[] = [];
       (node.childNodes || []).forEach((child, index) => {
         const childPath = `${path}.${index}`;
         if (nodeTagName(child) !== 'li') {
@@ -2370,7 +2329,7 @@ function imageGalleryRowForNode(
   node: PlanningNode,
   nodePath: string,
   context: SemanticCompileContext
-): Extract<CompiledForumContentRow, { type: 'imageGallery' }> | null {
+): Extract<LayoutRow, { type: 'imageGallery' }> | null {
   const metrics = context.byNode.get(node);
   if (!metrics || metrics.containsTypedDirective || !(node instanceof HTMLElement) || planningNodeText(node).trim())
     return null;
@@ -2394,27 +2353,11 @@ function imageGalleryRowForNode(
   };
 }
 
-function semanticRowsFromFallbackSegments(segments: readonly PlannedCompileSegment[]) {
-  return segments.map<CompiledForumContentRow>((segment, index) => {
-    const semanticId = `fallback-${index}`;
-    const base = semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId });
-    if (segment.type === 'poll') return { ...base, poll: segment.poll, type: 'poll' };
-    if (segment.type === 'quote') return { ...base, quote: segment.quote, type: 'quote' };
-    const html = stripCompilerOwnedAttributes(segment.fragment.html);
-    const rowBase = {
-      ...base,
-      networkMediaCount: segment.fragment.mediaSlots
-    };
-    const video = standaloneForumVideo(html);
-    return video ? { ...rowBase, ...video, html, type: 'video' } : { ...rowBase, html, type: 'richText' };
-  });
-}
-
 function compiledForumContentResult(
-  rows: CompiledForumContentRow[],
+  rows: LayoutRow[],
   materializationMetrics: NodeMetrics | null,
   previewImages: readonly ForumImagePreviewDescriptor[] = []
-): CompiledForumContent {
+): ForumContentLayout {
   const renderedRows = mapChanged(rows, (row) => {
     if (!('html' in row)) return row;
     const html = stripCompilerOwnedAttributes(row.html, true);
@@ -2441,14 +2384,16 @@ function preparedForumContentKey(options: ForumContentCompileOptions, fallbackTo
     options.source === 'v2ex' || (options.role !== 'signature' && isDiscourseSource(options.source))
       ? (options.topicId ?? fallbackTopicId) || ''
       : '';
-  return JSON.stringify([options.source, options.role === 'opening' ? 'opening' : 'compact', topicId, polls]);
+  const attribute = pollMarkerAttribute(options.source);
+  const slots = polls.map((poll) => (attribute ? poll[attribute] : null));
+  return JSON.stringify([options.source, options.role === 'opening' ? 'opening' : 'compact', topicId, slots]);
 }
 
 function preparedForumContentMatches(
   prepared: PreparedForumContent | undefined,
   contentHtml: string,
   options: ForumContentCompileOptions
-): prepared is PreparedForumContent<CompiledForumContent> {
+): prepared is PreparedForumContent<ForumContentLayout> {
   return Boolean(
     prepared &&
     prepared.contentHtml === contentHtml &&
@@ -2467,37 +2412,48 @@ function fallbackCompiledForumContent(
       ? raw
       : `<div class="${FORUM_COMPACT_CONTENT_CLASS}">${raw}</div>`
     : '';
-  const segments = compileFallbackSegments({ clean: fallbackClean, pollList, source });
   return compiledForumContentResult(
-    semanticRowsFromFallbackSegments(segments),
+    compileFallbackRows(fallbackClean, pollList, source),
     fallbackClean ? null : emptyNodeMetrics(),
     forumImagePreviewDescriptorsFromHtmlFallback(raw)
   );
 }
 
-function compileParsedForumContent({
-  body,
-  elements = indexContentElements(body),
-  pollList,
-  raw,
-  role,
-  source,
-  topicId
-}: ForumContentCompileOptions & {
-  body: HTMLElement | null;
-  elements?: ReturnType<typeof indexContentElements>;
-  pollList: readonly TopicPoll[];
-  raw: string;
-}): CompiledForumContent {
-  const marker = forumPollMarker(source, pollList);
-  let matchedPolls: Set<TopicPoll> | undefined;
-  const { asides, links, media } = elements;
-  const extractsQuotes = role !== 'signature' && isDiscourseSource(source) && asides.length > 0;
-  let previewImages: readonly ForumImagePreviewDescriptor[] = [];
-  const resolveImageUrl = createForumImageUrlResolver();
+function wrapContent(body: HTMLElement, wrapper: HTMLElement) {
+  const children = body.childNodes;
+  body.set_content(wrapper);
+  wrapper.set_content(children);
+  return wrapper;
+}
+
+function compileContentPlan(
+  contentHtml: string,
+  { polls = [], role, source, topicId }: ForumContentCompileOptions,
+  sanitizedRoot?: HTMLElement
+): ForumContentLayout {
+  const raw = contentHtml.trim();
+  const pollList = compileRoleIncludesPolls(role, source) ? polls : [];
   try {
+    // Source readers already have the sanitized tree. Rebuild only when given stored HTML.
+    const body =
+      sanitizedRoot ?? parseForumContentHtml(escapeQuotedHtmlTagDelimiters(raw, { stripReplyReferences: true }));
+    const { asides, links, media } = indexContentElements(body);
+    if (links) normalizeForumUserMentionNodes(body);
+    let compact: HTMLElement | undefined;
+    if (raw && body.childNodes.length) {
+      if (!body.childNodes.some((node) => node instanceof HTMLElement)) {
+        if (/[&<>]/.test(raw)) body.set_content(new TextNode(escapeHtmlText(forumNodeText(body))));
+        wrapContent(body, new HTMLElement('p', {}));
+      }
+      if (role !== 'opening') {
+        compact = wrapContent(body, new HTMLElement('div', {}, `class="${FORUM_COMPACT_CONTENT_CLASS}"`));
+      }
+    }
+
+    const marker = forumPollMarker(source, pollList);
+    let matchedPolls: Set<number> | undefined;
     let quotesByNode: WeakMap<object, QuotedPostMetadata | null> | undefined;
-    if (extractsQuotes) {
+    if (role !== 'signature' && isDiscourseSource(source) && asides.length) {
       quotesByNode = new WeakMap();
       const closestAside = createClosestElementLookup(asides);
       for (const node of asides) {
@@ -2512,25 +2468,26 @@ function compileParsedForumContent({
         if (quote) quotesByNode.set(node, quote);
       }
     }
-    if (body) {
-      const rebuilt =
-        source === 'nodeseek' && links && markNodeSeekReplyReferenceNodes(body, `${sourceCatalog.nodeseek.baseUrl}/`);
-      if (source === 'v2ex') markV2exReplyReferenceNodes(body, topicId);
-      if (media || rebuilt) previewImages = normalizeForumContentMediaNodes(body, resolveImageUrl).previewImages;
-    }
-    const bounded = boundedSemanticContentNodes(
-      (body?.childNodes || []).filter(planningNodeHasContent) as PlanningNode[]
-    );
-    if (raw.trim() && !bounded.nodes.length) throw new Error('Parser returned no renderable content.');
-    const nodes = sourceSemanticNodes(bounded.nodes, role);
+    const rebuilt =
+      source === 'nodeseek' && links && markNodeSeekReplyReferenceNodes(body, `${sourceCatalog.nodeseek.baseUrl}/`);
+    if (source === 'v2ex') markV2exReplyReferenceNodes(body, topicId);
+    const resolveImageUrl = createForumImageUrlResolver();
+    const previewImages = media || rebuilt ? normalizeForumContentMediaNodes(body, resolveImageUrl).previewImages : [];
+    const bounded = boundedSemanticContentNodes(body.childNodes.filter(planningNodeHasContent));
+    if (raw && !bounded.nodes.length) throw new Error('Parser returned no renderable content.');
     // Depth planning includes the compact wrapper. Its children supply the rows and selection.
+    let nodes = bounded.nodes;
     const wrappers: SemanticHtmlWrapper[] = [];
-    if (nodes !== bounded.nodes) wrappers.push({ node: bounded.postorder.pop()! });
+    if (compact && nodes.length === 1 && nodes[0] === compact) {
+      bounded.postorder.pop();
+      wrappers.push({ node: compact });
+      nodes = compact.childNodes.filter(planningNodeHasContent);
+    }
     const analysis = analyzeNodes(bounded.postorder, resolveImageUrl, (node, tagName) => {
       if (marker && tagName === marker.tag) {
-        const poll = marker.polls?.get(nodeAttribute(node, marker.attribute));
-        if (poll) (matchedPolls ??= new Set()).add(poll);
-        return { poll, type: 'poll' };
+        const pollIndex = marker.polls?.get(nodeAttribute(node, marker.attribute));
+        if (pollIndex !== undefined) (matchedPolls ??= new Set()).add(pollIndex);
+        return { pollIndex, type: 'poll' };
       }
       if (quotesByNode && tagName === 'aside') {
         const quote = quotesByNode.get(node);
@@ -2538,59 +2495,58 @@ function compileParsedForumContent({
       }
       return null;
     });
-    const unmatchedPolls = matchedPolls ? pollList.filter((poll) => !matchedPolls?.has(poll)) : pollList;
     const entries = nodes.map((node, index) => ({ node, path: String(index) }));
     const rows = compileSemanticEntries(entries, wrappers, {
       ...analysis,
       recognizesDiscourseCallouts: isDiscourseSource(source)
     });
-    unmatchedPolls.forEach((poll, index) => {
-      const semanticId = `unmatched-poll-${index}`;
+    let unmatched = 0;
+    for (let pollIndex = 0; pollIndex < pollList.length; pollIndex++) {
+      if (matchedPolls?.has(pollIndex)) continue;
+      const semanticId = `unmatched-poll-${unmatched++}`;
       rows.push({
         ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
-        poll,
+        pollIndex,
         type: 'poll'
       });
-    });
+    }
 
     if (bounded.flattened) rows.unshift(compilerNoticeRow('complex-content'));
     return compiledForumContentResult(rows, rows.length === 1 ? semanticRowMetrics(rows[0]) : null, previewImages);
   } catch {
-    return fallbackCompiledForumContent(raw, pollList, role, source);
+    return fallbackCompiledForumContent(stripCompilerOwnedAttributes(raw), pollList, role, source);
   }
+}
+
+function bindPolls(layout: ForumContentLayout, polls: readonly TopicPoll[] | undefined): CompiledForumContent {
+  // The layout key includes the ordered marker list. A layout without polls has only static rows.
+  if (!polls?.length) return layout as CompiledForumContent;
+  return {
+    ...layout,
+    rows: layout.rows.map((row) => {
+      if (row.type !== 'poll') return row;
+      const { pollIndex, ...base } = row;
+      return { ...base, poll: polls[pollIndex] };
+    })
+  };
 }
 
 export function compileForumContent({
   html,
-  polls = [],
-  role,
-  source,
-  topicId
+  ...options
 }: ForumContentCompileOptions & { html: string | undefined }): CompiledForumContent {
-  const raw = stripCompilerOwnedAttributes(String(html || '').trim());
-  const pollList = compileRoleIncludesPolls(role, source) ? polls : [];
-  try {
-    const clean = raw
-      ? role === 'opening'
-        ? normalizeRenderableHtml(raw)
-        : `<div class="${FORUM_COMPACT_CONTENT_CLASS}">${normalizeRenderableHtml(raw)}</div>`
-      : '';
-    const body = parseForumContentHtml(`<body>${clean}</body>`).querySelector('body');
-    return compileParsedForumContent({ body, pollList, raw, role, source, topicId });
-  } catch {
-    return fallbackCompiledForumContent(raw, pollList, role, source);
-  }
+  return bindPolls(compileContentPlan(String(html || ''), options), options.polls);
 }
 
 function preparedForumContent(
   contentHtml: string,
-  contentPlan: CompiledForumContent,
-  options: ForumContentCompileOptions
-): PreparedForumContent<CompiledForumContent> {
+  options: ForumContentCompileOptions,
+  sanitizedRoot?: HTMLElement
+): PreparedForumContent<ForumContentLayout> {
   const { source, topicId } = options;
   return {
     contentHtml,
-    contentPlan,
+    contentPlan: compileContentPlan(contentHtml, options, sanitizedRoot),
     ...((source === 'v2ex' || isDiscourseSource(source)) && topicId ? { topicId } : {}),
     contentPlanKey: preparedForumContentKey(options)
   };
@@ -2599,9 +2555,8 @@ function preparedForumContent(
 export function prepareForumContentHtml(
   contentHtml: string | undefined,
   options: ForumContentCompileOptions
-): PreparedForumContent<CompiledForumContent> {
-  const html = String(contentHtml || '');
-  return preparedForumContent(html, compileForumContent({ ...options, html }), options);
+): PreparedForumContent<ForumContentLayout> {
+  return preparedForumContent(String(contentHtml || ''), options);
 }
 
 export function prepareSanitizedForumContent(
@@ -2609,37 +2564,16 @@ export function prepareSanitizedForumContent(
   {
     afterSanitizeRoot,
     baseUrl,
-    polls,
-    role,
-    source,
-    topicId,
-    transformRoot
+    transformRoot,
+    ...options
   }: ForumContentCompileOptions & {
     afterSanitizeRoot?: (root: HTMLElement) => void;
     baseUrl: string;
     transformRoot?: (root: HTMLElement) => void;
   }
-): PreparedForumContent<CompiledForumContent> {
+): PreparedForumContent<ForumContentLayout> {
   const { root, contentHtml } = sanitizeContentHtmlWithRoot(html, baseUrl, transformRoot, afterSanitizeRoot);
-  const raw = stripCompilerOwnedAttributes(contentHtml.trim());
-  const elements = indexContentElements(root, true);
-  if (elements.links) normalizeForumUserMentionNodes(root);
-  if (raw && !root.childNodes.some((node) => node instanceof HTMLElement)) {
-    const paragraph = new HTMLElement('p', {});
-    const children = [...root.childNodes];
-    root.set_content([paragraph]);
-    paragraph.set_content(children);
-  }
-  if (role !== 'opening') {
-    const wrapper = new HTMLElement('div', {}, `class="${FORUM_COMPACT_CONTENT_CLASS}"`);
-    const children = [...root.childNodes];
-    root.set_content([wrapper]);
-    wrapper.set_content(children);
-  }
-  const options = { polls, role, source, topicId };
-  const pollList = compileRoleIncludesPolls(role, source) ? polls || [] : [];
-  const plan = compileParsedForumContent({ body: root, elements, pollList, raw, ...options });
-  return preparedForumContent(contentHtml, plan, options);
+  return preparedForumContent(contentHtml, options, root);
 }
 
 export function prepareReplyContent(
@@ -2681,9 +2615,8 @@ export function prepareTopicContent(detail: TopicDetail): PreparedTopicDetail {
     ? detail.preparedContent
     : prepareForumContentHtml(detail.contentHtml, contentOptions);
   const prepare = (reply: Reply) => prepareReplyContent(reply, detail.source, 'reply', detail.id);
-  const sameOpening = detail.preparedContent === preparedContent;
-  const replies = sameOpening ? mapChanged(detail.replies, prepare) : detail.replies.map(prepare);
-  if (sameOpening && replies === detail.replies) return detail as PreparedTopicDetail;
+  const replies = mapChanged(detail.replies, prepare);
+  if (detail.preparedContent === preparedContent && replies === detail.replies) return detail as PreparedTopicDetail;
   return { ...detail, preparedContent, replies };
 }
 
@@ -2696,8 +2629,35 @@ export function prepareRepliesContent(
   return items === response.items ? (response as PreparedRepliesResponse) : { ...response, items };
 }
 
-const passiveQuotePlans = new WeakMap<CompiledForumContent, CompiledForumContent>();
+const passiveQuotePlans = new WeakMap<ForumContentLayout, ForumContentLayout>();
 
+function passiveQuoteLayout(plan: ForumContentLayout) {
+  const cached = passiveQuotePlans.get(plan);
+  if (cached) return cached;
+  const passive = plan.rows.some((row) => row.type === 'quote')
+    ? {
+        ...plan,
+        rows: plan.rows.map((row): LayoutRow =>
+          row.type !== 'quote'
+            ? row
+            : { ...row, type: 'richText', html: `<blockquote>${escapeHtmlText(row.quote.preview || '')}</blockquote>` }
+        )
+      }
+    : plan;
+  passiveQuotePlans.set(plan, passive);
+  return passive;
+}
+
+// Text extraction only needs the layout. Display also supplies the current poll values.
+export function requirePreparedForumContent(
+  prepared: PreparedForumContent | undefined,
+  contentHtml: string | undefined
+): ForumContentLayout;
+export function requirePreparedForumContent(
+  prepared: PreparedForumContent | undefined,
+  contentHtml: string | undefined,
+  options: ForumContentCompileOptions
+): CompiledForumContent;
 export function requirePreparedForumContent(
   prepared: PreparedForumContent | undefined,
   contentHtml: string | undefined,
@@ -2715,24 +2675,8 @@ export function requirePreparedForumContent(
   ) {
     throw new Error('论坛内容缺少匹配的预编译计划');
   }
-  const plan = prepared.contentPlan as CompiledForumContent;
-  if (options?.role !== 'quoted-reply' && options?.role !== 'accepted-answer') return plan;
-  const cached = passiveQuotePlans.get(plan);
-  if (cached) return cached;
-  const passive = plan.rows.some((row) => row.type === 'quote')
-    ? {
-        ...plan,
-        rows: plan.rows.map((row): CompiledForumContentRow =>
-          row.type !== 'quote'
-            ? row
-            : {
-                ...row,
-                type: 'richText',
-                html: `<blockquote>${escapeHtmlText(row.quote.preview || '')}</blockquote>`
-              }
-        )
-      }
-    : plan;
-  passiveQuotePlans.set(plan, passive);
-  return passive;
+  const layout = prepared.contentPlan as ForumContentLayout;
+  if (!options) return layout;
+  const passive = options.role === 'quoted-reply' || options.role === 'accepted-answer';
+  return bindPolls(passive ? passiveQuoteLayout(layout) : layout, options.polls);
 }

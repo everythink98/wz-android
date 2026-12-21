@@ -6,10 +6,12 @@ import {
 } from './structuredComposerBridge';
 
 type Site = Config['site'];
+type Mode = Config['mode'];
 export type EditorRuntimeDocumentState =
   | { kind: 'empty'; site?: Site }
   | { kind: 'queued'; config: Config | null; next: Config }
   | { kind: 'installing'; config: Config }
+  | { kind: 'failed'; config: Config }
   | { kind: 'ready'; config: Config }
   | { kind: 'destroyed'; config: Config | null; site?: Site };
 
@@ -22,10 +24,21 @@ export function editorRuntimeDocumentSite(document: EditorRuntimeDocumentState):
 export function createEditorRuntimeDocument(initialSite?: Site, send?: (request: ComposerHostActionRequest) => void) {
   let document: EditorRuntimeDocumentState = { kind: 'empty', site: initialSite };
   let generation = 0;
+  let revision = 0;
+  let projection: Mode | undefined;
   let submission: { requestId: string; phase: 'syncing' | 'locked' } | null = null;
   let lastText: { id: string; markdown: string } | undefined;
   const pendingPolls = new Map<string, PendingNodeSeekPoll>();
   const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  function editableConfig() {
+    return document.kind === 'ready' && !document.config.readOnly && submission?.phase !== 'locked'
+      ? document.config
+      : null;
+  }
+  function changeOrigin(mode: Mode) {
+    if (document.kind === 'installing' || projection === mode) return 'projection';
+    return editableConfig()?.mode === mode ? 'input' : 'blocked';
+  }
   function retireRequests() {
     generation += 1;
     submission = null;
@@ -43,6 +56,31 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
     get config() {
       return document.kind === 'empty' ? null : document.config;
     },
+    get mode(): Mode {
+      return document.kind !== 'empty' && document.config ? document.config.mode : 'rich';
+    },
+    get revision() {
+      return revision;
+    },
+    get editableConfig() {
+      return editableConfig();
+    },
+    changeOrigin,
+    // Updating the other pane can dispatch several synchronous editor transactions.
+    project(mode: Mode, render: () => void) {
+      const previous = projection;
+      projection = mode;
+      try {
+        render();
+      } finally {
+        projection = previous;
+      }
+    },
+    recordInput(mode: Mode) {
+      if (changeOrigin(mode) !== 'input') return false;
+      revision++;
+      return true;
+    },
     get state() {
       return document;
     },
@@ -56,16 +94,13 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
       return generation;
     },
     retireRequests,
-    get submissionLocked() {
-      return submission?.phase === 'locked';
-    },
     beginSubmission(requestId: string) {
-      if (submission || document.kind !== 'ready' || document.config.readOnly) return false;
+      if (submission || !editableConfig()) return false;
       submission = { requestId, phase: 'syncing' };
       return true;
     },
     lockSubmission(requestId: string) {
-      if (submission?.requestId !== requestId || submission.phase !== 'syncing') return false;
+      if (submission?.requestId !== requestId || submission.phase !== 'syncing' || !editableConfig()) return false;
       submission.phase = 'locked';
       return true;
     },
@@ -109,11 +144,23 @@ export function createEditorRuntimeDocument(initialSite?: Site, send?: (request:
     },
     installing(config: Config) {
       document = { kind: 'installing', config };
+      revision = 0;
       pendingPolls.clear();
       for (const poll of config.pendingNodeSeekPolls) pendingPolls.set(poll.localId, poll);
     },
     installed() {
       if (document.kind === 'installing') document = { kind: 'ready', config: document.config };
+    },
+    installationFailed() {
+      if (document.kind !== 'installing') return;
+      // Retain the attempted schema for retry, but revoke the install's permission to replace either pane.
+      document = { kind: 'failed', config: document.config };
+      retireRequests();
+      pendingPolls.clear();
+    },
+    modeChanged(mode: Mode) {
+      const config = editableConfig();
+      if (config) document = { kind: 'ready', config: { ...config, mode } };
     },
     readOnlyChanged(readOnly: boolean, preview?: true) {
       if (document.kind !== 'ready') return null;

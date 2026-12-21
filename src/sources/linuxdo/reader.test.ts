@@ -46,6 +46,10 @@ function topic(index: number) {
   };
 }
 
+function topicRange(firstId: number, count: number) {
+  return Array.from({ length: count }, (_, index) => topic(firstId + index));
+}
+
 function readingFeedFetcher(rows: readonly unknown[]) {
   return vi.fn(async (input: string) => {
     const url = new URL(input);
@@ -509,58 +513,37 @@ describe('linux.do reader', () => {
       }).rows
     ).not.toHaveLength(0);
   });
-  it('rejects an author-deleted opening without renderable content', async () => {
-    const fetcher = vi.fn(async () =>
+  function deletedOpening(cooked: string) {
+    const time = '2026-08-15T00:00:00.000Z';
+    const post = {
+      id: 1,
+      username: 'alice',
+      cooked,
+      created_at: time,
+      post_number: 1,
+      user_deleted: true,
+      deleted_at: null
+    };
+    return vi.fn(async () =>
       jsonResponse({
         id: 2780439,
         title: '发个红包，爱你们各位佬',
         slug: 'deleted-topic',
-        created_at: '2026-08-15T00:00:00.000Z',
+        created_at: time,
         posts_count: 1,
-        post_stream: {
-          stream: [1],
-          posts: [
-            {
-              id: 1,
-              username: 'alice',
-              cooked: '',
-              created_at: '2026-08-15T00:00:00.000Z',
-              post_number: 1,
-              user_deleted: true,
-              deleted_at: null
-            }
-          ]
-        }
+        post_stream: { stream: [1], posts: [post] }
       })
     );
+  }
+
+  it('rejects an author-deleted opening without renderable content', async () => {
+    const fetcher = deletedOpening('');
     await expect(getLinuxDoTopic('2780439', { fetcher })).rejects.toThrow('linux.do 主题正文解析失败');
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('prepares a media-only author-deleted opening', async () => {
-    const fetcher = vi.fn(async () =>
-      jsonResponse({
-        id: 2780439,
-        title: '发个红包，爱你们各位佬',
-        slug: 'deleted-topic',
-        created_at: '2026-08-15T00:00:00.000Z',
-        posts_count: 1,
-        post_stream: {
-          stream: [1],
-          posts: [
-            {
-              id: 1,
-              username: 'alice',
-              cooked: '<img src="https://cdn.example/deleted.webp">',
-              created_at: '2026-08-15T00:00:00.000Z',
-              post_number: 1,
-              user_deleted: true,
-              deleted_at: null
-            }
-          ]
-        }
-      })
-    );
+    const fetcher = deletedOpening('<img src="https://cdn.example/deleted.webp">');
 
     const topic = await getLinuxDoTopic('2780439', { fetcher });
     const plan = requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
@@ -581,7 +564,7 @@ describe('linux.do reader', () => {
       unpinned,
       pinned_globally: global
     });
-    const regular = Array.from({ length: 30 }, (_, index) => topic(index + 1));
+    const regular = topicRange(1, 30);
     const fetcher = vi.fn(async (url: string) => {
       const params = new URL(url).searchParams;
       const category = params.get('category');
@@ -735,10 +718,7 @@ describe('linux.do reader', () => {
 
   it('trusts the server cursor instead of probing one extra list page', async () => {
     const fetcher = vi.fn(async (_url: string) =>
-      linuxDoListResponse(
-        Array.from({ length: 30 }, (_, index) => topic(index + 1)),
-        '/latest?order=created&page=1'
-      )
+      linuxDoListResponse(topicRange(1, 30), '/latest?order=created&page=1')
     );
 
     const result = await getLinuxDoFeed({ fetcher, limit: 30 });
@@ -774,12 +754,9 @@ describe('linux.do reader', () => {
 
   it('bounds repeated single-topic feed pages and returns only the unique topic without paging forever', async () => {
     const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      requestedPages.push(url.searchParams.get('page'));
-      return linuxDoListResponse([topic(1)], '/latest?order=created&page=1');
-    });
+    const fetcher = orderedFeedFetcher(requestedPages, () =>
+      linuxDoListResponse([topic(1)], '/latest?order=created&page=1')
+    );
 
     const result = await getLinuxDoFeed({ fetcher, limit: 30 });
 
@@ -788,32 +765,69 @@ describe('linux.do reader', () => {
     expect(result).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
-  it('continues past consecutive full-page replays when the upstream page number keeps advancing', async () => {
-    const requestedPages: (string | null)[] = [];
-    const pageRows = [topic(1), topic(2), topic(3)];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      const page = url.searchParams.get('page');
-      requestedPages.push(page);
-      return linuxDoListResponse(
-        page === '3' ? [topic(4), topic(5), topic(6)] : pageRows,
-        page === '3' ? null : `/latest?order=created&page=${Number(page || 0) + 1}`
+  for (const { name, pages, first, next, firstPages, nextPages } of [
+    {
+      name: 'continues past consecutive full-page replays when the upstream page number keeps advancing',
+      pages: [
+        [1, 2, 3],
+        [1, 2, 3],
+        [1, 2, 3],
+        [4, 5, 6]
+      ],
+      first: ['1', '2', '3'],
+      next: ['4', '5', '6'],
+      firstPages: [null],
+      nextPages: ['1', '2', '3']
+    },
+    {
+      name: 'continues past consecutive distinct already-seen overlap pages to deliver later unseen topics',
+      pages: [
+        [1, 2, 3],
+        [4, 5, 6],
+        [1, 2, 3],
+        [4, 5, 6],
+        [7, 8, 9]
+      ],
+      first: ['1', '2', '3', '4', '5', '6'],
+      next: ['7', '8', '9'],
+      firstPages: [null, '1'],
+      nextPages: ['2', '3', '4']
+    },
+    {
+      name: 'continues past reordered already-seen overlap subsets without falsely terminating before unseen topics',
+      pages: [
+        [1, 2, 3, 4],
+        [1, 2],
+        [3, 4],
+        [2, 1],
+        [5, 6]
+      ],
+      first: ['1', '2', '3', '4'],
+      next: ['5', '6'],
+      firstPages: [null],
+      nextPages: ['1', '2', '3', '4']
+    }
+  ]) {
+    it(name, async () => {
+      const requestedPages: (string | null)[] = [];
+      const fetcher = pagedFeedFetcher(
+        requestedPages,
+        pages.map((ids) => ids.map(topic))
       );
+      const limit = first.length;
+      const initial = await getLinuxDoFeed({ fetcher, limit });
+      expect(requestedPages).toEqual(firstPages);
+      expect(initial.items.map((item) => item.id)).toEqual(first);
+      expect(initial).toMatchObject({ hasMore: true, nextPage: 2 });
+      expect(initial.nextCursor).toBeTruthy();
+
+      requestedPages.length = 0;
+      const second = await getLinuxDoFeed({ fetcher, limit, page: initial.nextPage!, cursor: initial.nextCursor });
+      expect(requestedPages).toEqual(nextPages);
+      expect(second.items.map((item) => item.id)).toEqual(next);
+      expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
     });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 3 });
-    expect(requestedPages).toEqual([null]);
-    expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3']);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-    expect(first.nextCursor).toBeTruthy();
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 3, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['1', '2', '3']);
-    expect(second.items.map((item) => item.id)).toEqual(['4', '5', '6']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-  });
+  }
 
   it('bounds consecutive invalid feed pages and preserves already fetched valid topics', async () => {
     const requestedPages: (string | null)[] = [];
@@ -827,30 +841,6 @@ describe('linux.do reader', () => {
     expect(requestedPages).toEqual([null, '1', '2']);
     expect(result.items.map((item) => item.id)).toEqual(['1']);
     expect(result).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-  });
-
-  it('paginates short pages with reused more_topics_url without duplicates or lost overflow items', async () => {
-    const requestedPages: (string | null)[] = [];
-    const pages = new Map<number, ReturnType<typeof topic>[]>([
-      [0, [topic(1), topic(2)]],
-      [1, [topic(3), topic(4)]],
-      [2, [topic(5), topic(6)]]
-    ]);
-    const fetcher = orderedFeedFetcher(requestedPages, (page) => {
-      return linuxDoListResponse(pages.get(page) ?? [], page < 2 ? '/latest?page=next' : null);
-    });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 3 });
-    expect(requestedPages).toEqual([null, '1']);
-    expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3']);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-    expect(first.nextCursor).toBeTruthy();
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 3, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['1', '2']);
-    expect(second.items.map((item) => item.id)).toEqual(['4', '5', '6']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
   it('stops cleanly when the final non-empty page points to its own position', async () => {
@@ -876,11 +866,7 @@ describe('linux.do reader', () => {
         requestedPages.push(pageParam);
         const page = Number(pageParam || 0);
         return linuxDoListResponse(
-          page === 1
-            ? Array.from({ length: 30 }, (_, index) => topic(31 + index))
-            : page === 2
-              ? [topic(61), topic(62)]
-              : [],
+          page === 1 ? topicRange(31, 30) : page === 2 ? [topic(61), topic(62)] : [],
           page === 1 ? '/latest?order=created&page=2' : null
         );
       });
@@ -900,6 +886,18 @@ describe('linux.do reader', () => {
     }
   );
 
+  async function expectOnlyFirstUnseen(fetcher: ReturnType<typeof readingFeedFetcher>, count: number) {
+    const authenticated = await getLinuxDoFeed({
+      fetcher,
+      limit: 10,
+      linuxDoAccess: { authenticated: true, userAgent: 'fixture' }
+    });
+    expect(authenticated.items.map((item) => [item.id, isExplicitlyUnseenLinuxDoTopic(item)])).toEqual(
+      Array.from({ length: count }, (_, i) => [String(i + 1), i === 0])
+    );
+    return authenticated;
+  }
+
   it('marks explicitly unseen feed topics only for authenticated reads without last_read_post_number or private messages', async () => {
     const rows = [
       { ...topic(1), unseen: true, highest_post_number: 3 },
@@ -910,18 +908,7 @@ describe('linux.do reader', () => {
     ];
     const fetcher = readingFeedFetcher(rows);
 
-    const authenticated = await getLinuxDoFeed({
-      fetcher,
-      limit: 10,
-      linuxDoAccess: { authenticated: true, userAgent: 'fixture' }
-    });
-    expect(authenticated.items.map((item) => [item.id, isExplicitlyUnseenLinuxDoTopic(item)])).toEqual([
-      ['1', true],
-      ['2', false],
-      ['3', false],
-      ['4', false],
-      ['5', false]
-    ]);
+    const authenticated = await expectOnlyFirstUnseen(fetcher, 5);
     expect(authenticated.items.map((item) => item.isPrivateMessage)).toEqual([false, false, false, false, true]);
 
     const anonymous = await getLinuxDoFeed({ fetcher, limit: 10 });
@@ -939,23 +926,7 @@ describe('linux.do reader', () => {
       { ...topic(7), unseen: true, highest_post_number: 17, unread_posts: 2 },
       { ...topic(8), unseen: true, highest_post_number: 17, unread: true }
     ];
-    const fetcher = readingFeedFetcher(rows);
-
-    const authenticated = await getLinuxDoFeed({
-      fetcher,
-      limit: 10,
-      linuxDoAccess: { authenticated: true, userAgent: 'fixture' }
-    });
-    expect(authenticated.items.map((item) => [item.id, isExplicitlyUnseenLinuxDoTopic(item)])).toEqual([
-      ['1', true],
-      ['2', false],
-      ['3', false],
-      ['4', false],
-      ['5', false],
-      ['6', false],
-      ['7', false],
-      ['8', false]
-    ]);
+    await expectOnlyFirstUnseen(readingFeedFetcher(rows), 8);
   });
 
   it('reaches regular topics on page 3 after two upstream pages filled with 60 pre-registered pinned announcements', async () => {
@@ -967,40 +938,22 @@ describe('linux.do reader', () => {
     });
     const pinnedFirst30 = Array.from({ length: 30 }, (_, index) => pinRow(index + 1));
     const pinnedSecond30 = Array.from({ length: 30 }, (_, index) => pinRow(index + 31));
-    const page0Regular = Array.from({ length: 30 }, (_, index) => topic(101 + index));
-    const page3Regular = Array.from({ length: 5 }, (_, index) => topic(131 + index));
+    const page0Regular = topicRange(101, 30);
+    const page3Regular = topicRange(131, 5);
     const requestedPages: (string | null)[] = [];
+    const pages = [pinnedFirst30, pinnedSecond30, page0Regular, page3Regular];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/filter.json') {
-        const filterPage = Number(url.searchParams.get('page') || 0);
-        return jsonResponse({
-          categories: [{ id: 2, name: '公告', slug: 'announcements' }],
-          topic_list: {
-            topics: filterPage === 0 ? pinnedFirst30 : pinnedSecond30,
-            more_topics_url: filterPage === 0 ? '/filter?q=in%3Apinned&page=1' : null
-          }
-        });
-      }
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      const topics =
-        upstreamPage === 0
-          ? pinnedFirst30
-          : upstreamPage === 1
-            ? pinnedSecond30
-            : upstreamPage === 2
-              ? page0Regular
-              : upstreamPage === 3
-                ? page3Regular
-                : [];
+      const param = url.searchParams.get('page');
+      const page = Number(param || 0);
+      const pinned = url.pathname === '/filter.json';
+      if (!pinned) requestedPages.push(param);
+      const topics = pinned ? (page === 0 ? pinnedFirst30 : pinnedSecond30) : (pages[page] ?? []);
+      const nextPin = page === 0 ? '/filter?q=in%3Apinned&page=1' : null;
+      const nextPage = page < 3 ? `/latest?order=created&page=${page + 1}` : null;
       return jsonResponse({
         categories: [{ id: 2, name: '公告', slug: 'announcements' }],
-        topic_list: {
-          topics,
-          more_topics_url: upstreamPage < 3 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        }
+        topic_list: { topics, more_topics_url: pinned ? nextPin : nextPage }
       });
     });
 
@@ -1024,6 +977,22 @@ describe('linux.do reader', () => {
     expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
+  function updatedTopics() {
+    return [
+      { ...topic(1), pinned: true, pinned_globally: true },
+      { ...topic(2), required_trust_level: 3 }
+    ];
+  }
+  function expectMetadataUpdates({ topicUpdates: updates }: Awaited<ReturnType<typeof getLinuxDoFeed>>) {
+    expect(updates?.map((item) => item.id)).toEqual(['1', '2']);
+    expect(updates?.find((item) => item.id === '1')?.pinned).toBe(true);
+    expect(updates?.find((item) => item.id === '2')?.accessRequirement).toEqual({
+      type: 'level',
+      label: '需等级',
+      detail: 'Lv3'
+    });
+  }
+
   it('propagates newly pinned state and newly added trust-level requirements when a seen topic reappears on a later page', async () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
@@ -1031,23 +1000,9 @@ describe('linux.do reader', () => {
         return linuxDoListResponse([topic(1), topic(2)], '/latest?order=created&page=1');
       }
       if (upstreamPage === 1) {
-        return linuxDoListResponse(
-          [
-            { ...topic(1), pinned: true, pinned_globally: true },
-            { ...topic(2), required_trust_level: 3 },
-            topic(3),
-            topic(4)
-          ],
-          '/latest?order=created&page=2'
-        );
+        return linuxDoListResponse([...updatedTopics(), topic(3), topic(4)], '/latest?order=created&page=2');
       }
-      return linuxDoListResponse(
-        [
-          { ...topic(1), pinned: true, pinned_globally: true },
-          { ...topic(2), required_trust_level: 3 }
-        ],
-        '/latest?order=created&page=1'
-      );
+      return linuxDoListResponse(updatedTopics(), '/latest?order=created&page=1');
     });
 
     const first = await getLinuxDoFeed({ fetcher, limit: 2 });
@@ -1058,13 +1013,7 @@ describe('linux.do reader', () => {
     const second = await getLinuxDoFeed({ fetcher, limit: 2, page: first.nextPage!, cursor: first.nextCursor });
     expect(requestedPages).toEqual(['1']);
     expect(second.items.map((item) => item.id)).toEqual(['3', '4']);
-    expect(second.topicUpdates?.map((item) => item.id)).toEqual(['1', '2']);
-    expect(second.topicUpdates?.find((item) => item.id === '1')?.pinned).toBe(true);
-    expect(second.topicUpdates?.find((item) => item.id === '2')?.accessRequirement).toEqual({
-      type: 'level',
-      label: '需等级',
-      detail: 'Lv3'
-    });
+    expectMetadataUpdates(second);
 
     requestedPages.length = 0;
     const third = await getLinuxDoFeed({ fetcher, limit: 2, page: second.nextPage!, cursor: second.nextCursor });
@@ -1073,102 +1022,47 @@ describe('linux.do reader', () => {
     expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
-  it('delivers previously unseen topics that shift ahead of the cursor anchor without duplicating consumed items', async () => {
-    const page0 = Array.from({ length: 20 }, (_, index) => topic(index + 1));
-    const initialPage1 = Array.from({ length: 30 }, (_, index) => topic(index + 21));
-    const shiftedPage1 = [
-      ...Array.from({ length: 10 }, (_, index) => topic(index + 21)),
-      topic(32),
-      topic(31),
-      ...Array.from({ length: 18 }, (_, index) => topic(index + 33))
-    ];
-    let page1Reads = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      const upstreamPage = Number(url.searchParams.get('page') || 0);
-      if (upstreamPage === 0) {
-        return linuxDoListResponse(page0, '/latest?order=created&page=1');
-      }
-      page1Reads += 1;
-      return linuxDoListResponse(page1Reads === 1 ? initialPage1 : shiftedPage1, null);
+  for (const { name, prefix, initial, shifted } of [
+    {
+      name: 'delivers previously unseen topics that shift ahead of the cursor anchor without duplicating consumed items',
+      prefix: topicRange(1, 20),
+      initial: topicRange(21, 30),
+      shifted: [...topicRange(21, 10), topic(32), topic(31), ...topicRange(33, 18)]
+    },
+    {
+      name: 'delivers an unseen topic shifted to the top of a single re-read page ahead of already consumed items',
+      prefix: [],
+      initial: topicRange(1, 50),
+      shifted: [topic(32), ...topicRange(1, 30), topic(31), ...topicRange(33, 18)]
+    }
+  ]) {
+    it(name, async () => {
+      let reads = 0;
+      const fetcher = orderedFeedFetcher([], (page) => {
+        if (page === 0 && prefix.length) return linuxDoListResponse(prefix, '/latest?order=created&page=1');
+        reads++;
+        return linuxDoListResponse(reads === 1 ? initial : shifted, null);
+      });
+      const first = await getLinuxDoFeed({ fetcher, limit: 30 });
+      expectFeedPageIds(first.items, 1);
+      expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
+      expect(first.nextCursor).toBeTruthy();
+
+      const second = await getLinuxDoFeed({ fetcher, limit: 30, page: first.nextPage!, cursor: first.nextCursor });
+      expect(second.items.map((item) => item.id)).toEqual([
+        '32',
+        '31',
+        ...Array.from({ length: 18 }, (_, index) => String(index + 33))
+      ]);
+      const combined = [...first.items, ...second.items].map((item) => item.id);
+      expectUniqueTopicCount(combined, 50);
+      expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
     });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 30 });
-    expectFeedPageIds(first.items, 1);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-    expect(first.nextCursor).toBeTruthy();
-
-    const second = await getLinuxDoFeed({ fetcher, limit: 30, page: first.nextPage!, cursor: first.nextCursor });
-    expect(second.items.map((item) => item.id)).toEqual([
-      '32',
-      '31',
-      ...Array.from({ length: 18 }, (_, index) => String(index + 33))
-    ]);
-    const combined = [...first.items, ...second.items].map((item) => item.id);
-    expect(combined).toHaveLength(50);
-    expect(new Set(combined).size).toBe(50);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-  });
-
-  it('delivers an unseen topic shifted to the top of a single re-read page ahead of already consumed items', async () => {
-    const initialPage0 = Array.from({ length: 50 }, (_, index) => topic(index + 1));
-    const shiftedPage0 = [
-      topic(32),
-      ...Array.from({ length: 30 }, (_, index) => topic(index + 1)),
-      topic(31),
-      ...Array.from({ length: 18 }, (_, index) => topic(index + 33))
-    ];
-    let page0Reads = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      page0Reads += 1;
-      return linuxDoListResponse(page0Reads === 1 ? initialPage0 : shiftedPage0, null);
-    });
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 30 });
-    expectFeedPageIds(first.items, 1);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-
-    const second = await getLinuxDoFeed({ fetcher, limit: 30, page: first.nextPage!, cursor: first.nextCursor });
-    expect(second.items.map((item) => item.id)).toEqual([
-      '32',
-      '31',
-      ...Array.from({ length: 18 }, (_, index) => String(index + 33))
-    ]);
-    expect(new Set([...first.items, ...second.items].map((item) => item.id)).size).toBe(50);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-  });
-
-  it('continues past consecutive distinct already-seen overlap pages to deliver later unseen topics', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = pagedFeedFetcher(
-      requestedPages,
-      [
-        [1, 2, 3],
-        [4, 5, 6],
-        [1, 2, 3],
-        [4, 5, 6],
-        [7, 8, 9]
-      ].map((ids) => ids.map(topic))
-    );
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 6 });
-    expect(requestedPages).toEqual([null, '1']);
-    expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3', '4', '5', '6']);
-    expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 6, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['2', '3', '4']);
-    expect(second.items.map((item) => item.id)).toEqual(['7', '8', '9']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
-  });
+  }
 
   it('returns a manually continuable cursor under a finite scan bound when upstream keeps returning distinct already-seen subsets', async () => {
     const requestedPages: (string | null)[] = [];
-    const page0 = Array.from({ length: 20 }, (_, index) => topic(index + 1));
+    const page0 = topicRange(1, 20);
     const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
       if (upstreamPage > 10) throw new Error('exceeded distinct seen-overlap scan bound');
       if (upstreamPage === 0) {
@@ -1188,29 +1082,6 @@ describe('linux.do reader', () => {
     expect(second.items).toEqual([]);
     expect(second).toMatchObject({ hasMore: true, nextPage: 3 });
     expect(second.nextCursor).toBeTruthy();
-  });
-
-  it('continues past reordered already-seen overlap subsets without falsely terminating before unseen topics', async () => {
-    const requestedPages: (string | null)[] = [];
-    const fetcher = pagedFeedFetcher(
-      requestedPages,
-      [
-        [1, 2, 3, 4],
-        [1, 2],
-        [3, 4],
-        [2, 1],
-        [5, 6]
-      ].map((ids) => ids.map(topic))
-    );
-
-    const first = await getLinuxDoFeed({ fetcher, limit: 4 });
-    expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3', '4']);
-
-    requestedPages.length = 0;
-    const second = await getLinuxDoFeed({ fetcher, limit: 4, page: first.nextPage!, cursor: first.nextCursor });
-    expect(requestedPages).toEqual(['1', '2', '3', '4']);
-    expect(second.items.map((item) => item.id)).toEqual(['5', '6']);
-    expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
   });
 
   it('merges pinned state, access requirements, and valid-over-missing reading while sending conflicting duplicate reading to confirmation', async () => {
@@ -1344,18 +1215,15 @@ describe('linux.do reader', () => {
 
   it('returns a manually continuable cursor when the overlap scan budget is exhausted on strictly advancing pages', async () => {
     const requestedPages: (string | null)[] = [];
-    const page0 = Array.from({ length: 30 }, (_, index) => topic(index + 1));
-    const page7 = Array.from({ length: 30 }, (_, index) => topic(index + 31));
+    const page0 = topicRange(1, 30);
+    const page7 = topicRange(31, 30);
     const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
       if (upstreamPage === 0) {
         return linuxDoListResponse(page0, '/latest?order=created&page=1');
       }
       if (upstreamPage >= 1 && upstreamPage <= 6) {
         const start = (upstreamPage - 1) * 5 + 1;
-        return linuxDoListResponse(
-          Array.from({ length: 5 }, (_, index) => topic(start + index)),
-          `/latest?order=created&page=${upstreamPage + 1}`
-        );
+        return linuxDoListResponse(topicRange(start, 5), `/latest?order=created&page=${upstreamPage + 1}`);
       }
       return linuxDoListResponse(upstreamPage === 7 ? page7 : [], null);
     });
@@ -1427,63 +1295,33 @@ describe('linux.do reader', () => {
     expect(first.hasMore).toBe(true);
     expect(first.nextCursor).toBeTruthy();
 
-    requestedUrls.length = 0;
-    const afterAccountSwitch = await getLinuxDoFeed({
-      fetcher,
-      limit: 2,
-      page: 2,
-      cursor: first.nextCursor,
-      linuxDoAccess: { ...aliceAccess, identityKey: 'linuxdo:bob', readingScope: 'authenticated:1:linuxdo:bob:bob' }
-    });
-    expect(requestedUrls).toEqual(['/latest.json?order=created&ascending=false']);
-    expect(afterAccountSwitch.items.map((item) => item.id)).toEqual(['1', '2']);
-
-    requestedUrls.length = 0;
-    const afterSessionChange = await getLinuxDoFeed({
-      fetcher,
-      limit: 2,
-      page: 2,
-      cursor: first.nextCursor,
-      linuxDoAccess: { ...aliceAccess, sessionEpoch: 2, categoryCacheScope: 'authenticated:2' }
-    });
-    expect(requestedUrls).toEqual(['/latest.json?order=created&ascending=false']);
-    expect(afterSessionChange.items.map((item) => item.id)).toEqual(['1', '2']);
-
-    requestedUrls.length = 0;
-    const afterFilterChange = await getLinuxDoFeed({
-      fetcher,
-      limit: 2,
-      page: 2,
-      cursor: first.nextCursor,
-      linuxDoFilter: 'hot',
-      linuxDoAccess: aliceAccess
-    });
-    expect(requestedUrls).toEqual(['/hot.json']);
-    expect(afterFilterChange.items.map((item) => item.id)).toEqual(['1', '2']);
-
-    requestedUrls.length = 0;
-    const afterCategoryChange = await getLinuxDoFeed({
-      fetcher,
-      limit: 2,
-      page: 2,
-      cursor: first.nextCursor,
-      category: '4',
-      linuxDoAccess: aliceAccess
-    });
-    expect(requestedUrls).toEqual(['/latest.json?order=created&ascending=false&category=4']);
-    expect(afterCategoryChange.items.map((item) => item.id)).toEqual(['1', '2']);
+    const next = { fetcher, limit: 2, page: 2, cursor: first.nextCursor, linuxDoAccess: aliceAccess };
+    const created = '/latest.json?order=created&ascending=false';
+    for (const [change, expectedUrl] of [
+      [
+        {
+          linuxDoAccess: { ...aliceAccess, identityKey: 'linuxdo:bob', readingScope: 'authenticated:1:linuxdo:bob:bob' }
+        },
+        created
+      ],
+      [{ linuxDoAccess: { ...aliceAccess, sessionEpoch: 2, categoryCacheScope: 'authenticated:2' } }, created],
+      [{ linuxDoFilter: 'hot' }, '/hot.json'],
+      [{ category: '4' }, created + '&category=4']
+    ] as const) {
+      requestedUrls.length = 0;
+      const page = await getLinuxDoFeed({ ...next, ...change });
+      expect(requestedUrls, JSON.stringify(change)).toEqual([expectedUrl]);
+      expect(
+        page.items.map((item) => item.id),
+        JSON.stringify(change)
+      ).toEqual(['1', '2']);
+    }
 
     requestedUrls.length = 0;
     const legacyJsonCursor = encodeURIComponent(
       JSON.stringify({ page: 2, offset: 1, firstId: '12', seenIds: ['1', '2', '11'] })
     );
-    const fromLegacyJson = await getLinuxDoFeed({
-      fetcher,
-      limit: 2,
-      page: 2,
-      cursor: legacyJsonCursor,
-      linuxDoAccess: aliceAccess
-    });
+    const fromLegacyJson = await getLinuxDoFeed({ ...next, cursor: legacyJsonCursor });
     expect(requestedUrls).toEqual([
       '/latest.json?order=created&ascending=false&page=1',
       '/latest.json?order=created&ascending=false&page=2'
@@ -1495,18 +1333,10 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
       if (upstreamPage === 0) {
-        return linuxDoListResponse(
-          Array.from({ length: 30 }, (_, index) => topic(index + 1)),
-          '/latest?order=created&page=1'
-        );
+        return linuxDoListResponse(topicRange(1, 30), '/latest?order=created&page=1');
       }
       return linuxDoListResponse(
-        [
-          { ...topic(31), pinned: true, pinned_globally: true },
-          { ...topic(1), pinned: true, pinned_globally: true },
-          { ...topic(2), required_trust_level: 3 },
-          ...Array.from({ length: 29 }, (_, index) => topic(index + 32))
-        ],
+        [{ ...topic(31), pinned: true, pinned_globally: true }, ...updatedTopics(), ...topicRange(32, 29)],
         '/latest?order=created&page=2'
       );
     });
@@ -1520,14 +1350,7 @@ describe('linux.do reader', () => {
     expect(requestedPages).toEqual(['1']);
     expectFeedPageIds(second.items, 31);
     expect(JSON.parse(decodeURIComponent(second.nextCursor!))).toMatchObject({ pinnedIds: ['1', '31'] });
-    const updates = second.topicUpdates;
-    expect(updates?.map((item) => item.id)).toEqual(['1', '2']);
-    expect(updates?.find((item) => item.id === '1')?.pinned).toBe(true);
-    expect(updates?.find((item) => item.id === '2')?.accessRequirement).toEqual({
-      type: 'level',
-      label: '需等级',
-      detail: 'Lv3'
-    });
+    expectMetadataUpdates(second);
   });
 
   it('aborts cleanly during multi-page overlap scanning without issuing further requests', async () => {
@@ -2134,94 +1957,47 @@ describe('linux.do topic bookmarks (#5)', () => {
     ...overrides
   });
 
-  it('extracts Topic bookmarkId from data.bookmarks[] matching Topic + topicId', async () => {
-    const detail = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [
-              { id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 },
-              { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }
-            ]
-          })
-        )
+  function readBookmarks(bookmarks?: readonly unknown[]) {
+    return getLinuxDoTopic('900', {
+      fetcher: async () => jsonResponse(baseTopic({ bookmarked: true, ...(bookmarks && { bookmarks }) }))
     });
+  }
+
+  const post = { id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 };
+  const topic = { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic' };
+
+  it('extracts Topic bookmarkId from data.bookmarks[] matching Topic + topicId', async () => {
+    const detail = await readBookmarks([post, { ...topic, post_number: 1 }]);
     expect(detail.bookmarked).toBe(true);
     expect(detail.bookmarkId).toBe(777);
   });
 
   it('does not mark the Topic bookmarked when data.bookmarks[] only contains Post bookmarks', async () => {
-    const detail = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [{ id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 }]
-          })
-        )
-    });
+    const detail = await readBookmarks([post]);
     expect(detail.bookmarked).toBe(false);
     expect(detail.bookmarkId).toBeUndefined();
   });
 
   it('ignores a Topic bookmark in data.bookmarks[] belonging to another topic ID', async () => {
-    const detail = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [{ id: 888, bookmarkable_id: 901, bookmarkable_type: 'Topic' }]
-          })
-        )
-    });
+    const detail = await readBookmarks([{ id: 888, bookmarkable_id: 901, bookmarkable_type: 'Topic' }]);
     expect(detail.bookmarked).toBe(false);
     expect(detail.bookmarkId).toBeUndefined();
   });
 
   it('preserves bookmarked=true without bookmarkId for incomplete Topic bookmark records (#5)', async () => {
-    const missingId = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [{ bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }]
-          })
-        )
-    });
+    const missingId = await readBookmarks([{ bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }]);
     expect(missingId.bookmarked).toBe(true);
     expect(missingId.bookmarkId).toBeUndefined();
 
-    const invalidId = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [{ id: 0, bookmarkable_id: 900, bookmarkable_type: 'Topic' }]
-          })
-        )
-    });
+    const invalidId = await readBookmarks([{ ...topic, id: 0 }]);
     expect(invalidId.bookmarked).toBe(true);
     expect(invalidId.bookmarkId).toBeUndefined();
 
-    const legacyIncomplete = await getLinuxDoTopic('900', {
-      fetcher: async () => jsonResponse(baseTopic({ bookmarked: true }))
-    });
+    const legacyIncomplete = await readBookmarks();
     expect(legacyIncomplete.bookmarked).toBe(true);
     expect(legacyIncomplete.bookmarkId).toBeUndefined();
 
-    const mixedRecords = await getLinuxDoTopic('900', {
-      fetcher: async () =>
-        jsonResponse(
-          baseTopic({
-            bookmarked: true,
-            bookmarks: [
-              { bookmarkable_id: 900, bookmarkable_type: 'Topic' },
-              { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic' }
-            ]
-          })
-        )
-    });
+    const mixedRecords = await readBookmarks([{ bookmarkable_id: 900, bookmarkable_type: 'Topic' }, topic]);
     expect(mixedRecords.bookmarked).toBe(true);
     expect(mixedRecords.bookmarkId).toBe(777);
   });

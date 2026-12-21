@@ -1,4 +1,9 @@
-import { type FocusTestStackParamList, FocusTestStack, routeRuntime } from './notificationRouteFixture';
+import {
+  renderWithQuery,
+  type FocusTestStackParamList,
+  FocusTestStack,
+  routeRuntime
+} from './notificationRouteFixture';
 import {
   createLoggedInSession,
   projectTestAccountSessions,
@@ -32,7 +37,6 @@ import {
   requestNotificationPermission,
   syncNotificationBackgroundRegistration
 } from '@/platform/notifications/notificationSystem';
-import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actResolveAndWait } from '../../helpers/actAndWait';
 import { expectCalledOnce, expectNoCalls, expectNoTexts } from '../checks';
@@ -51,11 +55,15 @@ async function renderNotificationSettings(openSystemSettings?: NotificationRoute
   const sessions = projectTestAccountSessions(createSiteSessionStates());
   const ignore = jest.fn();
   function Harness() {
-    const onReady = useAppDeepLinkNavigation(linking, pushTopic);
+    const onReady = useAppDeepLinkNavigation(linking, pushTopic, {
+      onDiscourseAuthRedirect: () => undefined,
+      onInitialUrlRead: () => undefined
+    });
     const runtime = useNotificationsRuntime({
       appActive: true,
-      contentSourcesReady: true,
-      enabledNotificationSources: notificationSources,
+      hasCommittedSourceSettings: true,
+      visibleNotificationSources: notificationSources,
+      persistedNotificationAccess: { enabled: notificationSources, disableCounts: {} },
       fetcher: async () => new Response('{}'),
       getLinuxDoUserAgent: () => 'test',
       getNodeSeekUserAgent: () => 'test',
@@ -81,7 +89,7 @@ async function renderNotificationSettings(openSystemSettings?: NotificationRoute
       </NotificationRouteRuntimeProvider>
     );
   }
-  const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+  const view = await renderWithQuery(<Harness />);
   const followLink = () => {
     const [[, onUrl]] = addEventListener.mock.calls;
     onUrl({ url: 'https://linux.do/t/176543' });
@@ -117,8 +125,9 @@ function prepareNotificationOptIn() {
   function SettingsHarness({ notify }: { notify: jest.Mock }) {
     const runtime = useNotificationsRuntime({
       appActive: true,
-      contentSourcesReady: true,
-      enabledNotificationSources: notificationSources,
+      hasCommittedSourceSettings: true,
+      visibleNotificationSources: notificationSources,
+      persistedNotificationAccess: { enabled: notificationSources, disableCounts: {} },
       fetcher: async () => new Response(JSON.stringify({ data: [] })),
       getLinuxDoUserAgent: () => 'test',
       getNodeSeekUserAgent: () => 'test',
@@ -194,15 +203,14 @@ describe('notification settings route', () => {
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
     const pending = Promise.withResolvers<NotificationOperationOutcome>();
     runtime.setGlobalEnabled = jest.fn(() => pending.promise);
-    const view = await render(
+    const view = await renderWithQuery(
       <NotificationRouteRuntimeProvider value={runtime}>
         <NavigationContainer>
           <FocusTestStack.Navigator>
             <FocusTestStack.Screen name="NotificationSettings" component={NotificationSettingsRoute} />
           </FocusTestStack.Navigator>
         </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
+      </NotificationRouteRuntimeProvider>
     );
     const toggle = view.getByTestId('notification-global-switch').props.onChange;
     const event = { nativeEvent: { value: true } };
@@ -315,7 +323,7 @@ describe('notification settings route', () => {
       const pending = Promise.withResolvers<NotificationOperationOutcome>();
       runtime.setGlobalEnabled = jest.fn(() => pending.promise);
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      const view = await render(
+      const view = await renderWithQuery(
         <NotificationRouteRuntimeProvider value={runtime}>
           <NavigationContainer ref={navigation}>
             <FocusTestStack.Navigator initialRouteName="NotificationSettings">
@@ -323,8 +331,7 @@ describe('notification settings route', () => {
               <FocusTestStack.Screen name="Other">{() => <Text>其他页面</Text>}</FocusTestStack.Screen>
             </FocusTestStack.Navigator>
           </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
+        </NotificationRouteRuntimeProvider>
       );
       try {
         await fireEvent(view.getByTestId('notification-global-switch'), 'valueChange', true);
@@ -346,7 +353,7 @@ describe('notification settings route', () => {
     const { SettingsHarness, alert, probe, permission, syncBackground } = fixture;
     permission.mockRejectedValueOnce(new Error('native permission bridge failed'));
     const notify = jest.fn();
-    const view = await render(<SettingsHarness notify={notify} />, { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(<SettingsHarness notify={notify} />);
     try {
       const toggle = await view.findByTestId('notification-global-switch');
       await waitFor(() => expect(toggle.props.accessibilityState.disabled).toBe(false));
@@ -374,7 +381,8 @@ describe('notification settings route', () => {
         }
       });
       expect(syncBackground).toHaveBeenCalled();
-      for (const call of syncBackground.mock.calls) expect(call[1]).toBe(false);
+      for (const [registration] of syncBackground.mock.calls)
+        expect(registration).toMatchObject({ permissionGranted: false, shouldRun: false });
 
       // Toggling off and back on must not re-open the first-time confirmation or permission prompt.
       await fireEvent(view.getByTestId('notification-global-switch'), 'valueChange', false);
@@ -389,11 +397,11 @@ describe('notification settings route', () => {
       await waitFor(() => expect(view.queryByText('重试通知初始化')).toBeNull());
       expect(view.queryByText('系统通知权限读取失败，请重试；站内消息仍可使用。')).toBeNull();
       await waitFor(() =>
-        expect(syncBackground).toHaveBeenLastCalledWith(
-          expect.objectContaining({ globalEnabled: true, hasOptedIn: true }),
-          true,
-          ['nodeseek']
-        )
+        expect(syncBackground).toHaveBeenLastCalledWith({
+          permissionGranted: true,
+          eligibleSources: ['nodeseek'],
+          shouldRun: true
+        })
       );
     } finally {
       await view.unmount();
@@ -417,7 +425,7 @@ describe('notification settings route', () => {
 
       const oldNotify = jest.fn();
       const newNotify = jest.fn();
-      const oldView = await render(<SettingsHarness notify={oldNotify} />, { wrapper: QueryTestWrapper });
+      const oldView = await renderWithQuery(<SettingsHarness notify={oldNotify} />);
       let newView: Awaited<ReturnType<typeof render>> | undefined;
       try {
         const oldToggle = await oldView.findByTestId('notification-global-switch');
@@ -444,7 +452,7 @@ describe('notification settings route', () => {
         });
 
         // Replace runtime + settings screen BEFORE OS call is issued.
-        newView = await render(<SettingsHarness notify={newNotify} />, { wrapper: QueryTestWrapper });
+        newView = await renderWithQuery(<SettingsHarness notify={newNotify} />);
         expect(await newView.findByText('继续申请权限')).toBeTruthy();
         expect(newView.queryByText('打开系统设置')).toBeNull();
 
@@ -458,41 +466,43 @@ describe('notification settings route', () => {
         // User taps "继续申请权限" on the active replacement screen -> exactly 1 OS permission request.
         await fireEvent.press(newView.getByText('继续申请权限'));
         await waitFor(() => expect(permission).toHaveBeenCalledTimes(1));
-        await waitFor(() => expect(fixture.persisted.androidPermissionRequestStarted).toBe(true));
+        await waitFor(() =>
+          expect(fixture.persisted).toMatchObject({
+            globalEnabled: true,
+            hasOptedIn: true,
+            androidPermissionRequestStarted: true
+          })
+        );
 
         if (outcome === 'granted') {
           await waitFor(() => expect(newView!.queryByText('继续申请权限')).toBeNull());
           expect(newView.queryByText('打开系统设置')).toBeNull();
           expect(newNotify).not.toHaveBeenCalled();
           await waitFor(() =>
-            expect(syncBackground).toHaveBeenLastCalledWith(
-              expect.objectContaining({
-                globalEnabled: true,
-                hasOptedIn: true,
-                androidPermissionRequestStarted: true
-              }),
-              true,
-              ['nodeseek']
-            )
+            expect(syncBackground).toHaveBeenLastCalledWith({
+              permissionGranted: true,
+              eligibleSources: ['nodeseek'],
+              shouldRun: true
+            })
           );
         } else if (outcome === 'denied') {
           await waitFor(() => expect(newView!.getByText('打开系统设置')).toBeTruthy());
           expect(newView.queryByText('继续申请权限')).toBeNull();
           expect(newNotify).toHaveBeenCalledWith('系统通知权限未开启，已保留你的设置');
-          expect(syncBackground).toHaveBeenLastCalledWith(
-            expect.objectContaining({ globalEnabled: true, androidPermissionRequestStarted: true }),
-            false,
-            ['nodeseek']
-          );
+          expect(syncBackground).toHaveBeenLastCalledWith({
+            permissionGranted: false,
+            eligibleSources: ['nodeseek'],
+            shouldRun: false
+          });
         } else {
           await waitFor(() => expect(newView!.getByText('重试通知初始化')).toBeTruthy());
           expectNoTexts(newView, '继续申请权限', '打开系统设置');
           expect(newNotify).toHaveBeenCalledWith('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
-          expect(syncBackground).toHaveBeenLastCalledWith(
-            expect.objectContaining({ globalEnabled: true, androidPermissionRequestStarted: true }),
-            false,
-            ['nodeseek']
-          );
+          expect(syncBackground).toHaveBeenLastCalledWith({
+            permissionGranted: false,
+            eligibleSources: ['nodeseek'],
+            shouldRun: false
+          });
         }
         expect(oldNotify).not.toHaveBeenCalled();
 
@@ -530,7 +540,7 @@ describe('notification settings route', () => {
 
       const oldNotify = jest.fn();
       const newNotify = jest.fn();
-      const oldView = await render(<SettingsHarness notify={oldNotify} />, { wrapper: QueryTestWrapper });
+      const oldView = await renderWithQuery(<SettingsHarness notify={oldNotify} />);
       let newView: Awaited<ReturnType<typeof render>> | undefined;
       try {
         const oldToggle = await oldView.findByTestId('notification-global-switch');
@@ -542,7 +552,7 @@ describe('notification settings route', () => {
         await waitFor(() => expect(fixture.persisted.androidPermissionRequestStarted).toBe(true));
 
         // Replace runtime + screen AFTER OS permission call was issued.
-        newView = await render(<SettingsHarness notify={newNotify} />, { wrapper: QueryTestWrapper });
+        newView = await renderWithQuery(<SettingsHarness notify={newNotify} />);
         expect(await newView.findByText('打开系统设置')).toBeTruthy();
         expect(newView.queryByText('继续申请权限')).toBeNull();
 

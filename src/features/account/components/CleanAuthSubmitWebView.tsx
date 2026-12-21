@@ -24,7 +24,7 @@ type CleanAuthSubmitWebViewProps = {
   request: CleanAuthSubmitRequest;
   testID?: string;
   onResult: (result: Stage2ResultMessage) => void;
-  canSubmit?: (request: CleanAuthSubmitRequest) => boolean | 'already-sent';
+  canSubmit: (request: CleanAuthSubmitRequest) => boolean | 'already-sent';
   onWebViewMount?: () => () => void;
 };
 
@@ -100,8 +100,8 @@ export function CleanAuthSubmitWebView({
 
     if (message.type === 'stage2-ready') {
       if (injectedAttemptRef.current === active.attemptId || settledAttemptRef.current === active.attemptId) return;
-      const permission = callbacks.current.canSubmit?.(active);
-      if (permission === false || permission === 'already-sent') {
+      const permission = callbacks.current.canSubmit(active);
+      if (permission !== true) {
         emitUncertain(active, 'stale', permission === 'already-sent');
         return;
       }

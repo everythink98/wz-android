@@ -33,6 +33,7 @@ export function LinuxDoCreditScreen({
   refreshing,
   loaded,
   hasMore,
+  nextPageFailed,
   error,
   forumVerificationRequired = false,
   onLoadMore,
@@ -45,6 +46,7 @@ export function LinuxDoCreditScreen({
   refreshing: boolean;
   loaded: boolean;
   hasMore: boolean;
+  nextPageFailed: boolean;
   error: unknown;
   forumVerificationRequired?: boolean;
   onLoadMore: () => void;
@@ -88,7 +90,7 @@ export function LinuxDoCreditScreen({
             </Text>
           ) : null}
           {error && visibleAccount ? <Text style={styles.meta}>保留上次读取结果</Text> : null}
-          {forumVerificationRequired || error || (!busy && !loaded && !visibleAccount) ? (
+          {webAction || (error && !nextPageFailed) || (!busy && !loaded && !visibleAccount) ? (
             <View style={styles.actions}>
               <AppButton
                 label={webAction || !error ? connectLabel : '重试读取'}
@@ -146,13 +148,13 @@ export function LinuxDoCreditScreen({
         );
       }}
       ListFooterComponent={
-        (hasMore && !needsConnection) || (loaded && visibleEntries.length > 0) ? (
+        !needsConnection && (!error || nextPageFailed) && (hasMore || (loaded && visibleEntries.length > 0)) ? (
           <View style={styles.footer}>
-            {hasMore && !needsConnection ? (
+            {hasMore ? (
               <AppButton
                 compact
                 loading={busy || refreshing}
-                label={busy || refreshing ? '读取中' : error ? '重试加载更多' : '加载更多记录'}
+                label={busy || refreshing ? '读取中' : nextPageFailed ? '重试加载更多' : '加载更多记录'}
                 variant="ghost"
                 disabled={busy || refreshing || webAction}
                 onPress={onLoadMore}

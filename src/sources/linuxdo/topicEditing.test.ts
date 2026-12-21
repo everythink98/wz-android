@@ -4,12 +4,17 @@ import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import { rejectUnauthorizedResponse, RequestTimeoutError, withRequestBeforeSend } from '@/platform/network/request';
 import { editLinuxDoTopic, loadLinuxDoTopicEditContext } from './topicEditing';
 
-function readEditContext(transport: ReturnType<typeof createTopicEditTransport>) {
+const target = { userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
+
+function readEditContext(transport: ReturnType<typeof createTopicEditTransport>, topicFields?: object) {
+  if (!topicFields) return loadLinuxDoTopicEditContext({ ...transport, ...target });
   return loadLinuxDoTopicEditContext({
-    ...transport,
-    userAgent: 'test',
-    topicId: '123',
-    identityKey: 'linuxdo:42'
+    ...target,
+    fetcher: async (url, init) => {
+      const response = await transport.fetcher(url, init);
+      if (!url.endsWith('/t/123.json')) return response;
+      return Response.json({ ...(await response.json()), ...topicFields });
+    }
   });
 }
 
@@ -49,18 +54,7 @@ describe('linux.do own opening edits', () => {
   it.each([null, undefined, 0])(
     'keeps an absent or invalid category %j empty in the edit baseline',
     async (category) => {
-      const transport = createTopicEditTransport('linuxdo');
-      const fetcher: typeof transport.fetcher = async (url, init) => {
-        const response = await transport.fetcher(url, init);
-        if (!url.endsWith('/t/123.json')) return response;
-        return Response.json({ ...(await response.json()), category_id: category });
-      };
-      const context = await loadLinuxDoTopicEditContext({
-        fetcher,
-        userAgent: 'test',
-        topicId: '123',
-        identityKey: 'linuxdo:42'
-      });
+      const context = await readEditContext(createTopicEditTransport('linuxdo'), { category_id: category });
       expect(context.original.categoryId).toBe('');
     }
   );
@@ -91,7 +85,7 @@ describe('linux.do own opening edits', () => {
     'reports concurrent removal of a legacy tag before validation when changing %j',
     async (change) => {
       const transport = createTopicEditTransport('linuxdo');
-      const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
+      const options = { ...transport, ...target };
       const base = await loadLinuxDoTopicEditContext(options);
       const draft = {
         ...draftFromTopicEdit({ ...base, original: { ...base.original, tags: [{ name: '旧格式' }] } }),
@@ -125,7 +119,7 @@ describe('linux.do own opening edits', () => {
 
   it('keeps existing string tags during a category edit while still refusing unknown tags', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
+    const options = { ...transport, ...target };
     const base = await loadLinuxDoTopicEditContext(options);
     const context = { ...base, original: { ...base.original, tags: [{ name: '已有' }] } };
     const draft = { ...draftFromTopicEdit(context), categoryId: '5' };
@@ -257,26 +251,14 @@ describe('linux.do own opening edits', () => {
 
   it('does not expose private messages through the main-topic editing entry', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    await expect(
-      loadLinuxDoTopicEditContext({
-        userAgent: 'test',
-        topicId: '123',
-        identityKey: 'linuxdo:42',
-        fetcher: async (url, init) => {
-          const response = await transport.fetcher(url, init);
-          return url.endsWith('/t/123.json')
-            ? Response.json({ ...(await response.json()), archetype: 'private_message' })
-            : response;
-        }
-      })
-    ).rejects.toThrow('私信');
+    await expect(readEditContext(transport, { archetype: 'private_message' })).rejects.toThrow('私信');
     expect(transport.writes()).toHaveLength(0);
   });
 
   it('stops stale tag-only edits before dispatch when the preflight sees external changes', async () => {
     const transport = createTopicEditTransport('linuxdo');
     transport.state.canEditTopic = false;
-    const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
+    const options = { ...transport, ...target };
     const baseline = await loadLinuxDoTopicEditContext(options);
     const draft = { ...draftFromTopicEdit(baseline), tags: [] };
     transport.state.tags = [{ id: 25, name: '外部修改' }];
@@ -412,25 +394,17 @@ describe('linux.do own opening edits', () => {
   });
 
   it('checkpoints metadata before body and retries only unfinished changes after a rejection', async () => {
-    const transport = createTopicEditTransport('linuxdo');
-    const context = await readEditContext(transport);
+    const { transport, context, checkpoint } = await prepareEdit();
     const draft = { ...draftFromTopicEdit(context), title: '新的主帖标题', body: '更新的主帖正文' };
     transport.respond((path) =>
       path === '/posts/789.json' ? Response.json({ errors: ['正文拒绝'] }, { status: 422 }) : undefined
     );
-    const checkpoints: unknown[] = [];
-    const result = await editLinuxDoTopic({
-      ...transport,
-      userAgent: 'test',
-      context,
-      draft,
-      checkpoint: async (fields) => {
-        checkpoints.push(fields);
-        expect(transport.writes().filter((row) => row.path === '/posts/789.json')).toHaveLength(0);
-      }
+    checkpoint.mockImplementation(async () => {
+      expect(transport.writes().filter((row) => row.path === '/posts/789.json')).toHaveLength(0);
     });
+    const result = await editLinuxDoTopic({ ...transport, userAgent: 'test', context, draft, checkpoint });
     expect(result).toMatchObject({ status: 'partial', confirmed: { title: draft.title } });
-    expect(checkpoints).toEqual([{ title: draft.title }]);
+    expect(checkpoint.mock.calls).toEqual([[{ title: draft.title }]]);
     expect(JSON.parse(transport.writes()[0]!.body!)).toEqual({
       title: draft.title,
       original_title: context.original.title

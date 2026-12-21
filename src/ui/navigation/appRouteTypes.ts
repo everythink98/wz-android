@@ -23,8 +23,8 @@ export type RootStackParamList = {
   TopicComposer: TopicComposerIntent;
   ReadingSettings: undefined;
   NetworkSettings: { page: 'proxies' | 'log' } | undefined;
-  NodeSeekCredits: { identityKey: string; userId: string; currency?: NodeSeekCreditCurrency };
+  NodeSeekCredits: { userId: string; currency?: NodeSeekCreditCurrency };
   LinuxDoStore: StoreDestination;
-  LinuxDoCredit: { identityKey: string; userId: string; username: string };
+  LinuxDoCredit: { userId: string };
   User: { user: UserReference; initialTab?: UserActivityTab };
 };

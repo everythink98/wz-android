@@ -18,11 +18,16 @@ afterEach(() => {
 it('builds a normal proof with its own entry and identity, without signing credentials or a crash activity', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'wz proof build-'));
   directories.push(root);
-  const output = path.join(root, 'android/app/build/outputs/apk/release/app-release.apk');
   vi.stubEnv('ENTRY_FILE', 'unexpected-entry.ts');
   vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
   vi.stubEnv('WZ_ANDROID_KEYSTORE_PASSWORD', 'fixture-secret');
-  vi.mocked(execFileSync).mockImplementation(() => {
+  vi.mocked(execFileSync).mockImplementation((_cmd, argv) => {
+    const build = (argv as string[])
+      .find((item) => item.startsWith('-PwzProofBuildDir='))!
+      .slice('-PwzProofBuildDir='.length);
+    expect(build.startsWith(path.join(root, '.codex-tmp'))).toBe(true);
+    expect(path.basename(build)).toBe('build');
+    const output = path.join(build, 'outputs/apk/release/app-release.apk');
     mkdirSync(path.dirname(output), { recursive: true });
     writeFileSync(output, 'proof-apk');
     return Buffer.alloc(0);
@@ -61,8 +66,13 @@ it('enables only the project storage override for a build with private storage',
   const root = mkdtempSync(path.join(tmpdir(), 'wz-private-proof-'));
   directories.push(root);
   vi.stubEnv('EXPO_OVERRIDE_METRO_CONFIG', 'unexpected-metro-config.cjs');
-  vi.mocked(execFileSync).mockImplementation(() => {
-    const output = path.join(root, 'android/app/build/outputs/apk/release/app-release.apk');
+  vi.mocked(execFileSync).mockImplementation((_cmd, argv) => {
+    const build = (argv as string[])
+      .find((item) => item.startsWith('-PwzProofBuildDir='))!
+      .slice('-PwzProofBuildDir='.length);
+    expect(build.startsWith(path.join(root, '.codex-tmp'))).toBe(true);
+    expect(path.basename(build)).toBe('build');
+    const output = path.join(build, 'outputs/apk/release/app-release.apk');
     mkdirSync(path.dirname(output), { recursive: true });
     writeFileSync(output, 'private-proof-apk');
     return Buffer.alloc(0);

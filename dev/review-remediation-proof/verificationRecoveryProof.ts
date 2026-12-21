@@ -174,10 +174,26 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
     };
   }, []);
   const controller = useVerificationController({
+    getLinuxDoSurfaceGeneration: () => undefined,
+    canOpenLinuxDoPanel: () => true,
+    canRecheckPreviousAccount: () => false,
+    awaitLinuxDoWebViewUnmount: async () => undefined,
+    isRecoveryRouteFocused: () => true,
+    onBeforeLinuxDoSurfaceOpened: () => undefined,
+    onQueuedLinuxDoLoginCanceled: () => undefined,
+    onRecoveryStateChanged: () => undefined,
+    fetcher: async () => {
+      throw new Error('Unexpected live data request in verification proof');
+    },
+    handoffLinuxDoCookies: control.handoff,
     awaitLinuxDoCookieHandoff: control.handoff,
-    getRecoveryScope: () => control.scope,
+    getRecoveryScope: () => ({
+      sourceEnabled: true,
+      identityKey: control.scope,
+      identityTrust: 'confirmed',
+      sessionEpoch: 0
+    }),
     changeNodeSeekLoginPanel: () => undefined,
-    checkingRequestIdRef: useRef(0),
     closeYaohuoLoginPanel: () => undefined,
     commitLinuxDoWebViewUserAgent: () => undefined,
     linuxDoWebViewMountTimerRef: useRef<ReturnType<typeof setTimeout> | null>(null),
@@ -203,7 +219,6 @@ function useRecoveryProbe(control: { active: boolean; scope: string; handoff: ()
         currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' }
       }
     }),
-    setChecking: () => undefined,
     setLinuxDoWebViewError: () => undefined,
     setLinuxDoWebViewKey: () => undefined,
     setLoadingLinuxDoPage: () => undefined,

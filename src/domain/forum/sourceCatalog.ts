@@ -1,7 +1,19 @@
 import { isForumHost } from './topicLinkIdentity.cjs';
 
 export type TopicActionCapability =
-  'reply' | 'like' | 'boost' | 'bookmark' | 'edit' | 'delete' | 'vote' | 'manage-poll' | 'upload' | 'pay';
+  | 'create-topic'
+  | 'reply'
+  | 'like'
+  | 'boost'
+  | 'bookmark'
+  | 'edit-topic'
+  | 'edit-reply'
+  | 'delete-topic'
+  | 'delete-reply'
+  | 'vote'
+  | 'manage-poll'
+  | 'upload'
+  | 'pay';
 
 export const sourceCatalog = {
   v2ex: {
@@ -12,6 +24,7 @@ export const sourceCatalog = {
     managedSession: false,
     notifications: false,
     searchFilter: 'v2ex',
+    replyLookup: 'local',
     topicActions: [],
     sortOrder: 3
   },
@@ -23,7 +36,19 @@ export const sourceCatalog = {
     managedSession: true,
     notifications: true,
     searchFilter: 'discourse',
-    topicActions: ['reply', 'like', 'boost', 'bookmark', 'edit', 'delete', 'vote', 'upload'],
+    replyLookup: 'remote',
+    topicActions: [
+      'create-topic',
+      'reply',
+      'like',
+      'boost',
+      'bookmark',
+      'edit-topic',
+      'edit-reply',
+      'delete-reply',
+      'vote',
+      'upload'
+    ],
     sortOrder: 2
   },
   nodeseek: {
@@ -34,7 +59,19 @@ export const sourceCatalog = {
     managedSession: true,
     notifications: true,
     searchFilter: 'nodeseek',
-    topicActions: ['reply', 'like', 'bookmark', 'edit', 'vote', 'manage-poll', 'upload', 'pay'],
+    replyLookup: 'local',
+    topicActions: [
+      'create-topic',
+      'reply',
+      'like',
+      'bookmark',
+      'edit-topic',
+      'edit-reply',
+      'vote',
+      'manage-poll',
+      'upload',
+      'pay'
+    ],
     sortOrder: 1
   },
   yaohuo: {
@@ -45,16 +82,26 @@ export const sourceCatalog = {
     managedSession: true,
     notifications: true,
     searchFilter: 'yaohuo',
-    topicActions: ['reply', 'bookmark', 'delete', 'vote', 'upload'],
+    replyLookup: 'local',
+    topicActions: ['create-topic', 'reply', 'bookmark', 'edit-topic', 'delete-topic', 'delete-reply', 'vote', 'upload'],
     sortOrder: 4
   }
 } as const;
 
 export type Source = keyof typeof sourceCatalog;
 
-export function isTopicCreationSource(source: string) {
-  return source === 'nodeseek' || source === 'linuxdo' || source === 'yaohuo';
+type TopicCreationSite = {
+  [Site in Source]: 'create-topic' extends (typeof sourceCatalog)[Site]['topicActions'][number] ? Site : never;
+}[Source];
+
+export function isTopicCreationSource(source: string): source is TopicCreationSite {
+  return sourceValues.some((site) => site === source && sourceSupportsTopicAction(site, 'create-topic'));
 }
+
+export function supportsRemoteReply(source: Source) {
+  return sourceCatalog[source].replyLookup === 'remote';
+}
+
 export type DiscourseSource = {
   [Site in Source]: (typeof sourceCatalog)[Site]['family'] extends 'discourse' ? Site : never;
 }[Source];

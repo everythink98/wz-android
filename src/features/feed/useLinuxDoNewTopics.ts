@@ -4,7 +4,7 @@ import { LINUX_DO_FEED_PAGE_SIZE, LINUX_DO_NEW_TOPIC_LIMIT } from '@/domain/foru
 import type { Category, FeedResponse, Topic } from '@/domain/forum/models';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import { waitForNextRequest } from '@/platform/network/request';
-import { getQueryEntry } from '@/platform/query/queryEntry';
+import { getQueryEntry, projectQueryData } from '@/platform/query/queryEntry';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -19,15 +19,18 @@ type FeedEntry = NonNullable<ReturnType<typeof getQueryEntry<FeedData>>>;
 type Candidates = Map<string, { created: number; backlog: boolean; topic?: Topic }>;
 type RenewSubscription = (signal: AbortSignal) => Promise<void>;
 type TopicVerification = { phase: 'verifying'; ids: string[]; message: string };
+type Challenge = { phase: 'blocked'; renew?: RenewSubscription } | TopicVerification;
+type Poll = { round: number } & ({ phase: 'listening' } | Challenge);
 type Subscription = {
   cursor?: number;
   pending: Candidates;
   // A challenge belongs to this list. Only the attempt to resolve it belongs to a visit.
-  poll: { phase: 'listening' } | { phase: 'blocked'; renew?: RenewSubscription } | TopicVerification;
+  poll: Poll;
 };
 type Inbox = Subscription & {
   entry?: FeedEntry;
-  refreshing?: Pick<Subscription, 'pending' | 'poll'>;
+  refreshing?: { pending: Candidates; round: number };
+  attempt: number;
   batch?:
     | { phase: 'checking' | 'requested' | 'failed'; ids: string[] }
     | TopicVerification
@@ -86,13 +89,19 @@ function bannerRetry({ batch, poll }: Inbox): { label: string; request: NonNulla
 }
 
 function startSubscription(): Subscription {
-  return { pending: new Map(), poll: { phase: 'listening' } };
+  return { pending: new Map(), poll: { phase: 'listening', round: 0 } };
 }
 
-// A blocked watcher has returned. Even if React batches the block and resume,
-// the next listener must have a new identity. Keep a live watcher across ordinary refreshes.
-function resumePoll(poll: Subscription['poll']): Subscription['poll'] {
-  return poll.phase === 'listening' ? poll : { phase: 'listening' };
+// A new challenge invalidates every earlier proof, even if both events are batched
+// in one render. An ordinary refresh must not restart a listening subscription.
+function transitionPoll(poll: Poll, event: Challenge | { phase: 'readable'; round: number }): Poll {
+  if (event.phase !== 'readable') return { ...event, round: poll.round + 1 };
+  if (poll.phase === 'listening' || poll.round !== event.round) return poll;
+  return { phase: 'listening', round: poll.round };
+}
+
+function nextBatch(state: Inbox, batch?: Inbox['batch']): Inbox {
+  return { ...state, attempt: state.attempt + 1, batch };
 }
 
 function insertBatch(data: FeedData, topics: Topic[]) {
@@ -124,6 +133,7 @@ export function useLinuxDoNewTopics({
   showVerification,
   scope,
   queryKey,
+  category,
   plan,
   data,
   busy,
@@ -136,24 +146,25 @@ export function useLinuxDoNewTopics({
   showVerification: (message: string, recovery: ReadRecovery) => void | boolean | Promise<void | boolean>;
   scope: string;
   queryKey: ReturnType<typeof forumQueryKeys.feed>;
+  category?: string;
   plan?: Extract<ForumReadPlan, { state: 'ready' }>;
   data?: FeedData;
   busy: boolean;
-  readGateway: ReadGateway;
+  readGateway: Pick<ReadGateway, 'watchLinuxDoNewTopics' | 'getLinuxDoNewTopics'>;
   notify: (message: string) => void;
 }) {
   const queryClient = useQueryClient();
   const focused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const { watchLinuxDoNewTopics, getLinuxDoNewTopics } = readGateway;
-  const category = queryKey[3].category ?? undefined;
   const currentScope = plan && data?.pages.length ? scope : null;
   const visit = useScopedVisit(active && focused ? currentScope : null);
   // Resume only the same cached list. Replacing the query (including an account
   // change) also drops the subscription. Clicks and highlights belong to one visit.
   const entry = currentScope ? getQueryEntry<FeedData>(queryClient, queryKey) : undefined;
   const [subscriptions] = useState(() => new WeakMap<FeedEntry, Subscription>());
-  const [inbox, setInbox] = useState<Inbox>(() => ({ entry, ...startSubscription() }));
-  const { batch, highlighted, poll } = inbox;
+  const [inbox, setInbox] = useState<Inbox>(() => ({ entry, attempt: 0, ...startSubscription() }));
+  const { attempt, batch, highlighted, poll } = inbox;
+  const { round, phase } = poll;
   const report = useLatestCallback(notify);
   const verify = useLatestCallback(showVerification);
   const parentCategory = useLatestCallback(
@@ -163,9 +174,9 @@ export function useLinuxDoNewTopics({
   const retry = visible.length ? undefined : bannerRetry(inbox);
   if (inbox.entry !== entry) {
     const saved = entry && subscriptions.get(entry);
-    setInbox({ entry, ...(saved ?? startSubscription()) });
+    setInbox({ entry, attempt: attempt + 1, ...(saved ?? startSubscription()) });
   } else if (batch && (!visit.scope || busy || (paused && batch.phase === 'checking'))) {
-    setInbox({ ...inbox, batch: undefined });
+    setInbox(nextBatch(inbox));
   } else if (
     !batch &&
     poll.phase === 'listening' &&
@@ -176,7 +187,7 @@ export function useLinuxDoNewTopics({
     visible.length < inbox.pending.size
   ) {
     const ids = [...inbox.pending].filter(([, candidate]) => !candidate.topic).map(([id]) => id);
-    setInbox({ ...inbox, batch: { phase: 'checking', ids } });
+    setInbox(nextBatch(inbox, { phase: 'checking', ids }));
   }
 
   useLayoutEffect(() => {
@@ -199,7 +210,7 @@ export function useLinuxDoNewTopics({
   }, [sessionScope, watchLinuxDoNewTopics]);
 
   useLayoutEffect(() => {
-    if (poll.phase !== 'listening' || paused || !active || !plan || !entry || !watchLinuxDoNewTopics) return;
+    if (phase !== 'listening' || paused || !active || !plan || !entry || !watchLinuxDoNewTopics) return;
     return followNewTopicFocus((watch) => {
       watchLinuxDoNewTopics(
         {
@@ -213,8 +224,8 @@ export function useLinuxDoNewTopics({
             if (watch.signal.aborted) return;
             // Only a successful first-page refresh or explicit renewal can resume this poll.
             setInbox((state) =>
-              state.entry === entry && state.poll === poll
-                ? { ...state, batch: undefined, poll: { phase: 'blocked', renew } }
+              state.entry === entry && state.poll.phase === 'listening' && state.poll.round === round
+                ? nextBatch({ ...state, poll: transitionPoll(state.poll, { phase: 'blocked', renew }) })
                 : state
             );
           },
@@ -224,7 +235,8 @@ export function useLinuxDoNewTopics({
             if (!feed) return;
             const since = replaySince(entry, category);
             setInbox((current) => {
-              if (current.entry !== entry || current.poll !== poll) return current;
+              if (current.entry !== entry || current.poll.phase !== 'listening' || current.poll.round !== round)
+                return current;
               const pending = new Map(current.pending);
               for (const topic of topics) {
                 if (pending.has(topic.id)) continue;
@@ -243,7 +255,8 @@ export function useLinuxDoNewTopics({
   }, [
     active,
     paused,
-    poll,
+    phase,
+    round,
     category,
     entry,
     parentCategory,
@@ -262,7 +275,7 @@ export function useLinuxDoNewTopics({
     // has not committed their updates when the query starts.
     const begin = () =>
       setInbox((state) =>
-        state.entry === entry ? { ...state, refreshing: { pending: state.pending, poll: state.poll } } : state
+        state.entry === entry ? { ...state, refreshing: { pending: state.pending, round: state.poll.round } } : state
       );
     if (entry.state.fetchStatus !== 'idle' && !entry.state.fetchMeta?.fetchMore) begin();
     return queryClient.getQueryCache().subscribe((event) => {
@@ -287,7 +300,7 @@ export function useLinuxDoNewTopics({
           pending,
           refreshing: undefined,
           cursor: undefined,
-          poll: state.poll === state.refreshing.poll ? resumePoll(state.poll) : state.poll
+          poll: transitionPoll(state.poll, { phase: 'readable', round: state.refreshing.round })
         };
       });
     });
@@ -319,12 +332,16 @@ export function useLinuxDoNewTopics({
       // Insert exactly what this banner counted, even if more messages are on the wire.
       const { data: updated, addedIds } = insertBatch(data, visible);
       if (!addedIds) return;
-      queryClient.setQueryData(queryKey, updated);
+      projectQueryData(queryClient, queryKey, () => updated);
       setInbox((state) =>
         state.entry === entry ? { ...state, pending: consume(state.pending, addedIds), highlighted: addedIds } : state
       );
     } else if (retry) {
-      setInbox((state) => (state.batch === batch && state.poll === poll ? { ...state, batch: retry.request } : state));
+      setInbox((state) =>
+        state.attempt === attempt && state.poll.round === round && state.poll.phase === phase
+          ? nextBatch(state, retry.request)
+          : state
+      );
     }
   });
   useLayoutEffect(() => {
@@ -341,14 +358,14 @@ export function useLinuxDoNewTopics({
     const fail = () => {
       if (signal.aborted) return;
       setInbox((state) =>
-        state.batch === batch
-          ? { ...state, batch: batch.phase === 'renewing' ? undefined : { phase: 'failed', ids: batch.ids } }
+        state.attempt === attempt
+          ? nextBatch(state, batch.phase === 'renewing' ? undefined : { phase: 'failed', ids: batch.ids })
           : state
       );
     };
     const cancel = () => {
       if (signal.aborted) return;
-      setInbox((state) => (state.batch === batch ? { ...state, batch: undefined } : state));
+      setInbox((state) => (state.attempt === attempt ? nextBatch(state) : state));
       controller.abort();
     };
     const read = async () => {
@@ -356,7 +373,9 @@ export function useLinuxDoNewTopics({
         await batch.renew(signal);
         if (!current()) return false;
         setInbox((state) =>
-          state.batch === batch ? { ...state, batch: undefined, poll: resumePoll(state.poll) } : state
+          state.attempt === attempt
+            ? nextBatch({ ...state, poll: transitionPoll(state.poll, { phase: 'readable', round }) })
+            : state
         );
         return true;
       }
@@ -379,9 +398,9 @@ export function useLinuxDoNewTopics({
       // An explicit retry (including verification) is a request to show the recovered batch.
       const inserted =
         batch.phase === 'checking' ? undefined : insertBatch(latest, newestTopics([...received.values()]));
-      if (inserted && inserted.data !== latest) queryClient.setQueryData(queryKey, inserted.data);
+      if (inserted) projectQueryData(queryClient, queryKey, () => inserted.data);
       setInbox((state) => {
-        if (state.batch !== batch) return state;
+        if (state.attempt !== attempt) return state;
         const pending = new Map(state.pending);
         for (const id of batch.ids) {
           const candidate = pending.get(id);
@@ -392,13 +411,12 @@ export function useLinuxDoNewTopics({
         }
         // Several short responses can confirm more than one page. Keep every unlisted result.
         removeListed(pending, inserted?.data ?? latest);
-        return {
+        return nextBatch({
           ...state,
           pending,
-          batch: undefined,
-          poll: resumePoll(state.poll),
+          poll: transitionPoll(state.poll, { phase: 'readable', round }),
           highlighted: inserted?.addedIds ?? state.highlighted
-        };
+        });
       });
       return true;
     };
@@ -406,6 +424,7 @@ export function useLinuxDoNewTopics({
       let phase: 'waiting' | 'resuming' = 'waiting';
       const opened = await verify(message, {
         queryKey: [...queryKey, 'new-topics'],
+        plans: [plan],
         explicit: true,
         isCurrent: current,
         cancel,
@@ -445,15 +464,18 @@ export function useLinuxDoNewTopics({
         }
         const verification: TopicVerification = { phase: 'verifying', ids: batch.ids, message: cause.message };
         setInbox((state) =>
-          state.batch === batch
-            ? { ...state, poll: verification, batch: batch.phase === 'requested' ? verification : undefined }
+          state.attempt === attempt
+            ? nextBatch(
+                { ...state, poll: transitionPoll(state.poll, verification) },
+                batch.phase === 'requested' ? verification : undefined
+              )
             : state
         );
       }
     };
     void load().catch(cancel);
     return () => controller.abort();
-  }, [batch, category, entry, getLinuxDoNewTopics, plan, queryClient, queryKey, report, verify, visit]);
+  }, [attempt, round, batch, category, entry, getLinuxDoNewTopics, plan, queryClient, queryKey, report, verify, visit]);
   useEffect(() => {
     if (!highlighted) return;
     const timer = setTimeout(

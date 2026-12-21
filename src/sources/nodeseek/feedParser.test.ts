@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
-import { nodeSeekListRows, parseHtmlTopics, parseNodeSeekSearchTopics } from './feedParser';
+import { parseNodeSeekList, parseNodeSeekSearchTopics } from './feedParser';
 import { parseNodeSeekPageDocument } from './protocol';
 
 it('keeps legacy sibling rows in parent order and counts candidates before deduplication', () => {
@@ -17,8 +17,11 @@ it('keeps legacy sibling rows in parent order and counts candidates before dedup
   const { candidateCount, items } = parseNodeSeekSearchTopics(page);
   expect(candidateCount).toBe(5);
   expect(items.map((item) => item.title)).toEqual(['first', 'second', 'third']);
-  expect(nodeSeekListRows(parseNodeSeekPageDocument('<ul></ul>'))).toBeNull();
-  expect(nodeSeekListRows(parseNodeSeekPageDocument('<ul class="post-list"></ul>'))).toEqual([]);
+  expect(parseNodeSeekList(parseNodeSeekPageDocument('<ul></ul>'), 'feed').useRendered).toBe(false);
+  expect(parseNodeSeekList(parseNodeSeekPageDocument('<ul class="post-list"></ul>'), 'feed')).toMatchObject({
+    useRendered: true,
+    items: []
+  });
 });
 
 it('reads adjacent fallback links with bounded decoding and excludes only the current title from permissions', () => {
@@ -35,7 +38,7 @@ it('reads adjacent fallback links with bounded decoding and excludes only the cu
   );
   const { result } = withHtmlWorkBudget(
     32_000,
-    () => withHtmlDecodedInputBudget(12_000, () => parseHtmlTopics(page)).result,
+    () => withHtmlDecodedInputBudget(12_000, () => parseNodeSeekList(page, 'feed').items).result,
     page.root
   );
   expect(result).toHaveLength(129);

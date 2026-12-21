@@ -1,4 +1,5 @@
-import { useMemo } from 'react';
+import { observeImage } from '@/platform/media/imageObservation';
+import { useMemo, useEffect } from 'react';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { Platform, StyleSheet, type ImageURISource } from 'react-native';
 import { Image as ExpoImage, type ImageLoadEventData, type ImageProgressEventData } from 'expo-image';
@@ -65,6 +66,19 @@ export function PreviewPageLoadLayer({
       },
     [decodeTarget, displaySource]
   );
+
+  useEffect(() => {
+    const owner = {};
+    observeImage(owner, requestIdentity, 'preview', 'mounted');
+    return () => observeImage(owner, requestIdentity, 'preview', 'released');
+  }, [requestIdentity, retryVersion]);
+  const underlayIdentity = knownArtifact ? undefined : underlay?.identity;
+  useEffect(() => {
+    if (!underlayIdentity) return;
+    const owner = {};
+    observeImage(owner, underlayIdentity, 'preview-underlay', 'mounted');
+    return () => observeImage(owner, underlayIdentity, 'preview-underlay', 'released');
+  }, [underlayIdentity]);
 
   if (knownArtifact) {
     const animated = active && knownArtifact.animated;

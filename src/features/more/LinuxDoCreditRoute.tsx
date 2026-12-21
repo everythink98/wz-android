@@ -11,16 +11,14 @@ export function LinuxDoCreditRoute({ navigation, route }: NativeStackScreenProps
   const focused = useIsFocused();
   const session = runtime.account.read.sessions.linuxdo;
   const enabled = runtime.account.enabledSessionSources.includes('linuxdo');
-  const sameIdentity =
-    session.identityTrust === 'confirmed' && `linuxdo:${session.currentUser?.id}` === route.params.identityKey;
+  const sameIdentity = session.identityTrust === 'confirmed' && session.currentUser?.id === route.params.userId;
   const controller = useLinuxDoCredit({
-    active: focused && runtime.account.active && enabled && sameIdentity && session.canWrite,
+    active: focused && runtime.account.active && enabled && sameIdentity && session.hasConfirmedAccount,
     gateway: runtime.account.read.gateway,
-    userId: route.params.userId,
-    username: route.params.username,
-    sessionEpoch: runtime.account.read.sessionEpochs.linuxdo,
-    connectSilently: runtime.account.center.linuxDoCredit.connectSilently,
-    connecting: runtime.account.center.linuxDoCredit.busy,
+    plan: runtime.account.read.gateway.getReadPlan('linuxdo', 'account-data'),
+    user: sameIdentity ? session.currentUser : undefined,
+    center: runtime.account.center,
+    originIsFocused: navigation.isFocused,
     transactions: true
   });
   if (!enabled) return <ContentSourceDisabledState source="linuxdo" navigation={navigation} />;
@@ -33,16 +31,12 @@ export function LinuxDoCreditRoute({ navigation, route }: NativeStackScreenProps
       refreshing={controller.refreshing}
       loaded={controller.loaded}
       hasMore={controller.hasMore}
+      nextPageFailed={controller.nextPageFailed}
       error={controller.error}
       forumVerificationRequired={controller.forumVerificationRequired}
       onLoadMore={controller.loadMore}
       onRefresh={() => void controller.refresh()}
-      onConnect={() => {
-        if (!navigation.isFocused()) return;
-        if (controller.forumVerificationRequired)
-          void runtime.account.center.command({ type: 'open-linuxdo-verification' });
-        else void runtime.account.center.linuxDoCredit.open(navigation.isFocused);
-      }}
+      onConnect={controller.connect}
     />
   );
 }

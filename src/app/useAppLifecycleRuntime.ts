@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Linking, ToastAndroid, useWindowDimensions, type LayoutChangeEvent } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { UserActivityTab, UserReference } from '@/domain/forum/models';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
 import { normalizeUserReference } from '@/domain/forum/userNavigation';
@@ -17,11 +18,13 @@ import { useInitialForegroundRuntime } from './useInitialForegroundRuntime';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { AppDialog } from '@/ui/controls/appDialog';
 
+function initiallyActive() {
+  return AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
+}
+
 export function useAppLifecycleRuntime() {
   const { height, width } = useWindowDimensions();
-  const [appActive, setAppActive] = useState(
-    () => AppState.currentState !== 'background' && AppState.currentState !== 'inactive'
-  );
+  const [appActive, setAppActive] = useState(initiallyActive);
   const [tabBarHeight, setTabBarHeight] = useState<number>();
   const onBottomTabBarLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
     const barHeight = nativeEvent.layout.height;
@@ -32,42 +35,22 @@ export function useAppLifecycleRuntime() {
     routeKey: string;
     recoveryRoute: ReturnType<typeof currentRecoveryRoute>;
   }>({ screen: 'feed', routeKey: '', recoveryRoute: undefined });
-  const [navigationListeners] = useState(() => new Set<() => void>());
+  const [{ subscribe: subscribeNavigation, notify: publishNavigation }] = useState(createListenerSet);
   const [discourseAuthRedirect, setDiscourseAuthRedirect] = useState<DiscourseAuthRedirectEvent | null>(null);
   const [initialAuthDeepLinkSettled, setInitialAuthDeepLinkSettled] = useState(false);
-  const handleDiscourseAuthRedirect = useCallback((event: DiscourseAuthRedirectEvent) => {
-    setDiscourseAuthRedirect(event);
-  }, []);
-  const handleInitialAuthDeepLinkSettled = useCallback((hasAuthRedirect: boolean) => {
+  const handleInitialUrlRead = useCallback((hasAuthRedirect: boolean) => {
     if (!hasAuthRedirect) setInitialAuthDeepLinkSettled(true);
   }, []);
   const settleInitialAuthDeepLink = useCallback(() => {
     setInitialAuthDeepLinkSettled(true);
   }, []);
   const onNavigationReady = useAppDeepLinkNavigation(Linking, pushTopicRoute, {
-    onDiscourseAuthRedirect: handleDiscourseAuthRedirect,
-    onInitialAuthDeepLinkSettled: handleInitialAuthDeepLinkSettled
+    onDiscourseAuthRedirect: setDiscourseAuthRedirect,
+    onInitialUrlRead: handleInitialUrlRead
   });
-  const initialForeground = useInitialForegroundRuntime();
-  const { feedContentReady, onDestinationReady } = initialForeground;
-
-  const subscribeNavigation = useCallback(
-    (listener: () => void) => {
-      navigationListeners.add(listener);
-      return () => {
-        navigationListeners.delete(listener);
-      };
-    },
-    [navigationListeners]
-  );
   const getCurrentScreen = useCallback(() => navigationSnapshot.current.screen, []);
   const getPublishedRecoveryRoute = useCallback(() => navigationSnapshot.current.recoveryRoute, []);
-  const getSharedScreen = useCallback(() => {
-    const screen = getCurrentScreen();
-    // The tabs share catalog policy once Feed has displayed its initial content.
-    return feedContentReady && screen === 'search' ? 'feed' : screen;
-  }, [feedContentReady, getCurrentScreen]);
-  const sharedScreen = useSyncExternalStore(subscribeNavigation, getSharedScreen);
+  const { onDestinationReady, ...initialForeground } = useInitialForegroundRuntime();
 
   const notify = useCallback((message: string) => {
     if (message) ToastAndroid.show(message, ToastAndroid.SHORT);
@@ -98,7 +81,7 @@ export function useAppLifecycleRuntime() {
       const previous = navigationSnapshot.current;
       const previousScreen = previous.screen;
       const route = navigationRef.getCurrentRoute();
-      if (routeKey && route?.key === routeKey && nextScreen !== 'feed' && nextScreen !== 'search') onDestinationReady();
+      if (routeKey && route?.key === routeKey) onDestinationReady(nextScreen);
       const recoveryRoute = currentRecoveryRoute();
       const previousRecoveryRoute = previous.recoveryRoute;
       const sameRecoveryRoute =
@@ -140,13 +123,13 @@ export function useAppLifecycleRuntime() {
         state: sameRoute ? 'same-screen' : 'applied'
       });
       if (!sameRoute) AppDialog.dismiss();
-      if (!sameRoute || !sameRecoveryRoute) navigationListeners.forEach((listener) => listener());
+      if (!sameRoute || !sameRecoveryRoute) publishNavigation();
     },
-    [navigationListeners, onDestinationReady]
+    [onDestinationReady, publishNavigation]
   );
 
   useEffect(() => {
-    const initialActive = AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
+    const initialActive = initiallyActive();
     setAppActive(initialActive);
     recordUserInteraction();
     focusManager.setFocused(initialActive);
@@ -185,19 +168,15 @@ export function useAppLifecycleRuntime() {
     getCurrentScreen,
     getPublishedRecoveryRoute,
     height,
-    feedContentReady,
-    initialForegroundReady: initialForeground.initialForegroundReady,
+    ...initialForeground,
     loginNavigation,
     notify,
-    onCatalogSettled: initialForeground.onCatalogSettled,
-    onFeedInitialContentReady: initialForeground.onFeedInitialContentReady,
     onReady: onNavigationReady,
     onScreenChange,
     onBottomTabBarLayout,
     subscribeNavigation,
     tabBarHeight,
     openUserRoute,
-    sharedScreen,
     width
   };
 }

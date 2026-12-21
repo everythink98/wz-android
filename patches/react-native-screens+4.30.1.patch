@@ -128,20 +128,87 @@ index 0000000..0c98bee
 +        }
 +    }
 +}
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
+index 10b64cf..a471e53 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
+@@ -54,6 +54,7 @@ class KeyboardVisible(
+ class ScreenStackFragment :
+     ScreenFragment,
+     ScreenStackFragmentWrapper {
++    internal var feedPopAnimation: FeedPopAnimation? = null
+     private var appBarLayout: AppBarLayout? = null
+     private var toolbar: Toolbar? = null
+     private var isToolbarShadowHidden = false
+@@ -352,8 +353,10 @@ class ScreenStackFragment :
+         enter: Boolean,
+         nextAnim: Int,
+     ): Animation? {
+-        // Ensure onCreateAnimator is called
+-        return null
++        val feedPop = feedPopAnimation
++        feedPopAnimation = null
++        // A null result preserves FragmentManager's standard animation or animator.
++        return feedPop?.load(requireContext(), enter, nextAnim)
+     }
+ 
+     override fun onCreateAnimator(
+diff --git a/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt b/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
+index 2f298744..e035fdd2 100644
+--- a/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
++++ b/node_modules/react-native-screens/android/src/fabric/java/com/swmansion/rnscreens/NativeProxy.kt
+@@ -30,4 +30,13 @@ class NativeProxy {
+         private val viewsMap = ConcurrentHashMap<Int, WeakReference<Screen>>()
+ 
++        // Run on the UI thread. A prior mount or a superseded stack makes this a no-op.
++        internal fun startRetainedFeedReturn(topicKey: String, rootKey: String) {
++            for (ref in viewsMap.values) {
++                val screen = ref.get() ?: continue
++                if (screen.screenId != topicKey) continue
++                (screen.container as? ScreenStack)?.startRetainedFeedReturn(screen, rootKey)
++            }
++        }
++
+         fun addScreenToMap(
+             tag: Int,
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-index 2372cac..39b7237 100644
+index 2372cac6..7379f170 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-@@ -4,6 +4,7 @@ import android.content.Context
- import android.graphics.Canvas
+@@ -5,4 +5,5 @@ import android.graphics.Canvas
  import android.os.Build
  import android.view.View
 +import androidx.lifecycle.Lifecycle
  import com.facebook.react.bridge.ReactContext
  import com.facebook.react.uimanager.UIManagerHelper
- import com.swmansion.rnscreens.Screen.StackAnimation
-@@ -215,6 +216,40 @@ class ScreenStack(
-             stackAnimation = topScreenWrapper?.screen?.stackAnimation
+@@ -47,4 +48,26 @@ class ScreenStack(
+     }
+ 
++    // The router has committed Back. The corresponding Fabric mount can arrive later.
++    // Limit early dismissal to a fully attached Topic over a retained Feed.
++    fun startRetainedFeedReturn(screen: Screen, rootKey: String) {
++        if (!isAttachedToWindow || width <= 0 || removalTransitionStarted ||
++            dismissedWrappers.isNotEmpty() || fragmentManager?.isStateSaved != false ||
++            fragmentManager?.isDestroyed != false || screenWrappers.size != 2 || stack.size != 2
++        ) return
++        val root = stack[0]
++        val top = stack[1]
++        if (screenWrappers[0] !== root || screenWrappers[1] !== top || topScreenWrapper !== top ||
++            top.screen !== screen || !screen.isAttachedToWindow ||
++            screen.stackAnimation != StackAnimation.SLIDE_FROM_RIGHT || screen.screenId?.startsWith("Topic-") != true ||
++            !top.fragment.isResumed || top.fragment.view?.animation?.hasEnded() == false ||
++            root.screen.screenId != rootKey || !rootKey.startsWith("MainTabs-") || root.screen.isBeingRemoved ||
++            !root.fragment.isAdded || !root.fragment.isHidden || root.screen.activityState != Screen.ActivityState.ON_TOP ||
++            !FeedPopAnimation.hasVisibleFeed(root.screen)
++        ) return
++
++        screen.startRemovalTransition()
++        dismiss(top)
++    }
++
+     override val topScreen: Screen?
+         get() = topScreenWrapper?.screen
+@@ -216,4 +239,38 @@ class ScreenStack(
          }
  
 +        // A normal Topic covers Feed completely. Preserve the existing native view so showing
@@ -180,9 +247,7 @@ index 2372cac..39b7237 100644
 +        }
          goingForward = shouldUseOpenAnimation
  
-         if (shouldUseOpenAnimation &&
-@@ -275,7 +310,27 @@ class ScreenStack(
-                 .asSequence()
+@@ -276,5 +333,27 @@ class ScreenStack(
                  .takeWhile { it !== visibleBottom }
                  .filter { (it !== newTop && !dismissedWrappers.contains(it)) || it.screen.activityState === Screen.ActivityState.INACTIVE }
 -                .forEach { wrapper -> transaction.remove(wrapper.fragment) }
@@ -196,7 +261,9 @@ index 2372cac..39b7237 100644
 +                        }
 +                    } else {
 +                        // Removal clears isHidden, but Fragment 1.8 retains the previous maximum lifecycle.
-+                        if (wrapper.fragment.isHidden) transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
++                        if (wrapper.fragment.isAdded && wrapper.fragment.isHidden) {
++                            transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
++                        }
 +                        transaction.remove(wrapper.fragment)
 +                    }
 +                }
@@ -209,46 +276,71 @@ index 2372cac..39b7237 100644
 +            }
  
              // attach screens that just became visible
-             if (visibleBottom != null && !visibleBottom.fragment.isAdded) {
-diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-index 10b64cf..a471e53 100644
---- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-+++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-@@ -54,6 +54,7 @@ class KeyboardVisible(
- class ScreenStackFragment :
-     ScreenFragment,
-     ScreenStackFragmentWrapper {
-+    internal var feedPopAnimation: FeedPopAnimation? = null
-     private var appBarLayout: AppBarLayout? = null
-     private var toolbar: Toolbar? = null
-     private var isToolbarShadowHidden = false
-@@ -352,8 +353,10 @@ class ScreenStackFragment :
-         enter: Boolean,
-         nextAnim: Int,
-     ): Animation? {
--        // Ensure onCreateAnimator is called
--        return null
-+        val feedPop = feedPopAnimation
-+        feedPopAnimation = null
-+        // A null result preserves FragmentManager's standard animation or animator.
-+        return feedPop?.load(requireContext(), enter, nextAnim)
-     }
+@@ -301,5 +380,11 @@ class ScreenStack(
+             topScreenWrapper = newTop as? ScreenStackFragmentWrapper
+             stack.clear()
+-            stack.addAll(screenWrappers.asSequence().map { it as ScreenStackFragmentWrapper })
++            // An accepted dismissal can precede Fabric releasing the corresponding child.
++            // Keep its tag available, but never put the departed fragment back on the native stack.
++            stack.addAll(
++                screenWrappers.asSequence()
++                    .filterNot { it.screen.isBeingRemoved && dismissedWrappers.contains(it) }
++                    .map { it as ScreenStackFragmentWrapper },
++            )
  
-     override fun onCreateAnimator(
+             // All screens that were displayed at some point in time should, confusingly,
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
+index dfe947a9..212a70f7 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreensModule.kt
+@@ -69,4 +69,8 @@ class ScreensModule(
+     override fun getName(): String = NAME
+ 
++    override fun startRetainedFeedReturn(topicKey: String, rootKey: String) {
++        UiThreadUtil.runOnUiThread { NativeProxy.startRetainedFeedReturn(topicKey, rootKey) }
++    }
++
+     @DoNotStrip
+     private fun startTransition(reactTag: Int?): IntArray {
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-index d215687..be2c9cb 100644
+index d2156873..5f234136 100644
 --- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
 +++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-@@ -1,6 +1,7 @@
- package com.swmansion.rnscreens.stack.views
+@@ -2,8 +2,11 @@ package com.swmansion.rnscreens.stack.views
  
  import android.content.Context
 +import android.graphics.Canvas
++import android.view.MotionEvent
  import android.view.WindowInsets
  import android.view.animation.Animation
  import android.view.animation.AnimationSet
-@@ -25,6 +26,26 @@ internal class ScreensCoordinatorLayout(
+ import androidx.coordinatorlayout.widget.CoordinatorLayout
++import com.facebook.react.uimanager.PointerEvents
+ import com.facebook.react.uimanager.ReactPointerEventsView
+ import com.swmansion.rnscreens.PointerEventsBoxNoneImpl
+@@ -24,6 +27,46 @@ internal class ScreensCoordinatorLayout(
+     )
  
++    // FragmentManager hides the retained home while the opaque topic is on top.
++    // GONE discards its drawing tree. Keep it non-interactive and transparent
++    // after the exit slide, so a pop can reuse the original display lists.
++    override fun setVisibility(visibility: Int) {
++        if (isAttachedToWindow && fragment.screen.screenId?.startsWith("MainTabs-") == true) {
++            if (visibility == GONE && fragment.isHidden && !fragment.isRemoving) {
++                if (animation?.hasEnded() != false) alpha = 0f
++                return
++            }
++            if (visibility == VISIBLE && !fragment.isHidden) alpha = 1f
++        }
++        super.setVisibility(visibility)
++    }
++
++    override val pointerEvents: PointerEvents
++        get() = if (fragment.isHidden) PointerEvents.NONE else pointerEventsImpl.pointerEvents
++
++    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
++        !fragment.isHidden && super.dispatchTouchEvent(event)
++
      internal var blockFrameworkTransitionFinalization = false
      internal var needsTransitionFinalization = false
 +    private var libraryExitContentHidden = false
@@ -273,12 +365,52 @@ index d215687..be2c9cb 100644
 +    }
  
      override fun onApplyWindowInsets(insets: WindowInsets?): WindowInsets = super.onApplyWindowInsets(insets)
- 
-@@ -47,6 +68,7 @@ internal class ScreensCoordinatorLayout(
-         }
+@@ -40,4 +83,5 @@ internal class ScreensCoordinatorLayout(
+                     needsTransitionFinalization = true
+                 }
++                if (fragment.isHidden) visibility = GONE
+                 fragment.onViewAnimationEnd()
+                 needsTransitionFinalization = false
+@@ -48,4 +92,5 @@ internal class ScreensCoordinatorLayout(
  
      override fun startAnimation(animation: Animation) {
 +        restoreLibraryExitContent()
          // For some reason View##onAnimationEnd doesn't get called for
          // exit transitions so we explicitly attach animation listener.
-         // We also have some animations that are an AnimationSet, so we don't wrap them
+@@ -97,4 +142,5 @@ internal class ScreensCoordinatorLayout(
+ 
+         super.clearAnimation()
++        if (isAttachedToWindow && fragment.isHidden) visibility = GONE
+     }
+ 
+diff --git a/node_modules/react-native-screens/android/src/main/jni/CMakeLists.txt b/node_modules/react-native-screens/android/src/main/jni/CMakeLists.txt
+index fcd9a7b8..cac1e181 100644
+--- a/node_modules/react-native-screens/android/src/main/jni/CMakeLists.txt
++++ b/node_modules/react-native-screens/android/src/main/jni/CMakeLists.txt
+@@ -22,4 +22,7 @@ add_compile_options(
+ 
+ file(GLOB LIB_CUSTOM_SRCS CONFIGURE_DEPENDS *.cpp ${LIB_COMMON_COMPONENTS_DIR}/*.cpp ${LIB_COMMON_COMPONENTS_DIR}/utils/*.cpp)
++# Keep the custom descriptors, but link the generated TurboModule provider.
++# The bundled rnscreens.cpp is an empty provider.
++list(REMOVE_ITEM LIB_CUSTOM_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/rnscreens.cpp")
+ file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.cpp)
+ 
+@@ -29,4 +32,5 @@ add_library(
+   ${LIB_CUSTOM_SRCS}
+   ${LIB_CODEGEN_SRCS}
++  ${LIB_ANDROID_GENERATED_JNI_DIR}/rnscreens-generated.cpp
+ )
+ 
+diff --git a/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts b/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
+index d95e19c5..8cbf9501 100644
+--- a/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
++++ b/node_modules/react-native-screens/src/fabric/NativeScreensModule.ts
+@@ -4,5 +4,7 @@ import type { TurboModule } from 'react-native';
+ import { TurboModuleRegistry } from 'react-native';
+ 
+-export interface Spec extends TurboModule {}
++export interface Spec extends TurboModule {
++  startRetainedFeedReturn?(topicKey: string, rootKey: string): void;
++}
+ 
+ export default TurboModuleRegistry.get<Spec>('RNSModule');

@@ -200,9 +200,8 @@ export async function getLinuxDoUserTopics(
       : page * LIST_PAGE_SIZE + rawTopics.length < profile.topicCount;
   const next =
     nextLink === undefined ? (hasMoreByCount ? page + 1 : null) : userTopicContinuation(nextLink, path, page);
-  const hasMoreTopics = topics.length > 0 && next !== null;
   return annotateSourceDiagnosticSummary(
-    { topics, hasMoreTopics, nextTopicsCursor: hasMoreTopics ? String(next) : null },
+    { items: topics, nextCursor: topics.length > 0 && next !== null ? String(next) : null },
     {
       parserVariant: 'discourse-user',
       candidateCount: rawTopics.length,
@@ -235,11 +234,11 @@ export async function getLinuxDoUserReplies(
   const replies = raw
     .map((action) => normalizeUserActionReply(action, categories, profile))
     .filter((reply): reply is UserReplyActivity => reply !== null);
-  const hasMoreReplies =
+  const hasMore =
     data.user_actions.length > raw.length &&
     (replies.length > 0 || Boolean(normalizeUserActionReply(data.user_actions[raw.length], categories, profile)));
   return annotateSourceDiagnosticSummary(
-    { replies, hasMoreReplies, nextRepliesCursor: hasMoreReplies ? String(offset + raw.length) : null },
+    { items: replies, nextCursor: hasMore ? String(offset + raw.length) : null },
     {
       parserVariant: 'discourse-user',
       candidateCount: raw.length,

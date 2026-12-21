@@ -1,18 +1,14 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TopicDraft } from '@/domain/forum/topicComposer';
-const harness = vi.hoisted(() => ({ directory: '', failCopy: false, connections: [] as { close(): void }[] }));
-vi.mock('expo-sqlite', async () => {
-  const { openFileBackedSqlite } = await import('../../../tests/helpers/fileBackedSqlite');
-  return {
-    openDatabaseAsync: async (name: string) => openFileBackedSqlite(join(harness.directory, name), harness.connections)
-  };
-});
+const { composerStorage, composerDraft } = await vi.hoisted(() => import('../../../tests/helpers/composerStorage'));
+const harness = composerStorage('wz-draft-files-');
+let failCopy = false;
+vi.mock('expo-sqlite', () => ({ openDatabaseAsync: harness.openDatabaseAsync }));
 vi.mock('expo-file-system', async () => {
   const { createNodeExpoFileSystemMock } = await import('../../../tests/helpers/expoFileSystemMock');
   return createNodeExpoFileSystemMock({
@@ -20,24 +16,11 @@ vi.mock('expo-file-system', async () => {
     rootKey: 'document',
     trailingSlash: true,
     asyncCopy: false,
-    shouldFailCopy: () => harness.failCopy
+    shouldFailCopy: () => failCopy
   });
 });
 
-const draft: TopicDraft = {
-  id: 'draft-one',
-  source: 'nodeseek',
-  identityKey: 'nodeseek:42',
-  revision: 1,
-  updatedAt: 1,
-  title: '测试',
-  body: '正文保持原样',
-  mode: 'source',
-  categoryId: 'daily',
-  rank: 0,
-  attachments: [],
-  pendingNodeSeekPolls: []
-};
+const draft = composerDraft('测试', '正文保持原样');
 const asset = () => {
   const path = join(harness.directory, 'picker-original.png');
   writeFileSync(path, 'image bytes');
@@ -47,15 +30,12 @@ let files: typeof import('./topicDraftAttachments');
 let store: typeof import('@/platform/persistence/topicDrafts');
 beforeEach(async () => {
   vi.resetModules();
-  harness.directory = mkdtempSync(join(tmpdir(), 'wz-draft-files-'));
-  harness.failCopy = false;
+  harness.setup();
+  failCopy = false;
   files = await import('./topicDraftAttachments');
   store = await import('@/platform/persistence/topicDrafts');
 });
-afterEach(() => {
-  for (const db of harness.connections.splice(0)) db.close();
-  rmSync(harness.directory, { recursive: true, force: true });
-});
+afterEach(harness.dispose);
 
 describe('durable draft attachments', () => {
   it('keeps a text-only draft available when its attachment directory is inaccessible', async () => {
@@ -91,7 +71,7 @@ describe('durable draft attachments', () => {
     writeFileSync(unrelated, 'keep');
     await files.verifyTopicDraftAttachments(saved);
     expect(existsSync(fileURLToPath(orphan.uri))).toBe(true);
-    for (const db of harness.connections.splice(0)) db.close();
+    harness.closeConnections();
     vi.resetModules();
     const reopened = await import('./topicDraftAttachments');
     await reopened.verifyTopicDraftAttachments({ ...draft, id: 'new-draft' });
@@ -233,7 +213,7 @@ describe('durable draft attachments', () => {
 
   it('keeps the picker original on copy failure and rejects path traversal owners', async () => {
     const picked = asset();
-    harness.failCopy = true;
+    failCopy = true;
     await expect(files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'attachment' })).rejects.toThrow(
       'disk full'
     );

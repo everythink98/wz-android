@@ -1,24 +1,24 @@
+import { queryPlan, testReadAccess } from '../../helpers/readPlans';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { projectTestAccountSessions, testAccountUser, createSiteSessionStates } from '../../helpers/accountSessions';
 import { testPostInteractionReads } from '../topicInteractionFixture';
 import { afterEach, beforeEach, expect, jest } from '@jest/globals';
 import { AppDialog } from '@/ui/controls/appDialog';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+
 import { act, renderHook as renderNativeHook } from '@testing-library/react-native';
 import { waitForState, actAndWait } from '../../helpers/actAndWait';
-import * as DocumentPicker from 'expo-document-picker';
-import type { DatabaseSync } from 'node:sqlite';
+
 import { fetchNodeSeekVoteInfo, runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { runYaohuoAction } from '@/sources/yaohuo/actionClient';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { mockUploadReceipt } from '../../helpers/uploadReceipt';
+import type { TopicActionsRuntime } from '@/features/topic/actions/topicActionRuntime';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
-import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
+
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { type SiteSessionStates, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
@@ -28,31 +28,10 @@ import {
   normalizePendingNodeSeekPoll,
   type ComposerSnapshot
 } from '@/domain/forum/structuredComposer';
-import { type WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import type { NetworkProxyState } from '@/platform/network/networkProxy';
+
 import { testForumUser } from '../../helpers/topicFixtures';
-
-let mockPollDatabase: DatabaseSync | undefined;
-
-export const mockPollSql = { failure: '' };
-
-jest.mock('expo-sqlite', () => ({
-  openDatabaseAsync: async () => {
-    const { DatabaseSync } = jest.requireActual<typeof import('node:sqlite')>('node:sqlite');
-    const db = (mockPollDatabase ??= new DatabaseSync(':memory:'));
-    return require('../../helpers/fileBackedSqlite').wrapSqliteDatabaseSync(db, {
-      beforeStatement: (sql: string) => {
-        if (mockPollSql.failure && sql.includes(mockPollSql.failure)) {
-          mockPollSql.failure = '';
-          throw new Error('storage unavailable');
-        }
-      },
-      onClose: () => undefined
-    });
-  }
-}));
 
 jest.mock('@/sources/nodeseek/actionClient', () => ({
   ...jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient'),
@@ -69,45 +48,11 @@ jest.mock('@/sources/linuxdo/actionClient', () => ({
   runLinuxDoAction: jest.fn()
 }));
 
-jest.mock('expo-document-picker', () => ({
-  getDocumentAsync: jest.fn()
-}));
-
-jest.mock('@/sources/nodeimage/upload', () => ({
-  ...jest.requireActual<typeof import('@/sources/nodeimage/upload')>('@/sources/nodeimage/upload'),
-  uploadNodeSeekReplyImage: jest.fn()
-}));
-
-jest.mock('@/platform/media/prepareUploadImage', () => ({
-  prepareUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
-}));
-
-jest.mock('@/sources/linuxdo/imageUpload', () => ({
-  loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
-  prepareLinuxDoUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
-}));
-
-jest.mock('@/platform/media/boundedUploadImage', () => ({
-  validateUploadArtifact: () => 128
-}));
-
-jest.mock('@/platform/storage/nodeImageCredentials', () => ({
-  currentNodeImageApiKeyGeneration: jest.fn()
-}));
-
 jest.mock('@/platform/network/managedCookies', () => ({
   readManagedCookieHeader: jest.fn(async () => ({
     status: 'ok',
     header: 'sidyaohuo=test'
   }))
-}));
-
-export const mockLoadProxy = jest.fn<() => Promise<NetworkProxyState>>();
-
-jest.mock('@/platform/network/networkProxy', () => ({
-  ...jest.requireActual<typeof import('@/platform/network/networkProxy')>('@/platform/network/networkProxy'),
-  loadNetworkProxyState: () => mockLoadProxy(),
-  applyNetworkProxy: async () => ({ ok: true })
 }));
 
 export const mockRunNodeSeekAction = jest.mocked(runNodeSeekAction);
@@ -129,12 +74,6 @@ export const mockRunLinuxDoAction = jest.mocked(runLinuxDoAction);
 export const runLinuxDoActionActual = jest.requireActual<typeof import('@/sources/linuxdo/actionClient')>(
   '@/sources/linuxdo/actionClient'
 ).runLinuxDoAction;
-
-export const mockGetDocument = jest.mocked(DocumentPicker.getDocumentAsync);
-
-export const mockUploadNodeSeekReplyImage = jest.mocked(uploadNodeSeekReplyImage);
-
-export const mockCurrentNodeImageGeneration = jest.mocked(currentNodeImageApiKeyGeneration);
 
 export const poll: TopicPoll = {
   id: '81',
@@ -234,28 +173,6 @@ export function captureAlert() {
   };
 }
 
-export function pickedFileResult(
-  overrides: Partial<DocumentPicker.DocumentPickerAsset> = {}
-): DocumentPicker.DocumentPickerResult {
-  return {
-    canceled: false,
-    assets: [
-      {
-        uri: 'file:///cache/test.png',
-        name: 'test.png',
-        mimeType: 'image/png',
-        size: 128,
-        lastModified: 0,
-        ...overrides
-      }
-    ]
-  };
-}
-
-export function mockNextPngPick(overrides?: Partial<DocumentPicker.DocumentPickerAsset>) {
-  mockGetDocument.mockResolvedValueOnce(pickedFileResult(overrides));
-}
-
 export function epochsWith(patch: Partial<ForumSessionEpochs>): ForumSessionEpochs {
   return { ...initialForumSessionEpochs, ...patch };
 }
@@ -312,7 +229,6 @@ export function detailFor(source: ActionSource, patch: Partial<TopicDetail> = {}
 
 export async function renderActions({
   active = true,
-  isRouteFocused,
   sessionEpochs = initialForumSessionEpochs,
   openLogin = jest.fn(),
   showLinuxDoVerification = jest.fn(),
@@ -322,38 +238,23 @@ export async function renderActions({
   isWritableSessionTicketCurrent,
   notify = jest.fn(),
   onSessionExpired = jest.fn(),
-  requestAccountRecheck = jest.fn(),
+  requestAccountRecheck = jest.fn<TopicActionsRuntime['requestAccountRecheck']>(),
   readPlanScope = '',
-  refreshTopicReplies = jest.fn(async () => 'completed'),
-  refreshWholeTopic = jest.fn(async () => 'completed'),
+  refreshTopicReplies = jest.fn(async () => 'completed' as const),
+  refreshWholeTopic = jest.fn(async () => 'completed' as const),
   siteSessionViewModels,
   siteSessionStates,
   topicDetail = detail,
   topicReplies = [],
-  interactionReads = {}
-}: {
-  active?: boolean;
-  isRouteFocused?: () => boolean;
-  sessionEpochs?: ForumSessionEpochs;
-  openLogin?: (site: ActionSource, message?: string) => void;
-  showLinuxDoVerification?: (message?: string) => void;
-  ensureNodeImageApiKey?: () => Promise<string | null>;
-  ensureWritableSession?: (source: ActionSource) => Promise<WritableSessionTicket>;
-  fetcher?: typeof fetch;
-  isWritableSessionTicketCurrent?: (ticket: WritableSessionTicket) => boolean;
-  notify?: (message: string) => void;
-  onSessionExpired?: (source: ActionSource, requestSessionEpoch: number) => void;
-  requestAccountRecheck?: (source: ActionSource, requestSessionEpoch: number, parentTraceId?: string) => void;
+  interactionReads = {},
+  ...runtime
+}: Partial<Omit<TopicActionsRuntime, 'topicDetail' | 'readGateway' | 'topicSession'>> & {
   readPlanScope?: string;
-  refreshTopicReplies?: () => Promise<unknown>;
-  refreshWholeTopic?: () => Promise<unknown>;
-  siteSessionViewModels?: SiteSessionViewModels;
   siteSessionStates?: SiteSessionStates;
   topicDetail?: TopicDetail;
-  topicReplies?: Reply[];
   interactionReads?: Partial<ReturnType<typeof testPostInteractionReads>>;
 } = {}) {
-  const hook = await renderNativeHook(
+  return renderNativeHook(
     (props: {
       active?: boolean;
       sessionEpochs: ForumSessionEpochs;
@@ -371,8 +272,8 @@ export async function renderActions({
           : JSON.stringify([sessionViews[topicDetail.source].currentUser?.id, props.sessionEpochs[topicDetail.source]]);
       const topicSession = useTopicSessionController({ notify, topic: topicDetail, accountScope });
       const actions = useTopicActionsController({
+        isRouteFocused: () => props.active ?? active,
         active: props.active ?? active,
-        isRouteFocused,
         sessionEpochs: props.sessionEpochs,
         linuxDoUserAgent: () => 'safe-agent',
         openLogin,
@@ -411,21 +312,16 @@ export async function renderActions({
         isWritableSessionTicketCurrent:
           isWritableSessionTicketCurrent || ((ticket) => ticket.sessionEpoch === props.sessionEpochs[ticket.source]),
         getNodeSeekUserAgent: () => 'safe-agent',
+        ...runtime,
         notify,
         onSessionExpired,
         requestAccountRecheck,
         readGateway: {
           ...testPostInteractionReads(),
           ...interactionReads,
-          getReadPlan: (source, operation) => ({
-            source,
-            operation,
-            state: 'ready',
-            lane: 'authenticated',
-            authenticated: true,
-            transport: 'managed-session',
-            cacheScope: readPlanScope
-          })
+          ...testReadAccess((source, operation) =>
+            queryPlan(source, operation, readPlanScope, source === 'v2ex' ? 0 : props.sessionEpochs[source])
+          )
         },
         refreshTopicReplies,
         refreshWholeTopic,
@@ -441,17 +337,23 @@ export async function renderActions({
       wrapper: QueryTestWrapper
     }
   );
-  await act(async () => {
-    hook.result.current.topicSession.commands.composer.toggle(true);
-  });
-  return hook;
 }
 
 export type RenderActionsOptions = Parameters<typeof renderActions>[0];
 
 export type ActionsHook = Awaited<ReturnType<typeof renderActions>>;
 
-export async function seedAndRender(options: RenderActionsOptions = {}) {
+export async function renderReplyActions(options: RenderActionsOptions = {}) {
+  const hook = await renderActions(options);
+  await act(() => hook.result.current.topicSession.commands.composer.toggle(true));
+  return hook;
+}
+
+export function seedAndRenderReply(options: RenderActionsOptions = {}) {
+  return seedAndRender(options, renderReplyActions);
+}
+
+export async function seedAndRender(options: RenderActionsOptions = {}, render = renderActions) {
   const topicDetail = options.topicDetail ?? detail;
   const topicReplies = options.topicReplies ?? [];
   const cache = seedTopicCache(
@@ -460,8 +362,7 @@ export async function seedAndRender(options: RenderActionsOptions = {}) {
     options.sessionEpochs ?? initialForumSessionEpochs,
     options.readPlanScope ?? ''
   );
-  const hook = await renderActions(options);
-  return { hook, ...cache };
+  return { hook: await render(options), ...cache };
 }
 
 export function rerenderActive(hook: ActionsHook, active: boolean) {
@@ -500,13 +401,16 @@ export function seedTopicCache(
   scope = initialForumSessionEpochs,
   readPlanScope = ''
 ) {
-  const detailKey = forumQueryKeys.topic({
-    source: topicDetail.source,
-    topicId: topicDetail.id,
-    scope,
-    readPlanScope,
-    expectPrivateMessage: topicDetail.isPrivateMessage
-  });
+  const detailKey = forumQueryKeys.topic(
+    queryPlan(
+      topicDetail.source,
+      'topic',
+      readPlanScope,
+      topicDetail.source === 'v2ex' ? 0 : scope[topicDetail.source]
+    ),
+    topicDetail.id,
+    topicDetail.isPrivateMessage
+  );
   const repliesKey = forumQueryKeys.replies(detailKey, 'oldest', readPlanScope);
   appQueryClient.setQueryData(detailKey, topicDetail);
   appQueryClient.setQueryData(repliesKey, {
@@ -542,29 +446,27 @@ export function expectConfirmedStaleWrite(
   expect(finishes).toEqual([expect.objectContaining({ outcome: 'stale', reason: 'stale', serverConfirmed: true })]);
 }
 
-export function setupTopicActions() {
-  beforeEach(async () => {
-    mockPollSql.failure = '';
-    mockPollDatabase?.exec('DELETE FROM nodeseek_poll_journal; DELETE FROM nodeseek_poll_migration;');
-    await AsyncStorage.clear();
-    appQueryClient.clear();
+export function setupTopicActions(...sites: ActionSource[]) {
+  beforeEach(() => {
     jest.clearAllMocks();
-    mockRunNodeSeekAction.mockReset().mockImplementation(async ({ request }) => {
-      if (/collection/.test(request.path)) return { success: true, message: 'added', postCollectionCount: 1 };
-      return { success: true };
-    });
+    mockRunNodeSeekAction.mockReset();
+    if (sites.includes('nodeseek'))
+      mockRunNodeSeekAction.mockImplementation(async ({ request }) => {
+        if (/collection/.test(request.path)) return { success: true, message: 'added', postCollectionCount: 1 };
+        return { success: true };
+      });
     mockFetchNodeSeekVoteInfo.mockReset();
-    mockRunYaohuoAction.mockReset().mockResolvedValue({ status: 'confirmed', message: '操作已提交' });
-    mockRunLinuxDoAction.mockReset().mockImplementation((options) => {
-      const path = options.request.path;
-      if (path === '/posts.json' && options.request.method === 'POST') return Promise.resolve(discourseReplyPost);
-      return path === '/site.json' || path === '/session/current.json' || path.startsWith('/discourse_templates')
-        ? runLinuxDoActionActual(options)
-        : Promise.resolve({ success: true });
-    });
-    mockGetDocument.mockReset().mockResolvedValue({ canceled: true, assets: null });
-    mockUploadNodeSeekReplyImage.mockReset().mockResolvedValue('https://nodeimage.com/test.png');
-    mockCurrentNodeImageGeneration.mockReset().mockReturnValue(0);
+    mockRunYaohuoAction.mockReset();
+    if (sites.includes('yaohuo')) mockRunYaohuoAction.mockResolvedValue({ status: 'confirmed', message: '操作已提交' });
+    mockRunLinuxDoAction.mockReset();
+    if (sites.includes('linuxdo'))
+      mockRunLinuxDoAction.mockImplementation((options) => {
+        const path = options.request.path;
+        if (path === '/posts.json' && options.request.method === 'POST') return Promise.resolve(discourseReplyPost);
+        return path === '/site.json' || path === '/session/current.json' || path.startsWith('/discourse_templates')
+          ? runLinuxDoActionActual(options)
+          : Promise.resolve({ success: true });
+      });
   });
 
   afterEach(async () => {

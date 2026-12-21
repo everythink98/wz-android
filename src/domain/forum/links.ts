@@ -1,4 +1,4 @@
-import type { ReplyLocationTarget, Source, Topic, TopicLocationTarget, UserReference } from './models';
+import type { ReplyLocationTarget, Source, Topic, TopicDetail, TopicLocationTarget, UserReference } from './models';
 import { topicLocationForReply } from './topicLocation';
 import { sourceCatalog } from './sourceCatalog';
 import { YAOHUO_CATEGORIES } from './yaohuoCategories';
@@ -77,7 +77,10 @@ export function parseForumTopicDestination(
   href: string,
   baseUrl?: string
 ): { topic: Topic; location?: TopicLocationTarget } | null {
-  const url = forumLinkUrl(href, baseUrl);
+  return topicDestinationFromUrl(forumLinkUrl(href, baseUrl));
+}
+
+function topicDestinationFromUrl(url: URL | null) {
   const topic = forumTopicFromUrl(url);
   if (!topic || !url) return null;
   let targetReply: ReplyLocationTarget | undefined;
@@ -101,11 +104,11 @@ export function parseForumTopicDestination(
   return { topic, ...(targetReply ? { location: topicLocationForReply(topic.source, targetReply) } : {}) };
 }
 
-export function parseInternalTopicOpenLink(value: string) {
+export function parseTopicOpenLink(value: string) {
   const url = forumLinkUrl(value);
   return url?.protocol === 'exp+wz-android:' && url.hostname === 'open-topic'
     ? parseForumTopicDestination(url.searchParams.get('url') || '')
-    : null;
+    : topicDestinationFromUrl(url);
 }
 
 function profileFromPath(source: 'linuxdo' | 'v2ex', rawUsername?: string): UserReference | null {
@@ -130,7 +133,39 @@ export function parseForumUserLink(
   baseUrl?: string,
   candidates: ForumUserLinkCandidate[] = []
 ): UserReference | null {
-  const url = forumLinkUrl(href, baseUrl);
+  return forumUserFromUrl(forumLinkUrl(href, baseUrl), candidates);
+}
+
+export function resolveTopicBodyLink(
+  href: string,
+  topic: Topic | null,
+  detail: TopicDetail | null,
+  explicitTarget?: ReplyLocationTarget
+) {
+  const url = forumLinkUrl(href, topic?.url || detail?.url);
+  if (!url) return null;
+  // A display name in a different forum cannot prove a NodeSeek UID.
+  const candidates = isNodeSeekHost(url.hostname)
+    ? [
+        ...(topic?.source === 'nodeseek' ? [topic] : []),
+        ...(detail?.source === 'nodeseek' ? [detail, ...detail.replies.slice(0, 32)] : [])
+      ]
+    : [];
+  const user = forumUserFromUrl(url, candidates);
+  if (user) return { kind: 'user', user } as const;
+  const destination = topicDestinationFromUrl(url);
+  if (!destination) return null;
+  const location =
+    explicitTarget &&
+    topic?.source === 'v2ex' &&
+    destination.topic.source === 'v2ex' &&
+    destination.topic.id === topic.id
+      ? topicLocationForReply('v2ex', explicitTarget)
+      : destination.location;
+  return { kind: 'topic', topic: destination.topic, location } as const;
+}
+
+function forumUserFromUrl(url: URL | null, candidates: ForumUserLinkCandidate[]): UserReference | null {
   if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
     return null;
   }

@@ -1,3 +1,4 @@
+import { composerResponses, currentSession } from '../../../tests/helpers/linuxDoComposerFallback';
 import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 import type { Fetcher } from '@/platform/network/request';
@@ -17,15 +18,15 @@ import {
 } from './pollCapabilities';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
+const reader = { userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' };
+const siteRules = { max_image_size_kb: 4096, poll_maximum_options: 10 };
+const untrustedRules = { max_image_size_kb: 8192, poll_maximum_options: 99 };
+
 function readRequiredComposerRules(transport: Fetcher) {
   return runForumSourceReadAttempt(
     'linuxdo',
     transport,
-    (scopedFetcher) =>
-      loadLinuxDoComposerRules(
-        { fetcher: scopedFetcher, userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' },
-        true
-      ),
+    (fetcher) => loadLinuxDoComposerRules({ ...reader, fetcher }, true),
     () => true
   );
 }
@@ -34,12 +35,7 @@ function readPollCapabilities(transport: Fetcher) {
   return runForumSourceReadAttempt(
     'linuxdo',
     transport,
-    (scopedFetcher) =>
-      fetchLinuxDoPollCapabilities({
-        fetcher: scopedFetcher,
-        userAgent: 'ua',
-        expectedIdentityKey: 'linuxdo:reader'
-      }),
+    (fetcher) => fetchLinuxDoPollCapabilities({ ...reader, fetcher }),
     () => true
   );
 }
@@ -188,25 +184,9 @@ describe('LinuxDo poll capabilities', () => {
   });
 
   it('ignores empty response.url on /latest for poll capabilities and rejects it when settings are required', async () => {
-    const siteCommit = vi.fn(async () => undefined);
-    const latestCommit = vi.fn(async () => undefined);
-    const makeFetcher = () =>
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (url.endsWith('/session/current.json'))
-          return withResponseUrl(
-            jsonResponse({ current_user: { username: 'reader' } }),
-            'https://linux.do/session/current.json'
-          );
-        if (url.endsWith('/site.json')) {
-          const response = withResponseUrl(
-            jsonResponse({ site_settings: { max_image_size_kb: 4096, poll_maximum_options: 10 } }),
-            'https://linux.do/site.json'
-          );
-          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 1 });
-        }
-        const response = settingsResponse({ max_image_size_kb: 8192, poll_maximum_options: 99 }, '');
-        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
-      });
+    const { makeFetcher, siteCommit, latestCommit } = composerResponses(siteRules, () =>
+      settingsResponse(untrustedRules, '')
+    );
 
     await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
     expectNoCalls({ siteCommit, latestCommit });
@@ -220,25 +200,11 @@ describe('LinuxDo poll capabilities', () => {
   it.each(['https://evil.example/site.json', 'http://linux.do/site.json', 'not-a-valid-url', ''])(
     'rejects cross-origin, invalid, or empty /site.json response (%j) for both composer rules and poll capabilities',
     async (badSiteUrl) => {
-      const siteCommit = vi.fn(async () => undefined);
-      const latestCommit = vi.fn(async () => undefined);
-      const makeFetcher = () =>
-        vi.fn(async (url: string, init?: RequestInit) => {
-          if (url.endsWith('/session/current.json'))
-            return withResponseUrl(
-              jsonResponse({ current_user: { username: 'reader' } }),
-              'https://linux.do/session/current.json'
-            );
-          if (url.endsWith('/site.json')) {
-            const response = withResponseUrl(
-              jsonResponse({ site_settings: { max_image_size_kb: 8192, poll_maximum_options: 99 } }),
-              badSiteUrl
-            );
-            return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 1 });
-          }
-          const response = withResponseUrl(new Response('<html></html>'), 'https://linux.do/latest');
-          return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
-        });
+      const { makeFetcher, siteCommit, latestCommit } = composerResponses(
+        untrustedRules,
+        () => withResponseUrl(new Response('<html></html>'), 'https://linux.do/latest'),
+        badSiteUrl
+      );
 
       await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
       await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
@@ -248,34 +214,21 @@ describe('LinuxDo poll capabilities', () => {
 
   it('defers accepting /site.json, /session/current.json, and /latest fallback evidence until verified same-origin identity succeeds', async () => {
     const events = captureDiagnosticEvents();
-    const siteCommit = vi.fn(async () => undefined);
-    const sessionCommit = vi.fn(async () => undefined);
-    const latestCommit = vi.fn(async () => undefined);
-    const makeFetcher = (username: string, sessionUrl: string, staff = false) =>
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (url.endsWith('/session/current.json')) {
-          const response = withResponseUrl(jsonResponse({ current_user: { username, staff } }), sessionUrl);
-          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
-        }
-        if (url.endsWith('/site.json')) {
-          const response = withResponseUrl(
-            jsonResponse({ site_settings: { poll_maximum_options: 10 } }),
-            'https://linux.do/site.json'
-          );
-          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
-        }
-        const response = settingsResponse({ poll_maximum_options: 12 }, 'https://linux.do/latest');
-        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
-      });
+    const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(
+      { poll_maximum_options: 10 },
+      () => settingsResponse({ poll_maximum_options: 12 }, 'https://linux.do/latest')
+    );
+    const asStaff = (username: string) => makeFetcher(currentSession({ username, staff: true }));
 
     try {
-      await expect(
-        readPollCapabilities(makeFetcher('other-user', 'https://linux.do/session/current.json', true))
-      ).rejects.toMatchObject({ reason: 'account-recheck-required', loginRequired: true });
+      await expect(readPollCapabilities(asStaff('other-user'))).rejects.toMatchObject({
+        reason: 'account-recheck-required',
+        loginRequired: true
+      });
       expectNoCalls({ siteCommit, sessionCommit, latestCommit });
       expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
 
-      const verified = await readPollCapabilities(makeFetcher('reader', 'https://linux.do/session/current.json', true));
+      const verified = await readPollCapabilities(asStaff('reader'));
       expect(verified.maxOptions).toBe(12);
       expect(verified.canUseStaffResults).toBe(true);
       expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
@@ -298,36 +251,13 @@ describe('LinuxDo poll capabilities', () => {
     'rejects empty, wrong-path, invalid, or off-origin /session/current.json response (%j) without granting permissions or confirming any read evidence',
     async (badSessionUrl) => {
       const events = captureDiagnosticEvents();
-      const siteCommit = vi.fn(async () => undefined);
-      const sessionCommit = vi.fn(async () => undefined);
-      const latestCommit = vi.fn(async () => undefined);
-      const makeFetcher = () =>
-        vi.fn(async (url: string, init?: RequestInit) => {
-          if (url.endsWith('/session/current.json')) {
-            const response = withResponseUrl(
-              jsonResponse({ current_user: { username: 'reader', staff: true } }),
-              badSessionUrl
-            );
-            return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
-          }
-          if (url.endsWith('/site.json')) {
-            const response = withResponseUrl(
-              jsonResponse({ site_settings: { max_image_size_kb: 4096, poll_maximum_options: 10 } }),
-              'https://linux.do/site.json'
-            );
-            return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
-          }
-          const response = settingsResponse(
-            { max_image_size_kb: 4096, poll_maximum_options: 12 },
-            'https://linux.do/latest'
-          );
-          return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
-        });
-
+      const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses(siteRules, () =>
+        settingsResponse({ ...siteRules, poll_maximum_options: 12 }, 'https://linux.do/latest')
+      );
+      const session = currentSession({ username: 'reader', staff: true }, badSessionUrl);
       try {
-        await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他页面');
-
-        await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他页面');
+        await expect(readPollCapabilities(makeFetcher(session))).rejects.toThrow('其他页面');
+        await expect(readRequiredComposerRules(makeFetcher(session))).rejects.toThrow('其他页面');
 
         expectNoCalls({ siteCommit, sessionCommit, latestCommit });
         expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
@@ -341,27 +271,18 @@ describe('LinuxDo poll capabilities', () => {
   it.each(['', 'https://linux.do/session/current.json'])(
     'preserves Cloudflare challenge detection on /session/current.json with response.url %j without confirming evidence',
     async (sessionUrl) => {
-      const siteCommit = vi.fn(async () => undefined);
-      const sessionCommit = vi.fn(async () => undefined);
-      const latestCommit = vi.fn(async () => undefined);
-      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-        if (url.endsWith('/session/current.json')) {
-          const response = withResponseUrl(
-            new Response('<html><title>Just a moment...</title><form id="challenge-form"></form></html>', {
-              status: 403,
-              headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
-            }),
-            sessionUrl
-          );
-          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
-        }
-        if (url.endsWith('/site.json')) {
-          const response = withResponseUrl(jsonResponse({ site_settings: {} }), 'https://linux.do/site.json');
-          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
-        }
-        const response = settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest');
-        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
-      });
+      const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses({}, () =>
+        settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest')
+      );
+      const fetcher = makeFetcher(() =>
+        withResponseUrl(
+          new Response('<html><title>Just a moment...</title><form id="challenge-form"></form></html>', {
+            status: 403,
+            headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
+          }),
+          sessionUrl
+        )
+      );
 
       await expect(readPollCapabilities(fetcher)).rejects.toBeInstanceOf(LinuxDoCloudflareError);
       expectNoCalls({ siteCommit, sessionCommit, latestCommit });
@@ -393,27 +314,18 @@ describe('LinuxDo poll capabilities', () => {
 
   it('rejects a /session/current.json login HTML redirect without confirming read evidence', async () => {
     const events = captureDiagnosticEvents();
-    const siteCommit = vi.fn(async () => undefined);
-    const sessionCommit = vi.fn(async () => undefined);
-    const latestCommit = vi.fn(async () => undefined);
-    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/session/current.json')) {
-        const response = withResponseUrl(
-          new Response('<html><form action="/login"></form></html>', {
-            status: 200,
-            headers: { 'content-type': 'text/html' }
-          }),
-          'https://linux.do/login'
-        );
-        return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
-      }
-      if (url.endsWith('/site.json')) {
-        const response = withResponseUrl(jsonResponse({ site_settings: {} }), 'https://linux.do/site.json');
-        return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
-      }
-      const response = settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest');
-      return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
-    });
+    const { makeFetcher, siteCommit, sessionCommit, latestCommit } = composerResponses({}, () =>
+      settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest')
+    );
+    const fetcher = makeFetcher(() =>
+      withResponseUrl(
+        new Response('<html><form action="/login"></form></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        }),
+        'https://linux.do/login'
+      )
+    );
 
     try {
       await expect(readPollCapabilities(fetcher)).rejects.toThrow('其他页面');

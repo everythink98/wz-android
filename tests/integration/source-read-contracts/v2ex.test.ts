@@ -1,3 +1,6 @@
+import { inactiveReadingDependencies } from '../../helpers/reading';
+import { v2exRead } from '../../fixtures/v2exRead';
+import { createOfflineFetch } from '../../../dev/e2e/transport';
 import { jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
@@ -20,25 +23,54 @@ import { createReadGateway, htmlFetcher, html, htmlAt, routeFetcher, failingRout
 import { expectIncludes } from '../../unit/checks';
 import { testForumUser } from '../../helpers/topicFixtures';
 
-function onlyHtmlPage(url: string, body: string) {
-  return routeFetcher([[{ exact: url }, html(body)], unexpectedRoute()]);
+function originPage(path: string, body: string) {
+  return [{ exact: `https://www.v2ex.com${path}` }, html(body)] as const;
 }
 
-function v2exTopicPages(topic: Response, replies: unknown, url: string, body: string) {
-  return routeFetcher([
-    ['/api/topics/show.json', topic],
-    ['/api/replies/show.json', jsonResponse(replies)],
-    [{ exact: url }, html(body)],
-    unexpectedRoute()
+function onlyHtmlPage(path: string, body: string) {
+  return routeFetcher([originPage(path, body), unexpectedRoute()]);
+}
+
+type ApiTopic = {
+  id: number;
+  title: string;
+  replies: number;
+  content_rendered?: string;
+  created?: number;
+  last_touched?: number;
+  member?: { username: string; pro?: number };
+  node?: { name: string; title: string };
+};
+
+function topicResponse({ id, title, replies, ...body }: ApiTopic) {
+  return jsonResponse([
+    {
+      id,
+      title,
+      url: `https://www.v2ex.com/t/${id}`,
+      created: 1780000000,
+      replies,
+      member: { username: 'neo' },
+      ...body
+    }
   ]);
 }
 
-function unavailableTopicPage(topic: Parameters<typeof topicResponse>[0], replies: unknown) {
-  return routeFetcher([
-    ['/api/topics/show.json', topicResponse(topic)],
-    failingRoute({ exact: `https://www.v2ex.com/t/${topic.id}` }, 'origin HTML unavailable'),
-    ['/api/replies/show.json', jsonResponse(replies)]
-  ]);
+function apiReply(id: number, username: string, content_rendered: string, created?: number) {
+  return { id, member: { username }, content_rendered, created };
+}
+
+function htmlReply(id: number, floor: number, username: string, content: string) {
+  return `<div id="r_${id}" class="cell"><span class="no">${floor}</span><strong><a href="/member/${username}">${username}</a></strong><div class="reply_content">${content}</div></div>`;
+}
+
+function replyStats(actionCount: number, commentCount?: number) {
+  const comments = commentCount === undefined ? '' : `"commentCount":${commentCount},`;
+  return `<script type="application/ld+json">
+            {${comments}"interactionStatistic":[
+              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":${actionCount}}
+            ]}
+          </script>`;
 }
 
 const firstPageFloors = Array.from({ length: 100 }, (_, index) => index + 1);
@@ -65,32 +97,78 @@ function replyPage(count: number, rows: string, pager = '') {
   `);
 }
 
-function firstV2exReplies(id: string, fetcher: Fetcher) {
-  return getReplies({ source: 'v2ex', id, order: 'oldest', position: { kind: 'start' }, fetcher });
+function firstV2exReplies(id: string, fetcher: Fetcher, replyCount?: number) {
+  return getReplies({ source: 'v2ex', id, order: 'oldest', position: { kind: 'start' }, replyCount, fetcher });
 }
 
-function topicResponse({
-  id,
-  title,
-  replies,
-  ...body
-}: {
-  id: number;
-  title: string;
-  replies: number;
-  content_rendered?: string;
-}) {
-  return jsonResponse([
-    {
-      id,
-      title,
-      url: `https://www.v2ex.com/t/${id}`,
-      created: 1780000000,
-      replies,
-      member: { username: 'neo' },
-      ...body
-    }
+function secondV2exReplies(id: string, fetcher: Fetcher, replyCount?: number) {
+  return getReplies({
+    source: 'v2ex',
+    id,
+    order: 'oldest',
+    position: { kind: 'cursor', page: 2, offset: null },
+    replyCount,
+    fetcher
+  });
+}
+
+async function readOriginTopic(data: ApiTopic, body: string, replies: unknown[] = []) {
+  const id = String(data.id);
+  const fetcher = routeFetcher([
+    ['/api/topics/show.json', topicResponse(data)],
+    ['/api/replies/show.json', jsonResponse(replies)],
+    originPage(`/t/${id}`, body),
+    unexpectedRoute()
   ]);
+  const topic = await getTopic({ source: 'v2ex', id, fetcher });
+  return { topic, fetcher };
+}
+
+function expectNoReplyApi(fetcher: ReturnType<typeof routeFetcher>, id: number) {
+  expect(fetcher.mock.calls.map(([url]) => url)).not.toContain(
+    `https://www.v2ex.com/api/replies/show.json?topic_id=${id}&page=1`
+  );
+}
+
+function unavailableTopicPage(topic: ApiTopic, replies: unknown) {
+  return routeFetcher([
+    ['/api/topics/show.json', topicResponse(topic)],
+    failingRoute({ exact: `https://www.v2ex.com/t/${topic.id}` }, 'origin HTML unavailable'),
+    ['/api/replies/show.json', jsonResponse(replies)]
+  ]);
+}
+
+async function readFallbackReplies(
+  topic: ApiTopic,
+  rows: unknown[],
+  expected: { parserVariant: 'api-topic-fallback' | 'api-topic-partial'; replyCount: number }
+) {
+  const id = String(topic.id);
+  const fetcher = unavailableTopicPage(topic, rows);
+  const detail = await getTopic({ source: 'v2ex', id, fetcher });
+  expect(detail).toMatchObject({ replies: [], replyHasMore: false });
+  expect(detail.replyCount).toBe(expected.replyCount);
+  const replies = await firstV2exReplies(id, fetcher);
+  expect(sourceDiagnosticSummary(replies)).toMatchObject({
+    parserVariant: expected.parserVariant,
+    partialErrorCount: 1
+  });
+  expect(fetcher.mock.calls.map(([url]) => url)).toContain(
+    `https://www.v2ex.com/api/replies/show.json?topic_id=${id}&page=1`
+  );
+  return replies;
+}
+
+function feedCursor(previous: Awaited<ReturnType<typeof getFeed>>, fallback?: number) {
+  return { page: previous.nextPage ?? fallback, cursor: previous.nextCursor ?? undefined };
+}
+
+async function readTab(path: string, body: string, feedFilter?: 'hot' | 'latest') {
+  const fetcher = onlyHtmlPage(path, body);
+  const input = { source: 'v2ex' as const, limit: 1, fetcher, feedFilter };
+  const feed = await getFeed(input);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([`https://www.v2ex.com${path}`]);
+  return { feed, input };
 }
 
 describe('V2EX topic opening (TOPIC-01)', () => {
@@ -101,7 +179,15 @@ describe('V2EX topic opening (TOPIC-01)', () => {
   const ok = () => topicResponse({ id: Number(id), title: 'Topic', replies: 1, content_rendered: '<pre>code</pre>' });
 
   function open(fetcher: Fetcher, signal?: AbortSignal, timeoutMs?: number) {
-    return createReadGateway({ anonymousFetcher: fetcher, fetcher: vi.fn(), nodeSeekUserAgent: () => '' }).getTopic({
+    return createReadGateway({
+      ...inactiveReadingDependencies(),
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
+      pendingLinuxDoReadRecheck: () => undefined,
+      anonymousFetcher: fetcher,
+      fetcher: vi.fn(),
+      nodeSeekUserAgent: () => ''
+    }).getTopic({
       source: 'v2ex',
       id,
       signal,
@@ -350,10 +436,14 @@ describe('V2EX topic opening (TOPIC-01)', () => {
     let enabled = true;
     const fetcher = vi.fn<Fetcher>(async (url) => (url === page ? html(body) : new Promise<Response>(() => {})));
     const reader = createReadGateway({
+      ...inactiveReadingDependencies(),
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
+      pendingLinuxDoReadRecheck: () => undefined,
       anonymousFetcher: fetcher,
       fetcher: vi.fn(),
       nodeSeekUserAgent: () => '',
-      getEnabledSources: () => (enabled ? ['v2ex'] : [])
+      getVisibleContentSources: () => (enabled ? ['v2ex'] : [])
     });
     const settled = reader.getTopic({ source: 'v2ex', id }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(1000);
@@ -408,6 +498,10 @@ describe('Android local sources', () => {
     setDiagnosticWriter(null);
   });
 
+  function searchSource(id: number, title: string, replies: number) {
+    return { id, title, member: 'neo', created: '2026-05-20T00:00:00', replies };
+  }
+
   it('reads the full V2EX node directory for search and keeps feed categories limited to recent topics', async () => {
     const fetcher = routeFetcher([
       ['/api/topics/latest.json', jsonResponse([{ node: { name: 'qna', title: '问与答' } }])],
@@ -432,33 +526,16 @@ describe('Android local sources', () => {
   });
 
   it('reads V2EX Pro labels from the topic API and origin reply badges', async () => {
-    const fetcher = v2exTopicPages(
-      jsonResponse([
-        {
-          id: 810,
-          title: 'V2EX Pro topic',
-          url: 'https://www.v2ex.com/t/810',
-          created: 1780000000,
-          replies: 1,
-          member: { username: 'neo', pro: 1 },
-          content_rendered: '<p>detail body</p>'
-        }
-      ]),
-      [
-        {
-          id: 7001,
-          member: { username: 'alice', pro: true },
-          content_rendered: '<p>first reply</p>',
-          created: 1780000100
-        }
-      ],
-      'https://www.v2ex.com/t/810',
+    const { topic, fetcher } = await readOriginTopic(
+      {
+        id: 810,
+        title: 'V2EX Pro topic',
+        replies: 1,
+        member: { username: 'neo', pro: 1 },
+        content_rendered: '<p>detail body</p>'
+      },
       `
-          <script type="application/ld+json">
-            {"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":1}
-            ]}
-          </script>
+          ${replyStats(1)}
           <div id="r_7001" class="cell">
             <img class="avatar" src="//cdn.v2ex.com/alice.png" />
             <span class="no">1</span>
@@ -466,77 +543,62 @@ describe('Android local sources', () => {
             <div class="badges"><div class="badge pro">PRO</div></div>
             <div class="reply_content">first reply</div>
           </div>
-        `
+        `,
+      [
+        {
+          id: 7001,
+          member: { username: 'alice', pro: true },
+          content_rendered: '<p>first reply</p>',
+          created: 1780000100
+        }
+      ]
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '810', fetcher });
 
     expect(topic.authorLevelLabel).toBe('Pro');
     expect(topic.replies[0].authorLevelLabel).toBe('Pro');
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=810&page=1'
-    );
+    expectNoReplyApi(fetcher, 810);
   });
+
+  it.each([121, 1797852000100])(
+    'opens guest topic %i and its replies offline without forwarding writes or unknown reads',
+    async (topicId) => {
+      const offlineFetch = createOfflineFetch(topicId);
+      const gateway = createReadGateway({
+        ...inactiveReadingDependencies(),
+        onSessionExpired: () => undefined,
+        requestAccountRecheck: () => undefined,
+        pendingLinuxDoReadRecheck: () => undefined,
+        fetcher: offlineFetch,
+        getVisibleContentSources: () => ['v2ex'],
+        anonymousFetcher: offlineFetch,
+        nodeSeekUserAgent: () => ''
+      });
+      const feed = await gateway.getFeed({ source: 'v2ex', page: 1, limit: 30, feedFilter: 'all' });
+      const id = feed.items[0]!.id;
+      expect(feed.items[0]).toMatchObject({ id: String(topicId), title: 'V2EX latest' });
+      expect(feed.items[0]?.authorAvatar).toBeFalsy();
+      expect((await gateway.getTopic({ source: 'v2ex', id })).contentHtml).toContain('detail');
+      expect((await firstV2exReplies(id, offlineFetch)).items[0]).toMatchObject({ author: 'bob' });
+      const url = 'https://www.v2ex.com/?tab=all';
+      await expect(offlineFetch(url, { method: 'POST' })).rejects.toThrow('未登记');
+      await expect(offlineFetch(new Request(url, { method: 'PUT' }))).rejects.toThrow('未登记');
+      await expect(offlineFetch(url + '&extra=1')).rejects.toThrow('未登记');
+      await expect(offlineFetch(url, { signal: AbortSignal.abort() })).rejects.toThrow('已取消');
+    }
+  );
 
   it('reads V2EX public JSON, HTML pages, topic detail, and SOV2EX search directly', async () => {
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/?tab=all' },
-        html(
-          '<div class="cell item"><a href="/member/neo"><img class="avatar" src="//cdn.v2ex.com/a.png" alt="neo"></a><span class="item_title"><a class="topic-link" href="/t/121#reply3">V2EX latest</a></span><span class="topic_info"><a class="node" href="/go/create">分享创造</a> &nbsp;•&nbsp; <strong><a href="/member/neo">neo</a></strong> &nbsp;•&nbsp; <span title="2026-05-28 20:35:00 +08:00"></span></span><td width="70" align="right"><a href="/t/121#reply3" class="count_livid">3</a></td></div><a href="/recent">更多新主题</a>'
-        )
-      ],
-      [
-        '/api/topics/latest.json',
-        jsonResponse([
-          {
-            id: 121,
-            title: 'V2EX latest',
-            url: 'https://www.v2ex.com/t/121',
-            created: 1780000000,
-            last_touched: 1780000100,
-            replies: 3,
-            node: { name: 'create', title: '分享创造' },
-            member: { username: 'neo', avatar_normal: '//cdn.v2ex.com/a.png' },
-            content: 'latest body'
-          }
-        ])
-      ],
-      [
-        '/recent?p=2',
-        html(
-          '<div class="cell"><a class="topic-link" href="/t/122#reply1">V2EX page 2</a><a class="node" href="/go/create">分享创造</a><a href="/member/bob">bob</a><span title="2026-05-20 10:00:00"></span><a class="count_livid">1</a></div><a href="/recent?p=3">下一页</a>'
-        )
-      ],
-      [
-        '/api/topics/show.json',
-        jsonResponse([
-          {
-            id: 121,
-            title: 'V2EX detail',
-            url: 'https://www.v2ex.com/t/121',
-            created: 1780000000,
-            replies: 1,
-            node: { name: 'create', title: '分享创造' },
-            member: { username: 'neo' },
-            content_rendered: '<p>detail</p>'
-          }
-        ])
-      ],
-      [
-        '/api/replies/show.json',
-        jsonResponse([{ member: { username: 'bob' }, content_rendered: '<p>reply</p>', created: 1780000200 }])
-      ],
+      originPage('/?tab=all', v2exRead.front),
+      ['/api/topics/latest.json', jsonResponse(v2exRead.latest)],
+      ['/recent?p=2', html(v2exRead.page2)],
+      ['/api/topics/show.json', jsonResponse(v2exRead.topic)],
+      ['/api/replies/show.json', jsonResponse(v2exRead.replies)],
       [
         'sov2ex.com',
         jsonResponse({
           hits: {
-            hits: [
-              {
-                _source: { id: 121, title: 'V2EX search', member: 'neo', created: '2026-05-20T00:00:00', replies: 1 },
-                highlight: { title: ['V2EX search'] }
-              }
-            ]
+            hits: [{ _source: searchSource(121, 'V2EX search', 1), highlight: { title: ['V2EX search'] } }]
           }
         })
       ],
@@ -576,8 +638,8 @@ describe('Android local sources', () => {
   });
 
   it('reads the V2EX all feed from the origin all tab instead of the latest API', async () => {
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=all',
+    const { feed } = await readTab(
+      '/?tab=all',
       `
           <div class="cell item">
             <a href="/member/alice"><img class="avatar" src="//cdn.v2ex.com/a.png" alt="alice"></a>
@@ -592,10 +654,6 @@ describe('Android local sources', () => {
           </div>
         `
     );
-
-    const feed = await getFeed({ source: 'v2ex', limit: 1, fetcher });
-
-    expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['https://www.v2ex.com/?tab=all']);
     expect(feed.items[0]).toMatchObject({
       id: '801',
       title: 'V2EX all active topic',
@@ -607,8 +665,8 @@ describe('Android local sources', () => {
   });
 
   it('reads the V2EX latest feed from the origin recent page', async () => {
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/recent?p=1',
+    const { feed } = await readTab(
+      '/recent?p=1',
       `
           <div class="cell">
             <span class="item_title"><a class="topic-link" href="/t/821#reply0">V2EX recent topic</a></span>
@@ -619,12 +677,9 @@ describe('Android local sources', () => {
             </span>
           </div>
           <a href="/recent?p=2">下一页</a>
-        `
+        `,
+      'latest'
     );
-
-    const feed = await getFeed({ source: 'v2ex', feedFilter: 'latest', limit: 1, fetcher });
-
-    expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['https://www.v2ex.com/recent?p=1']);
     expect(feed.items[0]).toMatchObject({
       id: '821',
       title: 'V2EX recent topic'
@@ -634,8 +689,8 @@ describe('Android local sources', () => {
   });
 
   it('reads the V2EX hot feed as a finite origin tab', async () => {
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=hot',
+    const { feed, input } = await readTab(
+      '/?tab=hot',
       `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/822#reply8">V2EX hot topic</a></span>
@@ -648,29 +703,19 @@ describe('Android local sources', () => {
           </div>
           <div class="cell item"><a class="topic-link" href="/t/821">Tail</a></div>
           <a href="/recent">更多新主题</a>
-        `
+        `,
+      'hot'
     );
-
-    const feed = await getFeed({ source: 'v2ex', feedFilter: 'hot', limit: 1, fetcher });
-
-    expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['https://www.v2ex.com/?tab=hot']);
     expect(feed.items[0]).toMatchObject({
       id: '822',
       title: 'V2EX hot topic',
       replyCount: 8
     });
     expect(feed.hasMore).toBe(true);
-    const tail = await getFeed({
-      source: 'v2ex',
-      feedFilter: 'hot',
-      limit: 1,
-      fetcher,
-      page: feed.nextPage ?? undefined,
-      cursor: feed.nextCursor ?? undefined
-    });
+    const tail = await getFeed({ ...input, ...feedCursor(feed) });
     expect(tail.items.map(({ id }) => id)).toEqual(['821']);
     expect(tail.hasMore).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(input.fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('delivers the complete V2EX all tab in order before reading and deduplicating /recent', async () => {
@@ -678,32 +723,19 @@ describe('Android local sources', () => {
     const rows = (ids: string[]) =>
       ids.map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}">主题 ${id}</a></div>`).join('');
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/?tab=all' },
-        html(`<div id="Main"><div class="box">${rows(ids)}<a href="/recent">更多新主题</a></div></div>`)
-      ],
-      [{ exact: 'https://www.v2ex.com/recent?p=1' }, html(rows(['900', '870', '869']))],
+      originPage(
+        '/?tab=all',
+        `<div id="Main"><div class="box">${rows(ids)}<a href="/recent">更多新主题</a></div></div>`
+      ),
+      originPage('/recent?p=1', rows(['900', '870', '869'])),
       unexpectedRoute()
     ]);
-    const first = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
-    const tail = await getFeed({
-      source: 'v2ex',
-      feedFilter: 'all',
-      limit: 30,
-      fetcher,
-      page: first.nextPage ?? undefined,
-      cursor: first.nextCursor ?? undefined
-    });
+    const input = { source: 'v2ex', feedFilter: 'all', limit: 30, fetcher } as const;
+    const first = await getFeed(input);
+    const tail = await getFeed({ ...input, ...feedCursor(first) });
     expect([...first.items, ...tail.items].map(({ id }) => id)).toEqual(ids);
     expect(fetcher).toHaveBeenCalledTimes(1);
-    const recent = await getFeed({
-      source: 'v2ex',
-      feedFilter: 'all',
-      limit: 30,
-      fetcher,
-      page: tail.nextPage ?? undefined,
-      cursor: tail.nextCursor ?? undefined
-    });
+    const recent = await getFeed({ ...input, ...feedCursor(tail) });
     expect(recent.items.map(({ id }) => id)).toEqual(['869']);
     expect(recent.hasMore).toBe(false);
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
@@ -713,8 +745,8 @@ describe('Android local sources', () => {
   });
 
   it('ignores malformed V2EX node links without dropping the topic', async () => {
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=all',
+    const { feed } = await readTab(
+      '/?tab=all',
       `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/813#reply0">V2EX malformed node</a></span>
@@ -726,9 +758,6 @@ describe('Android local sources', () => {
           </div>
         `
     );
-
-    const feed = await getFeed({ source: 'v2ex', limit: 1, fetcher });
-
     expect(feed.items[0]).toMatchObject({
       id: '813',
       title: 'V2EX malformed node',
@@ -738,8 +767,8 @@ describe('Android local sources', () => {
   });
 
   it('treats V2EX HTML times without a zone as China time', async () => {
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=all',
+    const { feed } = await readTab(
+      '/?tab=all',
       `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/812#reply0">V2EX unzoned time</a></span>
@@ -751,9 +780,6 @@ describe('Android local sources', () => {
           </div>
         `
     );
-
-    const feed = await getFeed({ source: 'v2ex', limit: 1, fetcher });
-
     expect(feed.items[0]).toMatchObject({
       id: '812',
       lastReplyAt: '2026-05-29T00:30:00.000Z'
@@ -789,31 +815,19 @@ describe('Android local sources', () => {
   });
 
   it('does not let stale V2EX last_touched predate topic creation on Android', async () => {
-    const fetcher = v2exTopicPages(
-      jsonResponse([
-        {
-          id: 701,
-          title: 'Fresh V2EX topic',
-          url: 'https://www.v2ex.com/t/701',
-          created: 1780000500,
-          last_touched: 1780000000,
-          replies: 0,
-          node: { name: 'create', title: '分享创造' },
-          member: { username: 'neo' }
-        }
-      ]),
-      [],
-      'https://www.v2ex.com/t/701',
+    const { topic, fetcher } = await readOriginTopic(
+      {
+        id: 701,
+        title: 'Fresh V2EX topic',
+        created: 1780000500,
+        last_touched: 1780000000,
+        replies: 0,
+        node: { name: 'create', title: '分享创造' }
+      },
       `
-          <script type="application/ld+json">
-            {"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":0}
-            ]}
-          </script>
+          ${replyStats(0)}
         `
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '701', fetcher });
 
     expect(topic).toMatchObject({
       createdAt: '2026-05-28T20:35:00.000Z',
@@ -823,36 +837,19 @@ describe('Android local sources', () => {
       replyHasMore: false,
       replyNextPage: null
     });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=701&page=1'
-    );
+    expectNoReplyApi(fetcher, 701);
   });
 
   it('enriches V2EX topic details from the origin HTML without login-only actions', async () => {
-    const fetcher = v2exTopicPages(
-      jsonResponse([
-        {
-          id: 810,
-          title: 'V2EX enriched detail',
-          url: 'https://www.v2ex.com/t/810',
-          created: 1780000000,
-          last_touched: 1780000200,
-          replies: 1,
-          node: { name: 'create', title: '分享创造' },
-          member: { username: 'neo' },
-          content_rendered: '<p>detail body</p>'
-        }
-      ]),
-      [
-        { id: 7001, member: { username: 'alice' }, content_rendered: '<p>first reply</p>', created: 1780000100 },
-        {
-          id: 7002,
-          member: { username: 'neo' },
-          content_rendered: '@<a href="/member/alice">alice</a> answer',
-          created: 1780000200
-        }
-      ],
-      'https://www.v2ex.com/t/810',
+    const { topic } = await readOriginTopic(
+      {
+        id: 810,
+        title: 'V2EX enriched detail',
+        last_touched: 1780000200,
+        replies: 1,
+        node: { name: 'create', title: '分享创造' },
+        content_rendered: '<p>detail body</p>'
+      },
       `
           <script type="application/ld+json">
             {"interactionStatistic":[
@@ -872,10 +869,17 @@ describe('Android local sources', () => {
           </div>
           <div id="r_7001" class="cell"><img class="avatar" src="//cdn.v2ex.com/alice.png"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><span class="ago" title="2026-05-28 10:01:40 +08:00">1h ago</span><div class="reply_content">first reply</div></div>
           <div id="r_7002" class="cell"><img class="avatar" src="//cdn.v2ex.com/neo.png"><span class="no">2</span><strong><a href="/member/neo">neo</a></strong><span class="ago" title="2026-05-28 10:03:20 +08:00">1h ago</span><span class="small fade"><img src="/static/img/heart_20250818.png" alt="heart"> 2</span><div class="reply_content">@<a href="/member/alice">alice</a> answer</div></div>
-        `
+        `,
+      [
+        apiReply(7001, 'alice', '<p>first reply</p>', 1780000100),
+        {
+          id: 7002,
+          member: { username: 'neo' },
+          content_rendered: '@<a href="/member/alice">alice</a> answer',
+          created: 1780000200
+        }
+      ]
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '810', fetcher });
 
     expect(topic.replyCount).toBe(2);
     expect(topic.viewCount).toBe(743);
@@ -916,26 +920,16 @@ describe('Android local sources', () => {
   });
 
   it('trusts a complete V2EX origin reply snapshot over stale public JSON caches', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 817, title: 'V2EX active reply race', replies: 2, content_rendered: '<p>detail body</p>' }),
-      [
-        { id: 8201, member: { username: 'alice' }, content_rendered: '<p>first stale reply</p>' },
-        { id: 8202, member: { username: 'bob' }, content_rendered: '<p>second stale reply</p>' }
-      ],
-      'https://www.v2ex.com/t/817',
+    const { topic, fetcher } = await readOriginTopic(
+      { id: 817, title: 'V2EX active reply race', replies: 2, content_rendered: '<p>detail body</p>' },
       `
-          <script type="application/ld+json">
-            {"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":3}
-            ]}
-          </script>
-          <div id="r_8201" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first current reply</div></div>
-          <div id="r_8202" class="cell"><span class="no">2</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second current reply</div></div>
-          <div id="r_8203" class="cell"><span class="no">3</span><strong><a href="/member/carol">carol</a></strong><div class="reply_content">third current reply</div></div>
-        `
+          ${replyStats(3)}
+          ${htmlReply(8201, 1, 'alice', 'first current reply')}
+          ${htmlReply(8202, 2, 'bob', 'second current reply')}
+          ${htmlReply(8203, 3, 'carol', 'third current reply')}
+        `,
+      [apiReply(8201, 'alice', '<p>first stale reply</p>'), apiReply(8202, 'bob', '<p>second stale reply</p>')]
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '817', fetcher });
 
     expect(topic.replyCount).toBe(3);
     expect(topic.replies.map(({ commentId, floor }) => [commentId, floor])).toEqual([
@@ -944,24 +938,20 @@ describe('Android local sources', () => {
       [8203, 3]
     ]);
     expect(sourceDiagnosticSummary(topic)).toMatchObject({ parserVariant: 'html-topic', partialErrorCount: 0 });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=817&page=1'
-    );
+    expectNoReplyApi(fetcher, 817);
   });
 
   it('exposes V2EX body and usable first-page rows without reading linked pages in the Topic query', async () => {
     const api = 'https://www.v2ex.com/api/topics/show.json?id=1232881';
     const page = 'https://www.v2ex.com/t/1232881';
+    const topicData = {
+      id: 1232881,
+      title: 'V2EX reply snapshot race',
+      replies: 105,
+      content_rendered: '<p>body remains available</p>'
+    };
     const fetcher = routeFetcher([
-      [
-        { exact: api },
-        topicResponse({
-          id: 1232881,
-          title: 'V2EX reply snapshot race',
-          replies: 105,
-          content_rendered: '<p>body remains available</p>'
-        })
-      ],
+      [{ exact: api }, topicResponse(topicData)],
       [{ exact: page }, replyPage(106, replyRows(92000, firstPageFloors), '<a href="?p=2">2</a>')],
       unexpectedRoute()
     ]);
@@ -981,14 +971,14 @@ describe('Android local sources', () => {
 
   it('reads a linked V2EX page only when its cursor is requested and preserves its retry', async () => {
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/t/1233404' },
-        html(`
+      originPage(
+        '/t/1233404',
+        `
           <script type="application/ld+json">{"commentCount":147}</script>
-          <div id="r_93401" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
+          ${htmlReply(93401, 1, 'alice', 'first')}
           <a href="?p=2">2</a>
-        `)
-      ],
+        `
+      ),
       failingRoute({ exact: 'https://www.v2ex.com/t/1233404?p=2' }, 'page two unavailable')
     ]);
 
@@ -1000,16 +990,7 @@ describe('Android local sources', () => {
       nextPage: 2,
       totalCount: 147
     });
-    await expect(
-      getReplies({
-        source: 'v2ex',
-        id: '1233404',
-        order: 'oldest',
-        position: { kind: 'cursor', page: 2, offset: null },
-        replyCount: 147,
-        fetcher
-      })
-    ).rejects.toThrow('page two unavailable');
+    await expect(secondV2exReplies('1233404', fetcher, 147)).rejects.toThrow('page two unavailable');
   });
 
   it('keeps every parsed V2EX page row when a later declaration changes', async () => {
@@ -1023,14 +1004,7 @@ describe('Android local sources', () => {
     ]);
 
     const firstPage = await firstV2exReplies('1232881', fetcher);
-    const replies = await getReplies({
-      source: 'v2ex',
-      id: '1232881',
-      order: 'oldest',
-      position: { kind: 'cursor', page: 2, offset: null },
-      replyCount: firstPage.totalCount,
-      fetcher
-    });
+    const replies = await secondV2exReplies('1232881', fetcher, firstPage.totalCount);
 
     expect(firstPage.items.map(({ floor }) => floor)).toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
     expect(firstPage).toMatchObject({ completeness: 'complete', nextPage: 2, totalCount: 106 });
@@ -1042,50 +1016,44 @@ describe('Android local sources', () => {
     { declaration: '<script type="application/ld+json">{"commentCount":1}</script>', name: 'stale-low' },
     { declaration: '', name: 'missing' }
   ])('follows an explicit V2EX page link when the first declaration is $name', async ({ declaration }) => {
-    let pageCalls = 0;
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.v2ex.com/t/827') {
-        return html(`
+    const pageTwo = 'https://www.v2ex.com/t/827?p=2';
+    const fetcher = routeFetcher([
+      originPage(
+        '/t/827',
+        `
             ${declaration}
-            <div id="r_8271" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
+            ${htmlReply(8271, 1, 'alice', 'first')}
             <a href="?p=2">2</a>
-          `);
-      }
-      if (input === 'https://www.v2ex.com/t/827?p=2') {
-        pageCalls += 1;
-        return html(`
+          `
+      ),
+      originPage(
+        '/t/827?p=2',
+        `
             <script type="application/ld+json">{"commentCount":101}</script>
-            <div id="r_8272" class="cell"><span class="no">101</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second</div></div>
-          `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
+            ${htmlReply(8272, 101, 'bob', 'second')}
+          `
+      ),
+      unexpectedRoute()
+    ]);
+    const pageCalls = () => fetcher.mock.calls.filter(([url]) => url === pageTwo).length;
     const firstPage = await firstV2exReplies('827', fetcher);
 
-    expect(pageCalls).toBe(0);
+    expect(pageCalls()).toBe(0);
     expect(firstPage.items.map(({ commentId }) => commentId)).toEqual([8271]);
     expect(firstPage).toMatchObject({ hasMore: true, nextPage: 2 });
 
-    const secondPage = await getReplies({
-      source: 'v2ex',
-      id: '827',
-      order: 'oldest',
-      position: { kind: 'cursor', page: 2, offset: null },
-      replyCount: firstPage.totalCount,
-      fetcher
-    });
-    expect(pageCalls).toBe(1);
+    const secondPage = await secondV2exReplies('827', fetcher, firstPage.totalCount);
+    expect(pageCalls()).toBe(1);
     expect(secondPage.items.map(({ commentId }) => commentId)).toEqual([8272]);
   });
 
   it('keeps distinct V2EX comment IDs that claim the same floor', async () => {
     const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/t/828',
+      '/t/828',
       `
           <script type="application/ld+json">{"commentCount":2}</script>
-          <div id="r_8281" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
-          <div id="r_8282" class="cell"><span class="no">1</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second</div></div>
+          ${htmlReply(8281, 1, 'alice', 'first')}
+          ${htmlReply(8282, 1, 'bob', 'second')}
         `
     );
 
@@ -1131,7 +1099,7 @@ describe('Android local sources', () => {
 
     const read = { ...input, replyCount: topic.replyCount };
     fetcher.mockClear();
-    const replies = await getReplies({ ...read, order: 'oldest', position: { kind: 'cursor', page: 2, offset: null } });
+    const replies = await secondV2exReplies(input.id, fetcher, topic.replyCount);
     expect(replies.items.map(({ floor }) => floor)).toEqual(tail);
     expect(replies).toMatchObject({
       completeness: 'complete',
@@ -1187,8 +1155,7 @@ describe('Android local sources', () => {
       expect(topic.replies).toHaveLength(100);
       expect(topic.replyHasMore).toBe(!external);
 
-      const read = { ...input, order: 'oldest' as const, replyCount: topic.replyCount };
-      const firstPage = await getReplies({ ...read, position: { kind: 'start' } });
+      const firstPage = await firstV2exReplies(input.id, fetcher, topic.replyCount);
       expect(firstPage.items.map(({ floor }) => floor)).toEqual(firstPageFloors);
       expect(fetcher.mock.calls.map(([input]) => input).sort()).toEqual([
         'https://www.v2ex.com/api/topics/show.json?id=1231875',
@@ -1200,7 +1167,7 @@ describe('Android local sources', () => {
         return;
       }
       fetcher.mockClear();
-      const secondPage = await getReplies({ ...read, position: { kind: 'cursor', page: 2, offset: null } });
+      const secondPage = await secondV2exReplies(input.id, fetcher, topic.replyCount);
       expect(secondPage.items.map(({ floor }) => floor)).toEqual(expected ?? floors);
       expect(secondPage).toMatchObject({ completeness: 'partial', totalCount: 107 });
       expect(fetcher.mock.calls.map(([url]) => url)).toEqual([second]);
@@ -1208,29 +1175,19 @@ describe('Android local sources', () => {
   );
 
   it('keeps valid V2EX rows around a malformed node', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 820, title: 'V2EX malformed reply node', replies: 2 }),
-      [
-        { id: 7501, member: { username: 'alice' }, content_rendered: '<p>first</p>' },
-        { id: 7503, member: { username: 'carol' }, content_rendered: '<p>third</p>' }
-      ],
-      'https://www.v2ex.com/t/820',
+    const { topic, fetcher } = await readOriginTopic(
+      { id: 820, title: 'V2EX malformed reply node', replies: 2 },
       `
-          <script type="application/ld+json">
-            {"commentCount":2,"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":2}
-            ]}
-          </script>
-          <div id="r_7501" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
+          ${replyStats(2, 2)}
+          ${htmlReply(7501, 1, 'alice', 'first')}
           <div id="r_7502" class="cell"><span class="no">2</span></div>
-          <div id="r_7503" class="cell"><span class="no">3</span><strong><a href="/member/carol">carol</a></strong><div class="reply_content">third</div></div>
+          ${htmlReply(7503, 3, 'carol', 'third')}
           <div id="r_invalid" class="cell"><span class="no">4</span><div class="reply_content"><p>&nbsp;</p></div></div>
           <div id="r_author" class="cell"><span class="no">5</span><strong><a href="/member/dave">dave</a></strong><div class="reply_content"><p>&nbsp;</p></div></div>
           <div id="r_image" class="cell"><span class="no">6</span><div class="reply_content"><img src="/static/reply.png"></div></div>
-        `
+        `,
+      [apiReply(7501, 'alice', '<p>first</p>'), apiReply(7503, 'carol', '<p>third</p>')]
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '820', fetcher });
     expect(topic).toMatchObject({
       replies: [
         expect.objectContaining({ commentId: 7501, floor: 1 }),
@@ -1246,24 +1203,22 @@ describe('Android local sources', () => {
     const refreshed = await firstV2exReplies('820', fetcher);
     expect(refreshed.items.map(({ floor }) => floor)).toEqual([1, 2, 3, 5, 6]);
     expect(refreshed).toMatchObject({ completeness: 'partial', totalCount: undefined });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=820&page=1'
-    );
+    expectNoReplyApi(fetcher, 820);
   });
 
   it('accepts a self-consistent V2EX commentCount-only reply snapshot', async () => {
     const fetcher = routeFetcher([
       ['/api/topics/show.json', topicResponse({ id: 821, title: 'V2EX commentCount reply snapshot', replies: 2 })],
       failingRoute('/api/replies/show.json', 'public replies API must not run'),
-      [
-        { exact: 'https://www.v2ex.com/t/821' },
-        html(`
+      originPage(
+        '/t/821',
+        `
           <script type="application/ld+json">{"commentCount":"3"}</script>
-          <div id="r_7601" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
-          <div id="r_7602" class="cell"><span class="no">2</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second</div></div>
-          <div id="r_7603" class="cell"><span class="no">3</span><strong><a href="/member/carol">carol</a></strong><div class="reply_content">third</div></div>
-        `)
-      ]
+          ${htmlReply(7601, 1, 'alice', 'first')}
+          ${htmlReply(7602, 2, 'bob', 'second')}
+          ${htmlReply(7603, 3, 'carol', 'third')}
+        `
+      )
     ]);
 
     const topic = await getTopic({ source: 'v2ex', id: '821', fetcher });
@@ -1274,75 +1229,44 @@ describe('Android local sources', () => {
   });
 
   it('keeps rows with conflicting V2EX declarations', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 822, title: 'V2EX conflicting reply declarations', replies: 2 }),
-      [],
-      'https://www.v2ex.com/t/822',
+    const { topic, fetcher } = await readOriginTopic(
+      { id: 822, title: 'V2EX conflicting reply declarations', replies: 2 },
       `
-          <script type="application/ld+json">
-            {"commentCount":3,"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":2}
-            ]}
-          </script>
-          <div id="r_7701" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
-          <div id="r_7702" class="cell"><span class="no">2</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second</div></div>
+          ${replyStats(2, 3)}
+          ${htmlReply(7701, 1, 'alice', 'first')}
+          ${htmlReply(7702, 2, 'bob', 'second')}
         `
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '822', fetcher });
     expect(topic.replies.map(({ floor }) => floor)).toEqual([1, 2]);
     expect(topic.replyHasMore).toBe(false);
     expect(topic.replyCount).toBe(2);
-    const replies = await getReplies({
-      source: 'v2ex',
-      id: '822',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: topic.replyCount,
-      fetcher
-    });
+    const replies = await firstV2exReplies('822', fetcher, topic.replyCount);
     expect(replies.items.map(({ floor }) => floor)).toEqual([1, 2]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: 2 });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=822&page=1'
-    );
+    expectNoReplyApi(fetcher, 822);
   });
 
   it('keeps a V2EX reply collection shorter than the declared count', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 816, title: 'V2EX reply race', replies: 3, content_rendered: '<p>detail body</p>' }),
-      [
-        { id: 8101, member: { username: 'alice' }, content_rendered: '<p>first</p>', created: 1780000100 },
-        { id: 8102, member: { username: 'bob' }, content_rendered: '<p>second</p>', created: 1780000200 }
-      ],
-      'https://www.v2ex.com/t/816',
+    const { topic, fetcher } = await readOriginTopic(
+      { id: 816, title: 'V2EX reply race', replies: 3, content_rendered: '<p>detail body</p>' },
       `
-          <script type="application/ld+json">
-            {"interactionStatistic":[
-              {"interactionType":"https://schema.org/ReplyAction","userInteractionCount":3}
-            ]}
-          </script>
-          <div id="r_8101" class="cell"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong><div class="reply_content">first</div></div>
-          <div id="r_8102" class="cell"><span class="no">2</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content">second</div></div>
-        `
+          ${replyStats(3)}
+          ${htmlReply(8101, 1, 'alice', 'first')}
+          ${htmlReply(8102, 2, 'bob', 'second')}
+        `,
+      [apiReply(8101, 'alice', '<p>first</p>', 1780000100), apiReply(8102, 'bob', '<p>second</p>', 1780000200)]
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '816', fetcher });
     expect(topic.replies.map(({ floor }) => floor)).toEqual([1, 2]);
     expect(topic.replyHasMore).toBe(false);
     const replies = await firstV2exReplies('816', fetcher);
     expect(replies.items.map(({ floor }) => floor)).toEqual([1, 2]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: 3 });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=816&page=1'
-    );
+    expectNoReplyApi(fetcher, 816);
   });
 
   it('keeps the V2EX thanks count when an icon attribute contains a quoted greater-than sign', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 815, title: 'V2EX quoted icon attribute', replies: 1 }),
-      [],
-      'https://www.v2ex.com/t/815',
+    const { topic } = await readOriginTopic(
+      { id: 815, title: 'V2EX quoted icon attribute', replies: 1 },
       `
           <div id="r_8015" class="cell">
             <span class="no">1</span>
@@ -1352,20 +1276,14 @@ describe('Android local sources', () => {
         `
     );
 
-    const topic = await getTopic({ source: 'v2ex', id: '815', fetcher });
-
     expect(topic.replies[0]).toMatchObject({ commentId: 8015, thanksCount: 2 });
   });
 
   it('ignores malformed V2EX reply target links without dropping replies', async () => {
-    const fetcher = v2exTopicPages(
-      topicResponse({ id: 814, title: 'V2EX malformed reply target', replies: 1 }),
-      [],
-      'https://www.v2ex.com/t/814',
+    const { topic } = await readOriginTopic(
+      { id: 814, title: 'V2EX malformed reply target', replies: 1 },
       '<div id="r_8001" class="cell"><span class="no">1</span><div class="reply_content">@<a href="/member/%E0%A4%A">bad</a> reply</div></div>'
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '814', fetcher });
 
     expect(topic.replies[0]).toMatchObject({ commentId: 8001, floor: 1 });
     expect(topic.replies[0].replyTarget).toBeUndefined();
@@ -1375,23 +1293,18 @@ describe('Android local sources', () => {
     const fetcher = routeFetcher([
       [
         '/api/topics/show.json',
-        jsonResponse([
-          {
-            id: 811,
-            title: 'V2EX fallback detail',
-            url: 'https://www.v2ex.com/t/811',
-            created: 1780000000,
-            replies: 2,
-            node: { name: 'create', title: '分享创造' },
-            member: { username: 'neo' },
-            content_rendered: '<p>detail body</p>'
-          }
-        ])
+        topicResponse({
+          id: 811,
+          title: 'V2EX fallback detail',
+          replies: 2,
+          node: { name: 'create', title: '分享创造' },
+          content_rendered: '<p>detail body</p>'
+        })
       ],
       failingRoute('/api/replies/show.json', '请求超时，请稍后重试'),
-      [
-        { exact: 'https://www.v2ex.com/t/811' },
-        html(`
+      originPage(
+        '/t/811',
+        `
           <div id="r_7101" class="cell">
             <img class="avatar" src="//cdn.v2ex.com/a.png" />
             <span class="no">1</span>
@@ -1407,8 +1320,8 @@ describe('Android local sources', () => {
             <span class="small">3 thanks</span>
             <div class="reply_content">@<a href="/member/alice">alice</a> second html reply</div>
           </div>
-        `)
-      ]
+        `
+      )
     ]);
 
     const topic = await getTopic({ source: 'v2ex', id: '811', fetcher });
@@ -1433,9 +1346,7 @@ describe('Android local sources', () => {
       parserVariant: 'html-topic-fallback',
       partialErrorCount: 0
     });
-    expect(fetcher.mock.calls.map(([input]) => input)).not.toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=811&page=1'
-    );
+    expectNoReplyApi(fetcher, 811);
   });
 
   it.each([
@@ -1451,13 +1362,21 @@ describe('Android local sources', () => {
         const response =
           path === '/api/topics/show.json'
             ? topicResponse({ id: 812, title: 'Topic', replies: 1 })
-            : jsonResponse([{ id: 7201, member: { username: 'other' }, content_rendered: '<p>other reply</p>' }]);
+            : jsonResponse([apiReply(7201, 'other', '<p>other reply</p>')]);
         return withResponseUrl(
           response,
           path === '/api/' + resource + '/show.json' ? 'https://www.v2ex.com' + path + '?' + query : url
         );
       });
-      const gateway = createReadGateway({ anonymousFetcher, fetcher: vi.fn(), nodeSeekUserAgent: () => '' });
+      const gateway = createReadGateway({
+        ...inactiveReadingDependencies(),
+        onSessionExpired: () => undefined,
+        requestAccountRecheck: () => undefined,
+        pendingLinuxDoReadRecheck: () => undefined,
+        anonymousFetcher,
+        fetcher: vi.fn(),
+        nodeSeekUserAgent: () => ''
+      });
       await expect(
         gateway.getReplies({ source: 'v2ex', id: '812', order: 'oldest', position: { kind: 'start' } })
       ).rejects.toThrow('主题与请求不符');
@@ -1489,103 +1408,51 @@ describe('Android local sources', () => {
   });
 
   it('falls back to the V2EX replies API only after the origin HTML request fails', async () => {
-    const fetcher = unavailableTopicPage(
-      {
-        id: 812,
-        title: 'V2EX API fallback detail',
-        replies: 2,
-        content_rendered: '<p>detail body</p>'
-      },
+    const replies = await readFallbackReplies(
+      { id: 812, title: 'V2EX API fallback detail', replies: 2, content_rendered: '<p>detail body</p>' },
       [
-        {
-          id: 7201,
-          member: { username: 'alice' },
-          content_rendered: '<p>first API reply</p>',
-          created: 1780000100
-        },
-        {
-          id: 7202,
-          member: { username: 'bob' },
-          content_rendered: '<p>second API reply</p>',
-          created: 1780000200
-        }
-      ]
+        apiReply(7201, 'alice', '<p>first API reply</p>', 1780000100),
+        apiReply(7202, 'bob', '<p>second API reply</p>', 1780000200)
+      ],
+      { parserVariant: 'api-topic-fallback', replyCount: 2 }
     );
-
-    const topic = await getTopic({ source: 'v2ex', id: '812', fetcher });
-
-    expect(topic).toMatchObject({ replies: [], replyHasMore: false });
-    expect(topic.replyCount).toBe(2);
-
-    const replies = await firstV2exReplies('812', fetcher);
 
     expect(replies.totalCount).toBe(2);
     expect(replies.items.map(({ author, commentId, floor }) => ({ author, commentId, floor }))).toEqual([
       { author: 'alice', commentId: 7201, floor: undefined },
       { author: 'bob', commentId: 7202, floor: undefined }
     ]);
-    expect(sourceDiagnosticSummary(replies)).toMatchObject({
-      parserVariant: 'api-topic-fallback',
-      partialErrorCount: 1
-    });
-    expect(fetcher.mock.calls.map(([input]) => input)).toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=812&page=1'
-    );
   });
 
   it('confirms an empty V2EX API fallback after the origin HTML request fails', async () => {
-    const fetcher = unavailableTopicPage({ id: 818, title: 'V2EX empty API fallback', replies: 0 }, []);
-
-    const topic = await getTopic({ source: 'v2ex', id: '818', fetcher });
-
-    expect(topic).toMatchObject({ replies: [], replyHasMore: false });
-    expect(topic.replyCount).toBe(0);
-
-    const replies = await firstV2exReplies('818', fetcher);
-
-    expect(replies).toMatchObject({ totalCount: 0, items: [], hasMore: false, nextPage: null });
-    expect(sourceDiagnosticSummary(replies)).toMatchObject({
+    const replies = await readFallbackReplies({ id: 818, title: 'V2EX empty API fallback', replies: 0 }, [], {
       parserVariant: 'api-topic-fallback',
-      partialErrorCount: 1
+      replyCount: 0
     });
-    expect(fetcher.mock.calls.map(([input]) => input)).toContain(
-      'https://www.v2ex.com/api/replies/show.json?topic_id=818&page=1'
-    );
+    expect(replies).toMatchObject({ totalCount: 0, items: [], hasMore: false, nextPage: null });
   });
 
   it('keeps a nonempty V2EX API fallback against a stale zero count', async () => {
-    const fetcher = unavailableTopicPage({ id: 823, title: 'V2EX stale zero topic count', replies: 0 }, [
-      { id: 7801, member: { username: 'alice' }, content_rendered: '<p>newer reply</p>' }
-    ]);
-
-    const topic = await getTopic({ source: 'v2ex', id: '823', fetcher });
-    expect(topic).toMatchObject({ replies: [], replyHasMore: false });
-    const replies = await firstV2exReplies('823', fetcher);
+    const replies = await readFallbackReplies(
+      { id: 823, title: 'V2EX stale zero topic count', replies: 0 },
+      [apiReply(7801, 'alice', '<p>newer reply</p>')],
+      { parserVariant: 'api-topic-partial', replyCount: 0 }
+    );
     expect(replies.items.map(({ commentId }) => commentId)).toEqual([7801]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: undefined });
   });
 
   it('keeps usable HTML rows when a stale API count says empty', async () => {
-    const fetcher = routeFetcher([
-      [
-        '/api/topics/show.json',
-        topicResponse({ id: 819, title: 'V2EX empty API fallback with legacy HTML', replies: 0 })
-      ],
-      [
-        { exact: 'https://www.v2ex.com/t/819' },
-        html(`
+    const { topic, fetcher } = await readOriginTopic(
+      { id: 819, title: 'V2EX empty API fallback with legacy HTML', replies: 0 },
+      `
           <div id="r_7401" class="cell">
             <span class="no">1</span>
             <strong><a href="/member/alice">alice</a></strong>
             <div class="reply_content">unproven HTML reply</div>
           </div>
-        `)
-      ],
-      ['/api/replies/show.json', jsonResponse([])],
-      unexpectedRoute()
-    ]);
-
-    const topic = await getTopic({ source: 'v2ex', id: '819', fetcher });
+        `
+    );
 
     expect(topic.replies.map(({ floor }) => floor)).toEqual([1]);
     expect(topic).toMatchObject({ replyHasMore: false, replyNextPage: null });
@@ -1604,14 +1471,11 @@ describe('Android local sources', () => {
   });
 
   it('keeps an incomplete V2EX replies API fallback', async () => {
-    const fetcher = unavailableTopicPage({ id: 813, title: 'V2EX incomplete API fallback', replies: 3 }, [
-      { id: 7301, member: { username: 'alice' }, content_rendered: '<p>first</p>' },
-      { id: 7302, member: { username: 'bob' }, content_rendered: '<p>second</p>' }
-    ]);
-
-    const topic = await getTopic({ source: 'v2ex', id: '813', fetcher });
-    expect(topic).toMatchObject({ replies: [], replyHasMore: false });
-    const replies = await firstV2exReplies('813', fetcher);
+    const replies = await readFallbackReplies(
+      { id: 813, title: 'V2EX incomplete API fallback', replies: 3 },
+      [apiReply(7301, 'alice', '<p>first</p>'), apiReply(7302, 'bob', '<p>second</p>')],
+      { parserVariant: 'api-topic-partial', replyCount: 3 }
+    );
     expect(replies.items.map(({ floor }) => floor)).toEqual([undefined, undefined]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: 3 });
   });
@@ -1646,7 +1510,7 @@ describe('Android local sources', () => {
 
   it('drops an empty API record without declaring the remaining row complete', async () => {
     const fetcher = unavailableTopicPage({ id: 824, title: 'V2EX malformed API reply', replies: 2 }, [
-      { id: 7901, member: { username: 'alice' }, content_rendered: '<p>usable</p>' },
+      apiReply(7901, 'alice', '<p>usable</p>'),
       {}
     ]);
 
@@ -1660,7 +1524,7 @@ describe('Android local sources', () => {
 
   it('keeps identified empty and image-only API replies', async () => {
     const fetcher = unavailableTopicPage({ id: 826, title: 'V2EX empty markup reply', replies: 4 }, [
-      { id: 7961, member: { username: 'alice' }, content_rendered: '<p>usable</p>' },
+      apiReply(7961, 'alice', '<p>usable</p>'),
       { id: 7962, content_rendered: '<p>   </p>' },
       { id: 7963, content_rendered: '<p>&nbsp;</p>' },
       { id: 7964, content_rendered: '<p><img src="/static/reply.png"></p>' }
@@ -1680,16 +1544,16 @@ describe('Android local sources', () => {
   it('keeps usable HTML rows when the topic API fallback fails', async () => {
     const fetcher = routeFetcher([
       failingRoute('/api/topics/show.json', 'topic API unavailable'),
-      [
-        { exact: 'https://www.v2ex.com/t/825' },
-        html(`
+      originPage(
+        '/t/825',
+        `
           <div id="r_7951" class="cell">
             <span class="no">1</span>
             <strong><a href="/member/alice">alice</a></strong>
             <div class="reply_content">usable HTML reply</div>
           </div>
-        `)
-      ],
+        `
+      ),
       failingRoute('/api/replies/show.json', 'replies API must not run')
     ]);
 
@@ -1703,15 +1567,15 @@ describe('Android local sources', () => {
 
   it('keeps V2EX all feed pagination open through the recent HTML list', async () => {
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/?tab=all' },
-        html(`
+      originPage(
+        '/?tab=all',
+        `
           <div class="cell item"><a class="topic-link" href="/t/501#reply0">V2EX all first</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:05:00 +08:00"></span></div>
           <div class="cell item"><a class="topic-link" href="/t/500#reply0">V2EX all second</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:04:00 +08:00"></span></div>
           <div class="cell item"><a class="topic-link" href="/t/499#reply0">V2EX all third</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:03:00 +08:00"></span></div>
           <a href="/recent">更多新主题</a>
-        `)
-      ],
+        `
+      ),
       [
         '/recent?p=1',
         html(`
@@ -1737,52 +1601,30 @@ describe('Android local sources', () => {
   });
 
   it('does not skip V2EX recent items after the all tab default page', async () => {
-    const item = (id: number, title: string, time: string) => `
+    function rows(first: number, title: string, hour: string, minute: number) {
+      return Array.from({ length: 20 }, (_, index) => {
+        const id = first - index;
+        const time = hour + ':' + String(minute - index).padStart(2, '0') + ':00';
+        return `
       <div class="cell item">
-        <a class="topic-link" href="/t/${id}#reply0">${title}</a>
+        <a class="topic-link" href="/t/${id}#reply0">${title} ${index}</a>
         <a class="node" href="/go/create">分享创造</a>
         <strong><a href="/member/neo">neo</a></strong>
         <span title="${time} +08:00"></span>
       </div>
     `;
+      }).join('');
+    }
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/?tab=all' },
-        html(
-          `${Array.from({ length: 20 }, (_, index) => item(900 - index, `all ${index}`, `2026-05-20 00:${String(59 - index).padStart(2, '0')}:00`)).join('')}<a href="/recent">更多新主题</a>`
-        )
-      ],
-      [
-        { exact: 'https://www.v2ex.com/recent?p=1' },
-        html(
-          `${Array.from({ length: 20 }, (_, index) => item(850 - index, `recent p1 ${index}`, `2026-05-20 00:${String(39 - index).padStart(2, '0')}:00`)).join('')}<a href="/recent?p=2">下一页</a>`
-        )
-      ],
-      [
-        { exact: 'https://www.v2ex.com/recent?p=2' },
-        html(
-          `${Array.from({ length: 20 }, (_, index) => item(800 - index, `recent p2 ${index}`, `2026-05-19 23:${String(59 - index).padStart(2, '0')}:00`)).join('')}<a href="/recent?p=3">下一页</a>`
-        )
-      ],
-      [
-        { exact: 'https://www.v2ex.com/recent?p=3' },
-        html(
-          Array.from({ length: 20 }, (_, index) =>
-            item(700 - index, `recent p3 ${index}`, `2026-05-19 22:${String(59 - index).padStart(2, '0')}:00`)
-          ).join('')
-        )
-      ],
+      originPage('/?tab=all', rows(900, 'all', '2026-05-20 00', 59) + '<a href="/recent">更多新主题</a>'),
+      originPage('/recent?p=1', rows(850, 'recent p1', '2026-05-20 00', 39) + '<a href="/recent?p=2">下一页</a>'),
+      originPage('/recent?p=2', rows(800, 'recent p2', '2026-05-19 23', 59) + '<a href="/recent?p=3">下一页</a>'),
+      originPage('/recent?p=3', rows(700, 'recent p3', '2026-05-19 22', 59)),
       unexpectedRoute()
     ]);
-
-    const first = await getFeed({ source: 'v2ex', limit: 30, fetcher });
-    const second = await getFeed({
-      source: 'v2ex',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 30,
-      fetcher
-    });
+    const input = { source: 'v2ex' as const, limit: 30, fetcher };
+    const first = await getFeed(input);
+    const second = await getFeed({ ...input, ...feedCursor(first, 2) });
 
     expect(first.items).toHaveLength(20);
     expect(second.items.map((topic) => topic.id).slice(0, 3)).toEqual(['850', '849', '848']);
@@ -1793,18 +1635,7 @@ describe('Android local sources', () => {
     const fetcher = vi.fn(async () =>
       jsonResponse({
         total: 1,
-        hits: [
-          {
-            _source: {
-              id: 934576,
-              title: 'GPT search result',
-              member: 'neo',
-              created: '2026-05-20T00:00:00',
-              replies: 2
-            },
-            highlight: { title: ['GPT search result'] }
-          }
-        ]
+        hits: [{ _source: searchSource(934576, 'GPT search result', 2), highlight: { title: ['GPT search result'] } }]
       })
     );
 
@@ -1903,24 +1734,11 @@ describe('Android local sources', () => {
 
   it('passes V2EX search pages through SOV2EX offsets', async () => {
     const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      const from = url.searchParams.get('from');
-      return jsonResponse({
-        hits: {
-          total: { value: 2 },
-          hits: [
-            {
-              _source: {
-                id: from === '0' ? 934576 : 934577,
-                title: from === '0' ? 'GPT first V2EX result' : 'GPT second V2EX result',
-                member: 'neo',
-                created: '2026-05-20T00:00:00',
-                replies: 2
-              }
-            }
-          ]
-        }
-      });
+      const first = new URL(input).searchParams.get('from') === '0';
+      const _source = first
+        ? searchSource(934576, 'GPT first V2EX result', 2)
+        : searchSource(934577, 'GPT second V2EX result', 2);
+      return jsonResponse({ hits: { total: { value: 2 }, hits: [{ _source }] } });
     });
 
     const first = await searchTopics({ source: 'v2ex', query: 'gpt', limit: 1, fetcher });
@@ -1934,6 +1752,13 @@ describe('Android local sources', () => {
     expectIncludes(calls, 'from=1', 'sort=sumup', 'version=1.0.1');
   });
 
+  function searchWindow(total: number, from: number, size: number) {
+    const hits = Array.from({ length: size }, (_, index) => ({
+      _source: { id: from + index + 1, title: 'match', member: 'alice', created: '2026-09-01T00:00:00Z' }
+    }));
+    return jsonResponse({ total, hits });
+  }
+
   it.each([1000, 1250])('consumes the final SOV2EX window and stops at its depth limit (total %s)', async (total) => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
@@ -1941,12 +1766,7 @@ describe('Android local sources', () => {
       const size = Number(url.searchParams.get('size'));
       // Official handler.go permits size <= 50 and from + size <= 1000.
       if (size > 50 || from + size > 1000) return Response.json({ message: 'too deep paging' }, { status: 400 });
-      return jsonResponse({
-        total,
-        hits: Array.from({ length: size }, (_, index) => ({
-          _source: { id: from + index + 1, title: 'match', member: 'alice', created: '2026-09-01T00:00:00Z' }
-        }))
-      });
+      return searchWindow(total, from, size);
     });
     const read = (page: number) => searchTopics({ source: 'v2ex', query: 'match', limit: 30, page, fetcher });
     const beforeLast = await read(33);
@@ -1966,12 +1786,7 @@ describe('Android local sources', () => {
       const from = Number(url.searchParams.get('from'));
       const size = Number(url.searchParams.get('size'));
       if (size > 50) return Response.json({ message: 'size too large' }, { status: 400 });
-      return jsonResponse({
-        total: 100,
-        hits: Array.from({ length: Math.min(size, 100 - from) }, (_, index) => ({
-          _source: { id: from + index + 1, title: 'match', member: 'alice', created: '2026-09-01T00:00:00Z' }
-        }))
-      });
+      return searchWindow(100, from, Math.min(size, 100 - from));
     });
     const first = await searchTopics({ source: 'v2ex', query: 'match', limit: 90, fetcher });
     expect(first.nextPage).toBe(2);
@@ -1984,15 +1799,13 @@ describe('Android local sources', () => {
   });
 
   it('passes V2EX relevance and time sorting through real SOV2EX parameters', async () => {
-    const fetcher = vi.fn(async () => jsonResponse({ hits: [] }));
+    const fetcher = vi.fn<Fetcher>(async () => jsonResponse({ hits: [] }));
 
     await searchTopics({ source: 'v2ex', query: 'gpt', sort: 'relevance', fetcher });
     await searchTopics({ source: 'v2ex', query: 'gpt', sort: 'time', fetcher });
 
     expect(fetcher.mock.calls.length).toBe(2);
-    const calls = fetcher.mock.calls as unknown as [string, unknown?][];
-    const relevanceCall = calls[0];
-    const timeCall = calls[1];
+    const [relevanceCall, timeCall] = fetcher.mock.calls;
     expect(relevanceCall).toBeTruthy();
     expect(timeCall).toBeTruthy();
     const relevanceUrl = new URL(relevanceCall?.[0] || '');
@@ -2006,7 +1819,7 @@ describe('Android local sources', () => {
   it('passes V2EX site filters through real SOV2EX parameters', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-11T10:00:00+08:00'));
-    const fetcher = vi.fn(async () => jsonResponse({ hits: [] }));
+    const fetcher = vi.fn<Fetcher>(async () => jsonResponse({ hits: [] }));
     try {
       await searchTopics({
         source: 'v2ex',
@@ -2025,7 +1838,7 @@ describe('Android local sources', () => {
       vi.useRealTimers();
     }
 
-    const url = new URL((fetcher.mock.calls as unknown as [string][])[0]?.[0] || '');
+    const url = new URL(fetcher.mock.calls[0]?.[0] || '');
     expect(url.searchParams.get('sort')).toBe('created');
     expect(url.searchParams.get('order')).toBe('0');
     expect(url.searchParams.get('node')).toBe('qna');
@@ -2036,9 +1849,9 @@ describe('Android local sources', () => {
 
   it('keeps createdAt unknown on replied V2EX HTML rows while preserving 0-reply createdAt and user-topic order (#29)', async () => {
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/?tab=all' },
-        html(`
+      originPage(
+        '/?tab=all',
+        `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/1262664#reply55">Replied desktop row</a></span>
             <span class="topic_info">
@@ -2057,11 +1870,11 @@ describe('Android local sources', () => {
               <span title="2026-12-07 18:34:27 +08:00">3 mins ago</span>
             </span>
           </div>
-        `)
-      ],
-      [
-        { exact: 'https://www.v2ex.com/member/danbai/topics' },
-        html(`
+        `
+      ),
+      originPage(
+        '/member/danbai/topics',
+        `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/1214608#reply177">Newer created topic</a></span>
             <span class="topic_info"><a class="node" href="/go/survey">调查</a> • <strong><a href="/member/danbai">danbai</a></strong> • <span title="2026-05-25 02:10:57 +08:00">10h ago</span> • 最后回复来自 <strong><a href="/member/x">x</a></strong></span>
@@ -2076,8 +1889,8 @@ describe('Android local sources', () => {
             <span class="item_title"><a class="topic-link" href="/t/1210000#reply0">Oldest zero-reply topic</a></span>
             <span class="topic_info"><a class="node" href="/go/qna">问与答</a> • <strong><a href="/member/danbai">danbai</a></strong> • <span title="2026-05-01 08:00:00 +08:00">34 days ago</span></span>
           </div>
-        `)
-      ]
+        `
+      )
     ]);
 
     const feed = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
@@ -2100,10 +1913,10 @@ describe('Android local sources', () => {
       fetcher
     });
     // Must preserve V2EX origin creation order instead of letting last_touched or 0-reply createdAt reorder items
-    expect(userTopics.topics.map((item) => item.id)).toEqual(['1214608', '1212849', '1210000']);
-    expect(userTopics.topics[0]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-24T18:10:57.000Z' });
-    expect(userTopics.topics[1]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-25T04:28:22.000Z' });
-    expect(userTopics.topics[2]).toMatchObject({
+    expect(userTopics.items.map((item) => item.id)).toEqual(['1214608', '1212849', '1210000']);
+    expect(userTopics.items[0]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-24T18:10:57.000Z' });
+    expect(userTopics.items[1]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-25T04:28:22.000Z' });
+    expect(userTopics.items[2]).toMatchObject({
       createdAt: '2026-05-01T00:00:00.000Z',
       lastReplyAt: '2026-05-01T00:00:00.000Z'
     });
@@ -2111,9 +1924,9 @@ describe('Android local sources', () => {
 
   it('parses trailing date in live V2EX .dock_area and avoids polluting category when node link is absent (#30, P3-VX-1)', async () => {
     const fetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/member/danbai/replies' },
-        html(`
+      originPage(
+        '/member/danbai/replies',
+        `
           <div class="dock_area">
             <table><tr><td class="flex-one-row">
               <span class="gray">回复了 qmjcxm 创建的主题 <span class="chevron">›</span> <a href="/t/1259869#reply20">真实回复标题</a></span>
@@ -2122,8 +1935,8 @@ describe('Android local sources', () => {
           </div>
           <div class="inner"><div class="reply_content">具体回复正文</div></div>
           <input type="button" value="下一页 ›" onclick="location.href = '/member/danbai/replies?p=2';" />
-        `)
-      ]
+        `
+      )
     ]);
 
     const result = await getUserReplies({
@@ -2132,16 +1945,15 @@ describe('Android local sources', () => {
       fetcher
     });
 
-    expect(result.replies?.[0]).toMatchObject({
+    expect(result.items?.[0]).toMatchObject({
       topicId: '1259869',
       topicTitle: '真实回复标题',
       displayTimeText: '11 月 26 日',
       excerpt: '具体回复正文'
     });
-    expect(result.replies?.[0]?.createdAt).toBeUndefined();
-    expect(result.replies?.[0]?.category).toBeUndefined();
-    expect(result.hasMoreReplies).toBe(true);
-    expect(result.nextRepliesCursor).toBe('2');
+    expect(result.items?.[0]?.createdAt).toBeUndefined();
+    expect(result.items?.[0]?.category).toBeUndefined();
+    expect(result.nextCursor).toBe('2');
   });
 
   it('recognizes V2EX HTTP 404 Object Not Found for missing users and populates joinedAt from created (#31, P3-VX-3)', async () => {
@@ -2177,6 +1989,17 @@ describe('Android local sources', () => {
     });
   });
 
+  function readNeoAtomTopics(entries: string) {
+    return getUserTopics({
+      source: 'v2ex',
+      profile: testForumUser('v2ex', 'neo', 'neo'),
+      fetcher: async (url) => {
+        if (url.endsWith('/member/neo/topics')) throw new Error('HTML down');
+        return new Response(`<feed xmlns="http://www.w3.org/2005/Atom">${entries}</feed>`);
+      }
+    });
+  }
+
   it('keeps V2EX HTML and Atom replyCount undefined when absent instead of coercing to 0 (#32)', async () => {
     const htmlFeed = await getFeed({
       source: 'v2ex',
@@ -2190,21 +2013,12 @@ describe('Android local sources', () => {
     expect(htmlFeed.items[0]?.replyCount).toBeUndefined();
     expect(htmlFeed.items[1]?.replyCount).toBe(0);
 
-    const atomTopics = await getUserTopics({
-      source: 'v2ex',
-      profile: testForumUser('v2ex', 'neo', 'neo'),
-      fetcher: async (url) => {
-        if (url.endsWith('/member/neo/topics')) throw new Error('HTML down');
-        return new Response(
-          '<feed xmlns="http://www.w3.org/2005/Atom">' +
-            '<entry><title>No hash</title><link href="https://www.v2ex.com/t/101"/></entry>' +
-            '<entry><title>Zero hash</title><link href="https://www.v2ex.com/t/102#reply0"/></entry>' +
-            '</feed>'
-        );
-      }
-    });
-    expect(atomTopics.topics.find((t) => t.id === '101')?.replyCount).toBeUndefined();
-    expect(atomTopics.topics.find((t) => t.id === '102')?.replyCount).toBe(0);
+    const atomTopics = await readNeoAtomTopics(
+      '<entry><title>No hash</title><link href="https://www.v2ex.com/t/101"/></entry>' +
+        '<entry><title>Zero hash</title><link href="https://www.v2ex.com/t/102#reply0"/></entry>'
+    );
+    expect(atomTopics.items.find((t) => t.id === '101')?.replyCount).toBeUndefined();
+    expect(atomTopics.items.find((t) => t.id === '102')?.replyCount).toBe(0);
   });
 
   it('delivers all remaining local /?tab=all items without advancing to /recent when hasRecentLink is false (#34)', async () => {
@@ -2212,24 +2026,15 @@ describe('Android local sources', () => {
     const rows = ids
       .map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}#reply0">主题 ${id}</a></div>`)
       .join('');
-    const fetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=all',
-      `<div id="Main"><div class="box">${rows}</div></div>`
-    );
-
-    const first = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
+    const body = `<div id="Main"><div class="box">${rows}</div></div>`;
+    const fetcher = onlyHtmlPage('/?tab=all', body);
+    const input = { source: 'v2ex', feedFilter: 'all', limit: 30, fetcher } as const;
+    const first = await getFeed(input);
     expect(first.items.map((item) => item.id)).toEqual(ids.slice(0, 30));
     expect(first.hasMore).toBe(true);
     expect(first.nextPage).toBe(1);
 
-    const tail = await getFeed({
-      source: 'v2ex',
-      feedFilter: 'all',
-      limit: 30,
-      fetcher,
-      page: first.nextPage ?? undefined,
-      cursor: first.nextCursor ?? undefined
-    });
+    const tail = await getFeed({ ...input, ...feedCursor(first) });
     expect(tail.items.map((item) => item.id)).toEqual(ids.slice(30));
     expect(tail.hasMore).toBe(false);
     expect(tail.nextPage).toBeNull();
@@ -2237,21 +2042,12 @@ describe('Android local sources', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
 
     // Also verify aggregate 'all' feed drains the local buffer and never fetches /recent
-    const aggFetcher = onlyHtmlPage(
-      'https://www.v2ex.com/?tab=all',
-      `<div id="Main"><div class="box">${rows}</div></div>`
-    );
-    const agg1 = await getFeed({ source: 'all', includedSources: ['v2ex'], limit: 30, fetcher: aggFetcher });
+    const aggFetcher = onlyHtmlPage('/?tab=all', body);
+    const aggregate = { source: 'all', includedSources: ['v2ex'], limit: 30, fetcher: aggFetcher } as const;
+    const agg1 = await getFeed(aggregate);
     expect(agg1.items).toHaveLength(30);
     expect(agg1.hasMore).toBe(true);
-    const agg2 = await getFeed({
-      source: 'all',
-      includedSources: ['v2ex'],
-      limit: 30,
-      page: agg1.nextPage ?? 2,
-      cursor: agg1.nextCursor ?? undefined,
-      fetcher: aggFetcher
-    });
+    const agg2 = await getFeed({ ...aggregate, ...feedCursor(agg1, 2) });
     expect(agg2.items).toHaveLength(5);
     expect(agg2.hasMore).toBe(false);
     expect(aggFetcher).toHaveBeenCalledTimes(1);
@@ -2264,22 +2060,16 @@ describe('Android local sources', () => {
     const makeRows = (ids: string[]) =>
       ids.map((id) => `<div class="cell"><a class="topic-link" href="/t/${id}#reply0">Node ${id}</a></div>`).join('');
     const nodeFetcher = routeFetcher([
-      [{ exact: 'https://www.v2ex.com/go/create?p=1' }, html(`${makeRows(page1Ids)}<a href="/go/create?p=2">2</a>`)],
-      [{ exact: 'https://www.v2ex.com/go/create?p=2' }, html(`${makeRows(page2Ids)}<a href="/go/create?p=3">3</a>`)],
-      [{ exact: 'https://www.v2ex.com/go/create?p=3' }, html(makeRows(page3Ids))]
+      originPage('/go/create?p=1', `${makeRows(page1Ids)}<a href="/go/create?p=2">2</a>`),
+      originPage('/go/create?p=2', `${makeRows(page2Ids)}<a href="/go/create?p=3">3</a>`),
+      originPage('/go/create?p=3', makeRows(page3Ids))
     ]);
 
-    const first = await getFeed({ source: 'v2ex', category: 'create', limit: 30, fetcher: nodeFetcher });
+    const input = { source: 'v2ex', category: 'create', limit: 30, fetcher: nodeFetcher } as const;
+    const first = await getFeed(input);
     expect(first.items.map((item) => item.id)).toEqual([...page1Ids, ...page2Ids].slice(0, 30));
     expect(first.hasMore).toBe(true);
-    const second = await getFeed({
-      source: 'v2ex',
-      category: 'create',
-      limit: 30,
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      fetcher: nodeFetcher
-    });
+    const second = await getFeed({ ...input, ...feedCursor(first, 2) });
     expect([...first.items, ...second.items].map((item) => item.id)).toEqual([...page1Ids, ...page2Ids, ...page3Ids]);
     expect(second.hasMore).toBe(false);
 
@@ -2294,35 +2084,26 @@ describe('Android local sources', () => {
             .join('') + '<div class="ps_container"><a href="/member/neo/topics?p=2">2</a></div>'
         )
     });
-    expect(htmlTopics.topics).toHaveLength(35);
-    expect(htmlTopics.nextTopicsCursor).toBe('2');
+    expect(htmlTopics.items).toHaveLength(35);
+    expect(htmlTopics.nextCursor).toBe('2');
 
-    const atomTopics = await getUserTopics({
-      source: 'v2ex',
-      profile: testForumUser('v2ex', 'neo', 'neo'),
-      fetcher: async (url) => {
-        if (url.endsWith('/member/neo/topics')) throw new Error('HTML down');
-        return new Response(
-          '<feed xmlns="http://www.w3.org/2005/Atom">' +
-            memberIds
-              .map(
-                (id, idx) =>
-                  `<entry><title>Atom ${id}</title><link href="https://www.v2ex.com/t/${id}#reply0"/>` +
-                  `<published>2026-05-${String(31 - Math.floor(idx / 2)).padStart(2, '0')}T0${idx % 2}:00:00Z</published></entry>`
-              )
-              .join('') +
-            '</feed>'
-        );
-      }
-    });
-    expect(atomTopics.topics).toHaveLength(35);
+    const atomTopics = await readNeoAtomTopics(
+      memberIds
+        .map(
+          (id, idx) =>
+            `<entry><title>Atom ${id}</title><link href="https://www.v2ex.com/t/${id}#reply0"/>` +
+            `<published>2026-05-${String(31 - Math.floor(idx / 2)).padStart(2, '0')}T0${idx % 2}:00:00Z</published></entry>`
+        )
+        .join('')
+    );
+    expect(atomTopics.items).toHaveLength(35);
   });
 
   it('handles V2EX mobile HTML pagination, timestamps, appends, and node metadata cleanly (P3-VX-1)', async () => {
     const mobileFetcher = routeFetcher([
-      [
-        { exact: 'https://www.v2ex.com/recent?p=1' },
-        html(`
+      originPage(
+        '/recent?p=1',
+        `
           <div class="cell item">
             <span class="item_title"><a class="topic-link" href="/t/1262664#reply55">Mobile replied</a></span>
             <span class="small fade">Just Now • Lastly replied by <strong><a href="/member/huage">huage</a></strong></span>
@@ -2333,35 +2114,32 @@ describe('Android local sources', () => {
             <span class="small fade">3 mins ago</span>
           </div>
           <input type="button" value="下一页 ›" onclick="location.href = '/recent?p=2';" />
-        `)
-      ],
-      [
-        { exact: 'https://www.v2ex.com/go/programmer?p=1' },
-        html(`
+        `
+      ),
+      originPage(
+        '/go/programmer?p=1',
+        `
           <div class="cell">
             <span class="item_title"><a class="topic-link" href="/t/1262900#reply0">Mobile node row</a></span>
             <span class="small fade"><strong>WooooW</strong> • 233 characters • 2964 views</span>
           </div>
           <input type="button" value="Next Page ›" onclick="location.href = '/go/programmer?p=2';" />
-        `)
-      ],
+        `
+      ),
       [
         { exact: 'https://www.v2ex.com/api/topics/show.json?id=1262643' },
-        jsonResponse([
-          {
-            id: 1262643,
-            title: 'Mobile append topic',
-            url: 'https://www.v2ex.com/t/1262643',
-            created: 1796610506,
-            replies: 1,
-            member: { username: 'alice' },
-            content_rendered: '<p>body</p>'
-          }
-        ])
+        topicResponse({
+          id: 1262643,
+          title: 'Mobile append topic',
+          created: 1796610506,
+          replies: 1,
+          member: { username: 'alice' },
+          content_rendered: '<p>body</p>'
+        })
       ],
-      [
-        { exact: 'https://www.v2ex.com/t/1262643' },
-        html(`
+      originPage(
+        '/t/1262643',
+        `
           <script type="application/ld+json">{"commentCount":1}</script>
           <div class="subtle">
             <span class="fade">Supplement 1 · 1 小时 45 分钟前</span>
@@ -2373,8 +2151,8 @@ describe('Android local sources', () => {
             <span class="fade small">8h 2m ago</span>
             <div class="reply_content">mobile reply</div>
           </div>
-        `)
-      ]
+        `
+      )
     ]);
 
     const recent = await getFeed({ source: 'v2ex', feedFilter: 'latest', limit: 30, fetcher: mobileFetcher });

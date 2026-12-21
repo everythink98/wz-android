@@ -28,6 +28,19 @@ function createRequest(id: number, overrides: Partial<BrowserFetchQueueRequest> 
   };
 }
 
+function queuePair(stopLoading: () => void = vi.fn(), abortSignal?: AbortSignal) {
+  const active = createRequest(1, { abortSignal });
+  const queued = createRequest(2);
+  const queue = createQueue({ stopLoading });
+  queue.enqueue(active);
+  queue.enqueue(queued);
+  return { queue, active, queued, stopLoading };
+}
+
+function expectRejected(request: BrowserFetchQueueRequest, message: string) {
+  expect(request.reject, `request ${request.id}`).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message }));
+}
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -67,14 +80,17 @@ describe('browser fetch queue', () => {
   });
 
   it('handles document errors but ignores static resources and off-site frames', () => {
-    const allowed = (url: string) => new URL(url).hostname === 'linux.do';
+    const handles = (url: string) =>
+      shouldHandleBrowserHttpError(
+        'https://linux.do/t/42',
+        url,
+        (candidate) => new URL(candidate).hostname === 'linux.do'
+      );
 
-    expect(shouldHandleBrowserHttpError('https://linux.do/t/42', 'https://linux.do/t/42/', allowed)).toBe(true);
-    expect(shouldHandleBrowserHttpError('https://linux.do/t/42', 'https://linux.do/latest', allowed)).toBe(true);
-    expect(shouldHandleBrowserHttpError('https://linux.do/t/42', 'https://linux.do/assets/app.js', allowed)).toBe(
-      false
-    );
-    expect(shouldHandleBrowserHttpError('https://linux.do/t/42', 'https://cdn.example/app.js', allowed)).toBe(false);
+    expect(handles('https://linux.do/t/42/')).toBe(true);
+    expect(handles('https://linux.do/latest')).toBe(true);
+    expect(handles('https://linux.do/assets/app.js')).toBe(false);
+    expect(handles('https://cdn.example/app.js')).toBe(false);
   });
 
   it('settles once and removes the active timer and abort listener', () => {
@@ -202,11 +218,7 @@ describe('browser fetch queue', () => {
   });
 
   it('starts timeout only after a queued request becomes active', () => {
-    const first = createRequest(1);
-    const second = createRequest(2);
-    const queue = createQueue();
-    queue.enqueue(first);
-    queue.enqueue(second);
+    const { queue, active: first, queued: second } = queuePair();
     vi.advanceTimersByTime(14_000);
     expect(first.reject).not.toHaveBeenCalled();
     expect(second.reject).not.toHaveBeenCalled();
@@ -215,7 +227,7 @@ describe('browser fetch queue', () => {
     vi.advanceTimersByTime(14_999);
     expect(second.reject).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
-    expect(second.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    expectRejected(second, 'timeout');
     expect(queue.active).toBeNull();
   });
 
@@ -231,15 +243,15 @@ describe('browser fetch queue', () => {
     queue.documentLoaded(1);
     expect(document.reject).not.toHaveBeenCalled();
     vi.advanceTimersByTime(10);
-    expect(document.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    expectRejected(document, 'timeout');
     queue.documentLoaded(1);
     vi.advanceTimersByTime(100);
-    expect(noDocument.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    expectRejected(noDocument, 'timeout');
     queue.markHttpError(3, 403);
     vi.advanceTimersByTime(90);
     queue.documentLoaded(3);
     vi.advanceTimersByTime(10);
-    expect(httpError.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    expectRejected(httpError, 'timeout');
     expect(queue.active).toBeNull();
   });
 
@@ -253,7 +265,7 @@ describe('browser fetch queue', () => {
     signal.abort();
     expect(queue.active?.id).toBe(1);
     queue.complete(1, () => undefined);
-    expect(canceled.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求已取消' }));
+    expectRejected(canceled, '请求已取消');
     expect(queue.active?.id).toBe(3);
   });
 
@@ -266,46 +278,33 @@ describe('browser fetch queue', () => {
   });
 
   it('rejects queued work without stopping the active renderer', () => {
-    const active = createRequest(1);
-    const queued = createRequest(2);
-    const stopLoading = vi.fn();
-    const queue = createQueue({ stopLoading });
-    queue.enqueue(active);
-    queue.enqueue(queued);
+    const { queue, queued, stopLoading } = queuePair();
     expect(queue.cancel(2, 'canceled')).toBe(true);
     expect(queue.cancel(2, 'canceled')).toBe(false);
     expect(queue.active?.id).toBe(1);
     expect(stopLoading).not.toHaveBeenCalled();
-    expect(queued.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'canceled' }));
+    expectRejected(queued, 'canceled');
   });
 
   it('releases the renderer and starts the next request after active failure', () => {
-    const active = createRequest(1);
-    const stopLoading = vi.fn();
-    const queue = createQueue({ stopLoading });
-    queue.enqueue(active);
-    queue.enqueue(createRequest(2));
+    const { queue, active, stopLoading } = queuePair();
     queue.cancel(1, new Error('renderer gone'));
     expect(stopLoading).toHaveBeenCalledTimes(1);
-    expect(active.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'renderer gone' }));
+    expectRejected(active, 'renderer gone');
     expect(queue.active?.id).toBe(2);
   });
 
   it('settles a failed cancel and starts the next request even when stopLoading throws', () => {
     const signal = new AbortController();
-    const active = createRequest(1, { abortSignal: signal.signal });
-    const queued = createRequest(2);
     const failure = new Error('renderer command failed');
     const stopLoading = vi.fn().mockImplementationOnce(() => {
       throw failure;
     });
-    const queue = createQueue({ stopLoading });
-    queue.enqueue(active);
-    queue.enqueue(queued);
+    const { queue, active, queued } = queuePair(stopLoading, signal.signal);
 
     expect(() => queue.cancel(1, 'canceled')).toThrow(failure);
     signal.abort();
-    expect(active.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'canceled' }));
+    expectRejected(active, 'canceled');
     expect(queued.reject).not.toHaveBeenCalled();
     expect(queue.active?.id).toBe(2);
     expect(vi.getTimerCount()).toBe(1);
@@ -326,28 +325,21 @@ describe('browser fetch queue', () => {
     controllers.forEach((controller) => controller.abort());
     expect(stopLoading).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
-    for (const request of requests)
-      expect(request.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求已取消' }));
+    for (const request of requests) expectRejected(request, '请求已取消');
     const late = createRequest(3);
     queue.enqueue(late);
-    expect(late.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求已取消' }));
+    expectRejected(late, '请求已取消');
     expect(queue.active).toBeNull();
   });
 
   it('settles detached requests even when stopping the renderer throws', () => {
-    const active = createRequest(1);
-    const queued = createRequest(2);
     const failure = new Error('renderer command failed');
-    const queue = createQueue({
-      stopLoading: () => {
-        throw failure;
-      }
+    const { queue, active, queued } = queuePair(() => {
+      throw failure;
     });
-    queue.enqueue(active);
-    queue.enqueue(queued);
     expect(() => queue.dispose()).toThrow(failure);
-    expect(active.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求已取消' }));
-    expect(queued.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: '请求已取消' }));
+    expectRejected(active, '请求已取消');
+    expectRejected(queued, '请求已取消');
     expect(queue.active).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });

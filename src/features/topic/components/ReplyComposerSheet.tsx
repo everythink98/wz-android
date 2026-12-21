@@ -59,6 +59,7 @@ export function ReplyComposerSheet({
   onReplySnapshot,
   onSubmitReply,
   onUploadReplyImage,
+  onReplyMediaInserted,
   onUploadReplyVideo,
   ...composerServices
 }: Omit<ComposerHostServices, 'onSelectYaohuoFace'> & {
@@ -95,6 +96,7 @@ export function ReplyComposerSheet({
   onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
   onSubmitReply: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
   onUploadReplyImage?: () => unknown;
+  onReplyMediaInserted?: (kind: 'image' | 'video') => void;
   onUploadReplyVideo?: () => unknown;
 }) {
   const structured = source === 'linuxdo' || source === 'nodeseek' || source === 'yaohuo';
@@ -305,6 +307,7 @@ export function ReplyComposerSheet({
             onSnapshot={handleSnapshot}
             onSubmit={onSubmitReply}
             onUploadImage={onUploadReplyImage}
+            onMediaInserted={onReplyMediaInserted}
             onUploadVideo={onUploadReplyVideo}
             onSelectYaohuoFace={source === 'yaohuo' ? onReplyFaceChange : undefined}
             awaitKeyboardSettled={awaitKeyboardSettled}

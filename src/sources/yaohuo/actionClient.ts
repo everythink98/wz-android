@@ -8,7 +8,7 @@ import {
   type RequestOptions
 } from '@/platform/network/request';
 import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
-import type { ReplyWriteReceipt } from '@/sources/replyReceipt';
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import {
   parseYaohuoFavoriteRecordId,
   yaohuoReplyDeletionBody,
@@ -108,7 +108,8 @@ function actionMessage(html: string, action?: 'reply' | 'vote'): YaohuoActionRes
   }
   return {
     status: 'confirmed',
-    message: text.length > 80 ? '操作已提交' : text
+    message: text.length > 80 ? '操作已提交' : text,
+    ...(action === 'reply' ? { replyReceipt: { kind: 'confirmed' as const } } : {})
   };
 }
 
@@ -240,7 +241,8 @@ function actionJsonResult(
   const message = typeof record.message === 'string' ? record.message.trim() : '';
   if (code === 'NEED_LOGIN') throw actionLoginError('expired');
   if (action === 'fileReply') {
-    if (record.ok === true) return { status: 'confirmed', message: message || '评论成功' };
+    if (record.ok === true)
+      return { status: 'confirmed', message: message || '评论成功', replyReceipt: { kind: 'confirmed' } };
     throw Object.assign(new Error(message || '回复失败'), { serverRejected: true });
   }
   if (code === 'CSRF_EXPIRED') {

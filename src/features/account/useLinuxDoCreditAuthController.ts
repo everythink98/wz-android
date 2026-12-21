@@ -1,74 +1,61 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
+import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import type {
   AuthSurfaceCloseReason,
   AuthSurfaceHandoff,
   AuthSurfaceTicket
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
-import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
+import {
+  isConfirmedSession,
+  isConfirmedWritableSnapshot,
+  isSameSessionScope,
+  type SessionRuntimeSnapshot
+} from '@/domain/session/writableSessionGate';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import { isLinuxDoCreditAuthMessage } from '@/platform/network/linuxDoCreditAuthScript';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { initializeRef } from '@/ui/hooks/initializeRef';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type CreditAuthMode = 'manual' | 'silent';
-type CreditAuthOpening = {
+type CreditAttempt = {
   ticket: AuthSurfaceTicket;
   originIsFocused?: () => boolean;
   controller: AbortController;
   mode: CreditAuthMode;
-  nonce: { phase: 'unissued' } | { phase: 'issued'; value: string };
   timeout?: ReturnType<typeof setTimeout>;
-  completion: Promise<void>;
-  resolve: () => void;
+  webViewRef: RefObject<WebView | null>;
+  completion: ReturnType<typeof Promise.withResolvers<void>>;
 };
 type CreditAuthDocument = { generation: number; userAgent: string } & (
   { mode: 'manual' } | { mode: 'silent'; nonce: string }
 );
 
-type CreditAuthState = {
-  opening: { phase: 'idle' } | { phase: 'active'; opening: CreditAuthOpening };
-  closing:
-    | { phase: 'idle' }
-    | { phase: 'settling'; promise: Promise<void>; mode: CreditAuthMode; reason: AuthSurfaceCloseReason };
-  attempt: { phase: 'unattempted' } | { phase: 'attempted'; owner: string };
-  revision: number;
-  manualIntent: number;
-};
-type CreditAuthPreparation =
-  | { phase: 'idle' | 'preparing' }
-  | { phase: 'prepared'; document: CreditAuthDocument }
-  | { phase: 'failed'; error: string };
+type CreditAuthorization =
+  | { phase: 'idle' }
+  | { phase: 'preparing' | 'failed'; attempt: CreditAttempt }
+  | { phase: 'prepared'; attempt: CreditAttempt; document: CreditAuthDocument }
+  | { phase: 'settling'; attempt: CreditAttempt; reason: AuthSurfaceCloseReason };
 
 const creditQueryKinds = ['ldc-account', 'ldc-transactions'] as const;
+const idle = { phase: 'idle' } as const;
 
-function creditOpening(state: CreditAuthState['opening']) {
-  return state.phase === 'active' ? state.opening : null;
-}
-function creditClosing(state: CreditAuthState['closing']) {
-  return state.phase === 'settling' ? state : null;
-}
-function matchesTicketOwner(
-  runtime: SessionRuntimeSnapshot,
-  owner: Pick<AuthSurfaceTicket, 'identityKey' | 'sessionEpoch'>
-) {
-  return runtime.identityKey === owner.identityKey && runtime.sessionEpoch === owner.sessionEpoch;
-}
-function isConfirmedForumUser(runtime: SessionRuntimeSnapshot) {
-  return runtime.sourceEnabled !== false && runtime.authenticated && runtime.identityTrust === 'confirmed';
-}
-function attemptOwnerKey(runtime: Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'>) {
-  return runtime.identityKey + ':' + runtime.sessionEpoch;
+function opening(state: CreditAuthorization) {
+  return state.phase === 'idle' || state.phase === 'settling' ? undefined : state.attempt;
 }
 
-export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active') {
+export type CreditQueryOwner = { plan: ForumReadPlan; userId: string };
+
+export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active', owner?: CreditQueryOwner) {
   for (const kind of creditQueryKinds) {
     void appQueryClient.invalidateQueries({
-      queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
+      queryKey: owner
+        ? forumQueryKeys.accountData({ ...owner, kind })
+        : forumQueryKeys.accountDataPrefix('linuxdo', kind),
+      exact: !!owner,
       refetchType
     });
   }
@@ -104,258 +91,221 @@ export function useLinuxDoCreditAuthController({
   screenActive: boolean;
   surfaceVisible: boolean;
 }) {
-  const webViewRef = useRef<WebView>(null);
-  const authRef = useRef<CreditAuthState>(null);
-  initializeRef(authRef, () => ({
-    opening: { phase: 'idle' },
-    closing: { phase: 'idle' },
-    attempt: { phase: 'unattempted' },
-    revision: 0,
-    manualIntent: 0
-  }));
+  const [state, setState] = useState<CreditAuthorization>(idle);
+  const auth = useRef<{
+    state: CreditAuthorization;
+    attempted?: AuthSurfaceTicket;
+    manualAfterSilent?: object;
+  }>({ state });
+  // Commands must see the new owner before React commits the corresponding document.
+  const publish = useCallback((next: CreditAuthorization) => {
+    auth.current.state = next;
+    setState(next);
+  }, []);
   const screenActiveRef = useCommittedRef(screenActive);
   const appActiveRef = useCommittedRef(appActive);
-  const [generation, setGeneration] = useState(0);
-  const [preparation, setPreparation] = useState<CreditAuthPreparation>({ phase: 'idle' });
-  const [connectionFeedback, setConnectionFeedback] = useState<'idle' | 'connecting'>('idle');
-  const busy = connectionFeedback === 'connecting';
   useLayoutEffect(() => {
     if (forumLoginGeneration === undefined) return;
-    // A new forum login can replace the LDC session even when the confirmed forum user stays the same.
-    authRef.current.attempt = { phase: 'unattempted' };
+    // A forum login can replace LDC even if the same forum user returns.
+    delete auth.current.attempted;
     for (const kind of creditQueryKinds)
       appQueryClient.removeQueries({ queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind) });
   }, [forumLoginGeneration]);
+
   const close = useCallback(
     (reason: AuthSurfaceCloseReason = 'close-button', handoff?: AuthSurfaceHandoff): Promise<void> => {
-      ++authRef.current.manualIntent;
-      const opening = creditOpening(authRef.current.opening);
-      if (!opening) return creditClosing(authRef.current.closing)?.promise || Promise.resolve();
-      authRef.current.opening = { phase: 'idle' };
-      opening.controller.abort();
-      clearTimeout(opening.timeout);
-      const revision = ++authRef.current.revision;
+      delete auth.current.manualAfterSilent;
+      const current = auth.current.state;
+      if (current.phase === 'idle') return Promise.resolve();
+      const { attempt } = current;
+      if (current.phase === 'settling') return attempt.completion.promise;
+      const closing = { phase: 'settling' as const, attempt, reason };
+      publish(closing);
+      attempt.controller.abort();
+      clearTimeout(attempt.timeout);
       try {
-        webViewRef.current?.stopLoading();
+        attempt.webViewRef.current?.stopLoading();
       } finally {
-        setPreparation({ phase: 'idle' });
-        if (reason === 'success') setConnectionFeedback('connecting');
         const reconciliation = handoff ? finishSurface(reason, handoff) : finishSurface(reason);
-        const closing = Promise.resolve(reconciliation)
+        void Promise.resolve(reconciliation)
           .then((result) => {
             if (
-              authRef.current.revision !== revision ||
+              auth.current.state !== closing ||
               !result ||
               (result.status !== 'same' && result.status !== 'changed') ||
-              (opening.mode === 'silent' && reason !== 'success')
+              (attempt.mode === 'silent' && reason !== 'success')
             )
               return;
             const runtime = readRuntime();
             if (
-              runtime.sourceEnabled === false ||
-              runtime.authSurfaceOpen ||
-              runtime.identityKey !== siteSessionIdentityKey(result.session)
+              runtime.sourceEnabled === true &&
+              !runtime.sessionTransitionPending &&
+              runtime.identityKey === accountSessionIdentityKey(result.session)
             )
-              return;
-            invalidateLinuxDoCreditQueries();
+              invalidateLinuxDoCreditQueries();
           })
           .catch(() => undefined)
           .finally(() => {
-            opening.resolve();
-            if (creditClosing(authRef.current.closing)?.promise === closing) {
-              authRef.current.closing = { phase: 'idle' };
-            }
-            if (authRef.current.revision === revision) setConnectionFeedback('idle');
+            if (auth.current.state === closing) publish(idle);
+            attempt.completion.resolve();
           });
-        authRef.current.closing = { phase: 'settling', promise: closing, mode: opening.mode, reason };
       }
-      return authRef.current.closing.promise;
+      return attempt.completion.promise;
     },
-    [finishSurface, readRuntime]
+    [finishSurface, publish, readRuntime]
   );
   const prepareDocument = useCallback(
-    async (opening: CreditAuthOpening) => {
-      setPreparation({ phase: 'preparing' });
+    async (attempt: CreditAttempt) => {
+      const preparing = { phase: 'preparing' as const, attempt };
+      publish(preparing);
       try {
         const [, userAgent, nonce] = await Promise.all([
           prepareCookieBarrier(),
-          resolveWebViewUserAgent(getUserAgent(), opening.controller.signal),
-          opening.mode === 'silent' ? nativeSecureRandomHex(16) : Promise.resolve(null)
+          resolveWebViewUserAgent(getUserAgent(), attempt.controller.signal),
+          attempt.mode === 'silent' ? nativeSecureRandomHex(16) : Promise.resolve(null)
         ]);
+        if (auth.current.state !== preparing) return;
         const runtime = readRuntime();
-        if (
-          creditOpening(authRef.current.opening) !== opening ||
-          opening.controller.signal.aborted ||
-          runtime.sourceEnabled === false ||
-          !matchesTicketOwner(runtime, opening.ticket)
-        )
+        if (runtime.sourceEnabled !== true || !isSameSessionScope(runtime, attempt.ticket)) {
+          void close(runtime.sourceEnabled !== true ? 'source-disabled' : 'cancel');
           return;
-        if (opening.originIsFocused?.() === false) {
+        }
+        if (attempt.originIsFocused?.() === false) {
           void close('navigation-away');
           return;
         }
-        const document = { generation: opening.ticket.generation, userAgent };
-        if (opening.mode === 'silent') {
+        const document = { generation: attempt.ticket.generation, userAgent };
+        if (attempt.mode === 'silent') {
           if (!nonce || !/^[0-9a-f]{32}$/.test(nonce)) throw new Error('Invalid authorization nonce');
-          opening.nonce = { phase: 'issued', value: nonce };
-          setPreparation({ phase: 'prepared', document: { ...document, mode: 'silent', nonce } });
-        } else setPreparation({ phase: 'prepared', document: { ...document, mode: 'manual' } });
+          publish({ phase: 'prepared', attempt, document: { ...document, mode: 'silent', nonce } });
+        } else publish({ phase: 'prepared', attempt, document: { ...document, mode: 'manual' } });
       } catch {
-        if (creditOpening(authRef.current.opening) !== opening || opening.controller.signal.aborted) return;
-        if (opening.mode === 'silent') {
-          void close('cancel');
-          return;
-        }
-        setPreparation({ phase: 'failed', error: 'LDC 页面准备失败，请刷新重试。' });
+        if (auth.current.state !== preparing) return;
+        if (attempt.mode === 'silent') void close('cancel');
+        else publish({ phase: 'failed', attempt });
       }
     },
-    [close, getUserAgent, prepareCookieBarrier, readRuntime]
+    [close, getUserAgent, prepareCookieBarrier, publish, readRuntime]
   );
   const start = useCallback(
     (mode: CreditAuthMode, originIsFocused?: () => boolean) => {
-      let resolve: () => void = () => undefined;
-      const completion = new Promise<void>((done) => {
-        resolve = done;
-      });
-      const opening: CreditAuthOpening = {
+      const attempt: CreditAttempt = {
         ticket: beginSurface(mode),
         originIsFocused,
         controller: new AbortController(),
         mode,
-        nonce: { phase: 'unissued' },
-        completion,
-        resolve
+        webViewRef: createRef<WebView>(),
+        completion: Promise.withResolvers<void>()
       };
-      authRef.current.opening = { phase: 'active', opening };
-      setGeneration(opening.ticket.generation);
-      ++authRef.current.revision;
-      setConnectionFeedback(mode === 'silent' ? 'connecting' : 'idle');
+      auth.current.attempted = attempt.ticket;
       if (mode === 'silent')
-        opening.timeout = setTimeout(() => {
-          if (creditOpening(authRef.current.opening) === opening) void close('cancel');
+        attempt.timeout = setTimeout(() => {
+          if (opening(auth.current.state) === attempt) void close('cancel');
         }, 30_000);
-      return { opening, prepared: prepareDocument(opening) };
+      const prepared = prepareDocument(attempt);
+      return mode === 'silent' ? attempt.completion.promise : prepared;
     },
     [beginSurface, close, prepareDocument]
   );
   const open = useCallback(
     async (originIsFocused?: () => boolean) => {
-      if (originIsFocused?.() === false || creditOpening(authRef.current.opening)?.mode === 'manual') return;
-      const closing = creditClosing(authRef.current.closing);
-      if (closing?.mode === 'manual' && closing.reason === 'success') return closing.promise;
+      const current = auth.current.state;
+      if (originIsFocused?.() === false || opening(current)?.mode === 'manual') return;
+      if (current.phase === 'settling' && current.attempt.mode === 'manual' && current.reason === 'success')
+        return current.attempt.completion.promise;
       const expected = readRuntime();
-      if (creditOpening(authRef.current.opening)?.mode === 'silent' || closing?.mode === 'silent') {
+      if (current.phase !== 'idle' && current.attempt.mode === 'silent') {
         const completion = close('switch-surface');
-        const closeIntent = authRef.current.manualIntent;
+        const request = {};
+        auth.current.manualAfterSilent = request;
         await completion;
-        if (authRef.current.manualIntent !== closeIntent || originIsFocused?.() === false) return;
+        if (auth.current.manualAfterSilent !== request) return;
+        delete auth.current.manualAfterSilent;
+        if (originIsFocused?.() === false) return;
       }
       const runtime = readRuntime();
-      if (!screenActiveRef.current || !isConfirmedForumUser(runtime) || !matchesTicketOwner(runtime, expected)) {
+      if (!screenActiveRef.current || !isConfirmedSession(runtime) || !isSameSessionScope(runtime, expected)) {
         notify('请先登录 linux.do，再连接 LDC。');
         return;
       }
-      if (prepareSurfaceOpen() === false) return;
-      authRef.current.attempt = { phase: 'attempted', owner: attemptOwnerKey(runtime) };
-      await start('manual', originIsFocused).prepared;
+      if (prepareSurfaceOpen() !== false) await start('manual', originIsFocused);
     },
     [close, notify, prepareSurfaceOpen, readRuntime, screenActiveRef, start]
   );
   const connectSilently = useCallback((): Promise<void> => {
-    const opening = creditOpening(authRef.current.opening);
-    if (opening) return opening.mode === 'silent' ? opening.completion : Promise.resolve();
-    const closing = creditClosing(authRef.current.closing);
-    if (closing) return closing.promise;
+    const { state: current, attempted } = auth.current;
+    if (current.phase !== 'idle')
+      return current.phase === 'settling' || current.attempt.mode === 'silent'
+        ? current.attempt.completion.promise
+        : Promise.resolve();
     const runtime = readRuntime();
-    const owner = attemptOwnerKey(runtime);
     if (
       !appActiveRef.current ||
       !screenActiveRef.current ||
-      !isConfirmedForumUser(runtime) ||
-      runtime.authSurfaceOpen ||
+      !isConfirmedWritableSnapshot(runtime) ||
       !canStartSilent() ||
-      (authRef.current.attempt.phase === 'attempted' && authRef.current.attempt.owner === owner)
+      (attempted && isSameSessionScope(attempted, runtime))
     )
       return Promise.resolve();
-    authRef.current.attempt = { phase: 'attempted', owner };
-    return start('silent').opening.completion;
+    return start('silent');
   }, [appActiveRef, canStartSilent, readRuntime, screenActiveRef, start]);
-  const handleMessage = useCallback(
-    (event: WebViewMessageEvent) => {
-      const opening = creditOpening(authRef.current.opening);
-      if (opening?.mode !== 'silent' || opening.nonce.phase !== 'issued') return;
-      const runtime = readRuntime();
-      if (
-        opening.controller.signal.aborted ||
-        !screenActiveRef.current ||
-        !appActiveRef.current ||
-        runtime.sourceEnabled === false ||
-        !matchesTicketOwner(runtime, opening.ticket)
-      )
-        return;
-      const outcome = isLinuxDoCreditAuthMessage(event.nativeEvent.data, event.nativeEvent.url, opening.nonce.value);
-      if (outcome) void close(outcome === 'complete' ? 'success' : 'cancel');
-    },
-    [appActiveRef, close, readRuntime, screenActiveRef]
-  );
-  const failSilent = useCallback(
-    (expectedGeneration: number) => {
-      const opening = creditOpening(authRef.current.opening);
-      if (opening?.mode === 'silent' && opening.ticket.generation === expectedGeneration) void close('cancel');
-    },
-    [close]
-  );
-  const retry = useCallback(() => {
-    const previous = creditOpening(authRef.current.opening);
-    if (!previous || preparation.phase !== 'failed' || previous.mode !== 'manual') return;
-    previous.controller.abort();
-    const opening = { ...previous, controller: new AbortController() };
-    authRef.current.opening = { phase: 'active', opening };
-    void prepareDocument(opening);
-  }, [preparation.phase, prepareDocument]);
+
   useLayoutEffect(() => {
     const runtime = readRuntime();
-    if (runtime.sourceEnabled === false) {
-      void close('source-disabled');
-      return;
-    }
-    if (!screenActive) {
-      void close('navigation-away');
-      return;
-    }
-    const opening = creditOpening(authRef.current.opening);
-    if (opening?.mode === 'silent' && !appActive) {
+    const attempt = opening(auth.current.state);
+    if (runtime.sourceEnabled !== true) void close('source-disabled');
+    else if (!screenActive) void close('navigation-away');
+    else if (attempt && ((attempt.mode === 'silent' && !appActive) || !isSameSessionScope(runtime, attempt.ticket)))
       void close('cancel');
-      return;
-    }
-    if (opening && !matchesTicketOwner(runtime, opening.ticket)) void close('cancel');
   });
   useEffect(
     () => () => {
-      const opening = creditOpening(authRef.current.opening);
-      opening?.controller.abort();
-      clearTimeout(opening?.timeout);
-      opening?.resolve();
-      authRef.current.opening = { phase: 'idle' };
-      ++authRef.current.revision;
-      ++authRef.current.manualIntent;
+      const attempt = opening(auth.current.state);
+      auth.current = { state: idle };
+      attempt?.controller.abort();
+      clearTimeout(attempt?.timeout);
+      attempt?.completion.resolve();
     },
     []
   );
-  const panel = useMemo(
-    () => ({
-      close,
-      document: preparation.phase === 'prepared' ? preparation.document : null,
-      error: preparation.phase === 'failed' ? preparation.error : '',
-      generation,
-      preparing: preparation.phase === 'preparing',
-      retry,
+
+  const panel = useMemo(() => {
+    const attempt = opening(state);
+    const document = state.phase === 'prepared' ? state.document : null;
+    const ownsDocument = () => !!attempt && opening(auth.current.state) === attempt;
+    return {
       visible: surfaceVisible,
-      webViewRef,
-      handleMessage,
-      failSilent
-    }),
-    [close, failSilent, generation, handleMessage, preparation, retry, surfaceVisible]
-  );
-  return { open, connectSilently, busy, panel };
+      preparing: state.phase === 'preparing',
+      error: state.phase === 'failed' ? 'LDC 页面准备失败，请刷新重试。' : '',
+      document,
+      generation: attempt?.ticket.generation ?? 0,
+      webViewRef: attempt?.webViewRef ?? createRef<WebView>(),
+      close: (reason?: 'success') => (ownsDocument() ? close(reason) : Promise.resolve()),
+      retry() {
+        if (state.phase !== 'failed' || auth.current.state !== state) return;
+        state.attempt.controller.abort();
+        void prepareDocument({ ...state.attempt, controller: new AbortController() });
+      },
+      failSilent() {
+        if (document?.mode === 'silent' && ownsDocument()) void close('cancel');
+      },
+      handleMessage(event: WebViewMessageEvent) {
+        if (!attempt || document?.mode !== 'silent' || !ownsDocument()) return;
+        const runtime = readRuntime();
+        if (
+          !screenActiveRef.current ||
+          !appActiveRef.current ||
+          runtime.sourceEnabled !== true ||
+          !isSameSessionScope(runtime, attempt.ticket)
+        )
+          return;
+        const outcome = isLinuxDoCreditAuthMessage(event.nativeEvent.data, event.nativeEvent.url, document.nonce);
+        if (outcome) void close(outcome === 'complete' ? 'success' : 'cancel');
+      }
+    };
+  }, [appActiveRef, close, prepareDocument, readRuntime, screenActiveRef, state, surfaceVisible]);
+  const busy =
+    state.phase !== 'idle' &&
+    (state.attempt.mode === 'silent' || (state.phase === 'settling' && state.reason === 'success'));
+  return { open, connectSilently, close, busy, panel };
 }

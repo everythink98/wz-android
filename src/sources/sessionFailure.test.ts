@@ -1,21 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
-import { forumResponseAccountFailure } from './sessionFailure';
+import { classifyForumSessionResponse } from './sessionFailure';
 
-describe('forum response account failure', () => {
+describe('forum session response classification', () => {
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] satisfies Source[])(
     'recognizes same-origin %s HTTP 401 without consuming the response',
     async (source) => {
       const response = new Response('login', { status: 401 });
-      expect(await forumResponseAccountFailure(source, `${sourceCatalog[source].baseUrl}/request`, response)).toBe(
+      expect(await classifyForumSessionResponse(source, `${sourceCatalog[source].baseUrl}/request`, response)).toBe(
         'http-401'
       );
       expect(await response.text()).toBe('login');
       expect(
-        await forumResponseAccountFailure(source, 'https://api.nodeimage.com/upload', new Response('', { status: 401 }))
+        await classifyForumSessionResponse(
+          source,
+          'https://api.nodeimage.com/upload',
+          new Response('', { status: 401 })
+        )
       ).toBeUndefined();
       expect(
-        await forumResponseAccountFailure(
+        await classifyForumSessionResponse(
           source,
           'https://third-party.invalid/upload',
           new Response('', { status: 401 })
@@ -23,14 +27,23 @@ describe('forum response account failure', () => {
       ).toBeUndefined();
     }
   );
+  it('distinguishes an HTTP 401 verification page from an expired session without consuming it', async () => {
+    const html = '<title>Just a moment...</title>';
+    const response = new Response(html, { status: 401, headers: { 'Content-Type': 'text/html' } });
+    expect(await classifyForumSessionResponse('linuxdo', 'https://linux.do/posts', response)).toBe(
+      'verification-required'
+    );
+    expect(await response.text()).toBe(html);
+  });
+
   it.each([401, 403, 404])('ignores a final response from a different origin for HTTP %s', async (status) => {
     const response = new Response('{"errors":["请先登录"]}', { status });
     Object.defineProperty(response, 'url', { value: 'https://external.invalid/result' });
-    expect(await forumResponseAccountFailure('linuxdo', 'https://linux.do/posts', response)).toBeUndefined();
+    expect(await classifyForumSessionResponse('linuxdo', 'https://linux.do/posts', response)).toBeUndefined();
   });
   it.each([403, 404])('recognizes only an explicit linux.do login HTTP %s response', async (status) => {
     const response = new Response(JSON.stringify({ errors: ['您需要登录才能执行此操作。'] }), { status });
-    expect(await forumResponseAccountFailure('linuxdo', 'https://linux.do/posts', response)).toBe(
+    expect(await classifyForumSessionResponse('linuxdo', 'https://linux.do/posts', response)).toBe(
       'account-recheck-required'
     );
     expect(await response.json()).toEqual({ errors: ['您需要登录才能执行此操作。'] });
@@ -41,17 +54,17 @@ describe('forum response account failure', () => {
       '{"errors":["页面不存在"]}'
     ])
       expect(
-        await forumResponseAccountFailure('linuxdo', 'https://linux.do/posts', new Response(body, { status }))
+        await classifyForumSessionResponse('linuxdo', 'https://linux.do/posts', new Response(body, { status }))
       ).toBeUndefined();
     expect(
-      await forumResponseAccountFailure(
+      await classifyForumSessionResponse(
         'linuxdo',
         'https://linux.do/posts',
         new Response('<title>Just a moment...</title>请先登录', { status, headers: { 'content-type': 'text/html' } })
       )
     ).toBeUndefined();
     expect(
-      await forumResponseAccountFailure(
+      await classifyForumSessionResponse(
         'linuxdo',
         'https://linux.do/posts',
         new Response('{"errors":["请先登录"]}', { status, headers: { 'cf-mitigated': 'challenge' } })
@@ -70,7 +83,7 @@ describe('forum response account failure', () => {
     );
     const abort = new AbortController();
     const clone = vi.spyOn(response, 'clone');
-    const classification = forumResponseAccountFailure('linuxdo', 'https://linux.do/posts', response, abort.signal);
+    const classification = classifyForumSessionResponse('linuxdo', 'https://linux.do/posts', response, abort.signal);
     await vi.waitFor(() => expect(clone).toHaveBeenCalledTimes(1));
     abort.abort();
     expect(await classification).toBeUndefined();

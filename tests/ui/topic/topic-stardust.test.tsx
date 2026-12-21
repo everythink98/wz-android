@@ -10,6 +10,7 @@ import {
   nodeSeekActionPaths,
   fetchPathnames,
   detailFor,
+  renderReplyActions,
   renderActions,
   type RenderActionsOptions,
   type ActionsHook,
@@ -26,7 +27,8 @@ import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actResolveAndWait } from '../../helpers/actAndWait';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import { prepareRequestToSend } from '@/platform/network/request';
+import { prepareRequestToSend, RequestCanceledError } from '@/platform/network/request';
+import { checkedSiteSession, createAccountSessionViewModel } from '@/domain/session/siteSessionState';
 import { expectNoCalls } from '../checks';
 
 function stardustReceive(refId: number, description: string): NodeSeekStardustReceive {
@@ -84,32 +86,39 @@ async function runPayStardust(hook: ActionsHook, receive: NodeSeekStardustReceiv
 }
 
 describe('topic stardust', () => {
-  setupTopicActions();
+  setupTopicActions('nodeseek');
 
-  it('cancels Stardust status transport when the card releases its read', async () => {
-    const started = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
-    const signals: AbortSignal[] = [];
-    const fetcher: typeof fetch = async (_input, init) => {
-      if (init?.signal) signals.push(init.signal);
-      started.resolve();
-      await finish.promise;
-      return stardustStatusResponse();
-    };
-    const hook = await renderActions({ topicDetail: detailFor('nodeseek'), fetcher });
-    const controller = new AbortController();
-    const receive = { receiverMemberId: '42', amount: 5, refId: 1001, description: '', oneTime: false };
-    const result = hook.result.current.actions.loadNodeSeekStardustStatus(receive, controller.signal);
-    try {
-      await started.promise;
-      controller.abort();
-      expect(signals).not.toHaveLength(0);
-      expect(signals.every((signal) => signal.aborted)).toBe(true);
-      await expect(result).rejects.toThrow('已取消');
-    } finally {
-      finish.resolve();
-      await result.catch(() => undefined);
-    }
+  it('shows only public Stardust records while the previous NodeSeek profile awaits handoff', async () => {
+    const sessions = nodeSeekLoggedInViewModels();
+    const session = checkedSiteSession('nodeseek', {
+      currentUser: sessions.nodeseek.currentUser!,
+      hasVerification: true,
+      cookieSummary: []
+    });
+    const nodeseek = createAccountSessionViewModel({ ...session, identityTrust: 'confirmed', handoffPending: true });
+    const fetcher = preparedFetcher(() => stardustStatusResponse());
+    const hook = await renderStardustActions(fetcher, { siteSessionViewModels: { ...sessions, nodeseek } });
+    await act(async () => {
+      await hook.result.current.actions.loadNodeSeekStardustStatus(stardustReceive(9221, ''));
+    });
+    expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams.has('peer_id'))).toEqual([false]);
+    expect(hook.result.current.actions.stardustPayer).toBeUndefined();
+    expect(hook.result.current.actions.decisionFor({ action: 'pay' }).allowed).toBe(false);
+  });
+
+  it('does not let an old status command resume on a return to the same topic and payer', async () => {
+    const fetcher = jest.fn(async () => stardustStatusResponse());
+    const hook = await renderStardustActions(fetcher);
+    const previousRead = hook.result.current.actions.loadNodeSeekStardustStatus;
+    const receive = stardustReceive(9220, '');
+    await rerenderActive(hook, false);
+    await rerenderActive(hook, true);
+    await expect(previousRead(receive)).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(hook.result.current.actions.loadNodeSeekStardustStatus(receive)).resolves.toMatchObject({
+      paymentCount: 0
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('prepares Stardust but sends nothing when the confirmation is canceled', async () => {
@@ -157,7 +166,7 @@ describe('topic stardust', () => {
     const card = `nsapp://stardust-receive?member_id=${member}&ref_id=123&description=example&diff=1&onetime=false`;
     const snapshot = plainSnapshot(kind === 'code' ? ['```text', card, '```'].join('\n') : card);
     const notify = jest.fn();
-    const hook = await renderActions({
+    const hook = await renderReplyActions({
       topicDetail: detailFor('nodeseek'),
       siteSessionViewModels: nodeSeekLoggedInViewModels(),
       notify
@@ -173,17 +182,18 @@ describe('topic stardust', () => {
   });
 
   it.each([
-    { failure: 'HTTP 408', respond: () => new Response('', { status: 408 }) },
-    { failure: 'HTTP 409', respond: () => new Response('', { status: 409 }) },
-    { failure: 'HTTP 503', respond: () => new Response('', { status: 503 }) },
+    { ref: 9210, failure: 'HTTP 408', respond: () => new Response('', { status: 408 }) },
+    { ref: 9211, failure: 'HTTP 409', respond: () => new Response('', { status: 409 }) },
+    { ref: 9212, failure: 'HTTP 503', respond: () => new Response('', { status: 503 }) },
     {
+      ref: 9213,
       failure: 'a lost response',
       respond: () => {
         throw new Error('response lost');
       }
     },
-    { failure: 'a success status without a receipt', respond: () => Response.json({}) }
-  ])('never sends Stardust twice after $failure', async ({ failure, respond }) => {
+    { ref: 9214, failure: 'a success status without a receipt', respond: () => Response.json({}) }
+  ])('never sends Stardust twice after $failure', async ({ ref, respond }) => {
     mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const send = jest.fn();
     const fetcher = jest.fn<typeof fetch>(async (input, init) => {
@@ -197,14 +207,9 @@ describe('topic stardust', () => {
     mockAlertPress('确认付款');
     const notify = jest.fn();
     const hook = await renderActions({ fetcher, notify, siteSessionViewModels: nodeSeekLoggedInViewModels() });
-    const pay = () => {
-      const actions = hook.result.current.actions;
-      return actions.stardustPayments.pay('fixture-receive:' + failure, false, () =>
-        actions.payNodeSeekStardust(stardustReceive(100, ''))
-      );
-    };
+    const pay = () => hook.result.current.actions.payNodeSeekStardust(stardustReceive(ref, ''));
     await act(async () => expect(await pay()).toBe('unknown'));
-    await act(async () => expect(await pay()).toBeUndefined());
+    await act(async () => expect(await pay()).toBe('canceled'));
     expect(send).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('付款结果未知'));
   });
@@ -767,10 +772,11 @@ describe('topic stardust', () => {
     const openCard = async (id: string) => {
       const hook = await renderStardustActions(fetcher, { topicDetail: detailFor('nodeseek', { id }) });
       const view = await render(
-        <NodeSeekStardustCard actions={hook.result.current.actions} receive={stardustReceive(100, '')} />
+        <NodeSeekStardustCard actions={hook.result.current.actions} receive={stardustReceive(9215, '')} />
       );
       return {
         view,
+        pay: () => runPayStardust(hook, stardustReceive(9215, '')),
         close: async () => {
           await view.unmount();
           await hook.unmount();
@@ -790,6 +796,7 @@ describe('topic stardust', () => {
     const blocked = reopened.view.getByLabelText('结果待确认');
     expect(blocked).toBeDisabled();
     await fireEvent.press(blocked);
+    expect(await reopened.pay()).toBe('canceled');
     expect(send).toHaveBeenCalledTimes(1);
     await reopened.close();
   });

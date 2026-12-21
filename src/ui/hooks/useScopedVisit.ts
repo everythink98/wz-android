@@ -8,6 +8,21 @@ function createVisit(scope: string | null, committed: RefObject<ScopedVisit | nu
   return visit;
 }
 
+// A callback from a previous opening cannot borrow the next owner's signal.
+export function useOwnerSignal(owner: object | null) {
+  const current = useRef<{ owner: object; signal: AbortSignal } | null>(null);
+  useLayoutEffect(() => {
+    if (!owner) return;
+    const controller = new AbortController();
+    current.current = { owner, signal: controller.signal };
+    return () => {
+      current.current = null;
+      controller.abort();
+    };
+  }, [owner]);
+  return useCallback(() => (current.current?.owner === owner ? current.current.signal : null), [owner]);
+}
+
 // Read the latest data within one visit, without letting a queued event enter another one.
 export function useVisitCallback<Args extends unknown[], Result>(
   visit: ScopedVisit,

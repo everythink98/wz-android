@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { Circle, CircleCheck } from 'lucide-react-native';
-import { isStoreAmount, type StoreQuote } from '@/domain/store/commerce';
+import { isUsableStoreCoupon, type StoreQuote } from '@/domain/store/commerce';
 import { formatStorePrice } from '@/domain/store/store';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AppTextInput } from '@/ui/controls/InputControls';
@@ -74,7 +74,7 @@ export function CheckoutCouponSheet({
         {quote.coupons.map((coupon) => {
           const checked = coupon.claimId === selected;
           const Icon = checked ? CircleCheck : Circle;
-          const eligible = coupon.eligible && isStoreAmount(coupon.payableAmount);
+          const eligible = isUsableStoreCoupon(coupon);
           const subtitle = eligible
             ? `券后应付 ${formatStorePrice(coupon.payableAmount)} LDC`
             : coupon.reason || '本单不可用';

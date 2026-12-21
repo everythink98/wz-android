@@ -1,7 +1,8 @@
-import { useInfiniteQuery, useQueryClient, type InfiniteData, type QueryFunctionContext } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient, type QueryFunctionContext } from '@tanstack/react-query';
 import { useCallback, useMemo, type ReactElement } from 'react';
 import { FlatList, type ListRenderItem } from 'react-native';
 import type { StorePage } from '@/domain/store/catalog';
+import { mapQueryPages, projectQueryData } from '@/platform/query/queryEntry';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useStore } from './StoreContext';
 import { storeListProps, useStoreList, type StoreList } from './storeList';
@@ -34,13 +35,13 @@ export function usePersonalCollection<T>(
   // A verified receipt remains valid even if the subsequent list refresh fails.
   const applyReceipt = useCallback(
     (change: (items: T[]) => T[]) => {
-      client.setQueryData<InfiniteData<StorePage<T>>>(
+      projectQueryData(
+        client,
         collectionKey,
-        (data) =>
-          data && {
-            ...data,
-            pages: data.pages.map((page) => ({ ...page, items: change(page.items) }))
-          }
+        mapQueryPages<StorePage<T>>((page) => ({
+          ...page,
+          items: change(page.items)
+        }))
       );
     },
     [client, collectionKey]

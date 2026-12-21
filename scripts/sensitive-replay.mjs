@@ -1,5 +1,7 @@
+import { isWithinCanonicalDirectory } from './replay-selection.mjs';
+import { deviceBlockCode } from './agent-device-runtime.mjs';
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,26 +38,6 @@ const WAIT_TIMEOUT_REASONS = new Set(
 const ABSENT_OR_HIDDEN_REASONS = new Set(['selector_not_found', 'predicate_failed']);
 const PANEL_CLEAR_TIMEOUT_MS = 30_000;
 const PANEL_POLL_MS = 500;
-
-const canonicalPath = (targetPath) => {
-  const resolved = path.resolve(targetPath);
-  let physical;
-  try {
-    physical = realpathSync(resolved);
-  } catch {
-    try {
-      physical = path.join(realpathSync(path.dirname(resolved)), path.basename(resolved));
-    } catch {
-      physical = resolved;
-    }
-  }
-  return process.platform === 'win32' ? physical.toLowerCase() : physical;
-};
-
-export const isWithinCanonicalDirectory = (parentDir, targetPath) => {
-  const rel = path.relative(canonicalPath(parentDir), canonicalPath(targetPath));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-};
 
 export const isSensitiveReplay = (file) =>
   sensitiveNames.has(path.basename(file).toLowerCase()) ||
@@ -155,6 +137,8 @@ export function sensitiveReplayPlan(source, appPackage) {
 }
 
 function parseReplayError(input) {
+  const blocked = deviceBlockCode(input);
+  if (blocked) return { code: blocked, timeout: false, absent: false };
   let payload = input;
   if (input instanceof Error || typeof input?.stdout === 'string') {
     try {

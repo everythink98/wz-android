@@ -1,7 +1,9 @@
 import { nativeHostMocks } from '../nativeHostMocks';
+import { plansFor } from '../../helpers/readPlans';
 import {
   createLoggedInSession,
   authenticatedReadPlan,
+  confirmedSessionSnapshot,
   projectTestAccountSessions,
   createSiteSessionStates
 } from '../../helpers/accountSessions';
@@ -11,7 +13,6 @@ import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWai
 import { renderHook as renderNativeHook } from '@testing-library/react-native';
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
 import { useReaderRuntime } from '@/app/useReaderRuntime';
-import { useReaderSettingsController } from '@/features/more/useReaderSettingsController';
 import * as diagnosticFileStore from '@/platform/diagnostics/diagnosticFileStore';
 import * as journal from '@/platform/diagnostics/nativeDiagnosticJournal';
 import React, { type ComponentProps, Profiler, useLayoutEffect, useState } from 'react';
@@ -24,14 +25,13 @@ import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { clearNodeImageApiKey, NODEIMAGE_API_KEY_STORAGE_KEY } from '@/platform/storage/nodeImageCredentials';
 import { createEmptyNetworkProxyState } from '@/platform/network/networkProxy';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { morePanelFixture } from './morePanelFixture';
 import { MoreScreen as MoreScreenView } from '@/features/more/MoreScreen';
 import { AccountOverviewPanel } from '@/features/more/components/AccountOverviewPanel';
-import { createMoreScreenStyles } from '@/features/more/styles';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createAppQueryClient } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import type { NodeSeekAccountOverview, NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
@@ -69,8 +69,16 @@ import {
   formatAppUpdateDownloadProgress
 } from '@/platform/update/appUpdate';
 import { createAppUpdateProgress } from '@/platform/update/appUpdateOperation';
-import { layoutEvent } from '../../helpers/nativeEvents';
-import { expectCalledOnce, expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
+import { capturePress, layoutEvent } from '../../helpers/nativeEvents';
+import {
+  ancestor,
+  expectCalledOnce,
+  expectLabels,
+  expectNoCalls,
+  expectNoLabels,
+  expectNoTexts,
+  expectTexts
+} from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
 
 const mockLoadSourceSettings = jest.fn<() => Promise<ReturnType<typeof createEmptyReaderState>>>();
@@ -325,9 +333,7 @@ type SessionStates = ReturnType<typeof createSiteSessionStates>;
 type SessionSite = keyof SessionStates;
 type LoggedInUsers = { [K in SessionSite]?: NonNullable<SessionStates[K]['currentUser']> };
 
-const readerData = createEmptyReaderData();
-const defaultTheme = createTheme(readerData.settings);
-const defaultMoreStyles = createMoreScreenStyles(defaultTheme, resolveReaderStyleSettings(readerData.settings));
+const { readerData, theme: defaultTheme, styles: defaultMoreStyles } = morePanelFixture();
 const sessionViewModels = projectTestAccountSessions(createSiteSessionStates());
 
 function linuxDoUser(
@@ -388,6 +394,10 @@ const ROTATED_SOURCE_ORDER = ['linuxdo', 'nodeseek', 'yaohuo', 'v2ex'] as const;
 const SOURCE_DISPLAY_NAMES = { v2ex: 'V2EX', linuxdo: 'linux.do', nodeseek: 'NodeSeek', yaohuo: '妖火' } as const;
 type SourceOrderKey = (typeof INITIAL_SOURCE_ORDER)[number];
 
+function dropV2ex(target: SourceOrderKey, order: readonly SourceOrderKey[] = INITIAL_SOURCE_ORDER) {
+  return { kind: 'drop-source', source: 'v2ex', target, fromOrder: [...order] };
+}
+
 function sourceSwitchLabels(order: readonly SourceOrderKey[] = INITIAL_SOURCE_ORDER) {
   return order.map((source) => `${SOURCE_DISPLAY_NAMES[source]} 内容源开关`);
 }
@@ -423,7 +433,10 @@ async function renderMeasuredContentSources(
   if (!expanded) await fireEvent.press(view.getByLabelText('展开内容源'));
   if (options.flush) await act(async () => undefined);
   await measureSourceRows(view);
-  return { view, updateSettings };
+  function showOrder(order: readonly SourceOrderKey[]) {
+    return view.rerender(contentSourceScreen(updateSettings, { expanded, contentSources: contentSourcesFor(order) }));
+  }
+  return { view, updateSettings, showOrder };
 }
 
 async function flushDeferredRNCalls() {
@@ -493,12 +506,11 @@ async function renderPersistedContentSources(failFirst = false) {
 
   function ContentSourceReader() {
     const reader = useReaderRuntime({ notify });
-    const { updateSettings } = useReaderSettingsController({ commitReaderData: reader.commitReaderData });
     return reader.readerStatus === 'ready' ? (
       <MoreScreen
         {...moreProps({
           contentSourcesExpanded: true,
-          utilities: { settings: { value: reader.readerData.settings, update: updateSettings } }
+          utilities: { settings: { value: reader.readerData.settings, update: reader.updateSettings } }
         })}
       />
     ) : null;
@@ -550,47 +562,33 @@ describe('content source settings persisted through ReaderRuntime', () => {
 
 type MoreScreenProps = ComponentProps<typeof MoreScreen>;
 const openReleaseNoteLink = jest.fn<(href: string) => void>();
+type MoreAccount = MoreScreenProps['account'];
+type AccountCenter = MoreAccount['center'];
+type PartialSections<T> = { [K in keyof T]?: Partial<T[K]> };
 type MoreScreenOverrides = {
   contentSourcesExpanded?: boolean;
-  account?: {
-    active?: boolean;
-    enabledSessionSources?: MoreScreenProps['account']['enabledSessionSources'];
-    read?: Omit<Partial<MoreScreenProps['account']['read']>, 'gateway'> & {
-      gateway?: Partial<MoreScreenProps['account']['read']['gateway']>;
-    };
-    center?: {
-      openCredits?: MoreScreenProps['account']['center']['openCredits'];
-      openLinuxDoCredit?: MoreScreenProps['account']['center']['openLinuxDoCredit'];
-      linuxDoCredit?: Partial<MoreScreenProps['account']['center']['linuxDoCredit']>;
-      command?: MoreScreenProps['account']['center']['command'];
-      credentials?: Partial<MoreScreenProps['account']['center']['credentials']>;
-      linuxDoLevel?: Partial<MoreScreenProps['account']['center']['linuxDoLevel']>;
-      nodeImageKey?: Partial<MoreScreenProps['account']['center']['nodeImageKey']>;
-      nodeSeek?: Partial<MoreScreenProps['account']['center']['nodeSeek']>;
-    };
-    surfaces?: Partial<MoreScreenProps['account']['surfaces']>;
+  account?: Partial<Pick<MoreAccount, 'active' | 'enabledSessionSources'>> & {
+    read?: Omit<Partial<MoreAccount['read']>, 'gateway'> & { gateway?: Partial<MoreAccount['read']['gateway']> };
+    center?: Partial<Pick<AccountCenter, 'openCredits' | 'openLinuxDoCredit' | 'command'>> &
+      PartialSections<
+        Pick<AccountCenter, 'linuxDoCredit' | 'credentials' | 'linuxDoLevel' | 'nodeImageKey' | 'nodeSeek'>
+      >;
+    surfaces?: Partial<MoreAccount['surfaces']>;
   };
   update?: Partial<MoreScreenProps['update']>;
-  utilities?: {
-    library?: Partial<MoreScreenProps['utilities']['library']>;
-    backup?: Partial<MoreScreenProps['utilities']['backup']>;
-    diagnostics?: Partial<MoreScreenProps['utilities']['diagnostics']>;
-    proxy?: Partial<MoreScreenProps['utilities']['proxy']>;
-    settings?: Partial<MoreScreenProps['utilities']['settings']>;
-  };
+  utilities?: PartialSections<MoreScreenProps['utilities']>;
 };
 
 function emptyNodeSeekAttendanceBoard(userId = '42'): NodeSeekAttendanceBoard {
   return { source: 'nodeseek', userId, list: [], record: null, order: null, total: 0 };
 }
 
-function blockedReadPlan(
-  reason: 'login-required' | 'source-disabled'
-): MoreScreenProps['account']['read']['gateway']['getReadPlan'] {
+function blockedReadPlan(reason: 'login-required' | 'source-disabled'): MoreAccount['read']['gateway']['getReadPlan'] {
   return (source, operation) => ({
     source,
     operation,
     state: 'blocked',
+    sessionEpoch: 0,
     reason,
     cacheScope: `blocked:${reason}`
   });
@@ -632,9 +630,18 @@ function createAccountOverviewData(
   };
 }
 
+function linuxDoBalance(availableBalance: string, pendingBalance: string) {
+  return jest.fn<MoreAccount['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
+    userId: '7',
+    username: 'alice',
+    availableBalance,
+    pendingBalance
+  }));
+}
+
 function linuxDoProps(
-  linuxDoLevel: Partial<MoreScreenProps['account']['center']['linuxDoLevel']> = {},
-  gateway?: Partial<MoreScreenProps['account']['read']['gateway']>
+  linuxDoLevel: Partial<AccountCenter['linuxDoLevel']> = {},
+  gateway?: Partial<MoreAccount['read']['gateway']>
 ) {
   return moreProps({
     account: {
@@ -645,12 +652,10 @@ function linuxDoProps(
   });
 }
 
-function nodeSeekProps(user = nodeSeekUser(), gateway?: Partial<MoreScreenProps['account']['read']['gateway']>) {
-  return moreProps({
-    account: {
-      read: { sessions: loggedInSessions({ nodeseek: user }), gateway }
-    }
-  });
+function nodeSeekProps(user: ReturnType<typeof nodeSeekUser>, reads: Partial<MoreAccount['read']['gateway']>) {
+  const gateway = { getReadPlan: authenticatedReadPlan(), ...reads };
+  const sessions = loggedInSessions({ nodeseek: user });
+  return moreProps({ account: { read: { sessions, gateway } } });
 }
 
 function moreScreen(overrides?: MoreScreenOverrides) {
@@ -673,7 +678,11 @@ function withAccount(props: MoreScreenProps, overrides: NonNullable<MoreScreenOv
       read: {
         ...props.account.read,
         ...readRest,
-        gateway: { ...props.account.read.gateway, ...gateway }
+        gateway: {
+          ...props.account.read.gateway,
+          ...(gateway?.getReadPlan ? { getReadPlans: plansFor(gateway.getReadPlan) } : {}),
+          ...gateway
+        }
       },
       center: {
         ...props.account.center,
@@ -689,6 +698,9 @@ function withAccount(props: MoreScreenProps, overrides: NonNullable<MoreScreenOv
   };
 }
 
+function accountScreen(props: MoreScreenProps, overrides: NonNullable<MoreScreenOverrides['account']>) {
+  return <MoreScreen {...withAccount(props, overrides)} />;
+}
 function contentSourceScreen(
   update: MoreScreenProps['utilities']['settings']['update'],
   options: {
@@ -721,9 +733,9 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
       active: true,
       enabledSessionSources: ['nodeseek', 'linuxdo', 'yaohuo'],
       read: {
-        sessionEpochs: initialForumSessionEpochs,
         gateway: {
           getReadPlan: blockedReadPlan('login-required'),
+          getReadPlans: plansFor(blockedReadPlan('login-required')),
           getUserDetails: unavailableRead('资料未提供'),
           getNodeSeekAccountOverview: unavailableRead('资料未提供'),
           getYaohuoAccountOverview: unavailableRead('资料未提供'),
@@ -741,7 +753,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
         openLinuxDoStore: jest.fn(),
         openLinuxDoCredit: jest.fn(),
         linuxDoCredit: { open: jest.fn<() => void>(), connectSilently: jest.fn<() => void>(), busy: false },
-        command: jest.fn<MoreScreenProps['account']['center']['command']>(async (command) => {
+        command: jest.fn<AccountCenter['command']>(async (command) => {
           if (command.type === 'refresh')
             await Promise.all(
               (['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site) => command.onSiteChecked?.(site))
@@ -838,8 +850,8 @@ function createMoreRouteRuntime(overrides: MoreRouteRuntimeOverrides = {}): More
     },
     reader: {
       status: 'ready',
-      commit: jest.fn(),
-      data: createEmptyReaderState(),
+      updateSettings: jest.fn(),
+      settings: createEmptyReaderState().settings,
       importBackup: jest.fn(async () => undefined),
       exportBackup: jest.fn(async () => ''),
       ...overrides.reader
@@ -904,10 +916,11 @@ async function openAndFillNewProxyForm(view: MoreRenderView, name = '测试代�
 }
 
 describe('network settings transitions', () => {
+  function damagedProxyRuntime() {
+    return createMoreRouteRuntime({ proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true } });
+  }
   it('asks before resetting a damaged saved configuration to system networking', async () => {
-    const runtime = createMoreRouteRuntime({
-      proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true }
-    });
+    const runtime = damagedProxyRuntime();
     const confirm = spyAlert();
     const view = await renderNetworkSettings(runtime);
     await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
@@ -918,9 +931,7 @@ describe('network settings transitions', () => {
   });
 
   it('dismisses a proxy reset confirmation when the same network route changes pages', async () => {
-    const runtime = createMoreRouteRuntime({
-      proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true }
-    });
+    const runtime = damagedProxyRuntime();
     const view = await renderNetworkSettings(runtime, navigationRef);
     await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
     expect(view.getByText('重置代理配置？')).toBeTruthy();
@@ -931,9 +942,7 @@ describe('network settings transitions', () => {
   });
 
   it('ignores a reset confirmation from a previous visit to network settings', async () => {
-    const runtime = createMoreRouteRuntime({
-      proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true }
-    });
+    const runtime = damagedProxyRuntime();
     const confirm = spyAlert();
     const view = await renderNetworkSettings(runtime, navigationRef);
     await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
@@ -1140,7 +1149,10 @@ async function renderWarmMore(
           <MoreRouteRuntimeProvider value={runtimeOrProvider}>{children}</MoreRouteRuntimeProvider>
         );
   function Routes() {
-    const onReady = useAppDeepLinkNavigation(linking);
+    const onReady = useAppDeepLinkNavigation(linking, undefined, {
+      onDiscourseAuthRedirect: () => undefined,
+      onInitialUrlRead: () => undefined
+    });
     return (
       <NavigationContainer ref={navigationRef} onReady={onReady}>
         <MoreStack.Navigator screenOptions={{ headerShown: false }}>
@@ -1343,7 +1355,7 @@ describe('More screen state and actions', () => {
   });
 
   it('shows account controls directly above grouped personal settings', async () => {
-    const view = await render(<MoreScreen {...moreProps()} />);
+    const view = await renderMore();
 
     expect(view.getByText('我的')).toBeTruthy();
     expect(view.queryByText('测试工具')).toBeNull();
@@ -1390,16 +1402,14 @@ describe('More screen state and actions', () => {
         );
         expect(await view.findByLabelText('阅读字体，思源黑体')).toBeTruthy();
       }
-      expect(jest.mocked(runtime.reader.commit).mock.calls).toEqual([
-        [{ type: 'settings', patch: { fontFamily: 'system' } }]
-      ]);
+      expect(jest.mocked(runtime.reader.updateSettings).mock.calls).toEqual([[{ fontFamily: 'system' }]]);
     }
   );
 
   it('updates download progress without rerunning unrelated account and proxy layout consumers', async () => {
     const queryClient = createMoreTestQueryClient();
     const runtime = createMoreRouteRuntime();
-    const reader = runtime.reader.data;
+    const reader = runtime.reader;
     const navigator = (
       <NavigationContainer>
         <MoreTabScreen />
@@ -1427,11 +1437,65 @@ describe('More screen state and actions', () => {
     await view.rerender(
       screen({
         ...runtime,
-        reader: { ...runtime.reader, data: { ...reader, settings: { ...reader.settings, fontScale: 1.15 } } }
+        reader: { ...reader, settings: { ...reader.settings, fontScale: 1.15 } }
       })
     );
     expect(view.getByText('115%')).toBeTruthy();
   });
+
+  it.each(['manual', 'parent', 'edit', 'close before render', 'edit before render'] as const)(
+    'does not apply stale NodeImage events after %s (ACCOUNT-04)',
+    async (change) => {
+      const save = jest.fn(async (_value: string) => true);
+      const nodeImageKey = {
+        authorized: true,
+        saved: true,
+        authorize: jest.fn(async () => undefined),
+        clear: jest.fn(),
+        save
+      };
+      const { view } = await renderWarmMore(
+        createMoreRouteRuntime({
+          props: moreProps({ account: { center: { nodeImageKey } } })
+        })
+      );
+      const press = (label: string) => fireEvent.press(view.getByLabelText(label));
+      const parent = () => fireEvent.press(view.getByRole('button', { name: /^NodeImage 授权/ }));
+      const input = () => view.getByLabelText('NodeImage API Key 输入');
+      const button = () => view.getByRole('button', { name: '保存 Key' });
+      await fireEvent.press(view.getByTestId('account-site-nodeseek'));
+      await press('站点设置');
+      await parent();
+      await press('手动粘贴备用');
+      await fireEvent.changeText(input(), 'first');
+      const lateInput = input().props.onChangeText;
+      const lateSave = capturePress(button());
+      if (change === 'close before render' || change === 'edit before render') {
+        const close = capturePress(view.getByLabelText('收起手动备用'));
+        await act(() => {
+          if (change === 'close before render') close();
+          lateInput('second');
+          lateSave();
+        });
+        expect(save.mock.calls).toHaveLength(0);
+        if (change === 'edit before render') expect(input().props.value).toBe('second');
+        else expect(view.queryByLabelText('NodeImage API Key 输入')).toBeNull();
+        return;
+      }
+      if (change === 'parent') {
+        await parent();
+        await parent();
+      } else if (change === 'manual') await press('收起手动备用');
+      if (change !== 'edit') await press('手动粘贴备用');
+      await fireEvent.changeText(input(), 'second');
+      if (change !== 'edit') await act(() => lateInput('late'));
+      await act(() => lateSave());
+      expect(save.mock.calls).toHaveLength(0);
+      expect(input().props.value).toBe('second');
+      await fireEvent.press(button());
+      expect(save).toHaveBeenCalledWith('second');
+    }
+  );
 
   it.each(['获取 / 恢复授权', '清除 Key', '保存 Key'] as const)(
     'ignores a queued NodeImage %s after opening a warm deep link and keeps a new action available',
@@ -1513,7 +1577,6 @@ describe('More screen state and actions', () => {
       });
       const runtime = createMoreRouteRuntime({
         props: nodeSeekProps(user, {
-          getReadPlan: authenticatedReadPlan(),
           getUserDetails: async () => user,
           getNodeSeekAccountOverview: async () => ({ source: 'nodeseek', userId: user.id, profile: user, coin: 5 }),
           getNodeSeekAttendanceBoard: readAttendance
@@ -1530,7 +1593,7 @@ describe('More screen state and actions', () => {
           onSessionExpired: () => {},
           readAttendance
         });
-        const nodeSeek: MoreScreenProps['account']['center']['nodeSeek'] = {
+        const nodeSeek: AccountCenter['nodeSeek'] = {
           busy: controller.busy,
           state: controller.state,
           checkIn: controller.checkIn,
@@ -1711,13 +1774,8 @@ describe('More screen state and actions', () => {
   );
 
   it('shows the separate LDC balance in the LinuxDo profile and opens its income and expense records', async () => {
-    const getBalance = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
-      userId: '7',
-      username: 'alice',
-      availableBalance: '1234.50',
-      pendingBalance: '2.25'
-    }));
-    const getTransactions = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditTransactions']>();
+    const getBalance = linuxDoBalance('1234.50', '2.25');
+    const getTransactions = jest.fn<MoreAccount['read']['gateway']['getLinuxDoCreditTransactions']>();
     const props = linuxDoProps(
       {},
       {
@@ -1732,6 +1790,7 @@ describe('More screen state and actions', () => {
     expect(getTransactions).not.toHaveBeenCalled();
     await fireEvent.press(view.getByLabelText('LDC 可用余额 1,234.50'));
     expect(props.account.center.openLinuxDoCredit).toHaveBeenCalledTimes(1);
+    expect(props.account.center.openLinuxDoCredit).toHaveBeenCalledWith({ userId: 'alice' });
     await fireEvent.press(view.getByText('LD 士多'));
     expect(props.account.center.openLinuxDoStore).toHaveBeenCalledTimes(1);
     expect(view.queryByRole('button', { name: '刷新 LDC 余额' })).toBeNull();
@@ -1748,12 +1807,7 @@ describe('More screen state and actions', () => {
   it('refreshes the selected account as soon as its identity settles while other sites are still pending', async () => {
     const check = Promise.withResolvers<void>();
     const otherSite = Promise.withResolvers<void>();
-    const getBalance = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
-      userId: '7',
-      username: 'alice',
-      availableBalance: '5.00',
-      pendingBalance: '0'
-    }));
+    const getBalance = linuxDoBalance('5.00', '0');
     const props = moreProps({
       account: {
         enabledSessionSources: ['linuxdo', 'yaohuo'],
@@ -1796,7 +1850,7 @@ describe('More screen state and actions', () => {
     const view = await render(<MoreScreen {...props} />);
     await waitFor(() => expect(props.account.center.linuxDoCredit.connectSilently).toHaveBeenCalledTimes(1));
     expect(props.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
-    await view.rerender(<MoreScreen {...withAccount(props, { center: { linuxDoCredit: { busy: true } } })} />);
+    await view.rerender(accountScreen(props, { center: { linuxDoCredit: { busy: true } } }));
     expect(view.getByText('读取余额中')).toBeTruthy();
     expect(view.queryByText('请先连接 LDC')).toBeNull();
     expect(view.queryByRole('button', { name: '连接 LDC' })).toBeNull();
@@ -1919,9 +1973,8 @@ describe('More screen state and actions', () => {
     await fireEvent.press(view.getByText('linux.do 等级'));
     expect(view.getByLabelText('重试等级')).toBeTruthy();
 
-    const withLinuxDoUser = (id: string) => (
-      <MoreScreen {...withAccount(props, { read: { sessions: loggedInSessions({ linuxdo: linuxDoUser(id) }) } })} />
-    );
+    const withLinuxDoUser = (id: string) =>
+      accountScreen(props, { read: { sessions: loggedInSessions({ linuxdo: linuxDoUser(id) }) } });
     const previousOwnerRetry = view.getByLabelText('重试等级');
     await view.rerender(withLinuxDoUser('next-owner'));
     const currentOwnerRetry = view.getByLabelText('重试等级');
@@ -1969,17 +2022,21 @@ describe('More screen state and actions', () => {
       timeRead: 600,
       bio: 'L 资料'
     };
-    const getUserDetails = jest.fn<MoreScreenProps['account']['read']['gateway']['getUserDetails']>(
-      async ({ source, id }) => (source === 'linuxdo' ? linuxDoProfile : nodeSeekProfile(id))
+    const getUserDetails = jest.fn<MoreAccount['read']['gateway']['getUserDetails']>(async ({ source, id }) =>
+      source === 'linuxdo' ? linuxDoProfile : nodeSeekProfile(id)
     );
-    const getOverview = jest.fn<MoreScreenProps['account']['read']['gateway']['getNodeSeekAccountOverview']>(
-      async ({ userId }) => ({ source: 'nodeseek', userId, profile: nodeSeekProfile(userId), coin: 5, stardust: 2 })
+    const getOverview = jest.fn<MoreAccount['read']['gateway']['getNodeSeekAccountOverview']>(async ({ userId }) => ({
+      source: 'nodeseek',
+      userId,
+      profile: nodeSeekProfile(userId),
+      coin: 5,
+      stardust: 2
+    }));
+    const getBoard = jest.fn<MoreAccount['read']['gateway']['getNodeSeekAttendanceBoard']>(async ({ userId }) =>
+      emptyNodeSeekAttendanceBoard(userId)
     );
-    const getBoard = jest.fn<MoreScreenProps['account']['read']['gateway']['getNodeSeekAttendanceBoard']>(
-      async ({ userId }) => emptyNodeSeekAttendanceBoard(userId)
-    );
-    const command = jest.fn<MoreScreenProps['account']['center']['command']>();
-    const openCredits = jest.fn<MoreScreenProps['account']['center']['openCredits']>();
+    const command = jest.fn<AccountCenter['command']>();
+    const openCredits = jest.fn<AccountCenter['openCredits']>();
     const propsFor = (id: string) =>
       moreProps({
         account: {
@@ -2023,9 +2080,9 @@ describe('More screen state and actions', () => {
     expect(view.getByLabelText('回复 8')).toBe(replyMetric);
     const nodeSeekMetrics = ['主题 0', '回复 8', '鸡腿 5', '星辰 2'].map((label) => view.getByLabelText(label));
     await fireEvent.press(view.getByLabelText('鸡腿 5'));
-    expect(openCredits).toHaveBeenLastCalledWith('coin');
+    expect(openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'coin' });
     await fireEvent.press(view.getByLabelText('星辰 2'));
-    expect(openCredits).toHaveBeenLastCalledWith('stardust');
+    expect(openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'stardust' });
     expect(openCredits).toHaveBeenCalledTimes(2);
     expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
     expect(view.queryByText('NS 资料 42', { includeHiddenElements: true })).toBeNull();
@@ -2131,9 +2188,8 @@ describe('More screen state and actions', () => {
       expect(slot.props.accessibilityState.busy).toBe(true);
       expect(StyleSheet.flatten(within(slot).getByText('—').props.style).color).toBe(defaultTheme.muted);
     }
-    for (const label of ['我的主题', '我的帖子', '我的回复', '鸡腿流水', '星辰流水']) {
-      expect(view.queryByLabelText(label)).toBeNull();
-    }
+    const shortcuts = ['我的主题', '我的帖子', '我的回复', '鸡腿流水', '星辰流水'];
+    expectNoLabels(view, ...shortcuts);
 
     const partial = { ...data, profile: { ...user, topicCount: 0 } };
     await view.rerender(panel(partial));
@@ -2184,9 +2240,7 @@ describe('More screen state and actions', () => {
       expect(within(view.getByLabelText('妖晶 -2123')).getByText('-2123')).toBeTruthy();
       expect(within(view.getByLabelText('经验 -45')).getByText('-45')).toBeTruthy();
     }
-    for (const label of ['我的主题', '我的帖子', '我的回复', '鸡腿流水', '星辰流水']) {
-      expect(view.queryByLabelText(label)).toBeNull();
-    }
+    expectNoLabels(view, ...shortcuts);
   });
 
   it('shows targeted retries only for failed data and never resubmits attendance', async () => {
@@ -2200,7 +2254,6 @@ describe('More screen state and actions', () => {
       .fn(async () => emptyNodeSeekAttendanceBoard('42'))
       .mockRejectedValueOnce(new Error('看板读取失败'));
     const props = nodeSeekProps(user, {
-      getReadPlan: authenticatedReadPlan(),
       getUserDetails,
       getNodeSeekAccountOverview: getOverview,
       getNodeSeekAttendanceBoard: getAttendance
@@ -2214,9 +2267,9 @@ describe('More screen state and actions', () => {
     expect(coinSlot.props.accessibilityState.busy).toBe(false);
     expect(stardustSlot.props.accessibilityState.busy).toBe(false);
     await fireEvent.press(coinSlot);
-    expect(props.account.center.openCredits).toHaveBeenLastCalledWith('coin');
+    expect(props.account.center.openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'coin' });
     await fireEvent.press(stardustSlot);
-    expect(props.account.center.openCredits).toHaveBeenLastCalledWith('stardust');
+    expect(props.account.center.openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'stardust' });
     await fireEvent.press(view.getByLabelText('重试资料'));
     await waitFor(() => expect(view.getByLabelText('鸡腿 5')).toBe(coinSlot));
     expectNoLabels(view, '鸡腿流水', '星辰流水');
@@ -2255,14 +2308,15 @@ describe('More screen state and actions', () => {
 
     await waitFor(() => expect(getOverview).toHaveBeenCalledTimes(1));
     await view.rerender(
-      <MoreScreen
-        {...withAccount(props, {
-          read: {
-            sessions: loggedInSessions({ nodeseek: { ...user, id: '43' } }),
-            sessionEpochs: { ...initialForumSessionEpochs, nodeseek: 1 }
+      accountScreen(props, {
+        read: {
+          sessions: loggedInSessions({ nodeseek: { ...user, id: '43' } }),
+          gateway: {
+            getReadPlan: (source, operation) =>
+              resolveForumReadPlan(source, operation, true, confirmedSessionSnapshot('nodeseek', 'nodeseek:43', 1))
           }
-        })}
-      />
+        }
+      })
     );
     await waitFor(() => expect(view.getByLabelText('鸡腿 7')).toBeTruthy());
     expect(oldSignal?.aborted).toBe(true);
@@ -2292,7 +2346,6 @@ describe('More screen state and actions', () => {
     }));
     const getNodeSeekAttendanceBoard = jest.fn(async () => emptyNodeSeekAttendanceBoard('42'));
     const props = nodeSeekProps(user, {
-      getReadPlan: authenticatedReadPlan(),
       getUserDetails,
       getNodeSeekAccountOverview,
       getNodeSeekAttendanceBoard
@@ -2329,10 +2382,11 @@ describe('More screen state and actions', () => {
     await fireEvent.press(view.getByLabelText('收起资料'));
     expect(view.getByLabelText('更多资料').props.accessibilityState.expanded).toBe(false);
     expect(view.queryByText('粉丝 · 2')).toBeNull();
-    const hiddenDetails = view.getByText('粉丝 · 2', { includeHiddenElements: true }).parent?.parent;
-    expect(hiddenDetails?.props.pointerEvents).toBe('none');
-    expect(hiddenDetails?.props.accessibilityElementsHidden).toBe(true);
-    expect(hiddenDetails?.props.importantForAccessibility).toBe('no-hide-descendants');
+    const details = view.getByText('粉丝 · 2', { includeHiddenElements: true });
+    const { props: hidden } = ancestor(details, (node) => node.props.accessibilityElementsHidden !== undefined);
+    expect(hidden.pointerEvents).toBe('none');
+    expect(hidden.accessibilityElementsHidden).toBe(true);
+    expect(hidden.importantForAccessibility).toBe('no-hide-descendants');
     await fireEvent.press(view.getByLabelText('更多资料'));
     expect(view.getByText('粉丝 · 2')).toBeTruthy();
     expect(getUserDetails).not.toHaveBeenCalled();
@@ -2340,11 +2394,11 @@ describe('More screen state and actions', () => {
     expect(view.queryByLabelText('鸡腿流水')).toBeNull();
     expect(view.getByLabelText('鸡腿 0').props.accessibilityHint).toBe('查看鸡腿流水');
     await fireEvent.press(view.getByLabelText('鸡腿 0'));
-    expect(props.account.center.openCredits).toHaveBeenLastCalledWith('coin');
+    expect(props.account.center.openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'coin' });
     expect(view.queryByLabelText('星辰流水')).toBeNull();
     expect(view.getByLabelText('星辰 2').props.accessibilityHint).toBe('查看星辰流水');
     await fireEvent.press(view.getByLabelText('星辰 2'));
-    expect(props.account.center.openCredits).toHaveBeenLastCalledWith('stardust');
+    expect(props.account.center.openCredits).toHaveBeenLastCalledWith({ userId: '42', currency: 'stardust' });
     expect(props.account.center.openCredits).toHaveBeenCalledTimes(2);
     expectNoLabels(view, '刷新资料', '刷新签到状态', '重试资料');
     await fireEvent.press(view.getByLabelText('刷新账号'));
@@ -2373,28 +2427,31 @@ describe('More screen state and actions', () => {
     expect(view.getByLabelText('主题 0')).toBeTruthy();
     expect(getUserDetails).not.toHaveBeenCalled();
     await view.rerender(
-      <MoreScreen
-        {...withAccount(props, {
-          active: false,
-          read: { gateway: { getReadPlan: blockedReadPlan('source-disabled') } }
-        })}
-      />
+      accountScreen(props, {
+        active: false,
+        read: { gateway: { getReadPlan: blockedReadPlan('source-disabled') } }
+      })
     );
     expectNoLabels(view, '鸡腿 0', '主题 0');
   });
 
+  function linuxDoReplyProfile(metrics?: { replyCount: number; likesReceived: number; timeRead: number }) {
+    const user = authorizedLinuxDoSessions.linuxdo.currentUser;
+    if (!user) throw new Error('Fixture requires a confirmed linux.do user');
+    const props = linuxDoProps(
+      {},
+      {
+        getReadPlan: authenticatedReadPlan(),
+        getUserDetails: async () => ({ ...user, topicCount: 3, ...metrics })
+      }
+    );
+    return { user, props };
+  }
+
   it.each([12, 0])(
     'opens linux.do replies from the reply count (%s) without a duplicate shortcut',
     async (replyCount) => {
-      const user = authorizedLinuxDoSessions.linuxdo.currentUser;
-      if (!user) throw new Error('Fixture requires a confirmed linux.do user');
-      const props = linuxDoProps(
-        {},
-        {
-          getReadPlan: authenticatedReadPlan(),
-          getUserDetails: async () => ({ ...user, topicCount: 3, replyCount, likesReceived: 9, timeRead: 120 })
-        }
-      );
+      const { user, props } = linuxDoReplyProfile({ replyCount, likesReceived: 9, timeRead: 120 });
       const settings = { ...readerData.settings, fontScale: 1.6 };
       const view = await render(<MoreScreen {...props} />, {
         wrapper: ({ children }) => (
@@ -2417,12 +2474,7 @@ describe('More screen state and actions', () => {
   );
 
   it('keeps the linux.do reply metric reachable when the reply count is unavailable', async () => {
-    const user = authorizedLinuxDoSessions.linuxdo.currentUser;
-    if (!user) throw new Error('Fixture requires a confirmed linux.do user');
-    const props = linuxDoProps(
-      {},
-      { getReadPlan: authenticatedReadPlan(), getUserDetails: async () => ({ ...user, topicCount: 3 }) }
-    );
+    const { user, props } = linuxDoReplyProfile();
     const view = await render(<MoreScreen {...props} />);
 
     await waitFor(() => expect(view.getByLabelText('主题 3')).toBeTruthy());
@@ -2433,7 +2485,7 @@ describe('More screen state and actions', () => {
 
   it('does not mount or refresh account-specific content after its source is disabled', async () => {
     const refreshLinuxDoLevel = jest.fn();
-    const screen = (enabledSessionSources: MoreScreenProps['account']['enabledSessionSources'], error = '') =>
+    const screen = (enabledSessionSources: MoreAccount['enabledSessionSources'], error = '') =>
       moreScreen({
         account: {
           enabledSessionSources,
@@ -2497,12 +2549,7 @@ describe('More screen state and actions', () => {
       await flushDeferredRNCalls();
       expect(updateSettings).not.toHaveBeenCalled();
       await dragHandle(view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项'), 56);
-      expect(updateSettings).toHaveBeenCalledWith({
-        kind: 'drop-source',
-        source: 'v2ex',
-        target: 'linuxdo',
-        fromOrder: [...INITIAL_SOURCE_ORDER]
-      });
+      expect(updateSettings).toHaveBeenCalledWith(dropV2ex('linuxdo'));
     }
   );
 
@@ -2534,12 +2581,7 @@ describe('More screen state and actions', () => {
       expect(handle.props.gestureEnabled).toBe(true);
       await dragHandle(handle, 64);
       expect(updateSettings).toHaveBeenCalledTimes(1);
-      expect(updateSettings).toHaveBeenCalledWith({
-        kind: 'drop-source',
-        source: 'v2ex',
-        target: 'linuxdo',
-        fromOrder: [...INITIAL_SOURCE_ORDER]
-      });
+      expect(updateSettings).toHaveBeenCalledWith(dropV2ex('linuxdo'));
     }
   );
 
@@ -2547,9 +2589,7 @@ describe('More screen state and actions', () => {
     const updateSettings = jest.fn();
     const persistedPreferences = readerData.settings.contentSources;
     const persistedSnapshot = JSON.stringify(persistedPreferences);
-    const command = jest.fn(
-      async (_command: Parameters<MoreScreenProps['account']['center']['command']>[0]) => undefined
-    );
+    const command = jest.fn(async (_command: Parameters<AccountCenter['command']>[0]) => undefined);
     const initialScreen = moreScreen({
       account: { center: { command } },
       utilities: { settings: { update: updateSettings } }
@@ -2661,12 +2701,7 @@ describe('More screen state and actions', () => {
 
     expect(mockScheduleOnRN).toHaveBeenCalledTimes(2);
     expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenCalledWith({
-      kind: 'drop-source',
-      source: 'v2ex',
-      target: 'nodeseek',
-      fromOrder: [...INITIAL_SOURCE_ORDER]
-    });
+    expect(updateSettings).toHaveBeenCalledWith(dropV2ex('nodeseek'));
 
     updateSettings.mockClear();
     await dragHandle(handle, 56, { canceled: true });
@@ -2674,12 +2709,7 @@ describe('More screen state and actions', () => {
 
     await dragHandle(handle, 10_000);
     expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenLastCalledWith({
-      kind: 'drop-source',
-      source: 'v2ex',
-      target: 'yaohuo',
-      fromOrder: [...INITIAL_SOURCE_ORDER]
-    });
+    expect(updateSettings).toHaveBeenLastCalledWith(dropV2ex('yaohuo'));
 
     updateSettings.mockClear();
     await dragHandle(handle, 56, { finalize: false });
@@ -2696,7 +2726,7 @@ describe('More screen state and actions', () => {
   });
 
   it('keeps each source on one native host across forward and reverse reorders', async () => {
-    const { view, updateSettings } = await renderMeasuredContentSources({ expanded: false });
+    const { view, updateSettings, showOrder } = await renderMeasuredContentSources({ expanded: false });
     const v2exHost = view.getByTestId('content-source-row-v2ex');
     const linuxDoHost = view.getByTestId('content-source-row-linuxdo');
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
@@ -2724,9 +2754,7 @@ describe('More screen state and actions', () => {
     expect(StyleSheet.flatten(linuxDoHost.props.style).transform).toEqual([{ translateY: -56 }]);
 
     const swappedOrder = ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo'] as const;
-    await view.rerender(
-      contentSourceScreen(updateSettings, { expanded: false, contentSources: contentSourcesFor(swappedOrder) })
-    );
+    await showOrder(swappedOrder);
     expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels());
     expectLabels(view, '拖动排序：linux.do，第 1 项，共 4 项', '拖动排序：V2EX，第 2 项，共 4 项');
     expect(view.getByTestId('content-source-row-v2ex')).toBe(v2exHost);
@@ -2740,12 +2768,7 @@ describe('More screen state and actions', () => {
 
     updateSettings.mockClear();
     await dragHandle(view.getByLabelText('拖动排序：V2EX，第 2 项，共 4 项'), -56);
-    expect(updateSettings).toHaveBeenCalledWith({
-      kind: 'drop-source',
-      source: 'v2ex',
-      target: 'linuxdo',
-      fromOrder: [...swappedOrder]
-    });
+    expect(updateSettings).toHaveBeenCalledWith(dropV2ex('linuxdo', swappedOrder));
 
     await view.rerender(contentSourceScreen(updateSettings, { expanded: false }));
     expect(view.getByTestId('content-source-row-v2ex')).toBe(v2exHost);
@@ -2770,11 +2793,9 @@ describe('More screen state and actions', () => {
     ['screen reader is enabled', true]
   ])('follows persisted preference order while %s', async (_case, screenReaderState) => {
     mockScreenReaderInitialState = screenReaderState;
-    const { view, updateSettings } = await renderMeasuredContentSources({ flush: true });
+    const { view, updateSettings, showOrder } = await renderMeasuredContentSources({ flush: true });
 
-    await view.rerender(
-      contentSourceScreen(updateSettings, { contentSources: contentSourcesFor(ROTATED_SOURCE_ORDER) })
-    );
+    await showOrder(ROTATED_SOURCE_ORDER);
 
     expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels(ROTATED_SOURCE_ORDER));
     expect(getSourceDragHandleLabels(view)).toEqual(sourceDragHandleLabels(ROTATED_SOURCE_ORDER));
@@ -2807,7 +2828,7 @@ describe('More screen state and actions', () => {
 
   it('cancels an unfinished drag when screen-reader mode turns on', async () => {
     mockScreenReaderInitialState = false;
-    const { view, updateSettings } = await renderMeasuredContentSources({ flush: true });
+    const { view, updateSettings, showOrder } = await renderMeasuredContentSources({ flush: true });
     await dragHandle(view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项'), 112, { finalize: false });
     expect(updateSettings).not.toHaveBeenCalled();
 
@@ -2815,9 +2836,7 @@ describe('More screen state and actions', () => {
       mockScreenReaderInitialState = true;
       mockScreenReaderChangeListener?.(true);
     });
-    await view.rerender(
-      contentSourceScreen(updateSettings, { contentSources: contentSourcesFor(ROTATED_SOURCE_ORDER) })
-    );
+    await showOrder(ROTATED_SOURCE_ORDER);
 
     expect(updateSettings).not.toHaveBeenCalled();
     expect(getSourceSwitchLabels(view)).toEqual(sourceSwitchLabels(ROTATED_SOURCE_ORDER));
@@ -2912,7 +2931,6 @@ describe('More screen state and actions', () => {
       borderBottomWidth: StyleSheet.hairlineWidth
     });
     expect(view.queryByText('消息通知')).toBeNull();
-    expect(view.queryByTestId('more-notifications-unread-dot')).toBeNull();
   });
 
   it('checks in the header and keeps the same download control through progress updates', async () => {
@@ -3011,25 +3029,14 @@ describe('More screen state and actions', () => {
         }
       })
     );
-    expect(view.getByLabelText('问题诊断，正在生成').props.accessibilityState).toMatchObject({
-      busy: true,
-      disabled: true
-    });
+    const busyState = { busy: true, disabled: true };
+    expect(view.getByLabelText('问题诊断，正在生成').props.accessibilityState).toMatchObject(busyState);
     await fireEvent.press(view.getByTestId('more-diagnostics'));
     expect(onExportDiagnosticLog).toHaveBeenCalledTimes(1);
-    expect(view.getByLabelText('导出中').props.accessibilityState).toMatchObject({
-      busy: true,
-      disabled: true
-    });
+    expect(view.getByLabelText('导出中').props.accessibilityState).toMatchObject(busyState);
     expect(view.getByLabelText('选择备份文件恢复').props.accessibilityState.disabled).toBe(true);
     await pressLabels(view, '导出中', '选择备份文件恢复');
     expectCalledOnce({ onExportBackupFile, onImportBackupFile });
-  });
-
-  it('never exposes an in-app anonymous simulation', async () => {
-    const view = await renderMore();
-
-    expect(view.queryByLabelText('展开测试工具')).toBeNull();
   });
 
   it('explains recovery and keeps backup import reachable while export is protected', async () => {

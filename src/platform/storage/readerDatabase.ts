@@ -5,7 +5,7 @@ import { sourceValues } from '@/domain/forum/sourceCatalog';
 import {
   createEmptyReaderData,
   MAX_DELETED_RECORDS,
-  MAX_HISTORY_RECORDS,
+  historyRetentionLimit,
   hasMissingStoredTopicTitle,
   hasPrivateFollowedTopics,
   privateReaderTopicKeys,
@@ -25,6 +25,8 @@ import {
 import { MAX_BACKUP_JSON_BYTES, utf8ByteLength } from '@/domain/reader/readerBackup';
 import {
   applyReaderSettings,
+  historyChangedMessage,
+  matchesConfirmedHistory,
   readerCollections,
   readerCommandTargetsPrivateTopic,
   type ReaderChange,
@@ -624,10 +626,21 @@ export class ReaderTransaction {
     return rows;
   }
 
-  private async deleteRecords(kind: ReaderCollection, keys: readonly string[] | 'all', at: string) {
-    const rows = await this.rowsToDelete(kind, keys);
+  private async deleteRecords(command: Extract<ReaderCommand, { type: 'delete' | 'clear-history' }>) {
+    const { at } = command;
+    const clear = command.type === 'clear-history';
+    const kind = clear ? 'history' : command.collection;
+    const rows = await this.rowsToDelete(kind, clear ? 'all' : command.keys);
+    if (
+      clear &&
+      !matchesConfirmedHistory(
+        command.confirmedHistory,
+        rows.map((row) => row.key)
+      )
+    )
+      throw new Error(historyChangedMessage);
     if (!rows.length) return;
-    await this.removeRows(kind, rows, keys === 'all' ? 'all-records' : 'records');
+    await this.removeRows(kind, rows, clear ? 'all-records' : 'records');
     const json = JSON.stringify(at);
     const time = Date.parse(at);
     let appended = 0;
@@ -662,7 +675,7 @@ export class ReaderTransaction {
     );
     const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
     const saved: TopicRecord | undefined = favorites ? JSON.parse(favorites.value) : undefined;
-    const historyLimit = Math.max(MAX_HISTORY_RECORDS, this.counts.history.records);
+    const historyLimit = historyRetentionLimit(this.counts.history.records);
     if (command.type === 'visit') {
       const record = visitRecord(command, previous, saved);
       await this.put('history', key, record, history);
@@ -688,14 +701,14 @@ export class ReaderTransaction {
         this.setSettings(applyReaderSettings(parseStoredReaderSettings(this.meta.settings), command.patch));
         return;
       case 'delete':
-        return this.deleteRecords(command.collection, command.keys, command.at);
       case 'clear-history':
-        return this.deleteRecords('history', 'all', command.at);
+        return this.deleteRecords(command);
       case 'favorite':
       case 'follow': {
         const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
         const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
-        if (!command.enabled) return this.deleteRecords(kind, [key], command.at);
+        if (!command.enabled)
+          return this.deleteRecords({ type: 'delete', collection: kind, keys: [key], at: command.at });
         const prior = await this.readForWrite(key, kind);
         if (!prior[kind]) {
           if (command.type === 'favorite') {

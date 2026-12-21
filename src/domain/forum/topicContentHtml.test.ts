@@ -3,17 +3,25 @@ import {
   FORUM_REPLY_REFERENCE_TAG,
   markNodeSeekReplyReferenceNodes,
   markV2exReplyReferenceNodes,
-  normalizeForumUserMentionNodes,
-  normalizeRenderableHtml
+  normalizeForumUserMentionNodes
 } from './topicContentHtml';
+import { compileForumContent } from './topicContentSplit';
 import { parseForumContentHtml, parseHtml } from './html';
+import type { Source } from './models';
 import { HTMLElement } from 'node-html-parser';
 import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
+
+function renderedOpeningHtml(html: string, source: Source = 'linuxdo') {
+  return compileForumContent({ html, role: 'opening', source })
+    .rows.flatMap((row) => ('html' in row ? [row.html] : []))
+    .join('');
+}
 
 describe('Android topic content HTML', () => {
   it.each([
     ['<a href="/u/alice">@&amp;lt;x&amp;gt;</a>', '@&lt;x&gt;'],
-    ['@<a href="/u/alice">&amp;#65;</a>', '@&#65;']
+    ['@<a href="/u/alice">&amp;#65;</a>', '@&#65;'],
+    ['@<a href="/u/alice">@&amp;#65;</a>', '@&#65;']
   ])('preserves once-decoded mention text when replacing its DOM leaf: %s', (html, expected) => {
     const root = parseHtml(`<p>${html}</p>`);
     normalizeForumUserMentionNodes(root);
@@ -137,56 +145,58 @@ describe('Android topic content HTML', () => {
     expect(root.querySelector('b')?.textContent).toBe('@carol');
   });
   it('normalizes text and existing HTML into renderable content', () => {
-    expect(normalizeRenderableHtml('<a data-href="/member/bob" href="/t/1">@article</a>')).not.toContain(
+    expect(renderedOpeningHtml('<a data-href="/member/bob" href="/t/1">@article</a>')).not.toContain(
       'forum-user-mention'
     );
-    expect(normalizeRenderableHtml('plain < unsafe & text')).toBe('<p>plain &lt; unsafe &amp; text</p>');
-    expect(normalizeRenderableHtml('<h2>Title</h2><p>Body</p>')).toBe('<h2>Title</h2><p>Body</p>');
-    expect(normalizeRenderableHtml('see <a href="https://example.com">link</a>')).toBe(
+    expect(renderedOpeningHtml('plain < unsafe & text')).toBe('<p>plain &lt; unsafe &amp; text</p>');
+    expect(renderedOpeningHtml('<h2>Title</h2><p>Body</p>')).toBe('<h2>Title</h2><p>Body</p>');
+    expect(renderedOpeningHtml('see <a href="https://example.com">link</a>')).toBe(
       'see <a href="https://example.com">link</a>'
     );
   });
 
   it('marks V2EX member mentions without changing ordinary member links', () => {
-    expect(normalizeRenderableHtml('@<a href="/member/lijianan">lijianan</a> hi')).toBe(
+    expect(renderedOpeningHtml('@<a href="/member/lijianan">lijianan</a> hi', 'v2ex')).toBe(
       '<a href="/member/lijianan" class="forum-user-mention">@lijianan</a> hi'
     );
-    expect(normalizeRenderableHtml('@<a href="/member/lijianan">lijianan</a> @<a href="/member/cc77">cc77</a>')).toBe(
+    const pair = parseForumContentHtml('@<a href="/member/lijianan">lijianan</a> @<a href="/member/cc77">cc77</a>');
+    normalizeForumUserMentionNodes(pair);
+    expect(pair.toString()).toBe(
       '<a href="/member/lijianan" class="forum-user-mention">@lijianan</a> <a href="/member/cc77" class="forum-user-mention">@cc77</a>'
     );
-    expect(normalizeRenderableHtml('<a href="/member/lijianan">lijianan</a>')).toBe(
+    expect(renderedOpeningHtml('<a href="/member/lijianan">lijianan</a>', 'v2ex')).toBe(
       '<a href="/member/lijianan">lijianan</a>'
     );
   });
 
   it('marks Yaohuo user mentions with the app mention style', () => {
     expect(
-      normalizeRenderableHtml('问问@<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>')
+      renderedOpeningHtml('问问@<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>', 'yaohuo')
     ).toBe(
       '问问<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878" class="forum-user-mention">@Max、爱芯i</a>'
     );
     expect(
-      normalizeRenderableHtml('问问<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">@Max、爱芯i</a>')
+      renderedOpeningHtml('问问<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">@Max、爱芯i</a>', 'yaohuo')
     ).toBe(
       '问问<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878" class="forum-user-mention">@Max、爱芯i</a>'
     );
-    expect(normalizeRenderableHtml('<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>')).toBe(
-      '<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>'
-    );
+    expect(
+      renderedOpeningHtml('<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>', 'yaohuo')
+    ).toBe('<a href="https://yaohuo.me/bbs/userinfo.aspx?touserid=30878">Max、爱芯i</a>');
   });
 
   it('marks Linux.do user mentions with the app mention style', () => {
-    expect(normalizeRenderableHtml('<p><a class="mention" href="/u/alice">@alice</a> hello</p>')).toBe(
+    expect(renderedOpeningHtml('<p><a class="mention" href="/u/alice">@alice</a> hello</p>')).toBe(
       '<p><a class="mention forum-user-mention" href="/u/alice">@alice</a> hello</p>'
     );
-    expect(normalizeRenderableHtml('<p><a href="https://linux.do/u/alice/summary">@alice</a> hello</p>')).toBe(
+    expect(renderedOpeningHtml('<p><a href="https://linux.do/u/alice/summary">@alice</a> hello</p>')).toBe(
       '<p><a href="https://linux.do/u/alice/summary" class="forum-user-mention">@alice</a> hello</p>'
     );
-    expect(normalizeRenderableHtml('<p><a href="/u/alice">alice</a></p>')).toBe('<p><a href="/u/alice">alice</a></p>');
+    expect(renderedOpeningHtml('<p><a href="/u/alice">alice</a></p>')).toBe('<p><a href="/u/alice">alice</a></p>');
   });
 
   it('keeps mention recognition intact when another attribute contains a greater-than sign', () => {
-    expect(normalizeRenderableHtml('<p><a title="1 > 0" href="/u/alice">@alice</a> hello</p>')).toBe(
+    expect(renderedOpeningHtml('<p><a title="1 > 0" href="/u/alice">@alice</a> hello</p>')).toBe(
       '<p><a title="1 &gt; 0" href="/u/alice" class="forum-user-mention">@alice</a> hello</p>'
     );
   });

@@ -1,25 +1,21 @@
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
 import { createSearchRecoveryOwner } from './searchRecoveryOwner';
 import { hashKey, useQueries, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
-import {
-  isDiscourseSource,
-  isSessionSource,
-  type DiscourseSource,
-  type SessionSource
-} from '@/domain/forum/sourceCatalog';
-import { createTopicPageProjection, type SearchSort } from '@/domain/forum/feed';
+import { isSessionSource, type DiscourseSource, type SessionSource } from '@/domain/forum/sourceCatalog';
+import { createTopicPageProjection } from '@/domain/forum/feed';
 import {
   type SearchPage,
   type SearchPageParam,
   type SearchPages,
   searchPageNumber,
-  nextSearchPageParam,
   searchPageGroup,
-  shareSearchPages,
   mergeSearchPages,
-  retainedSearchPage
-} from './searchPages';
+  retainedSearchPage,
+  nextSearchPage,
+  type RemoteSearchSourceResult,
+  type SearchGroup
+} from '@/platform/query/searchPages';
 import {
   buildDiscourseSearchQuery,
   DEFAULT_SEARCH_FILTERS,
@@ -28,32 +24,38 @@ import {
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
 import { useRecentSearchHistory } from './useRecentSearchHistory';
-import type { ReadGateway } from '@/sources/readGateway';
-import type { ForumReadPlan } from '@/domain/forum/readPlan';
+import type { SearchReadGateway } from '@/sources/readGateway';
+import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import {
-  sourceErrorFromUnknown,
-  sourceReadRecoveryOutcome,
-  yaohuoErrorRequiresLoginPanel
-} from '@/sources/sourceErrors';
+import { sourceErrorFromUnknown, sourceReadAction, sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Category, FeedSource, Source, SourceErrorInfo } from '@/domain/forum/models';
-import { nextSearchPage, searchGroupRetryPage, type RemoteSearchSourceResult, type SearchGroup } from './listItems';
+import { searchGroupRetryPage } from './listItems';
 import { linuxDoAiFailureState, mergeLinuxDoAiTopics, type LinuxDoAiSearchState } from './aiSearch';
-import { remoteSearchSort, snapshotSearchFilters, type SearchRunOptions } from './searchRun';
+import {
+  searchPagesQuery,
+  canPromotePreview,
+  searchRequest,
+  searchPreview,
+  searchSubmission,
+  sameSearch,
+  siteSearch,
+  type SearchRequest,
+  type SubmittedSearch,
+  type SearchRunOptions
+} from './searchRun';
 import {
   buildExternalForumSearchUrl,
   isExternalForumSearchSource,
   type ExternalForumSearchSource
 } from '@/domain/forum/externalSearch';
-import type { AccountReconcileResult, LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
+import type { AccountReconcileResult, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import { forumQueryKeys, forumQueryKind } from '@/platform/query/serverState';
 import {
   resumeInfiniteQueryPage,
   useFirstPageInfiniteQuery,
@@ -88,7 +90,7 @@ const hiddenAggregateSearchResults: AggregateSearchQueryProjection[] = [];
 const selectHiddenAggregateSearch = () => hiddenAggregateSearchResults;
 
 type CandidateSearch = 'searchTagOptions' | 'searchUserOptions';
-type CandidateOptions<K extends CandidateSearch> = Omit<Parameters<ReadGateway[K]>[0], 'source'> & {
+type CandidateOptions<K extends CandidateSearch> = Omit<Parameters<SearchReadGateway[K]>[0], 'source'> & {
   source?: DiscourseSource;
 };
 
@@ -115,25 +117,6 @@ async function runSearchOptions<Item>(
   }
 }
 
-function searchCacheKey(
-  plan: ForumReadPlan,
-  lane: 'pages' | 'preview',
-  query: string,
-  sort: SearchSort,
-  filter: SourceSearchFilter | undefined,
-  scope: ForumSessionEpochs
-) {
-  return forumQueryKeys.search({
-    source: plan.source,
-    lane,
-    query,
-    readPlanScope: plan.cacheScope,
-    sort,
-    filter,
-    scope
-  });
-}
-
 class SearchPageError extends Error {
   constructor(
     readonly pageParam: SearchPageParam,
@@ -147,8 +130,9 @@ class SearchPageError extends Error {
   }
 }
 
-function remoteSearchResult(group: SearchGroup): RemoteSearchSourceResult {
-  return group.error && !group.timedOut ? { kind: 'failed', group } : { kind: 'success', group };
+function failedSearch(group: SearchGroup, error: SourceErrorInfo): RemoteSearchSourceResult {
+  const action = sourceReadAction(group.source, error);
+  return action ? { kind: 'action-required', group, action } : { kind: 'failed', group };
 }
 
 function searchErrorKind(error?: SourceErrorInfo): SearchGroup['errorKind'] {
@@ -200,7 +184,6 @@ export function useSearchController({
   active,
   categories,
   enabledSearchSources,
-  sessionEpochs = initialForumSessionEpochs,
   linuxDoVerificationActive,
   notify,
   onOpenExternalSearch,
@@ -208,13 +191,13 @@ export function useSearchController({
   sessionViewModels,
   showLinuxDoVerification,
   showNodeSeekVerification,
+  requestYaohuoVerification,
   showYaohuoLogin,
   readGateway
 }: {
   active: boolean;
   categories: Category[];
   enabledSearchSources: readonly Source[];
-  sessionEpochs?: ForumSessionEpochs;
   linuxDoVerificationActive: boolean;
   notify: (message: string) => void;
   onOpenExternalSearch?: (url: string) => void | Promise<void>;
@@ -222,19 +205,19 @@ export function useSearchController({
   sessionViewModels: SiteSessionViewModels;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
   showNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
-  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
-  readGateway: ReadGateway;
+  showYaohuoLogin: (message?: string) => void;
+  requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
+  readGateway: SearchReadGateway;
 }) {
   const queryClient = useQueryClient();
   const searchActive = active;
   const aggregateSources = enabledSearchSources;
   const { recentSearches, addRecentSearch, removeRecentSearch } = useRecentSearchHistory(searchActive, notify);
   const [searchRecovery] = useState(createSearchRecoveryOwner);
-  const yaohuoLoginHandledRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchSource, setSearchSourceState] = useState<FeedSource>('all');
   const [searchFilters, setSearchFilters] = useState<SearchFilterState>(DEFAULT_SEARCH_FILTERS);
-  const [submittedSearch, setSubmittedSearch] = useState<SearchRunOptions | null>(null);
+  const [submittedSearch, setSubmittedSearch] = useState<SubmittedSearch | null>(null);
   const [linuxDoAiRun, setLinuxDoAiRun] = useState<LinuxDoAiRun>({ scope: null, revision: 0, choice: 'default' });
   const linuxDoAiOwner = useId();
   const enabledSearchSourcesRef = useCommittedRef(enabledSearchSources);
@@ -248,14 +231,11 @@ export function useSearchController({
   }, [searchSourceIncluded, submittedSearchSourceIncluded]);
   const runRemoteSearchSource = useCallback(
     async (
-      plan: ForumReadPlan,
-      query: string,
+      { plan, input }: SearchRequest,
       param: SearchPageParam,
-      signal: AbortSignal,
-      sort: SearchSort,
-      filter: SourceSearchFilter | undefined
+      signal: AbortSignal
     ): Promise<RemoteSearchSourceResult> => {
-      const source = plan.source;
+      const { source, query, sort, filter } = input;
       const page = searchPageNumber(param);
       const trace = beginDiagnosticTrace('search', page > 1 ? 'load-more' : 'run', { source, page });
       const sourceStatusNotice =
@@ -264,7 +244,6 @@ export function useSearchController({
           : authNoticeForSource(source, sessionViewModels, 'search') || undefined;
       try {
         markDiagnosticStage(trace, 'guard', { source, page, state: page > 1 ? 'load-more' : 'started' });
-        const activeFilter = filter?.source === source ? filter : undefined;
         const data = await readGateway.searchTopics(
           {
             query,
@@ -273,8 +252,8 @@ export function useSearchController({
             ...(typeof param === 'number' ? {} : { continuation: param.continuation, cursor: param.cursor }),
             limit: source === 'linuxdo' ? 50 : 30,
             categories,
-            sort: source === 'v2ex' ? sort : 'relevance',
-            filter: activeFilter,
+            sort,
+            filter,
             signal
           },
           { plan, trace }
@@ -305,23 +284,12 @@ export function useSearchController({
           ...(nextPage !== undefined && data.nextCursor ? { nextCursor: data.nextCursor } : {}),
           ...(data.timedOut ? { timedOut: true as const, retainedResults: { retryPage: page } } : {})
         };
-        const result: RemoteSearchSourceResult =
-          sourceError?.kind === 'verification-required' && (source === 'nodeseek' || source === 'linuxdo')
-            ? {
-                kind: 'action-required',
-                group,
-                action: {
-                  type: `${source === 'nodeseek' ? 'nodeseek' : 'linuxdo'}-verification`,
-                  message: sourceError.message
-                }
-              }
-            : remoteSearchResult(group);
         finishDiagnosticTrace(trace, data.timedOut ? 'partial' : sourceError ? 'failure' : 'success', {
           source,
           itemCount: data.items.length,
           ...(sourceError ? { reason: normalizeDiagnosticReason(sourceError.message) } : {})
         });
-        return result;
+        return sourceError && !data.timedOut ? failedSearch(group, sourceError) : { kind: 'success', group };
       } catch (error) {
         if (signal.aborted) {
           finishDiagnosticTrace(trace, 'canceled', { source, reason: 'canceled' });
@@ -345,7 +313,7 @@ export function useSearchController({
           }
           const currentPlan = readGateway.getReadPlan(source, 'search');
           if (
-            currentPlan.cacheScope !== plan.cacheScope ||
+            !sameReadAccess(plan, currentPlan) ||
             reconciliation.status === 'anonymous' ||
             reconciliation.status === 'changed'
           ) {
@@ -378,50 +346,24 @@ export function useSearchController({
             : 'failure',
           { source, reason: normalizeDiagnosticReason(error) }
         );
-        if (source === 'yaohuo' && yaohuoErrorRequiresLoginPanel(sourceError)) {
-          return { kind: 'action-required', group, action: { type: 'yaohuo-login', message: sourceError.message } };
-        }
-        if (source === 'yaohuo' && sourceError.kind === 'verification-required') {
-          return {
-            kind: 'action-required',
-            group,
-            action: { type: 'yaohuo-verification', message: sourceError.message }
-          };
-        }
-        if (source === 'nodeseek' && sourceError.kind === 'verification-required') {
-          return {
-            kind: 'action-required',
-            group,
-            action: { type: 'nodeseek-verification', message: sourceError.message }
-          };
-        }
-        if (source === 'linuxdo' && sourceError.kind === 'verification-required') {
-          return {
-            kind: 'action-required',
-            group,
-            action: { type: 'linuxdo-verification', message: sourceError.message }
-          };
-        }
-        return { kind: 'failed', group };
+        return failedSearch(group, sourceError);
       }
     },
     [categories, reconcileIdentityStatus, sessionViewModels, readGateway]
   );
 
-  const submittedSource = submittedSearch?.source === 'all' ? 'v2ex' : submittedSearch?.source || 'v2ex';
   const readSearchPage = useCallback(
-    async (
-      plan: ForumReadPlan,
-      key: ReturnType<typeof searchCacheKey>,
-      param: SearchPageParam,
-      signal: AbortSignal
-    ) => {
-      const { lane, query, sort, filter } = key[3];
+    async (request: SearchRequest, param: SearchPageParam, signal: AbortSignal) => {
+      const {
+        lane,
+        queryKey: key,
+        input: { sort }
+      } = request;
       const retained =
         lane === 'preview'
           ? searchPageGroup(queryClient.getQueryData<SearchPage>(key))
           : retainedSearchPage(queryClient.getQueryData<SearchPages>(key), param);
-      const result = await runRemoteSearchSource(plan, query, param, signal, sort, filter ?? undefined);
+      const result = await runRemoteSearchSource(request, param, signal);
       if (result.kind !== 'success') throw new SearchPageError(param, result);
       if (retained?.timedOut && retained.items.length)
         return { ...result, earlierHits: { items: retained.items, sort } };
@@ -429,65 +371,44 @@ export function useSearchController({
     },
     [queryClient, runRemoteSearchSource]
   );
-  const submittedFilter = submittedSearch?.source === 'all' ? undefined : submittedSearch?.filters[submittedSource];
-  const submittedSort = submittedSearch
-    ? remoteSearchSort(submittedSearch.source, submittedSearch.filters)
-    : 'relevance';
-  const singleSearchPlan = readGateway.getReadPlan(submittedSource, 'search');
-  const singleExternalSearchUrl = externalSearchUrlForPlan(singleSearchPlan, submittedSearch?.query || '');
-  const singleSearchKey = useMemo(
-    () =>
-      searchCacheKey(
-        singleSearchPlan,
-        'pages',
-        submittedSearch?.query || '',
-        submittedSort,
-        submittedFilter,
-        sessionEpochs
-      ),
-    [
-      submittedSource,
-      submittedSearch?.query,
-      singleSearchPlan.cacheScope,
-      submittedSort,
-      submittedFilter,
-      sessionEpochs
-    ]
+  const singleRun = submittedSearch?.source === 'all' ? null : submittedSearch;
+  const submittedSource = singleRun?.source;
+  const discourse = readGateway.getReadPlans('linuxdo', 'search', 'semantic-search', 'search-tags', 'search-users');
+  const aggregatePlans = aggregateSources.map((source) =>
+    source === 'linuxdo' ? discourse.search : readGateway.getReadPlan(source, 'search')
   );
+  const accessKey = hashKey(aggregatePlans);
+  const singleSearchPlan = aggregatePlans.find((plan) => plan.source === submittedSource);
+  const singleExternalSearchUrl =
+    singleSearchPlan && singleRun ? externalSearchUrlForPlan(singleSearchPlan, singleRun.query) : undefined;
+  const singleTarget = useMemo(
+    () => (singleRun && singleSearchPlan ? searchRequest(singleSearchPlan, singleRun) : null),
+    [accessKey, singleRun]
+  );
+  const pagesQuery = searchPagesQuery(singleTarget, readSearchPage);
+  const singleSearchKey = pagesQuery.queryKey;
 
-  const aggregatePlans = aggregateSources.map((source) => readGateway.getReadPlan(source, 'search'));
   const externalSearchSources = aggregatePlans.filter(searchPlanUsesExternalBrowser).map((plan) => plan.source);
-  const aggregateQuerySources = submittedSearch ? aggregateSources : NO_AGGREGATE_QUERY_SOURCES;
   const overviewSources = submittedSearch?.source === 'all' ? aggregateSources : NO_AGGREGATE_QUERY_SOURCES;
-  const aggregateExternalSearchUrls =
-    submittedSearch?.source === 'all'
-      ? aggregatePlans.map((plan) => externalSearchUrlForPlan(plan, submittedSearch.query))
-      : [];
-  const aggregateExternalSearchKey = aggregateExternalSearchUrls.join('\u0000');
-  const aggregateSorts = aggregateQuerySources.map((source) => remoteSearchSort(source, DEFAULT_SEARCH_FILTERS));
-  const aggregateKey = (source: Source, index: number, mode: 'preview' | 'pages') =>
-    searchCacheKey(
-      aggregatePlans[index],
-      mode,
-      submittedSearch?.query || '',
-      aggregateSorts[index],
-      DEFAULT_SEARCH_FILTERS[source],
-      sessionEpochs
-    );
-  const aggregateKeys = aggregateQuerySources.map((source, index) => aggregateKey(source, index, 'preview'));
-  const aggregatePageKeys = overviewSources.map((source, index) => aggregateKey(source, index, 'pages'));
-  const searchReadScope = hashKey(submittedSearch?.source === 'all' ? aggregateKeys : singleSearchKey);
+  const previewQuery = submittedSearch?.query;
+  const previews = useMemo(
+    () =>
+      previewQuery
+        ? aggregatePlans.map((plan) => ({
+            ...searchPreview(plan, previewQuery, readSearchPage),
+            externalUrl: externalSearchUrlForPlan(plan, previewQuery)
+          }))
+        : [],
+    [accessKey, previewQuery, readSearchPage]
+  );
+  const searchReadScope = hashKey(
+    submittedSearch?.source === 'all' ? previews.map(({ options }) => options.queryKey) : singleSearchKey
+  );
   const { isCurrent: searchReadIsCurrent } = useScopedVisit(searchActive ? searchReadScope : null);
   const aggregateQueries = useQueries({
-    queries: aggregateKeys.map((key, index) => ({
-      queryKey: key,
-      enabled: Boolean(
-        searchActive &&
-        submittedSearch?.query &&
-        submittedSearch.source === 'all' &&
-        !aggregateExternalSearchUrls[index]
-      ),
-      queryFn: ({ signal }: { signal: AbortSignal }) => readSearchPage(aggregatePlans[index], key, 1, signal)
+    queries: previews.map(({ options, externalUrl }) => ({
+      ...options,
+      enabled: Boolean(searchActive && submittedSearch?.query && submittedSearch.source === 'all' && !externalUrl)
     })),
     // Keep in-flight previews warm when opening one source. Only publish them to the overview.
     combine: submittedSearch?.source === 'all' ? combineAggregateSearchQueries : selectHiddenAggregateSearch
@@ -497,28 +418,24 @@ export function useSearchController({
     (source: Source) => {
       if (submittedSearch?.source !== 'all' || submittedSearch.query !== searchQuery.trim()) return;
       const index = aggregateSources.indexOf(source);
-      if (index < 0 || aggregateExternalSearchUrls[index]) return;
+      if (index < 0 || previews[index]?.externalUrl) return;
       const preview = aggregateQueries[index];
-      const pageKey = aggregatePageKeys[index];
+      const previewRequest = previews[index]?.request;
       if (
         !preview?.data ||
         preview.data.kind !== 'success' ||
         preview.data.group.timedOut ||
         preview.error ||
         preview.isFetching ||
-        !pageKey
+        !previewRequest
       )
         return;
-      const targetKey = forumQueryKeys.search({
-        source,
-        lane: 'pages',
-        query: submittedSearch.query,
-        readPlanScope: readGateway.getReadPlan(source, 'search').cacheScope,
-        sort: remoteSearchSort(source, searchFilters),
-        filter: searchFilters[source],
-        scope: sessionEpochs
-      });
-      if (hashKey(pageKey) !== hashKey(targetKey)) return;
+      const target = searchRequest(
+        readGateway.getReadPlan(source, 'search'),
+        siteSearch(source, submittedSearch.query, searchFilters)
+      );
+      if (!canPromotePreview(previewRequest, target)) return;
+      const targetKey = target.queryKey;
       const targetState = queryClient.getQueryState(targetKey);
       if (targetState?.data !== undefined) return;
       queryClient.setQueryData<SearchPages>(
@@ -528,39 +445,27 @@ export function useSearchController({
       );
     },
     [
-      aggregatePageKeys,
+      previews,
       aggregateQueries,
-      aggregateExternalSearchUrls,
       aggregateSources,
       queryClient,
       readGateway,
       searchFilters,
       searchQuery,
-      sessionEpochs,
       submittedSearch
     ]
   );
 
   const singleSearchOptions: FirstPageInfiniteQueryOptions<SearchPage, SearchPageParam> = {
-    queryKey: singleSearchKey,
-    structuralSharing: shareSearchPages,
-    enabled: Boolean(
-      searchActive &&
-      submittedSearch?.query &&
-      submittedSearch.source !== 'all' &&
-      submittedSearchSourceIncluded &&
-      !singleExternalSearchUrl
-    ),
-    initialPageParam: 1,
-    queryFn: ({ pageParam, signal }) => readSearchPage(singleSearchPlan, singleSearchKey, pageParam, signal),
-    getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
+    ...pagesQuery,
+    enabled: Boolean(searchActive && singleRun?.query && submittedSearchSourceIncluded && !singleExternalSearchUrl)
   };
   const [singleSearchQuery, refreshSearchFirstPage] = useFirstPageInfiniteQuery(singleSearchOptions);
 
   const aggregateGroups = useMemo(
     () =>
       overviewSources.map((source, index): SearchGroup => {
-        const externalSearchUrl = aggregateExternalSearchUrls[index];
+        const externalSearchUrl = previews[index]?.externalUrl;
         if (externalSearchUrl) return externalSearchGroup(source, externalSearchUrl);
         const query = aggregateQueries[index];
         const group = searchPageGroup(query.data);
@@ -589,14 +494,7 @@ export function useSearchController({
           loading: Boolean(searchActive && submittedSearch?.query && submittedSearch.source === 'all')
         };
       }),
-    [
-      aggregateExternalSearchKey,
-      aggregateQueries,
-      overviewSources,
-      searchActive,
-      submittedSearch?.query,
-      submittedSearch?.source
-    ]
+    [previews, aggregateQueries, overviewSources, searchActive, submittedSearch?.query, submittedSearch?.source]
   );
   // First-page hits can refer to different matches within a single topic.
   const [projectPages] = useState(() => createTopicPageProjection(true));
@@ -605,7 +503,7 @@ export function useSearchController({
     [singleSearchQuery.data?.pages, projectPages]
   );
   const singleGroup = useMemo<SearchGroup | null>(() => {
-    if (!submittedSearchSourceIncluded) return null;
+    if (!submittedSource || !submittedSearchSourceIncluded) return null;
     if (singleExternalSearchUrl) return externalSearchGroup(submittedSource, singleExternalSearchUrl);
     let merged = mergedSinglePages;
     const error = singleSearchQuery.error;
@@ -646,21 +544,21 @@ export function useSearchController({
     [aggregateGroups, singleGroup, submittedSearch?.source, submittedSearchSourceIncluded]
   );
 
+  const linuxDoFilter = singleRun?.filter.source === 'linuxdo' ? singleRun.filter : undefined;
   const linuxDoAiVisible = Boolean(
     aggregateSources.includes('linuxdo') &&
-    submittedSearch?.query &&
-    submittedSearch.source === 'linuxdo' &&
-    submittedSearch.filters.linuxdo.order === 'relevance' &&
+    singleRun?.query &&
+    linuxDoFilter?.order === 'relevance' &&
     sessionViewModels.linuxdo.isLoggedIn
   );
   const linuxDoAiFullQuery =
-    linuxDoAiVisible && submittedSearch
-      ? buildDiscourseSearchQuery(submittedSearch.query, submittedSearch.filters.linuxdo, categories)
+    linuxDoAiVisible && singleRun && linuxDoFilter
+      ? buildDiscourseSearchQuery(singleRun.query, linuxDoFilter, categories)
       : '';
-  const linuxDoSemanticPlan = readGateway.getReadPlan('linuxdo', 'semantic-search');
+  const linuxDoSemanticPlan = discourse['semantic-search'];
   const linuxDoAiScope =
     linuxDoAiVisible &&
-    singleSearchPlan.state === 'ready' &&
+    singleSearchPlan?.state === 'ready' &&
     singleSearchPlan.lane === 'authenticated' &&
     linuxDoSemanticPlan.state === 'ready'
       ? hashKey([
@@ -678,7 +576,7 @@ export function useSearchController({
 
   const linuxDoAiQuery = useQuery({
     queryKey: [
-      ...forumQueryKeys.semanticSearch(linuxDoAiFullQuery, sessionEpochs, linuxDoSemanticPlan.cacheScope),
+      ...forumQueryKeys.semanticSearch(linuxDoSemanticPlan, linuxDoAiFullQuery),
       { owner: linuxDoAiOwner, revision: aiRun.revision }
     ],
     enabled: searchActive && !linuxDoVerificationActive && linuxDoAiScope !== null,
@@ -712,10 +610,11 @@ export function useSearchController({
   useEffect(() => {
     if (!linuxDoVerificationActive) return;
     void queryClient.cancelQueries({
-      predicate: ({ queryKey }) =>
-        queryKey[0] === 'forum' &&
-        queryKey[1] === 'linuxdo' &&
-        (queryKey[2] === 'semantic-search' || queryKey[2] === 'search-tags' || queryKey[2] === 'search-users')
+      queryKey: forumQueryKeys.source('linuxdo'),
+      predicate: ({ queryKey }) => {
+        const kind = forumQueryKind(queryKey);
+        return kind === 'semantic-search' || kind === 'search-tags' || kind === 'search-users';
+      }
     });
   }, [linuxDoVerificationActive, queryClient]);
   const linuxDoNoExactMatches =
@@ -762,7 +661,7 @@ export function useSearchController({
   );
 
   const loadMoreSearchSource = useCallback(
-    async (source: Source, page: number, explicitRetry = false): Promise<LinuxDoReadResumeOutcome> => {
+    async (source: Source, page: number, explicitRetry = false): Promise<ReadResumeOutcome> => {
       if (
         !searchReadIsCurrent() ||
         !enabledSearchSourcesRef.current.includes(source) ||
@@ -782,10 +681,7 @@ export function useSearchController({
             : null
           : group && searchGroupRetryPage(group);
       if (retryPage !== page) return 'stale';
-      if (explicitRetry && source === 'yaohuo' && current.status === 'error') {
-        searchRecovery.newIntent();
-        yaohuoLoginHandledRef.current = false;
-      }
+      if (explicitRetry && current.status === 'error') searchRecovery.newIntent('retry', source);
       const result = await singleSearchQuery.fetchNextPage({ cancelRefetch: false });
       if (!searchReadIsCurrent()) return 'stale';
       return result.isError ? 'failed' : 'completed';
@@ -806,8 +702,7 @@ export function useSearchController({
       if (!searchReadIsCurrent() || !enabledSearchSourcesRef.current.includes(source)) return;
       const plan = readGateway.getReadPlan(source, 'search');
       if (searchPlanUsesExternalBrowser(plan)) return;
-      searchRecovery.newIntent();
-      if (source === 'yaohuo') yaohuoLoginHandledRef.current = false;
+      searchRecovery.newIntent('retry', source);
       if (
         plan.state === 'blocked' &&
         (plan.reason === 'identity-pending' || plan.reason === 'identity-unavailable') &&
@@ -845,18 +740,12 @@ export function useSearchController({
   );
 
   const recoveryScope =
-    searchActive &&
-    submittedSearch &&
-    submittedSearchSourceIncluded &&
-    submittedSearch.source !== 'all' &&
-    searchQuery.trim() === submittedSearch.query
+    searchActive && singleTarget && submittedSearchSourceIncluded && searchQuery.trim() === singleTarget.input.query
       ? hashKey([
-          submittedSearch.source,
-          submittedSearch.query,
-          submittedFilter,
-          submittedSort,
-          isSessionSource(submittedSource)
-            ? [sessionEpochs[submittedSource], sessionViewModels[submittedSource].currentUser?.id]
+          singleTarget.input,
+          singleTarget.plan.sessionEpoch,
+          submittedSource && isSessionSource(submittedSource)
+            ? sessionViewModels[submittedSource].currentUser?.id
             : null
         ])
       : null;
@@ -867,6 +756,7 @@ export function useSearchController({
   useEffect(() => {
     if (
       !searchActive ||
+      !singleSearchPlan ||
       !submittedSearch ||
       !submittedSearchSourceIncluded ||
       submittedSearch.source === 'all' ||
@@ -875,30 +765,24 @@ export function useSearchController({
       return;
     const error = singleSearchQuery.error;
     const result = error instanceof SearchPageError ? error.result : singleSearchQuery.data?.pages.at(-1);
-    if (result?.kind === 'success' && submittedSearch.source === 'yaohuo') {
-      yaohuoLoginHandledRef.current = false;
-      return;
-    }
-    if (result?.kind !== 'action-required' || !searchRecovery.accept(result)) return;
-    const { type, message } = result.action;
-    if (type === 'yaohuo-login') {
-      if (yaohuoLoginHandledRef.current) return;
-      yaohuoLoginHandledRef.current = true;
+    const action = searchRecovery.takeAction(submittedSearch.source, result);
+    if (!action) return;
+    const { type, source, message } = action;
+    if (type === 'login') {
       showYaohuoLogin(message);
       return;
     }
-    const source = type === 'linuxdo-verification' ? 'linuxdo' : type === 'yaohuo-verification' ? 'yaohuo' : 'nodeseek';
-    if (source !== submittedSearch.source || !(error instanceof SearchPageError)) return;
+    if (!(error instanceof SearchPageError)) return;
     const recoveryTicket = searchRecovery.capture();
     const isCurrent = () => searchRecovery.current(recoveryTicket) && enabledSearchSourcesRef.current.includes(source);
-    const ownsRead = () =>
-      isCurrent() && readGateway.getReadPlan(source, 'search').cacheScope === singleSearchPlan.cacheScope;
+    const ownsRead = () => isCurrent() && sameReadAccess(singleSearchPlan, readGateway.getReadPlan(source, 'search'));
     const page =
       singleSearchQuery.isFetchNextPageError && error.page > 1
         ? ({ kind: 'next', pageParam: error.pageParam } as const)
         : ({ kind: 'first' } as const);
     const recovery: ReadRecovery = {
       queryKey: singleSearchKey,
+      plans: [singleSearchPlan],
       isCurrent,
       resume: async (signal) => {
         const resumed = await resumeInfiniteQueryPage(queryClient, singleSearchOptions, page, ownsRead, signal);
@@ -907,7 +791,8 @@ export function useSearchController({
         if (
           resumed.error instanceof SearchPageError &&
           resumed.error.result.kind === 'action-required' &&
-          resumed.error.result.action.type === type
+          resumed.error.result.action.type === type &&
+          resumed.error.result.action.source === source
         ) {
           searchRecovery.remember(resumed.error.result);
           return 'verification-required';
@@ -916,17 +801,18 @@ export function useSearchController({
       }
     };
     if (source === 'linuxdo') void showLinuxDoVerification(message, recovery);
-    else if (source === 'yaohuo') showYaohuoLogin(message, recovery);
+    else if (source === 'yaohuo') requestYaohuoVerification(message, recovery);
     else showNodeSeekVerification(message, recovery);
   }, [
     queryClient,
     readGateway,
     showLinuxDoVerification,
     showNodeSeekVerification,
+    requestYaohuoVerification,
     showYaohuoLogin,
     singleSearchKey,
     singleSearchOptions,
-    singleSearchPlan.cacheScope,
+    singleSearchPlan?.cacheScope,
     singleSearchQuery.data?.pages,
     singleSearchQuery.error,
     singleSearchQuery.errorUpdatedAt,
@@ -939,7 +825,7 @@ export function useSearchController({
   ]);
 
   const runSearch = useCallback(
-    async (runOptions: Partial<SearchRunOptions> = {}): Promise<LinuxDoReadResumeOutcome> => {
+    async (runOptions: Partial<SearchRunOptions> = {}): Promise<ReadResumeOutcome> => {
       if (!searchReadIsCurrent()) return 'stale';
       const query = (runOptions.query ?? searchQuery).trim();
       if (!query) {
@@ -952,74 +838,48 @@ export function useSearchController({
       }
       const source = runOptions.source ?? searchSource;
       if (source !== 'all' && !enabledSearchSourcesRef.current.includes(source)) return 'stale';
-      searchRecovery.newIntent();
-      if (source === 'yaohuo') yaohuoLoginHandledRef.current = false;
-      const filters = snapshotSearchFilters(runOptions.filters ?? searchFilters);
+      searchRecovery.newIntent('submit', source);
+      const filters = runOptions.filters ?? searchFilters;
       if (runOptions.query !== undefined) setSearchQuery(query);
       if (runOptions.source !== undefined) setSearchSourceState(source);
       addRecentSearch(query);
       if (source === 'linuxdo' && linuxDoAiScope !== null) {
         setLinuxDoAiRun((current) => ({ ...current, revision: current.revision + 1, choice: 'default' }));
       }
-      const next = { query, source, filters };
-      const same =
-        submittedSearch &&
-        submittedSearch.query === query &&
-        submittedSearch.source === source &&
-        JSON.stringify(submittedSearch.filters) === JSON.stringify(filters);
-      if (same) {
-        if (source === 'all') {
-          aggregateQueries.forEach((result, index) => {
-            const aggregateSource = aggregateSources[index];
-            if (
-              aggregateSource &&
-              !externalSearchUrlForPlan(readGateway.getReadPlan(aggregateSource, 'search'), query)
-            ) {
-              void result.refetch({ cancelRefetch: false });
+      const next = searchSubmission({ query, source, filters });
+      const repeated = sameSearch(submittedSearch, next);
+      const targets = next.source === 'all' ? aggregateSources : [next.source];
+      for (const [index, target] of targets.entries()) {
+        const plan = readGateway.getReadPlan(target, 'search');
+        const external = externalSearchUrlForPlan(plan, query);
+        if (external) {
+          if (next.source !== 'all') {
+            if (!repeated) setSubmittedSearch(next);
+            try {
+              await onOpenExternalSearch?.(external);
+            } catch {
+              notify('无法打开 Google 搜索');
             }
-          });
-        } else if (!externalSearchUrlForPlan(readGateway.getReadPlan(source, 'search'), query)) {
-          void refreshSearchFirstPage();
-        }
-      } else {
-        for (const target of source === 'all' ? aggregateSources : [source]) {
-          const plan = readGateway.getReadPlan(target, 'search');
-          if (externalSearchUrlForPlan(plan, query)) continue;
-          const targetFilters = source === 'all' ? DEFAULT_SEARCH_FILTERS : filters;
-          const filter = targetFilters[target];
-          const sort = remoteSearchSort(target, targetFilters);
-          const key = searchCacheKey(plan, source === 'all' ? 'preview' : 'pages', query, sort, filter, sessionEpochs);
-          if (queryClient.getQueryData(key) === undefined) continue;
-          const reload =
-            source === 'all'
-              ? queryClient.fetchQuery({
-                  queryKey: key,
-                  staleTime: 0,
-                  queryFn: ({ signal }) => readSearchPage(plan, key, 1, signal)
-                })
-              : queryClient.fetchInfiniteQuery({
-                  queryKey: key,
-                  structuralSharing: shareSearchPages,
-                  staleTime: 0,
-                  initialPageParam: 1 as SearchPageParam,
-                  pages: 1,
-                  queryFn: ({ pageParam, signal }) => readSearchPage(plan, key, pageParam, signal),
-                  getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
-                });
-          void reload.catch(() => undefined);
-        }
-        setSubmittedSearch(next);
-      }
-      if (source !== 'all') {
-        const externalSearchUrl = externalSearchUrlForPlan(readGateway.getReadPlan(source, 'search'), query);
-        if (externalSearchUrl) {
-          try {
-            await onOpenExternalSearch?.(externalSearchUrl);
-          } catch {
-            notify('无法打开 Google 搜索');
+            return 'completed';
           }
+          continue;
+        }
+        if (repeated) {
+          if (next.source === 'all') void aggregateQueries[index]?.refetch({ cancelRefetch: false });
+          else void refreshSearchFirstPage();
+        } else if (next.source === 'all') {
+          const { options } = searchPreview(plan, query, readSearchPage);
+          if (queryClient.getQueryData(options.queryKey) !== undefined)
+            void queryClient.fetchQuery({ ...options, staleTime: 0 }).catch(() => undefined);
+        } else {
+          const pages = searchRequest(plan, next);
+          if (queryClient.getQueryData(pages.queryKey) !== undefined)
+            void queryClient
+              .fetchInfiniteQuery({ ...searchPagesQuery(pages, readSearchPage), pages: 1, staleTime: 0 })
+              .catch(() => undefined);
         }
       }
+      if (!repeated) setSubmittedSearch(next);
       return 'completed';
     },
     [
@@ -1037,7 +897,6 @@ export function useSearchController({
       searchQuery,
       searchSource,
       refreshSearchFirstPage,
-      sessionEpochs,
       submittedSearch,
       searchRecovery
     ]
@@ -1051,12 +910,12 @@ export function useSearchController({
   const setSearchSource = useCallback(
     (source: FeedSource) => {
       if (source !== 'all' && !enabledSearchSourcesRef.current.includes(source)) return;
-      searchRecovery.newIntent();
+      searchRecovery.newIntent('switch-source', source);
       if (source !== 'all') promoteAggregateSearchPage(source);
       setSearchSourceState(() => source);
       setSubmittedSearch((current) =>
         current && current.query === searchQuery.trim()
-          ? { ...current, source, filters: snapshotSearchFilters(searchFilters) }
+          ? searchSubmission({ source, query: current.query, filters: searchFilters })
           : current
       );
     },
@@ -1065,30 +924,22 @@ export function useSearchController({
 
   const applySearchFilter = useCallback(
     (source: Source, filter: SourceSearchFilter) => {
-      if (!enabledSearchSourcesRef.current.includes(source)) return;
-      if (
-        submittedSearch?.source === source &&
-        submittedSearch.query === searchQuery.trim() &&
-        hashKey([submittedSearch.filters[source]]) !== hashKey([filter])
-      )
-        searchRecovery.newIntent();
+      if (filter.source !== source || !enabledSearchSourcesRef.current.includes(source)) return;
       const next = { ...searchFilters, [source]: filter };
       setSearchFilters(next);
-      setSubmittedSearch((submitted) =>
-        submitted && submitted.source === source && submitted.query === searchQuery.trim()
-          ? { ...submitted, filters: snapshotSearchFilters(next) }
-          : submitted
-      );
+      if (submittedSearch?.source !== source || submittedSearch.query !== searchQuery.trim()) return;
+      const updated = siteSearch(source, submittedSearch.query, next);
+      if (sameSearch(submittedSearch, updated)) return;
+      searchRecovery.newIntent('filter', source);
+      setSubmittedSearch(updated);
     },
     [searchFilters, searchQuery, searchRecovery, submittedSearch]
   );
 
-  const candidateSource = searchSource !== 'all' && isDiscourseSource(searchSource) ? searchSource : 'linuxdo';
-  const tagReadPlan = readGateway.getReadPlan(candidateSource, 'search-tags');
-  const userReadPlan = readGateway.getReadPlan(candidateSource, 'search-users');
-  const searchCandidateReadPlanScopes = useMemo(
-    () => ({ tags: tagReadPlan.cacheScope, users: userReadPlan.cacheScope }),
-    [tagReadPlan.cacheScope, userReadPlan.cacheScope]
+  const { 'search-tags': tagReadPlan, 'search-users': userReadPlan } = discourse;
+  const searchCandidatePlans = useMemo(
+    () => ({ tags: tagReadPlan, users: userReadPlan }),
+    [tagReadPlan.cacheScope, tagReadPlan.sessionEpoch, userReadPlan.cacheScope, userReadPlan.sessionEpoch]
   );
   const searchDiscourseTags = useCallback(
     async (options: CandidateOptions<'searchTagOptions'>) => {
@@ -1098,7 +949,7 @@ export function useSearchController({
         readGateway.searchTagOptions({ ...options, source }, { plan: tagReadPlan, trace })
       );
     },
-    [readGateway, candidateSource, tagReadPlan.cacheScope]
+    [readGateway, tagReadPlan.cacheScope, tagReadPlan.sessionEpoch]
   );
 
   const searchDiscourseUsers = useCallback(
@@ -1109,7 +960,7 @@ export function useSearchController({
         readGateway.searchUserOptions({ ...options, source }, { plan: userReadPlan, trace })
       );
     },
-    [readGateway, candidateSource, userReadPlan.cacheScope]
+    [readGateway, userReadPlan.cacheScope, userReadPlan.sessionEpoch]
   );
 
   const toggleLinuxDoAiSearch = useCallback(() => {
@@ -1134,10 +985,10 @@ export function useSearchController({
   const abortSearchRequests = useCallback(() => {
     searchRecovery.observe(null);
     void queryClient.cancelQueries({
-      predicate: ({ queryKey }) =>
-        queryKey[0] === 'forum' &&
-        typeof queryKey[2] === 'string' &&
-        (queryKey[2].startsWith('search') || queryKey[2] === 'semantic-search')
+      predicate: ({ queryKey }) => {
+        const kind = forumQueryKind(queryKey);
+        return kind?.startsWith('search') || kind === 'semantic-search';
+      }
     });
   }, [queryClient, searchRecovery]);
   useEffect(() => {
@@ -1158,16 +1009,13 @@ export function useSearchController({
       !searchActive || !submittedSearch
         ? false
         : submittedSearch.source === 'all'
-          ? aggregateQueries.some((query, index) => !aggregateExternalSearchUrls[index] && query.isPending)
+          ? aggregateQueries.some((query, index) => !previews[index]?.externalUrl && query.isPending)
           : submittedSearchSourceIncluded && !singleExternalSearchUrl && singleSearchQuery.isFetching,
     searchFilters,
     searchGroups,
-    searchCandidateReadPlanScopes,
+    searchCandidatePlans,
     searchCandidateRequestsEnabled:
-      searchActive &&
-      !(candidateSource === 'linuxdo' && linuxDoVerificationActive) &&
-      tagReadPlan.state === 'ready' &&
-      userReadPlan.state === 'ready',
+      searchActive && !linuxDoVerificationActive && tagReadPlan.state === 'ready' && userReadPlan.state === 'ready',
     searchDiscourseTags,
     searchDiscourseUsers,
     linuxDoAiState,

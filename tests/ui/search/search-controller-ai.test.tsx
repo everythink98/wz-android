@@ -1,3 +1,4 @@
+import { candidatePlans } from '../../helpers/readPlans';
 import {
   type Deferred,
   standardTopic,
@@ -40,7 +41,6 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { type ReadGateway } from '@/sources/readGateway';
 import type { SearchResponse, Source, Topic } from '@/domain/forum/models';
 import { type SessionSource } from '@/domain/forum/sourceCatalog';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -71,7 +71,7 @@ const ORDINARY_EMPTY_PAGE = { ...lastTopicPage([]), noMatches: true as const };
 function sessionsWithUnknownIdentity(site: SessionSource, summaryLabel = '账号状态尚未核对'): SiteSessionViewModels {
   return {
     ...loggedInSessions,
-    [site]: { ...loggedInSessions[site], canWrite: false, identityTrust: 'unknown', summaryLabel }
+    [site]: { ...loggedInSessions[site], hasConfirmedAccount: false, identityTrust: 'unknown', summaryLabel }
   };
 }
 
@@ -113,15 +113,21 @@ async function resetNodeSeekDuringSearch(hook: SearchHook) {
   expect(hook.result.current.searchBusy).toBe(true);
 }
 
-async function expectSecondPageRetry(hook: SearchHook, searchTopics: jest.Mock<ReadGateway['searchTopics']>) {
-  await loadMore(hook, 'linuxdo', 2);
+type PageFailure = Pick<Parameters<typeof waitForFirstGroup>[2], 'error' | 'retainedResults'>;
 
+async function expectSecondPageRetry(failure: SearchResponse | Error, expected: PageFailure) {
+  const searchTopics = mockSearchTopics().mockResolvedValueOnce(firstSearchPage([standardTopic]));
+  if (failure instanceof Error) searchTopics.mockRejectedValueOnce(failure);
+  else searchTopics.mockResolvedValueOnce(failure);
+  searchTopics.mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2', { title: '普通第二页' })]));
+  const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+  const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
+  await waitForFirstGroup(hook, ['1'], { ...expected, hasMore: true, loadingMore: false, nextPage: 2 });
+  expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
+
+  await loadMore(hook, 'linuxdo', 2);
   expect(requestedPages(searchTopics)).toEqual([1, 2, 2]);
-  await waitForFirstGroup(hook, ['1', '2'], {
-    error: undefined,
-    hasMore: false,
-    nextPage: null
-  });
+  await waitForFirstGroup(hook, ['1', '2'], { error: undefined, hasMore: false, nextPage: null });
 }
 
 function expectSingleOperationTrace(recordedEvents: DiagnosticEvents, operation: string, traceId: string | undefined) {
@@ -419,9 +425,8 @@ describe('search controller', () => {
     const hook = await renderHook(
       () =>
         useSearchCandidateQueries({
-          sessionEpochs: initialForumSessionEpochs,
           enabled,
-          readPlanScopes: { tags: 'public:omit', users: 'public:omit' },
+          readPlans: candidatePlans('authenticated:0'),
           searchDiscourseTags,
           searchDiscourseUsers: jest.fn(async () => []),
           tagRequest: { source: 'linuxdo', query: 'react' },
@@ -577,7 +582,7 @@ describe('search controller', () => {
     'keeps the same search text from reusing an old AI result or switch choice after changing %s',
     async (change) => {
       let epochs = initialForumSessionEpochs;
-      let authSurfaceOpen = false;
+      let sessionTransitionPending = false;
       const pendingRelated = Promise.withResolvers<SearchResponse>();
       const nextRelated = { ...aiOnlyTopic, id: 'new-scope-related' };
       const searchSemanticTopics = mockSemanticTopics()
@@ -587,7 +592,7 @@ describe('search controller', () => {
         searchTopics: async () => ORDINARY_EMPTY_PAGE,
         searchSemanticTopics,
         getSessionEpochs: () => epochs,
-        getAuthSurfaceOpen: (source) => source === 'linuxdo' && authSurfaceOpen
+        getAuthSurfaceOpen: (source) => source === 'linuxdo' && sessionTransitionPending
       });
       await prepareSearch(hook, 'same semantic request text', 'linuxdo');
       try {
@@ -602,10 +607,10 @@ describe('search controller', () => {
           epochs = { ...epochs, linuxdo: epochs.linuxdo + 1 };
           await hook.rerender(undefined);
         } else {
-          authSurfaceOpen = true;
+          sessionTransitionPending = true;
           await hook.rerender(undefined);
           expect(hook.result.current.linuxDoAiState.status).toBe('idle');
-          authSurfaceOpen = false;
+          sessionTransitionPending = false;
           await hook.rerender(undefined);
         }
         await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
@@ -667,25 +672,8 @@ describe('search controller', () => {
     }
   );
 
-  it('preserves the failed page cursor and retries that page', async () => {
-    const secondPageTopic = topicFor('linuxdo', '2', { title: '普通第二页' });
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockRejectedValueOnce(new Error('第二页请求失败'))
-      .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-    const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
-
-    await waitForFirstGroup(hook, ['1'], {
-      error: expect.any(String),
-      hasMore: true,
-      loadingMore: false,
-      nextPage: 2
-    });
-    expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
-
-    await expectSecondPageRetry(hook, searchTopics);
-  });
+  it('preserves the failed page cursor and retries that page', () =>
+    expectSecondPageRetry(new Error('第二页请求失败'), { error: expect.any(String) }));
 
   it('keeps cached pages after a failed first-page refresh and retries the first page', async () => {
     const secondPageTopic = topicFor('linuxdo', '2', { title: '第二页' });
@@ -713,41 +701,17 @@ describe('search controller', () => {
 
   it('does not append partial items from a failed search page', async () => {
     const partialTopic = topicFor('linuxdo', 'partial-2', { title: '失败页的非权威条目' });
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(
-        ordinaryErrorPage('linuxdo', '第二页只返回了部分结果', { items: [partialTopic], hasMore: true, nextPage: 3 })
-      );
-    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-    await loadFirstPageAndMore(hook, 'linuxdo');
-
-    await waitForFirstGroup(hook, ['1'], {
-      error: '第二页只返回了部分结果',
-      hasMore: true,
-      loadingMore: false,
-      nextPage: 2
-    });
+    await expectSecondPageRetry(
+      ordinaryErrorPage('linuxdo', '第二页只返回了部分结果', { items: [partialTopic], hasMore: true, nextPage: 3 }),
+      { error: '第二页只返回了部分结果' }
+    );
   });
 
-  it('treats a parse-empty search page as retryable instead of advancing the cursor', async () => {
-    const secondPageTopic = topicFor('linuxdo', '2', { title: '普通第二页' });
-    const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(parseEmptyPage(3))
-      .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-    await loadFirstPageAndMore(hook, 'linuxdo');
-
-    await waitForFirstGroup(hook, ['1'], {
+  it('treats a parse-empty search page as retryable instead of advancing the cursor', () =>
+    expectSecondPageRetry(parseEmptyPage(3), {
       error: expect.stringContaining('无法解析'),
-      retainedResults: { retryPage: 2 },
-      hasMore: true,
-      loadingMore: false,
-      nextPage: 2
-    });
-
-    await expectSecondPageRetry(hook, searchTopics);
-  });
+      retainedResults: { retryPage: 2 }
+    }));
 
   it('preserves existing results when a whole-source retry parses empty', async () => {
     const searchTopics = mockSearchTopics()
@@ -785,7 +749,7 @@ describe('search controller', () => {
   });
 
   it.each([false, true])('retries the original NodeSeek page across an auth handoff: %s', async (useAuthHandoff) => {
-    let authSurfaceOpen = false;
+    let sessionTransitionPending = false;
     let foregroundReadDuringHandoff = false;
     const nodeSeekTopic = topicFor('nodeseek', '1');
     const secondPageTopic = topicFor('nodeseek', '2');
@@ -799,7 +763,7 @@ describe('search controller', () => {
       bareSemantic: true,
       categories: EMPTY_CATEGORIES,
       sessionViewModels: projectTestAccountSessions(createSiteSessionStates({ nodeseek: loggedInSession('nodeseek') })),
-      getAuthSurfaceOpen: (source) => source === 'nodeseek' && authSurfaceOpen,
+      getAuthSurfaceOpen: (source) => source === 'nodeseek' && sessionTransitionPending,
       getForegroundReadDuringHandoff: (source) => source === 'nodeseek' && foregroundReadDuringHandoff
     });
     await loadFirstPageAndMore(hook, 'nodeseek');
@@ -813,7 +777,7 @@ describe('search controller', () => {
 
     const recovery = onVerificationRequired.mock.calls[0]?.[1];
     if (useAuthHandoff) {
-      authSurfaceOpen = true;
+      sessionTransitionPending = true;
       await act(async () => hook.rerender(undefined));
       expect(hook.result.current.searchGroups[0]?.externalSearchUrl).toContain('google.com');
       foregroundReadDuringHandoff = true;
@@ -823,7 +787,7 @@ describe('search controller', () => {
       await expect(recovery?.resume()).resolves.toBe('completed');
     });
     if (useAuthHandoff) {
-      authSurfaceOpen = false;
+      sessionTransitionPending = false;
       foregroundReadDuringHandoff = false;
       await act(async () => hook.rerender(undefined));
     }
@@ -862,8 +826,8 @@ describe('search controller', () => {
     ] as const) {
       const scopes = mock.mock.calls.map(([, context]) => context?.plan?.cacheScope);
       expect(scopes).toEqual([
-        first.searchCandidateReadPlanScopes[kind],
-        hook.result.current.searchCandidateReadPlanScopes[kind]
+        first.searchCandidatePlans[kind].cacheScope,
+        hook.result.current.searchCandidatePlans[kind].cacheScope
       ]);
       expect(scopes).toEqual(['authenticated:7', 'authenticated:8']);
     }

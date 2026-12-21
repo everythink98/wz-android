@@ -34,6 +34,8 @@ import {
 import { diagnosticRef, type DiagnosticFields, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
 
+export class LinuxDoActionProtocolError extends Error {}
+
 const LINUXDO_ACTION_HEADERS = {
   Accept: 'application/json,text/plain,*/*',
   'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -156,7 +158,7 @@ async function readJsonResponse(
   if (Array.isArray(data) || isRecord(data)) return data;
   if (postDeletion && !text && (response.status === 200 || response.status === 204)) return { success: 'OK' };
   if (!text || !response.ok) return {};
-  throw new Error('linux.do 返回内容格式不正确');
+  throw new LinuxDoActionProtocolError('linux.do 返回内容格式不正确');
 }
 
 export async function getLinuxDoCsrfToken({
@@ -191,7 +193,7 @@ export async function getLinuxDoCsrfToken({
   }
   const token = isRecord(data) ? (typeof data.csrf === 'string' ? data.csrf : data.csrf_token) : undefined;
   if (typeof token !== 'string' || !token.trim()) {
-    throw new Error('linux.do CSRF 信息不完整');
+    throw new LinuxDoActionProtocolError('linux.do CSRF 信息不完整');
   }
   return token;
 }

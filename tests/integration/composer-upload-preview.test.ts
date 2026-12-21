@@ -106,35 +106,28 @@ it('rejects malformed short URLs and unsafe or unrelated lookup results', async 
         )
       )
   );
-  await expect(
-    resolveLinuxDoUpload({ shortUrl: 'https://other.test/image.png', fetcher, userAgent: '' })
-  ).rejects.toThrow('图片短地址');
+  const lookup = (shortUrl: string) => resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' });
+  await expect(lookup('https://other.test/image.png')).rejects.toThrow('图片短地址');
   expect(fetcher).not.toHaveBeenCalled();
-  await expect(resolveLinuxDoUpload({ shortUrl: 'upload://abc.png', fetcher, userAgent: '' })).rejects.toThrow(
-    '显示地址'
-  );
-  await expect(resolveLinuxDoUpload({ shortUrl: 'upload://different.png', fetcher, userAgent: '' })).rejects.toThrow(
-    '显示地址'
-  );
+  for (const shortUrl of ['upload://abc.png', 'upload://different.png']) {
+    await expect(lookup(shortUrl), shortUrl).rejects.toThrow('显示地址');
+  }
 });
+
+function lookupResource(url: string) {
+  const shortUrl = 'upload://abc.png';
+  const fetcher = async (input: string) =>
+    Response.json(input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url }]);
+  return resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' });
+}
 
 it.each(['', '   ', '#only', '?only', '/', 'https://'])(
   'requires an image resource path in the lookup response: %j',
   async (url) => {
-    const shortUrl = 'upload://abc.png';
-    const fetcher = async (input: string) =>
-      Response.json(input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url }]);
-    await expect(resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' })).rejects.toThrow('显示地址');
+    await expect(lookupResource(url)).rejects.toThrow('显示地址');
   }
 );
 
 it('resolves a relative resource in an upload lookup against the forum origin', async () => {
-  const shortUrl = 'upload://abc.png';
-  const fetcher = async (input: string) =>
-    Response.json(
-      input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url: '/uploads/example.png' }]
-    );
-  await expect(resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' })).resolves.toBe(
-    'https://linux.do/uploads/example.png'
-  );
+  await expect(lookupResource('/uploads/example.png')).resolves.toBe('https://linux.do/uploads/example.png');
 });

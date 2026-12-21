@@ -33,13 +33,8 @@ import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flas
 import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
 import { sourceFilterItems } from '@/domain/forum/presentation';
-import {
-  buildSearchListItems,
-  searchGroupEmptyText,
-  searchGroupRetryPage,
-  type SearchGroup,
-  type SearchListItem
-} from './listItems';
+import { buildSearchListItems, searchGroupEmptyText, searchGroupRetryPage, type SearchListItem } from './listItems';
+import type { SearchGroup } from '@/platform/query/searchPages';
 import type { LinuxDoAiSearchState } from './aiSearch';
 import { type SourceSearchFilter } from '@/domain/forum/searchFilters';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';

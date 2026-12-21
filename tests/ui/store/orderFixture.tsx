@@ -39,8 +39,6 @@ export function orderFixture() {
       }),
       quoteOrder: jest.fn<StoreGateway['quoteOrder']>(),
       submitOrder: jest.fn<StoreGateway['submitOrder']>().mockResolvedValue({ state: 'created', orderNo: 'O1' }),
-      retryOrder: jest.fn<StoreGateway['retryOrder']>().mockResolvedValue({ state: 'created', orderNo: 'O1' }),
-      reopenCheckout: jest.fn<StoreGateway['reopenCheckout']>().mockResolvedValue(undefined),
       recoverOrder: jest.fn<StoreGateway['recoverOrder']>().mockResolvedValue(undefined),
       pendingOrders: jest.fn<StoreGateway['pendingOrders']>().mockResolvedValue([]),
       orders: jest.fn<StoreGateway['orders']>(),

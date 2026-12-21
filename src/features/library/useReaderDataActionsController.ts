@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 import { topicKey, userKey } from '@/domain/reader/readerData';
+import { historyChangedMessage, matchesConfirmedHistory } from '@/domain/reader/readerRecordState';
 import type { LibraryRouteRuntimeValue } from './LibraryRouteRuntime';
 import type { Topic, UserProfile } from '@/domain/forum/models';
 
@@ -32,15 +33,14 @@ export function useReaderDataActionsController({
   const clearHistory = useCallback(() => {
     if (!isCurrentVisit() || !count) return;
     const latest = dataRef.current;
-    // The queue can rebuild an equivalent projection while persisting unrelated edits.
     if (
       latest.counts.history !== count ||
-      (latest.history !== displayed && Object.keys(latest.history).some((key) => !Object.hasOwn(displayed, key)))
+      (displayed !== latest.history && !matchesConfirmedHistory(displayed, Object.keys(latest.history)))
     ) {
-      notify('历史记录已变化，请重新确认后再清空');
+      notify(historyChangedMessage);
       return;
     }
-    commit({ type: 'clear-history', at: new Date().toISOString() });
+    commit({ type: 'clear-history', confirmedHistory: displayed, at: new Date().toISOString() });
   }, [commit, count, dataRef, displayed, isCurrentVisit, notify]);
   return { clearHistory, removeFollowedUser, removeLibraryTopic };
 }

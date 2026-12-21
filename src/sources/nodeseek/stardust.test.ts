@@ -10,6 +10,9 @@ import { expectIncludes } from '../../../tests/unit/checks';
 
 describe('NodeSeek composer write protocols', () => {
   const receipt = { receiverMemberId: '42', amount: 5, refId: 1001, description: '', oneTime: false };
+  const payment = { receive: receipt, userAgent: 'test-agent' };
+  const oneTimePayment = { ...payment, receive: { ...receipt, oneTime: true } };
+  const lastPage = (records: readonly object[]) => ({ success: true, records, exist_more: false });
 
   it.each([
     { peer: 7, more: false, people: 1 },
@@ -19,8 +22,7 @@ describe('NodeSeek composer write protocols', () => {
     'distinguishes payment records from distinct payers across pages ($peer, $more)',
     async ({ peer, more, people }) => {
       const options = {
-        receive: receipt,
-        userAgent: 'test-agent',
+        ...payment,
         fetcher: async (input: string) =>
           Response.json(
             new URL(input).searchParams.has('before_id')
@@ -39,9 +41,8 @@ describe('NodeSeek composer write protocols', () => {
   it('reads only the first payment page and payer status when a card appears', async () => {
     const reads: unknown[] = [];
     const result = await fetchNodeSeekStardustStatus({
-      receive: receipt,
+      ...payment,
       currentMemberId: '7',
-      userAgent: 'test-agent',
       fetcher: async (input, init) => {
         const params = new URL(input).searchParams;
         const before = params.get('before_id');
@@ -54,11 +55,10 @@ describe('NodeSeek composer write protocols', () => {
           before,
           browserFetchIntentFromInit(init)
         ]);
-        if (peer)
-          return Response.json({ success: true, records: [{ id: 91, peer_id: 7, diff: 3 }], exist_more: false });
+        if (peer) return Response.json(lastPage([{ id: 91, peer_id: 7, diff: 3 }]));
         return Response.json(
           before === '90'
-            ? { success: true, records: [{ id: 89, peer_id: 8, diff: 5 }], exist_more: false }
+            ? lastPage([{ id: 89, peer_id: 8, diff: 5 }])
             : { success: true, records: [{ id: 91, peer_id: 7, diff: 3 }], exist_more: true, cursor: 90 }
         );
       }
@@ -88,14 +88,11 @@ describe('NodeSeek composer write protocols', () => {
     { kind: 'wrong reference', record: { id: 9, member_id: 42, peer_id: 7, ref_id: 999, diff: 5 } }
   ])('does not mark an account paid from a $kind record (WRITE-03)', async ({ record }) => {
     const options = {
-      receive: { ...receipt, oneTime: true },
-      userAgent: 'test-agent',
+      ...oneTimePayment,
       fetcher: async (input: string) =>
-        Response.json({
-          success: true,
-          records: new URL(input).searchParams.has('peer_id') ? [record] : [{ id: 10, peer_id: 8, diff: 5 }],
-          exist_more: false
-        })
+        Response.json(
+          lastPage(new URL(input).searchParams.has('peer_id') ? [record] : [{ id: 10, peer_id: 8, diff: 5 }])
+        )
     };
     await expect(fetchNodeSeekStardustPaymentPage({ ...options, peerId: '7' })).rejects.toThrow(
       'NodeSeek Stardust 返回内容格式不正确'
@@ -119,11 +116,7 @@ describe('NodeSeek composer write protocols', () => {
         peerId: list === 'peer' ? '7' : undefined,
         onPayment: () => payments.push(true),
         fetcher: async () =>
-          Response.json({
-            success: true,
-            records: [{}, valid, { ...valid, id: 8, member_id: 99 }, { ...valid, id: 7, ref_id: 999 }],
-            exist_more: false
-          })
+          Response.json(lastPage([{}, valid, { ...valid, id: 8, member_id: 99 }, { ...valid, id: 7, ref_id: 999 }]))
       });
       expect(payments).toEqual([true]);
       expect(page.continuation.kind).toBe('unavailable');
@@ -139,15 +132,10 @@ describe('NodeSeek composer write protocols', () => {
 
   it('retains a verified payer record without presenting it as the overall list when that list is invalid', async () => {
     const status = await fetchNodeSeekStardustStatus({
-      receive: { ...receipt, oneTime: true },
+      ...oneTimePayment,
       currentMemberId: '7',
-      userAgent: 'test-agent',
       fetcher: async (input) =>
-        Response.json({
-          success: true,
-          records: new URL(input).searchParams.has('peer_id') ? [{ id: 9, peer_id: 7, diff: 5 }] : [{}],
-          exist_more: false
-        })
+        Response.json(lastPage(new URL(input).searchParams.has('peer_id') ? [{ id: 9, peer_id: 7, diff: 5 }] : [{}]))
     });
     expect(status).toMatchObject({ paid: true, closed: true, partial: true });
     expect(status.pages).toBeUndefined();
@@ -155,12 +143,11 @@ describe('NodeSeek composer write protocols', () => {
 
   it('recovers the payer from verified overall records if the filtered query is offline', async () => {
     const status = await fetchNodeSeekStardustStatus({
-      receive: receipt,
+      ...payment,
       currentMemberId: '7',
-      userAgent: 'test-agent',
       fetcher: async (input) => {
         if (new URL(input).searchParams.has('peer_id')) throw new Error('offline');
-        return Response.json({ success: true, records: [{ id: 9, peer_id: 7, diff: 5 }], exist_more: false });
+        return Response.json(lastPage([{ id: 9, peer_id: 7, diff: 5 }]));
       }
     });
     expect(status).toMatchObject({ paid: true, closed: false, paymentCount: 1, totalAmount: 5 });
@@ -169,9 +156,8 @@ describe('NodeSeek composer write protocols', () => {
   it('does not close a one-time request on an empty payment record (WRITE-03)', async () => {
     await expect(
       fetchNodeSeekStardustStatus({
-        receive: { ...receipt, oneTime: true },
-        userAgent: 'test-agent',
-        fetcher: async () => Response.json({ success: true, records: [{}], exist_more: false })
+        ...oneTimePayment,
+        fetcher: async () => Response.json(lastPage([{}]))
       })
     ).rejects.toThrow('NodeSeek Stardust 返回内容格式不正确');
   });
@@ -180,8 +166,7 @@ describe('NodeSeek composer write protocols', () => {
     for (const cursor of [undefined, 90]) {
       let requests = 0;
       const result = await fetchNodeSeekStardustStatus({
-        receive: receipt,
-        userAgent: 'test-agent',
+        ...payment,
         fetcher: async () => {
           if (++requests > 1) return new Response('rate limited', { status: 429 });
           return Response.json({ success: true, records: [{ id: 91, diff: 3 }], exist_more: true, cursor });
@@ -203,30 +188,16 @@ describe('NodeSeek composer write protocols', () => {
   });
 
   it('does not count an overlapping payment again or advance a repeated cursor', async () => {
-    const pages = [
-      {
-        success: true,
-        records: [
-          { id: 100, diff: 2 },
-          { id: 99, diff: 4 }
-        ],
-        exist_more: true,
-        cursor: 99
-      },
-      {
-        success: true,
-        records: [
-          { id: 99, diff: 4 },
-          { id: 98, diff: 5 }
-        ],
-        exist_more: true,
-        cursor: 99
-      }
-    ];
+    const page = (...records: { id: number; diff: number }[]) => ({
+      success: true,
+      records,
+      exist_more: true,
+      cursor: 99
+    });
+    const pages = [page({ id: 100, diff: 2 }, { id: 99, diff: 4 }), page({ id: 99, diff: 4 }, { id: 98, diff: 5 })];
     let requests = 0;
     const options = {
-      receive: receipt,
-      userAgent: 'test-agent',
+      ...payment,
       fetcher: async () => Response.json(pages[requests++])
     };
     const first = await fetchNodeSeekStardustPaymentPage(options);
@@ -300,11 +271,7 @@ describe('NodeSeek composer write protocols', () => {
         userAgent: 'test-agent',
         fetcher: async (url) => Response.json(new URL(url).searchParams.has('peer_id') ? peer : list)
       });
-    const records = (...diffs: (number | string)[]) => ({
-      success: true,
-      records: diffs.map((diff) => ({ diff })),
-      exist_more: false
-    });
+    const records = (...diffs: (number | string)[]) => lastPage(diffs.map((diff) => ({ diff })));
     await expect(status(records(3, 0, '5'), records(5), false)).resolves.toMatchObject({
       participantCount: null,
       paymentCount: 3,

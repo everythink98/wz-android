@@ -111,6 +111,7 @@ export type MessageReplyProps = LinuxDoComposerServices & {
   onReplyContentChange?: (content: string) => void;
   onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
   onSubmitReply?: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
+  onReplyImageInserted?: () => void;
   onUploadReplyImage?: (selection?: { start: number; end: number }) => unknown;
   onInsertPendingReplyImage?: (selection?: { start: number; end: number }) => unknown;
   onDismissPendingReplyImage?: () => void;
@@ -139,6 +140,7 @@ export function MessageReplyComposerSheet({
   onInsertPendingReplyImage: onInsertPendingImage,
   onReplySnapshot: onSnapshot,
   onSubmitReply: onSubmit = () => undefined,
+  onReplyImageInserted,
   onUploadReplyImage: onUploadImage,
   ...structuredProps
 }: MessageReplyProps & {
@@ -221,6 +223,7 @@ export function MessageReplyComposerSheet({
               onSnapshot?.(snapshot);
             }}
             onSubmit={onSubmit}
+            onMediaInserted={onReplyImageInserted}
             onUploadImage={onUploadImage ? () => onUploadImage() : undefined}
             awaitKeyboardSettled={awaitKeyboardSettled}
           />

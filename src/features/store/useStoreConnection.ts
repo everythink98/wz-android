@@ -15,7 +15,8 @@ export function useStoreConnection(owner: string, focused: boolean, onLogin: (pa
     notify,
     access,
     active: foreground,
-    login,
+    accountAction,
+    accountCommand,
     identity,
     guestFor,
     setGuestFor
@@ -145,24 +146,37 @@ export function useStoreConnection(owner: string, focused: boolean, onLogin: (pa
           : previous
       );
   }, [lifetime]);
-  const skip = useVisitCallback(visit, () => {
-    if (lifetime.aborted || phase !== 'prompt') return;
-    setGuestFor(identity);
+  const prompt = useScopedVisit(active && phase === 'prompt' ? owner : null);
+  const dismissPrompt = useVisitCallback(prompt, (choice: 'cancel' | 'browse') => {
+    if (lifetime.aborted) return;
+    if (choice === 'browse') setGuestFor(identity);
     set({ phase: 'guest' });
   });
   const checkAccount = useVisitCallback(visit, (page: string) => {
-    if (lifetime.aborted || confirmed || (phase !== 'prompt' && phase !== 'connected')) return;
+    if (lifetime.aborted || !accountAction.command || (phase !== 'prompt' && phase !== 'connected')) return;
     onLogin(page);
     // An attached store stays blocked until the forum identity is confirmed.
     if (phase === 'prompt') {
       setGuestFor(undefined);
       set({ phase: 'awaiting-account', requested: true });
     }
-    login();
+    accountCommand(accountAction.command);
   });
-  const confirm = useVisitCallback(visit, () => {
-    if (lifetime.aborted || !confirmed || phase !== 'prompt') return;
+  const confirm = useVisitCallback(prompt, () => {
+    if (lifetime.aborted || !confirmed) return;
     set((previous) => (previous.phase === 'prompt' ? { phase: 'connecting' } : previous));
   });
-  return { scope, lifetime, session, phase, confirmed, connect, disconnect, expire, skip, checkAccount, confirm };
+  return {
+    scope,
+    lifetime,
+    session,
+    phase,
+    confirmed,
+    connect,
+    disconnect,
+    expire,
+    dismissPrompt,
+    checkAccount,
+    confirm
+  };
 }

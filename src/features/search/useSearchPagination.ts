@@ -2,7 +2,8 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { FlashListRef, ViewToken } from '@shopify/flash-list';
 import type { Source } from '@/domain/forum/models';
-import type { SearchGroup, SearchListItem } from './listItems';
+import type { SearchGroup } from '@/platform/query/searchPages';
+import type { SearchListItem } from './listItems';
 
 type SearchPageAttempt = {
   phase: 'awaiting' | 'settled';

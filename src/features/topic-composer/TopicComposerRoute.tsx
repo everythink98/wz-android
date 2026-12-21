@@ -16,10 +16,10 @@ import { TopicComposerScreen } from './TopicComposerScreen';
 import { YaohuoTopicOperationSheet } from '@/ui/controls/YaohuoTopicOperationSheet';
 import { yaohuoTopicOperationHandler } from '@/sources/topicActionGateway';
 import { useQueryClient } from '@tanstack/react-query';
-import type { TopicCreationSource } from '@/domain/forum/topicComposer';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { refreshEditedTopic } from './refreshEditedTopic';
-import { discardYaohuoUserTopics } from '@/platform/query/topicWriteCache';
+import { discardYaohuoUserTopics } from '@/platform/query/topicViews';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps<RootStackParamList, 'TopicComposer'>) {
@@ -63,13 +63,11 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     [getTopRouteKey, navigation, route.key]
   );
   const posted = useCallback((topic: Topic) => scheduleExit(StackActions.replace('Topic', { topic })), [scheduleExit]);
-  const accepted = useCallback(() => scheduleExit(StackActions.pop()), [scheduleExit]);
-  const edited = useCallback(
-    (source: TopicCreationSource, topicId: string) => {
-      refreshEditedTopic(queryClient, () => runtimeRef.current, source, topicId);
-      scheduleExit(StackActions.pop());
-    },
-    [queryClient, runtimeRef, scheduleExit]
+  const closeEditor = useCallback(() => scheduleExit(StackActions.pop()), [scheduleExit]);
+  const refreshSavedTopic = useCallback(
+    (ticket: WritableSessionTicket, topicId: string) =>
+      refreshEditedTopic(queryClient, () => runtimeRef.current, ticket, topicId),
+    [queryClient, runtimeRef]
   );
   const controller = useTopicComposerController({
     runtime,
@@ -77,8 +75,8 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     active: focused,
     isRouteFocused: navigation.isFocused,
     onPosted: posted,
-    onAccepted: accepted,
-    onEdited: edited
+    closeEditor,
+    refreshSavedTopic
   });
   usePreventRemove(!exitAction || exitAction.owner !== leaveOwner.current || !focused, ({ data }) => {
     const origin = getTopRouteKey();
@@ -102,7 +100,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     focused &&
     controller.editPasswordPage &&
     runtime.sessions.yaohuo.currentUser &&
-    runtime.sessions.yaohuo.canWrite &&
+    runtime.sessions.yaohuo.hasConfirmedAccount &&
     runtime.enabledSources.includes('yaohuo')
   ) {
     const target = { kind: 'edit' as const, page: controller.editPasswordPage };
@@ -111,7 +109,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
         key={JSON.stringify([target.page, runtime.sessionEpochs.yaohuo, runtime.sessions.yaohuo.currentUser.id])}
         target={target}
         onSubmit={yaohuoTopicOperationHandler(target, runtime.sessions.yaohuo.currentUser.id, runtime, runtime)}
-        onClose={controller.dismissEditPassword ?? accepted}
+        onClose={controller.dismissEditPassword ?? closeEditor}
         onComplete={(result) => {
           if (typeof result === 'object' && result.kind === 'verified-edit') controller.resumeEditRead(result.context);
         }}
@@ -133,10 +131,10 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
         onCheckAccount={runtime.checkAccount}
         onOpenMyTopics={(identityKey) => {
           const session = runtimeRef.current.sessions.yaohuo;
-          if (!navigation.isFocused() || !session.currentUser || siteSessionIdentityKey(session) !== identityKey)
+          if (!navigation.isFocused() || !session.currentUser || accountSessionIdentityKey(session) !== identityKey)
             return;
           const user = session.currentUser;
-          discardYaohuoUserTopics(queryClient, runtimeRef.current.sessionEpochs, user.id);
+          discardYaohuoUserTopics(queryClient, runtimeRef.current.sessionEpochs.yaohuo, user.id);
           navigation.push('User', { user, initialTab: 'topics' });
         }}
         onOpenOriginal={(url) => {

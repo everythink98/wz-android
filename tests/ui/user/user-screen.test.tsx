@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { pressLabels, act, fireEvent, render, within } from '../render';
 import React from 'react';
 import { FlatList, StyleSheet, type FlatListProps } from 'react-native';
-import type { Topic, UserProfile, UserReference } from '@/domain/forum/models';
+import type { Topic, UserReference } from '@/domain/forum/models';
+import { userDisplay, type ActivityOverrides, type UserFixture as UserProfile } from './userDisplay';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { UserScreen } from '@/features/user/UserScreen';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
@@ -52,7 +53,7 @@ const profile: UserProfile = {
   topicCount: 1,
   replyCount: 1,
   topics: [topic],
-  hasMoreTopics: true,
+  nextTopicsCursor: '2',
   replies: [
     {
       source: 'linuxdo',
@@ -71,17 +72,22 @@ const profile: UserProfile = {
       excerpt: '回复摘要'
     }
   ],
-  hasMoreReplies: true
+  nextRepliesCursor: '2'
 };
 
-function userScreen(overrides: Partial<React.ComponentProps<typeof UserScreen>> = {}) {
+function userScreen({
+  profile: value = profile,
+  activity,
+  ...overrides
+}: Omit<Partial<React.ComponentProps<typeof UserScreen>>, 'profile' | 'activity'> & {
+  profile?: UserProfile | null;
+  activity?: ActivityOverrides;
+} = {}) {
   const props: React.ComponentProps<typeof UserScreen> = {
     busy: false,
     error: null,
     followed: false,
-    loadingMoreReplies: false,
-    loadingMoreTopics: false,
-    profile,
+    ...userDisplay(value, activity),
     requestedUser: profile,
     topicStateIndex,
     onBack: jest.fn(),
@@ -162,9 +168,14 @@ describe('User screen behavior', () => {
     const onRefresh = jest.fn();
     const view = await render(
       userScreen({
-        profile: { ...profile, topics: undefined },
-        topicsError: { kind: 'ordinary', message: '主题读取失败', retryable: true },
-        onRetryTopics,
+        activity: {
+          topics: {
+            items: undefined,
+            nextCursor: undefined,
+            error: { kind: 'ordinary', message: '主题读取失败', retryable: true },
+            retry: onRetryTopics
+          }
+        },
         onRefresh
       })
     );
@@ -301,7 +312,7 @@ describe('User screen behavior', () => {
 
   it('keeps topic and reply pagination busy states independent', async () => {
     const onLoadMoreActivity = jest.fn();
-    const view = await render(userScreen({ loadingMoreTopics: true, onLoadMoreActivity }));
+    const view = await render(userScreen({ activity: { topics: { loadingMore: true } }, onLoadMoreActivity }));
 
     expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
     expect(view.getByLabelText('刷新').props.accessibilityState.busy).toBe(false);
@@ -310,7 +321,7 @@ describe('User screen behavior', () => {
     await fireEvent.press(view.getByLabelText('加载更多回复'));
     expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
 
-    await view.rerender(userScreen({ loadingMoreReplies: true, onLoadMoreActivity }));
+    await view.rerender(userScreen({ activity: { replies: { loadingMore: true } }, onLoadMoreActivity }));
     expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
     await fireEvent.press(view.getByLabelText('加载中'));
     expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
@@ -400,8 +411,8 @@ describe('User screen behavior', () => {
       ...profile,
       topics: [],
       replies: [],
-      hasMoreTopics: false,
-      hasMoreReplies: false
+      nextTopicsCursor: null,
+      nextRepliesCursor: null
     };
     const view = await render(userScreen({ profile: emptyProfile, requestedUser: emptyProfile }));
 
@@ -424,9 +435,7 @@ describe('User screen behavior', () => {
         busy={false}
         error={null}
         followed={false}
-        loadingMoreReplies={false}
-        loadingMoreTopics={false}
-        profile={profile}
+        {...userDisplay(profile)}
         requestedUser={profile}
         topicStateIndex={topicStateIndex}
         onBack={jest.fn()}
@@ -446,7 +455,7 @@ describe('User screen behavior', () => {
     const followActions = view.getAllByLabelText('关注');
     expect(followActions).toHaveLength(1);
     await fireEvent.press(followActions[0]);
-    expect(onToggleFollow).toHaveBeenCalledWith(profile);
+    expect(onToggleFollow).toHaveBeenCalledWith(userDisplay(profile).profile);
     await fireEvent.press(view.getByLabelText('原站'));
     expect(onOpenOriginal).toHaveBeenCalledWith(profile.url);
 
@@ -480,7 +489,7 @@ describe('User screen behavior', () => {
     expect(after.minHeight).toBe(before.minHeight);
     expect(followButton.props.accessibilityState.selected).toBe(true);
     await fireEvent.press(followButton);
-    expect(onToggleFollow).toHaveBeenCalledWith(profile);
+    expect(onToggleFollow).toHaveBeenCalledWith(userDisplay(profile).profile);
   });
 
   it('keeps the measured biography and profile mounted across activity switches and refresh', async () => {
@@ -599,7 +608,7 @@ describe('User screen behavior', () => {
     });
     const view = await render(
       userScreen({
-        profile: { ...v2exProfile, replies: parsed.replies },
+        profile: { ...v2exProfile, replies: parsed.items },
         requestedUser: v2exProfile
       })
     );

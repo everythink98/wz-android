@@ -48,7 +48,7 @@ import type { TopicDraftAttachment } from '@/domain/forum/topicComposer';
 import { validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
 import { createTopicComposerPanels, type TopicComposerPanel, type TopicPanelRequest } from './topicComposerPanels';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
@@ -66,7 +66,7 @@ import type { useTopicComposerController } from './useTopicComposerController';
 import { Field, kindLabels, TopicAttachmentPanel, YaohuoTopicOptions } from './TopicComposerSheets';
 import { TopicSelectionPanel } from './TopicSelectionPanel';
 import { useTopicTagSearch } from './useTopicTagSearch';
-import { isUnresolvedSubmission } from './topicDraftState';
+import { isUnresolvedSubmission } from '@/domain/forum/topicDraftState';
 
 type Controller = ReturnType<typeof useTopicComposerController>;
 
@@ -263,7 +263,7 @@ export function TopicComposerScreen({
     (c.loading ||
       !c.enabled ||
       draft.source !== c.source ||
-      draft.identityKey !== siteSessionIdentityKey(sessions[draft.source]))
+      draft.identityKey !== accountSessionIdentityKey(sessions[draft.source]))
   );
   const tagSearch = useTopicTagSearch({
     context,
@@ -338,7 +338,7 @@ export function TopicComposerScreen({
   }, [c.errors.attachments, context, draft, fileAttachments.length, hasFilePanel, imageAttachments, pendingImage]);
   const attachmentErrorPanel = useCommittedRef<'images' | 'attachments'>(errorPanel);
   const settingsSummary = topicSettingsSummary(draft, c.editing);
-  const unresolved = isUnresolvedSubmission(c.attempt);
+  const unresolved = Boolean(c.receiptRecovery) || isUnresolvedSubmission(c.attempt);
   const checkMyTopics = yaohuo && !c.editing && unresolved;
   const checkYaohuoEdit = yaohuo && c.editing && unresolved;
   const publishNotice = (checkMyTopics || checkYaohuoEdit) && !c.busy ? c.attempt?.result?.message : undefined;
@@ -385,7 +385,7 @@ export function TopicComposerScreen({
     try {
       await awaitModalKeyboardSettled();
       if (!currentPanelAccess(request) || !focusManager.isFocused()) return;
-      await c.pickAttachments(kind);
+      await c.pickAttachments(kind, 'panel');
     } catch (cause) {
       if (currentPanelAccess(request))
         setInsertionError(cause instanceof Error ? cause.message : '选择附件失败，请重试');
@@ -509,7 +509,7 @@ export function TopicComposerScreen({
     Boolean(c.replacementDocument) ||
     attachmentBusy ||
     unresolved ||
-    !c.session?.canWrite ||
+    !c.session?.hasConfirmedAccount ||
     !c.enabled;
   const checkingAccount = Boolean(
     c.session?.isVerifying ||
@@ -779,7 +779,19 @@ export function TopicComposerScreen({
                   ) : null}
                 </View>
               ) : null}
-              {unresolved && !c.busy ? (
+              {c.receiptRecovery ? (
+                <View style={styles.banner}>
+                  <Text accessibilityRole="alert" style={styles.error}>
+                    {c.receiptRecovery.message}
+                  </Text>
+                  <AppButton
+                    label="重试保存本机记录"
+                    variant="primary"
+                    disabled={c.busy}
+                    onPress={() => void c.receiptRecovery?.retry()}
+                  />
+                </View>
+              ) : unresolved && !c.busy ? (
                 <View style={styles.banner}>
                   <Text accessibilityRole="alert" style={styles.error}>
                     {checkMyTopics
@@ -835,7 +847,7 @@ export function TopicComposerScreen({
                       contentContainerStyle={[styles.meta, draft.source === 'yaohuo' && styles.yaohuoMeta]}
                       keyboardShouldPersistTaps="handled"
                     >
-                      {!c.session?.canWrite ? (
+                      {!c.session?.hasConfirmedAccount ? (
                         <View style={styles.row}>
                           <Text style={styles.error}>请确认登录状态后发布</Text>
                           <AppButton
@@ -1003,18 +1015,14 @@ export function TopicComposerScreen({
                           onSnapshot={(snapshot) => c.acceptSnapshot(snapshot, draft.id)}
                           onPendingBodyChange={(pending) => setPendingBodyDraft(pending ? draft.id : null)}
                           pickerRoute={routeFocus}
-                          onUploadImage={(onPickerOpening) => c.pickAttachments('image', true, onPickerOpening)}
+                          onUploadImage={(onPickerOpening) => c.pickAttachments('image', 'editor', onPickerOpening)}
                           onUploadVideo={
                             draft.source === 'yaohuo'
-                              ? (onPickerOpening) => c.pickAttachments('video', true, onPickerOpening)
+                              ? (onPickerOpening) => c.pickAttachments('video', 'editor', onPickerOpening)
                               : undefined
                           }
-                          onLoadYaohuoEmoji={draft.source === 'yaohuo' ? c.editorServices.loadYaohuoEmoji : undefined}
+                          {...c.editorServices}
                           awaitKeyboardSettled={awaitKeyboardSettled}
-                          onLoadLinuxDoPollCapabilities={c.editorServices.loadPollCapabilities}
-                          onLoadLinuxDoTemplates={c.editorServices.loadTemplates}
-                          onUseLinuxDoTemplate={c.editorServices.useTemplate}
-                          onResolveLinuxDoUpload={c.editorServices.resolveUpload}
                         />
                       )}
                     </View>

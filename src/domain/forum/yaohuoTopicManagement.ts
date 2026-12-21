@@ -99,6 +99,7 @@ export type YaohuoTopicOperation =
   { kind: 'edit'; page: YaohuoTopicPage } | { kind: 'manage'; page: YaohuoTopicPage; action: YaohuoManagementAction };
 
 export type YaohuoOperationResult =
+  | 'not-sent'
   | 'password'
   | 'verification-lost'
   | 'deleted'

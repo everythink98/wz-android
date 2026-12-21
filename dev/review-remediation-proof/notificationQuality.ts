@@ -51,11 +51,18 @@ export async function verifyNotificationQuality(mode: 'partial' | 'invalid' | 'l
     );
   const run = () =>
     runNotificationBackgroundWorker({
+      privateAccessAllowed: () => true,
       sources: ['nodeseek'],
       sourceAllowed: () => true,
       network: {
         restoreProxy: async () => undefined,
-        probeAccess: async () => ({ identityKey, userId: 'quality-proof' }),
+        probeAccess: async () => ({
+          fetcher: async () => {
+            throw new Error('Unexpected notification read');
+          },
+          identityKey,
+          userId: 'quality-proof'
+        }),
         listPage: async (_source, _access, _signal, cursor) => pages[cursor ? Number(cursor) : 0]
       },
       store: notificationWorkerStore,

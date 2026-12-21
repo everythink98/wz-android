@@ -2,6 +2,7 @@ import type { CredentialSummaries } from '@/platform/storage/credentialVault';
 import { sessionSources } from '@/domain/forum/sourceCatalog';
 import {
   accountSessionSnapshotFromObservation,
+  checkedSiteSession,
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
   type AccountSessionSnapshot,
@@ -10,7 +11,7 @@ import {
   type SiteSessionViewModel,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
-import type { UserProfile } from '@/domain/forum/models';
+import type { UserIdentity, UserProfile } from '@/domain/forum/models';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { ReadGateway } from '@/sources/readGateway';
 
@@ -21,7 +22,7 @@ export function createSessionRuntimeSnapshot(
   return {
     source,
     authenticated: false,
-    authSurfaceOpen: false,
+    sessionTransitionPending: false,
     identityKey: `${source}:anonymous`,
     identityTrust: 'unknown',
     sessionEpoch: 1,
@@ -49,6 +50,7 @@ export function authenticatedReadPlan(cacheScope = 'authenticated:0'): ReadGatew
     operation,
     state: 'ready',
     lane: 'authenticated',
+    sessionEpoch: 0,
     transport: 'managed-session',
     cacheScope
   });
@@ -77,6 +79,15 @@ export function testAccountSnapshot(
   fields: Partial<SiteSessionState> = {}
 ): AccountSessionSnapshot {
   return { ...createTestSiteSession(site, fields), identityTrust };
+}
+
+export function checkedAccountSnapshot(
+  site: SiteSessionState['site'],
+  currentUser: UserIdentity,
+  cookieSummary: string[] = []
+) {
+  const session = checkedSiteSession(site, { cookieSummary, hasVerification: false, currentUser });
+  return accountSessionSnapshotFromObservation(createAccountSessionSnapshot(site), { session });
 }
 
 export function createLoggedInSession<S extends keyof SiteSessionStates>(

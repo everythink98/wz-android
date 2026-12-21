@@ -2,7 +2,6 @@ import { useLayoutEffect, useMemo, useState, type ReactNode, type RefObject } fr
 import { findNodeHandle, type NativeScrollEvent, type NativeSyntheticEvent, View } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
@@ -10,13 +9,12 @@ import type { ReplyOrder, TopicDetail, TopicLocationTarget } from '@/domain/foru
 import { prepareRepliesContent, prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import type { ReadGateway } from '@/sources/readGateway';
 import { TopicContentList } from '@/features/topic/components/TopicContentList';
-import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
 import { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { inactivePostInteractionActions } from '../../tests/ui/topicInteractionFixture';
+import { inactiveTopicActions } from '../../tests/ui/topicInteractionFixture';
 import { check } from '../proofCheck';
 
 export const readingEntryProofModes = ['cold', 'cached'] as const;
@@ -25,8 +23,9 @@ type Controller = ReturnType<typeof useTopicController>;
 type Session = ReturnType<typeof useTopicSessionController>;
 type ScrollCommand = Parameters<FlashListRef<TopicListItem>['scrollToIndex']>[0];
 type NativeReceipt = { at: number; timestamp: number; offset: number; height: number; contentHeight: number };
+type ProofCommand = number | ReplyOrder;
 type PositionReceipt = { command: number; at: number };
-type HeldScroll = { command: number; params: ScrollCommand; invoke: () => Promise<void>; finish: () => void };
+type HeldScroll = { command: ProofCommand; params: ScrollCommand; invoke: () => Promise<void>; finish: () => void };
 type ProofMetrics = {
   mode: 'cold' | 'cached';
   nativeHost?: number;
@@ -34,7 +33,7 @@ type ProofMetrics = {
   windowBeforeNative?: { heldCommands: number; positionReady: boolean };
   positions: PositionReceipt[];
   native: NativeReceipt[];
-  commands: { command: number; index: number; at: number; held: boolean }[];
+  commands: { command: ProofCommand; index: number; at: number; held: boolean }[];
   obsoleteOffset?: { old: number; currentPixel: number; height: number; completed: number };
   finalTarget?: { command: number; index: number; pixel: number; height: number };
   orders: {
@@ -48,7 +47,7 @@ type ProofMetrics = {
     uiAcknowledged: true;
   }[];
   failureState?: {
-    command: number;
+    command: ProofCommand;
     location?: TopicLocationTarget;
     ready?: boolean;
     windowReady?: boolean;
@@ -69,7 +68,7 @@ type ProofMetrics = {
 };
 type Control = {
   hold: boolean;
-  command: number;
+  command: ProofCommand;
   nativeRef: FlashListRef<TopicListItem> | null;
   current?: { read: Controller; session: Session };
   locate?: (location: TopicLocationTarget, id: number) => void;
@@ -93,41 +92,7 @@ const noop = () => undefined;
 const unexpected = async () => {
   throw new Error('Unexpected write or transport in isolated reading proof');
 };
-const actions: TopicActionsController = {
-  ...inactivePostInteractionActions(),
-  actionBusy: false,
-  replyImageUploading: false,
-  replyUploadProgress: undefined,
-  replyUploadUncertain: false,
-  uploadReplyVideoMarkup: unexpected,
-  pickReplyFiles: unexpected,
-  loadReplyEmoji: async () => [],
-  searchReplyMentions: async () => [],
-  cancelReplyUpload: () => undefined,
-  decisionFor: () => ({ allowed: false, reason: 'unsupported' }),
-  bookmarkOnDiscourseSite: unexpected,
-  collectOnNodeSeekSite: unexpected,
-  deleteReply: unexpected,
-  editReply: unexpected,
-  favoriteOnYaohuoSite: unexpected,
-  interact: unexpected,
-  loadLinuxDoPollCapabilities: unexpected,
-  loadLinuxDoTemplates: unexpected,
-  resolveLinuxDoUpload: unexpected,
-  loadNodeSeekStardustStatus: unexpected,
-  loadNodeSeekStardustPaymentPage: unexpected,
-  lockNodeSeekPoll: unexpected,
-  payNodeSeekStardust: unexpected,
-  stardustPayments: createStardustPayments(),
-  stardustPayer: 'nodeseek:fixture',
-  stardustReadScope: null,
-  submitReply: unexpected,
-  uploadReplyImageMarkup: unexpected,
-  useLinuxDoTemplate: unexpected,
-  policySubmissions: {},
-  setPolicyAcceptance: unexpected,
-  votePoll: unexpected
-};
+const actions = inactiveTopicActions(createStardustPayments(), () => ({ allowed: false, reason: 'unsupported' }));
 
 // Only controls the physical command boundary. Every getter still reads the real FlashList.
 // onScrollProgress below receives accepted real Native events; it is never manually invoked.
@@ -178,10 +143,10 @@ export function ReadingProbe({
   observe: (value: {
     read: Controller;
     session: Session;
-    command: number;
+    command: ProofCommand;
     locate: NonNullable<Control['locate']>;
   }) => void;
-  onPositioned: (command: number) => void;
+  onPositioned: (command: ProofCommand) => void;
   onNativeScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
   detail: TopicDetail;
   gateway: ReadGateway;
@@ -191,6 +156,9 @@ export function ReadingProbe({
   const reader = useMemo(() => createEmptyReaderData(), []);
   const session = useTopicSessionController({ notify: noop, topic: detail });
   const read = useTopicController({
+    isSoleTopicRoute: () => true,
+    onReplyLocationResolved: () => undefined,
+    onRetryIdentityStatus: () => undefined,
     focused: true,
     appActive: true,
     commitReaderData: noop,
@@ -199,6 +167,9 @@ export function ReadingProbe({
     onOpenTopic: noop,
     readerData: reader,
     showLinuxDoVerification: unexpected,
+    requestYaohuoVerification: () => {
+      throw new Error('Unexpected verification');
+    },
     showYaohuoLogin: unexpected,
     readGateway: gateway,
     location: command.location,
@@ -219,16 +190,17 @@ export function ReadingProbe({
     onOpenTopic: noop,
     onOpenUser: noop
   });
+  const request = read.readingEntry.command?.kind === 'order' ? session.state.replyOrder : command.id;
   useLayoutEffect(() => {
-    observe({ read, session, command: command.id, locate: (location, id) => setCommand({ location, id }) });
+    observe({ read, session, command: request, locate: (location, id) => setCommand({ location, id }) });
   });
   const observed: Controller = {
     ...read,
     readingEntry: {
       ...read.readingEntry,
-      positioned() {
-        onPositioned(command.id);
-        read.readingEntry.positioned();
+      onViewportConfirmed() {
+        onPositioned(request);
+        read.readingEntry.onViewportConfirmed();
       }
     }
   };
@@ -238,7 +210,6 @@ export function ReadingProbe({
         actions={actions}
         article={{ busy: read.topicBusy, error: read.topicError, topic: read.topicDetail }}
         commentSearchFocused={false}
-        currentNodeSeekUser={undefined}
         discourseEmojiUrls={{}}
         headerError={null}
         html={{ ...html, contentWidth: 340, mediaSessionIdentity: `reading-proof:${detail.id}` }}
@@ -250,8 +221,6 @@ export function ReadingProbe({
         onScrollProgress={onNativeScroll}
         read={observed}
         session={session}
-        location={read.readingEntry.location}
-        locationRequestId={command.id}
         topicScrollRef={list}
       />
     </View>
@@ -279,6 +248,7 @@ export async function verifyReadingEntryProof(
   metrics.reading = report;
   const control: Control = { hold: true, command: 1, nativeRef: null, held: [], metrics: report };
   const list = controlledRef(control);
+  const positionedOrders: ReplyOrder[] = [];
   const topicGate = barrier(),
     registrationGate = barrier(),
     windowGate = barrier();
@@ -298,6 +268,7 @@ export async function verifyReadingEntryProof(
     contentHtml: Array.from({ length: 32 }, (_, i) => `<p>受控主楼段落 ${i}，原生排版保持真实。</p>`).join('')
   });
   const reading = createDiscourseReadingRuntime({
+    onVerificationRequired: () => undefined,
     queryClient: appQueryClient,
     scope: () => `reading-proof-${mode}`,
     send: async () => {
@@ -347,12 +318,7 @@ export async function verifyReadingEntryProof(
     },
     getReply: unexpected
   };
-  const topicQuery = forumQueryKeys.topic({
-    source: 'linuxdo',
-    topicId: detail.id,
-    readPlanScope: gateway.getReadPlan('linuxdo', 'topic').cacheScope,
-    scope: initialForumSessionEpochs
-  });
+  const topicQuery = forumQueryKeys.topic(gateway.getReadPlan('linuxdo', 'topic'), detail.id);
   if (mode === 'cached') {
     observe();
     appQueryClient.setQueryData(topicQuery, detail);
@@ -394,7 +360,10 @@ export async function verifyReadingEntryProof(
           control.command = command;
           control.locate = locate;
         }}
-        onPositioned={(command) => report.positions.push({ command, at: performance.now() })}
+        onPositioned={(command) => {
+          if (typeof command === 'number') report.positions.push({ command, at: performance.now() });
+          else positionedOrders.push(command);
+        }}
         onNativeScroll={(event) => {
           const value = event.nativeEvent;
           if (value.layoutMeasurement.height <= 0) return;
@@ -424,19 +393,19 @@ export async function verifyReadingEntryProof(
       'Reading decision did not request target window'
     );
     check(
-      !current().read.readingEntry.windowReady && !current().read.readingEntry.positionReady,
+      !current().read.readingEntry.canResolveTarget && !current().read.readingEntry.canShowTopic,
       'Decision completion impersonated reply window or Native position'
     );
     report.entry = { ready: true, windowReady: false, positionReady: false, registrations };
     windowGate.release();
     await until(
-      () => control.current?.read.readingEntry.windowReady && control.held.length > 0 && control.nativeRef,
+      () => control.current?.read.readingEntry.canResolveTarget && control.held.length > 0 && control.nativeRef,
       'Target window never reached physical scroll boundary'
     );
     await nextFrame();
     await nextFrame();
     check(
-      !current().read.readingEntry.positionReady && report.positions.length === 0,
+      !current().read.readingEntry.canShowTopic && report.positions.length === 0,
       'Loaded reply window completed position before real Native scroll'
     );
     const host = findNodeHandle(native().getNativeScrollRef());
@@ -446,7 +415,7 @@ export async function verifyReadingEntryProof(
     const first = await releaseLatest(1);
     await until(
       () =>
-        current().read.readingEntry.positionReady &&
+        current().read.readingEntry.canShowTopic &&
         report.positions.some((item) => item.command === 1) &&
         report.native.length > 0,
       'Real Native positioning did not finish entry'
@@ -462,7 +431,12 @@ export async function verifyReadingEntryProof(
       topicQuery,
       prepareTopicContent({
         ...detail,
-        contentHtml: detail.contentHtml + Array.from({ length: 100 }, (_, i) => `<p>新增排版段落 ${i}。</p>`).join('')
+        // Grow the visible opening itself. Offscreen rows may only have estimated heights.
+        contentHtml:
+          Array.from(
+            { length: 100 },
+            (_, i) => `<p>新增排版段落 ${i}。${'实际测量主楼换行后的高度。'.repeat(4)}</p>`
+          ).join('') + detail.contentHtml
       })
     );
     const prior = report.native.length;
@@ -535,6 +509,8 @@ export async function verifyReadingEntryProof(
       const scroll = report.commands.at(-1)!;
       await until(
         () =>
+          scroll.command === order &&
+          positionedOrders[index] === order &&
           lastNative().at >= scroll.at &&
           visiblePixel(scroll.index) >= -1 &&
           visiblePixel(scroll.index) < lastNative().height,
@@ -556,6 +532,7 @@ export async function verifyReadingEntryProof(
       });
       await requestOrder(undefined);
     }
+    check(positionedOrders.length === 2, 'A reply-order command completed more than once');
     check(mode !== 'cached' || registrations === 1, 'Cached entry registered more than once');
     check(
       [...report.positions].length === 2 &&
@@ -577,8 +554,8 @@ export async function verifyReadingEntryProof(
       command: control.command,
       location,
       ready: read?.readingEntry.ready,
-      windowReady: read?.readingEntry.windowReady,
-      positionReady: read?.readingEntry.positionReady,
+      windowReady: read?.readingEntry.canResolveTarget,
+      positionReady: read?.readingEntry.canShowTopic,
       topicLoaded: Boolean(read?.topicDetail),
       topicBusy: read?.topicBusy,
       repliesLoading: read?.repliesLoading,

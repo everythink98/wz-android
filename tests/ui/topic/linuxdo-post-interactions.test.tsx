@@ -1,3 +1,4 @@
+import { queryPlan, testReadAccess } from '../../helpers/readPlans';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { memo, Profiler, useMemo, type ProfilerOnRenderCallback } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -26,7 +27,7 @@ import {
 } from '@/features/topic/components/LinuxDoPostInteractions';
 import { createTopicStyles } from '@/features/topic/styles';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
-import { layoutEvent } from '../../helpers/nativeEvents';
+import { capturePress, layoutEvent } from '../../helpers/nativeEvents';
 
 const mockBoostKeyboard = { height: { value: 0 }, state: { value: 4 } };
 jest.mock('react-native-keyboard-controller', () => ({
@@ -79,7 +80,7 @@ const opening: TopicDetail = {
   currentUserReaction: null,
   siteExtension: { boosts: [], canBoost: true }
 };
-const queryKey = forumQueryKeys.topic({ source: 'linuxdo', topicId: '42', scope: initialForumSessionEpochs });
+const queryKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic'), '42');
 const settings = createEmptyReaderData().settings;
 const theme = createTheme(settings);
 const styles = createTopicStyles(theme, resolveReaderStyleSettings(settings));
@@ -184,20 +185,14 @@ function Harness({
       notify: noop,
       onSessionExpired: noop,
       requestAccountRecheck: noop,
+      isRouteFocused: () => true,
       readGateway: {
         ...testPostInteractionReads(),
         ...(readInteractionConfig ? { getLinuxDoInteractionConfig: readInteractionConfig } : {}),
-        getReadPlan: (source, operation) => ({
-          source,
-          operation,
-          state: 'ready',
-          lane: 'authenticated',
-          transport: 'managed-session',
-          cacheScope: ''
-        })
+        ...testReadAccess((source, operation) => queryPlan(source, operation, ''))
       },
-      refreshTopicReplies: async () => true,
-      refreshWholeTopic: async () => true
+      refreshTopicReplies: async () => 'completed',
+      refreshWholeTopic: async () => 'completed'
     } satisfies Omit<
       Parameters<typeof useTopicActionsController>[0],
       'active' | 'topicDetail' | 'topicReplies' | 'topicSession'
@@ -231,7 +226,6 @@ function Harness({
             accessibilityLabel={index === 0 ? '主帖点赞' : '评论点赞'}
             styles={styles}
             theme={theme}
-            onPress={() => {}}
           />
           <LinuxDoBoostButton post={post} styles={styles} theme={theme} />
           {showBoosts ? (
@@ -322,8 +316,7 @@ describe('LinuxDo native post interactions', () => {
     expect(view.queryByTestId('post-boost-viewport-101')).toBeNull();
     await view.rerender(<Harness showBoosts={false} recycledBoostPost={firstPost} />);
     const expandButton = view.getByLabelText('查看全部 6 条加电');
-    const queuedPress = expandButton.props.onStartShouldSetResponder?.testOnly_pressabilityConfig?.().onPress;
-    if (typeof queuedPress !== 'function') throw new Error('Expected the queued expand press handler');
+    const queuedPress = capturePress(expandButton);
     await fireEvent.press(expandButton);
     const value = values[0];
     if (!value) throw new Error('Expected the boost expansion to start');
@@ -596,6 +589,30 @@ describe('LinuxDo native post interactions', () => {
     expect(Vibration.vibrate).not.toHaveBeenCalled();
     await view.unmount();
   });
+  it.each(['input', 'limit', 'reopen'] as const)(
+    'inserts a queued boost emoji only in the current valid text after %s (WRITE-03)',
+    async (change) => {
+      const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+      const open = () => fireEvent.press(within(view.getByTestId('post-boosts-101')).getByLabelText('添加加电'));
+      await open();
+      const input = () => view.getByLabelText('加电内容');
+      await fireEvent.changeText(input(), '旧');
+      await fireEvent.press(view.getByLabelText('选择加电表情'));
+      const insert = capturePress(view.getByLabelText('插入表情 bili_057'));
+      if (change === 'reopen') {
+        await fireEvent.press(view.getAllByLabelText('关闭加电')[0]);
+        await open();
+      }
+      const text = change === 'limit' ? '文'.repeat(16) : '新';
+      await act(() => {
+        input().props.onChangeText(text);
+        insert();
+      });
+      expect(input().props.value).toBe(change === 'input' ? text + ' :bili_057:' : text);
+      if (change === 'limit') expect(view.getByLabelText('搜索加电表情')).toBeTruthy();
+    }
+  );
+
   it('opens a scoped keyboard before configuration finishes and preserves the draft after closing', async () => {
     const config = Promise.withResolvers<typeof testLinuxDoInteractionConfig>();
     const readConfig = jest.fn(() => config.promise);

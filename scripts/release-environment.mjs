@@ -249,9 +249,26 @@ export function restorePackageJsonAfterPrebuild(packageJsonPath, originalContent
   }
 }
 
+export const releaseNativeTask = ':app:testReleaseUnitTest';
+
+export function releaseVerification(root, options) {
+  const standard = path.join(root, 'tests', 'device');
+  const replayDir = path.resolve(root, options['replay-directory'] || standard);
+  return {
+    profile: 'release:android',
+    offline: options['skip-verify'] ? 'patch-artifacts + build:composer' : 'verify',
+    native: releaseNativeTask,
+    smoke: 'install + startup',
+    replay: path.relative(standard, replayDir) ? 'custom' : 'tests/device',
+    agentLive: 'not-run',
+    offlineDevice: 'not-run',
+    visualBaseline: 'not-run'
+  };
+}
+
 export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtAbis, ordinaryEnv, releaseEnv, run }) {
   if (!path.isAbsolute(appBuildDir)) throw new Error('An absolute release build directory is required.');
-  const task = ':app:testReleaseUnitTest';
+  const task = releaseNativeTask;
   const nativeTest = nativeTestTasks[task];
   const expected = nativeUnitTestCases(path.resolve(androidDir, '..'), nativeTest);
   const releaseBuildEnv = { ...ordinaryEnv, NODE_ENV: 'production' };
@@ -275,9 +292,7 @@ export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtA
     ],
     { cwd: androidDir, env: releaseBuildEnv }
   );
-  verifyNativeTestReports(reports, reportRun, expected, {
-    exactCases: true
-  });
+  verifyNativeTestReports(reports, reportRun, expected);
   run(
     'java',
     [

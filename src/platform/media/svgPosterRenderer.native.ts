@@ -2,6 +2,8 @@ import { NativeModules } from 'react-native';
 import { RequestCanceledError, RequestTimeoutError } from '@/platform/network/request';
 import {
   assertSvgPosterRenderResult,
+  decodeSvgDocument,
+  type FetchSvgDocument,
   MAX_AVATAR_SVG_BYTES,
   MAX_SVG_DOCUMENT_BYTES,
   type BoundedSvgDocumentResult,
@@ -55,13 +57,7 @@ async function runSvgRequest<T>(
   }
 }
 
-export async function fetchBoundedSvgDocument(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs: number,
-  signal: AbortSignal,
-  purpose?: 'avatar'
-): Promise<BoundedSvgDocumentResult | null> {
+export const fetchBoundedSvgDocument: FetchSvgDocument = async (url, headers, timeoutMs, signal, purpose) => {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error('SVG 读取时限无效');
   }
@@ -80,8 +76,8 @@ export async function fetchBoundedSvgDocument(
   ) {
     throw new Error('SVG 有界读取结果无效');
   }
-  return result;
-}
+  return signal.aborted ? null : decodeSvgDocument(result);
+};
 
 export async function renderSvgPoster(
   svgBase64: string,

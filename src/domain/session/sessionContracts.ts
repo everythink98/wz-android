@@ -13,7 +13,7 @@ export type LinuxDoPacketAuthorization = {
 
 export type CredentialSite = SessionSource;
 
-export type NotificationSessionAccess = 'foreground-read' | 'settled-session';
+export type NotificationSessionAccess = 'foreground-read' | 'settled-session' | 'background-registration';
 
 export type RequestAccountRecheck = (
   source: SessionSource,
@@ -26,7 +26,7 @@ export type AccountReconcileResult =
   | { status: 'stale' }
   | { status: 'unknown'; error: string; errorInfo: SourceErrorInfo };
 
-export type LinuxDoReadResumeOutcome = 'completed' | 'failed' | 'verification-required' | 'stale';
+export type ReadResumeOutcome = 'completed' | 'failed' | 'verification-required' | 'stale';
 
 export type LinuxDoReadingRecovery = {
   kind: 'reading';
@@ -34,6 +34,6 @@ export type LinuxDoReadingRecovery = {
   isCurrent: () => boolean;
   isExpired?: () => boolean;
   failureMessage?: string;
-  resume: () => Promise<LinuxDoReadResumeOutcome>;
+  resume: () => Promise<ReadResumeOutcome>;
   cancel: () => void;
 };

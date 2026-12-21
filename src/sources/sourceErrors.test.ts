@@ -3,6 +3,7 @@ import {
   linuxDoVerificationNavigationMessage,
   siteReadVerificationRequired,
   sourceErrorFromUnknown,
+  sourceReadAction,
   yaohuoErrorRequiresLoginPanel
 } from './sourceErrors';
 
@@ -81,6 +82,24 @@ describe('source error navigation helpers', () => {
 
     expect(verification.kind).toBe('verification-required');
     expect(yaohuoErrorRequiresLoginPanel(verification)).toBe(false);
+    expect(sourceReadAction('yaohuo', verification)).toEqual({
+      type: 'verify',
+      source: 'yaohuo',
+      message: verification.message
+    });
+    expect(sourceReadAction('yaohuo', { kind: 'login-expired', message: '登录失效' })).toEqual({
+      type: 'login',
+      source: 'yaohuo',
+      message: '登录失效'
+    });
+    expect(sourceReadAction('yaohuo', { kind: 'ordinary', message: '网络失败' })).toBeNull();
     expect(yaohuoErrorRequiresLoginPanel({ kind: 'ordinary', message: '网络失败' })).toBe(false);
+  });
+
+  it.each(['linuxdo', 'nodeseek'] as const)('keeps %s verification scoped to its original site', (source) => {
+    const challenge = { kind: 'verification-required' as const, message: '需要验证' };
+    expect(sourceReadAction(source, challenge)).toEqual({ type: 'verify', source, message: '需要验证' });
+    expect(sourceReadAction(source, { kind: 'login-expired', message: '登录失效' })).toBeNull();
+    expect(sourceReadAction('v2ex', challenge)).toBeNull();
   });
 });

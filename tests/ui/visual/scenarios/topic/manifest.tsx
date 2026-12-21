@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { inactivePostInteractionActions } from '../../../topicInteractionFixture';
+import { inactiveTopicActions } from '../../../topicInteractionFixture';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
 import { findNodeHandle, Pressable, Text, useWindowDimensions, View, type ViewInstance } from 'react-native';
@@ -7,7 +7,6 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { FlashListRef } from '@shopify/flash-list';
 
 import type { TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
-import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
 import { TopicSharePreview } from '@/features/topic/components/TopicShareSheet';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
@@ -18,7 +17,7 @@ import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import type { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import type { InteractionType } from '@/domain/forum/topicActionState';
-import type { Reply, Source, SourceErrorInfo, TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { Reply, Source, SourceErrorInfo, TopicDetail } from '@/domain/forum/models';
 import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { parseRenderedNodeSeekTopicHtml } from '@/sources/nodeseek/topicParser';
@@ -302,8 +301,8 @@ function decisionForScenario(
       const allowed =
         action === 'reply' ||
         (action === 'boost' && target?.siteExtension?.canBoost === true) ||
-        (action === 'edit' && reply?.canEdit === true) ||
-        (action === 'delete' && reply?.canDelete === true) ||
+        (action === 'edit-reply' && reply?.canEdit === true) ||
+        (action === 'delete-reply' && reply?.canDelete === true) ||
         (action === 'like' && reply?.canLike !== false);
       return allowed ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'object-forbidden' };
     }
@@ -346,50 +345,10 @@ function TopicScenarioScreen({
     [pendingTarget, scene, source, state]
   );
   const actions = useMemo(
-    () =>
-      ({
-        ...inactivePostInteractionActions(),
-        actionBusy: state === 'disabled',
-        replyImageUploading: false,
-        replyUploadProgress: undefined,
-        replyUploadUncertain: false,
-        uploadReplyVideoMarkup: async () => undefined,
-        pickReplyFiles: async () => undefined,
-        loadReplyEmoji: async () => [],
-        searchReplyMentions: async () => [],
-        cancelReplyUpload: () => undefined,
-        bookmarkOnDiscourseSite: async () => undefined,
-        collectOnNodeSeekSite: async () => undefined,
-        decisionFor,
-        deleteReply: async () => undefined,
-        editReply: async () => undefined,
-        favoriteOnYaohuoSite: async () => undefined,
-        interact: async (_type: InteractionType, _commentId?: number) => undefined,
-        loadLinuxDoPollCapabilities: async () => ({ groups: [], canUseStaffResults: false }),
-        loadLinuxDoTemplates: async () => [],
-        resolveLinuxDoUpload: async () => {
-          throw new Error('Unexpected image lookup');
-        },
-        loadNodeSeekStardustStatus: async () => ({
-          participantCount: 0,
-          paymentCount: 0,
-          totalAmount: 0,
-          paid: false,
-          closed: false
-        }),
-        loadNodeSeekStardustPaymentPage: async () => ({ records: [], continuation: { kind: 'end' } }),
-        lockNodeSeekPoll: async () => undefined,
-        payNodeSeekStardust: async () => 'canceled' as const,
-        stardustPayments,
-        stardustPayer: 'nodeseek:fixture',
-        stardustReadScope: null,
-        submitReply: async () => undefined,
-        uploadReplyImageMarkup: async () => undefined,
-        useLinuxDoTemplate: async () => undefined,
-        policySubmissions: {},
-        setPolicyAcceptance: async () => undefined,
-        votePoll: async (_poll: TopicPoll, _optionIds: string[]) => undefined
-      }) satisfies TopicActionsController,
+    () => ({
+      ...inactiveTopicActions(stardustPayments, decisionFor),
+      actionBusy: state === 'disabled'
+    }),
     [decisionFor, stardustPayments, state]
   );
   const replyEndError: SourceErrorInfo | null =
@@ -403,7 +362,7 @@ function TopicScenarioScreen({
         loadingMoreReplies: scene === 'replies-loading-more',
         loadingPreviousReplies: false,
         loadingQuotedFloors: {},
-        locateReply: async () => 'completed' as const,
+        requestReplyLocation: async () => 'completed' as const,
         cancelReplyLocation: () => undefined,
         replyEndError,
         replyHasMore: scene === 'replies-loading-more',
@@ -469,7 +428,6 @@ function TopicScenarioScreen({
             verifyLinuxDo: noop,
             verifyNodeSeek: noop
           }}
-          currentNodeSeekUser={undefined}
           html={{
             ...html,
             contentWidth: Math.min(width - 40, contentWidthValue(settings.contentWidth)),
@@ -507,7 +465,7 @@ function TopicShareScenario() {
           '<p>想看看你们桌上的老伙计。</p>',
         replies: []
       }}
-      mediaContext={{ contentSource: 'v2ex', sessionIdentity: 'public:visual' }}
+      mediaContext={{ contentSource: 'v2ex', readLane: 'public' as const, sessionIdentity: 'public:visual' }}
       onClose={() => setVisible(false)}
     />
   ) : null;

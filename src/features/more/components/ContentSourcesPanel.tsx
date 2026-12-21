@@ -412,7 +412,7 @@ export function ContentSourcesPanel({
                     style={styles.contentSourceDragHandle}
                     testID={`content-source-drag-${preference.source}`}
                   >
-                    <GripVertical color={theme.muted} size={22} strokeWidth={1.8} />
+                    <GripVertical color={theme.muted} size="100%" strokeWidth={1.8} style={styles.contentSourceGrip} />
                   </View>
                 </PanGestureBoundary>
               </View>

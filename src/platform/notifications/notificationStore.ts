@@ -337,10 +337,32 @@ export interface NotificationDeliveryScanFields {
 
 export type NotificationDeliveryScope = Readonly<{ identityKey: string; deliveryGeneration: number }>;
 
+function intendedIdentity(source: NotificationSourceState) {
+  return source.intentEnabled ? source.identityKey : undefined;
+}
+
+export function notificationBackgroundRegistration(
+  state: NotificationState,
+  permissionGranted: boolean,
+  deliveryIdentities: Partial<Record<NotificationSource, string>>
+) {
+  const eligibleSources = notificationSources.filter((source) => {
+    const identity = intendedIdentity(state.sources[source]);
+    return identity && identity === deliveryIdentities[source];
+  });
+  return {
+    eligibleSources,
+    permissionGranted,
+    shouldRun: state.globalEnabled && permissionGranted && eligibleSources.length > 0
+  } as const;
+}
+
 export function readNotificationDeliveryScope(state: NotificationState, source: NotificationSource) {
   const sourceState = state.sources[source];
-  const { identityKey, intentEnabled, deliveryGeneration = 0 } = sourceState;
-  return state.globalEnabled && intentEnabled && identityKey ? { identityKey, deliveryGeneration } : undefined;
+  const identityKey = intendedIdentity(sourceState);
+  return state.globalEnabled && identityKey
+    ? { identityKey, deliveryGeneration: sourceState.deliveryGeneration ?? 0 }
+    : undefined;
 }
 
 function ownsNotificationDelivery(

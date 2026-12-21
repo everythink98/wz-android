@@ -1,5 +1,6 @@
+import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import type { Source, SourceErrors } from '@/domain/forum/models';
-import { RequestCanceledError, REQUEST_CANCELED_MESSAGE, withAbortableTimeout } from '@/platform/network/request';
+import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -12,6 +13,18 @@ export type ReadPreparation = {
   deadline: number;
   beforeRequest?: () => Promise<void>;
 };
+
+export function prepareReadUserAgent(
+  source: Source,
+  operation: 'feed' | 'categories',
+  nodeSeekUserAgent: string | undefined,
+  linuxDoUserAgent?: string
+) {
+  if (source === 'v2ex' || (source === 'yaohuo' && operation === 'categories')) return;
+  if (source === 'nodeseek' && nodeSeekUserAgent?.trim()) return;
+  if (source === 'linuxdo' && linuxDoUserAgent?.trim()) return;
+  return (signal: AbortSignal) => resolveWebViewUserAgent(undefined, signal);
+}
 
 export async function readWithinAggregateSourceBudget<T>(
   source: Source,
@@ -30,7 +43,7 @@ export async function readWithinAggregateSourceBudget<T>(
   } = {}
 ) {
   if (parentSignal?.aborted) {
-    return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));
+    return Promise.reject(new RequestCanceledError());
   }
   if (prepare || preparation?.beforeRequest) {
     const startedAt = Date.now();
@@ -74,7 +87,7 @@ export async function readWithinAggregateSourceBudget<T>(
     {
       signal: parentSignal,
       timeoutMs,
-      canceledError: () => new Error(REQUEST_CANCELED_MESSAGE),
+      canceledError: () => new RequestCanceledError(),
       timeoutError: () =>
         Object.assign(new Error(`${source} 聚合读取超过 ${timeoutMs / 1_000} 秒`), {
           source,

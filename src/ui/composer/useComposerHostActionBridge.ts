@@ -40,12 +40,10 @@ export function useComposerHostActionBridge(
   const beginHostAction = useCallback(
     (request: ComposerHostActionRequest) => {
       const service = services.current;
-      const { action, data } = request;
+      const { action, data, documentEpoch } = request;
       const requiresEpoch = action === 'prepare-panel' || action === 'upload-image' || action === 'upload-video';
-      const legacyEpoch = requiresEpoch ? (data as { documentEpoch?: unknown } | undefined)?.documentEpoch : undefined;
-      const requestedEpoch = request.documentEpoch ?? legacyEpoch;
       const epoch = service.document.epoch;
-      if ((requestedEpoch ?? 0) !== epoch || !service.mountedRef.current) return;
+      if ((documentEpoch ?? 0) !== epoch || !service.mountedRef.current) return;
       const current = () => epoch === service.document.epoch && service.mountedRef.current;
       const localEmoji = action === 'load-yaohuo-emoji' && data === 'recent';
       const read =
@@ -72,7 +70,10 @@ export function useComposerHostActionBridge(
           }
         });
       };
-      if (requiresEpoch && (requestedEpoch == null || (legacyEpoch !== undefined && legacyEpoch !== epoch))) {
+      if (
+        requiresEpoch &&
+        (documentEpoch === undefined || (data && typeof data === 'object' && 'documentEpoch' in data))
+      ) {
         reply(undefined, '编辑文档已变化，请重新打开工具');
         return;
       }

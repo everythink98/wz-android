@@ -1,7 +1,6 @@
-import { afterAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { useLayoutEffect } from 'react';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { useLayoutEffect, type ReactNode } from 'react';
 import { createRoot } from 'test-renderer';
-import type { DatabaseSync } from 'node:sqlite';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { NavigationContainerRefWithCurrent } from '@react-navigation/native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -19,33 +18,21 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { writtenProofFiles } from '../topicProofFileSystem';
 import { act, waitFor } from '../render';
 
-const mockDatabases = new Map<string, DatabaseSync>();
 let mockDraftReadGate: { started: () => void; resume: Promise<void> } | undefined;
 let mockCapturedNavigation: NavigationContainerRefWithCurrent<RootStackParamList> | undefined;
 
-jest.mock('expo-sqlite', () => ({
-  openDatabaseAsync: async (name: string) => {
-    const { DatabaseSync } = jest.requireActual<typeof import('node:sqlite')>('node:sqlite');
-    const db = mockDatabases.get(name) || new DatabaseSync(':memory:');
-    mockDatabases.set(name, db);
-    const adapter = require('../../helpers/fileBackedSqlite').wrapSqliteDatabaseSync(db, {
-      onClose: () => undefined
-    });
-    return {
-      ...adapter,
-      getFirstAsync: async (sql: string, ...args: unknown[]) => {
-        const result = await adapter.getFirstAsync(sql, ...args);
-        if (mockDraftReadGate && sql.includes('FROM topic_drafts')) {
-          const gate = mockDraftReadGate;
-          mockDraftReadGate = undefined;
-          gate.started();
-          await gate.resume;
-        }
-        return result;
+jest.mock('expo-sqlite', () =>
+  require('./composerSqlite').composerSqlite({
+    afterRead: (sql: string) => {
+      if (mockDraftReadGate && sql.includes('FROM topic_drafts')) {
+        const gate = mockDraftReadGate;
+        mockDraftReadGate = undefined;
+        gate.started();
+        return gate.resume;
       }
-    };
-  }
-}));
+    }
+  })
+);
 jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
 jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ noopReaction: true }));
 jest.mock('@react-navigation/native', () => {
@@ -72,44 +59,47 @@ beforeEach(async () => {
   mockDraftReadGate = undefined;
   mockCapturedNavigation = undefined;
 });
-afterAll(() => mockDatabases.forEach((db) => db.close()));
 
+function proofScene() {
+  const observations: TopicProofObservation[] = [];
+  const transport = createTopicProofTransport('success');
+  const observe = (value: TopicProofObservation) => observations.push(value);
+  const fixture = (token: string, kind: 'success' | 'inactive-receipt', children?: ReactNode) => (
+    <ReaderStyleProvider value={style}>
+      <QueryTestWrapper>
+        <TopicCreationFixture
+          token={token}
+          source="nodeseek"
+          transport={transport}
+          kind={kind}
+          observe={observe}
+          onNotice={() => {}}
+        >
+          {children}
+        </TopicCreationFixture>
+      </QueryTestWrapper>
+    </ReaderStyleProvider>
+  );
+  return { observations, transport, fixture };
+}
 describe('topic proof seed ownership', () => {
   it.each([false, true])('keeps one actual seed job usable with Strict root=%s', async (strict) => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     mockDraftReadGate = { started: entered.resolve, resume: release.promise };
     const saved = jest.spyOn(DraftStore, 'saveTopicDraft');
-    const observations: TopicProofObservation[] = [];
+    const { observations, fixture } = proofScene();
     const token = strict ? '00f15001' : '00f15000';
     const root = createRoot({ isStrictMode: strict });
-    const transport = createTopicProofTransport('success');
     let setups = 0;
     function Harness() {
       useLayoutEffect(() => {
         setups++;
       }, []);
-      return (
-        <TopicCreationFixture
-          token={token}
-          source="nodeseek"
-          transport={transport}
-          kind="success"
-          observe={(value) => observations.push(value)}
-          onNotice={() => {}}
-        />
-      );
+      return fixture(token, 'success');
     }
     try {
-      await act(() =>
-        root.render(
-          <ReaderStyleProvider value={style}>
-            <QueryTestWrapper>
-              <Harness />
-            </QueryTestWrapper>
-          </ReaderStyleProvider>
-        )
-      );
+      await act(() => root.render(<Harness />));
       expect(setups).toBe(strict ? 2 : 1);
       await entered.promise;
       await act(() => release.resolve());
@@ -132,27 +122,9 @@ describe('topic proof seed ownership', () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     mockDraftReadGate = { started: entered.resolve, resume: release.promise };
-    const transport = createTopicProofTransport('success');
-    const observations: TopicProofObservation[] = [];
-    const observe = (value: TopicProofObservation) => {
-      observations.push(value);
-    };
+    const { observations, fixture } = proofScene();
     const root = createRoot();
-    const renderToken = (token: string) =>
-      root.render(
-        <ReaderStyleProvider value={style}>
-          <QueryTestWrapper>
-            <TopicCreationFixture
-              token={token}
-              source="nodeseek"
-              transport={transport}
-              kind="success"
-              observe={observe}
-              onNotice={() => {}}
-            />
-          </QueryTestWrapper>
-        </ReaderStyleProvider>
-      );
+    const renderToken = (token: string) => root.render(fixture(token, 'success'));
     try {
       await act(() => renderToken('00f15002'));
       await entered.promise;
@@ -176,10 +148,7 @@ describe('topic proof seed ownership', () => {
 
 async function mountNavigationProbe(index: number, strict = false) {
   const token = `00f1510${index}`;
-  const observations: TopicProofObservation[] = [];
-  const observe = (value: TopicProofObservation) => {
-    observations.push(value);
-  };
+  const { observations, transport, fixture } = proofScene();
   let runtime: TopicComposerRouteRuntimeValue | undefined;
   function RuntimeProbe() {
     const value = useTopicComposerRouteRuntime();
@@ -188,7 +157,6 @@ async function mountNavigationProbe(index: number, strict = false) {
     }, [value]);
     return null;
   }
-  const transport = createTopicProofTransport('success');
   const actualFetch = transport.fetcher;
   let confirmed: Response | undefined;
   transport.fetcher = async (input, init) => {
@@ -196,22 +164,7 @@ async function mountNavigationProbe(index: number, strict = false) {
     if (init?.method === 'POST') confirmed = response;
     return response;
   };
-  const renderFixture = () => (
-    <ReaderStyleProvider value={style}>
-      <QueryTestWrapper>
-        <TopicCreationFixture
-          token={token}
-          source="nodeseek"
-          transport={transport}
-          kind="inactive-receipt"
-          observe={observe}
-          onNotice={() => {}}
-        >
-          <RuntimeProbe />
-        </TopicCreationFixture>
-      </QueryTestWrapper>
-    </ReaderStyleProvider>
-  );
+  const renderFixture = () => fixture(token, 'inactive-receipt', <RuntimeProbe />);
   // A real completed seed isolates the navigation Strict replay from the independent seed defect.
   if (strict) {
     const prime = createRoot();
@@ -254,6 +207,8 @@ async function mountNavigationProbe(index: number, strict = false) {
   });
   return {
     root,
+    token,
+    observations,
     navigation,
     currentRuntime,
     subscriptions,
@@ -268,6 +223,49 @@ describe('confirmed topic proof navigation wait', () => {
   beforeEach(() => {
     jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
   });
+  it('observes the sending draft and then the cleared draft when publication commits during a read', async () => {
+    const view = await mountNavigationProbe(6);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const identityKey = `nodeseek:${parseInt(view.token, 16) + 1000}`;
+      const draft = await DraftStore.loadTopicDraft('nodeseek', identityKey);
+      if (!draft) throw new Error('Expected a seeded topic');
+      const sending = {
+        id: 'confirmed-during-read',
+        source: draft.source,
+        identityKey,
+        draftId: draft.id,
+        revision: draft.revision,
+        startedAt: Date.now(),
+        status: 'sending' as const
+      };
+      await DraftStore.beginTopicSubmissionAttempt(sending);
+      mockDraftReadGate = { started: entered.resolve, resume: release.promise };
+      await act(() => jest.advanceTimersByTimeAsync(250));
+      await entered.promise;
+      const settled = DraftStore.settleTopicSubmissionAttempt(sending, { status: 'posted', message: '已发布' });
+      release.resolve();
+      expect(await settled).toBe(true);
+      await act(() => jest.advanceTimersByTimeAsync(250));
+      const results = view.observations.filter((entry) => entry.attempts.nodeseek);
+      expect(results[0]).toMatchObject({
+        attempts: { nodeseek: 'sending' },
+        drafts: { nodeseek: { retained: true, empty: false } }
+      });
+      expect(results.at(-1)).toMatchObject({
+        attempts: { nodeseek: 'posted' },
+        drafts: { nodeseek: { retained: false, empty: true }, linuxdo: { retained: true }, yaohuo: { retained: true } }
+      });
+    } finally {
+      release.resolve();
+      await act(() => view.root.unmount());
+      view.listen.mockRestore();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
   it.each([false, true])(
     'waits for actual commit and next turn before returning the same Response with Strict=%s',
     async (strict) => {

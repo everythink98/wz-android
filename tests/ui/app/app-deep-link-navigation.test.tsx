@@ -39,7 +39,12 @@ function renderMockNavigation() {
     addEventListener: mockAddEventListener,
     getInitialURL: mockGetInitialURL
   } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-  return renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+  return renderHook(() =>
+    useAppDeepLinkNavigation(linking, mockPushTopicRoute, {
+      onDiscourseAuthRedirect: () => undefined,
+      onInitialUrlRead: () => undefined
+    })
+  );
 }
 
 function captureUrlEvents() {
@@ -65,7 +70,12 @@ describe('app deep-link navigation', () => {
       getInitialURL: () => initial.promise
     };
     mockPushTopicRoute.mockReturnValue(true);
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderHook(() =>
+      useAppDeepLinkNavigation(linking, mockPushTopicRoute, {
+        onDiscourseAuthRedirect: () => undefined,
+        onInitialUrlRead: () => undefined
+      })
+    );
     try {
       await hook.unmount();
       await act(async () => initial.resolve('https://linux.do/t/late/111/3'));
@@ -102,7 +112,10 @@ describe('app deep-link navigation', () => {
     const onDiscourseAuthRedirect = jest.fn();
     const hook = await renderHook(
       (linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>) =>
-        useAppDeepLinkNavigation(linking, mockPushTopicRoute, { onDiscourseAuthRedirect }),
+        useAppDeepLinkNavigation(linking, mockPushTopicRoute, {
+          onDiscourseAuthRedirect,
+          onInitialUrlRead: () => undefined
+        }),
       { initialProps: { addEventListener, getInitialURL: () => initial.promise } }
     );
     try {
@@ -137,7 +150,10 @@ describe('app deep-link navigation', () => {
       const onInitialAuthDeepLinkSettled = jest.fn();
       mockPushTopicRoute.mockReturnValue(true);
       const hook = await renderHook(() =>
-        useAppDeepLinkNavigation(linking, mockPushTopicRoute, { onDiscourseAuthRedirect, onInitialAuthDeepLinkSettled })
+        useAppDeepLinkNavigation(linking, mockPushTopicRoute, {
+          onDiscourseAuthRedirect,
+          onInitialUrlRead: onInitialAuthDeepLinkSettled
+        })
       );
       try {
         await act(async () => {
@@ -163,9 +179,16 @@ describe('app deep-link navigation', () => {
       getInitialURL: jest.fn(async () => 'https://linux.do/t/new/222/9')
     };
     mockPushTopicRoute.mockReturnValue(false);
-    const hook = await renderHook((push: typeof mockPushTopicRoute) => useAppDeepLinkNavigation(linking, push), {
-      initialProps: mockPushTopicRoute
-    });
+    const hook = await renderHook(
+      (push: typeof mockPushTopicRoute) =>
+        useAppDeepLinkNavigation(linking, push, {
+          onDiscourseAuthRedirect: () => undefined,
+          onInitialUrlRead: () => undefined
+        }),
+      {
+        initialProps: mockPushTopicRoute
+      }
+    );
     await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
     const push = jest.fn<typeof import('@/app/appNavigation').pushTopicRoute>(() => true);
     await hook.rerender(push);
@@ -183,7 +206,12 @@ describe('app deep-link navigation', () => {
     const subscription = Linking.addEventListener('url', () => {});
     const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
     const linking = { addEventListener, getInitialURL: async () => null };
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderHook(() =>
+      useAppDeepLinkNavigation(linking, mockPushTopicRoute, {
+        onDiscourseAuthRedirect: () => undefined,
+        onInitialUrlRead: () => undefined
+      })
+    );
     try {
       const onUrl = addEventListener.mock.calls[0]![1];
       mockPushTopicRoute

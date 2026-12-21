@@ -1,3 +1,4 @@
+import { androidInputs, checkoutIdentity, finishAndroidBuild } from './android-artifact.mjs';
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -180,7 +181,14 @@ export async function runDiagnosticDeviceProof() {
   mkdirSync(scratchRoot, { recursive: true });
   const fixture = mkdtempSync(path.join(scratchRoot, 'diagnostic-device-proof-'));
   const reportPath = path.join(scratchRoot, `diagnostic-device-proof-report-${randomUUID()}.json`);
-  const productionApk = path.join(android, 'app/build/outputs/apk/release/app-release.apk');
+  const proofDir = path.join(fixture, 'build');
+  const ordinaryDir = path.join(fixture, 'ordinary', 'build');
+  const productionApk = path.join(ordinaryDir, 'outputs/apk/release/app-release.apk');
+  const isolatedArgs = (dir) => [
+    process.platform === 'win32' ? `"-PwzProofBuildDir=${dir}"` : `-PwzProofBuildDir=${dir}`,
+    '-I',
+    '../scripts/android-test-build.gradle'
+  ];
   const gradle = (args) => {
     const wrapper = path.join(android, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
     const result = spawnSync(
@@ -197,7 +205,7 @@ export async function runDiagnosticDeviceProof() {
     if (result.status !== 0) throw new Error(`Gradle failed: ${result.status}`);
   };
   let proofInstallation;
-  /** @type {'unchanged' | 'rebuild-output' | 'rebuild-and-reinstall' | 'device-frozen'} */
+  /** @type {'unchanged' | 'rebuild-and-reinstall' | 'device-frozen'} */
   let restorePolicy = 'unchanged';
   let proofPassed = false;
   let restorePassed = false;
@@ -215,14 +223,21 @@ export async function runDiagnosticDeviceProof() {
     writeFileSync(path.join(fixture, 'AndroidManifest.xml'), contents.manifest);
     const init = path.join(fixture, 'init.gradle');
     writeFileSync(init, contents.init);
-    restorePolicy = 'rebuild-output';
-    gradle(['-I', process.platform === 'win32' ? `"${init}"` : init, ':app:assembleRelease']);
+    const inputs = androidInputs(root, 'dev/diagnostics-proof/index.tsx');
+    const checkout = checkoutIdentity(root);
+    gradle([
+      ...isolatedArgs(proofDir),
+      '-I',
+      process.platform === 'win32' ? `"${init}"` : init,
+      ':app:assembleRelease'
+    ]);
     const proofApk = path.join(fixture, 'diagnostic-proof-release.apk');
-    copyFileSync(productionApk, proofApk);
+    copyFileSync(path.join(proofDir, 'outputs/apk/release/app-release.apk'), proofApk);
+    finishAndroidBuild(root, proofApk, inputs, contents.buildId, 'proof', checkout);
     // Archive this proof APK's actual R8 mapping and Hermes map under its independent build identity.
     const { directory } = archiveDiagnosticSymbols({
       rootDir: fixture,
-      appBuildDir: path.join(android, 'app', 'build'),
+      appBuildDir: proofDir,
       buildId: contents.buildId,
       apkPaths: [proofApk],
       gitSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', env }).trim()
@@ -297,8 +312,8 @@ export async function runDiagnosticDeviceProof() {
           if (restorePolicy === 'rebuild-and-reinstall') adb('shell', 'am', 'force-stop', packageName);
         },
         () => {
-          // Restore the ordinary entry so no test-only crash surface remains in the release output or AVD.
-          if (restorePolicy !== 'unchanged') {
+          // Only a successful proof installation requires restoring the ordinary entry.
+          if (restorePolicy === 'rebuild-and-reinstall') {
             const composer = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:composer'], {
               cwd: root,
               env: buildEnv,
@@ -307,16 +322,14 @@ export async function runDiagnosticDeviceProof() {
             });
             if (composer.error) throw composer.error;
             if (composer.status !== 0) throw new Error('Composer build failed while restoring the production entry.');
-            gradle([':app:assembleRelease']);
-            if (restorePolicy === 'rebuild-and-reinstall') {
-              installDeviceApk({
-                adb,
-                pkg: packageName,
-                apk: productionApk,
-                expected: proofInstallation,
-                previousApk: path.join(fixture, 'installed-proof.apk')
-              });
-            }
+            gradle([...isolatedArgs(ordinaryDir), ':app:assembleRelease']);
+            installDeviceApk({
+              adb,
+              pkg: packageName,
+              apk: productionApk,
+              expected: proofInstallation,
+              previousApk: path.join(fixture, 'installed-proof.apk')
+            });
           }
           restorePassed = restorePolicy !== 'device-frozen';
         },

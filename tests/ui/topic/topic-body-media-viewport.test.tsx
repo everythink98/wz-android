@@ -103,9 +103,14 @@ describe('Topic body media viewport', () => {
     await hook.rerender({ currentItems: withoutPrevious, identity: 'topic:prepend' });
     await observe(items[599], 629);
     expect(hook.result.current.viewportRowKeys).toEqual(['row:599', 'row:598', 'row:597', 'row:601']);
+    const retired = hook.result.current.observeViewableItems;
     await hook.rerender({ currentItems: withoutPrevious, identity: 'topic:new-session' });
     await observe(items[599], 629);
     expect(hook.result.current.viewportRowKeys).toEqual(['row:599', 'row:601', 'row:602', 'row:598']);
+    const newWindow = hook.result.current.viewportRowKeys;
+    await act(() => retired({ viewableItems: [{ item: items[595], index: 625, isViewable: true }] }));
+    expect(hook.result.current.viewportRowKeys).toBe(newWindow);
+    expect(hook.result.current.visibleRowKeys).toEqual(['row:599']);
   });
 
   it('keeps the accepted-answer viewport key through preview and full-content changes', async () => {

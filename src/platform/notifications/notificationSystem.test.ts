@@ -44,7 +44,11 @@ vi.mock('expo-notifications', () => ({
   setNotificationChannelAsync: mocks.setChannel
 }));
 
-import { defaultNotificationState } from './notificationStore';
+import {
+  defaultNotificationState,
+  notificationBackgroundRegistration,
+  type NotificationState
+} from './notificationStore';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   dismissSourceNotification,
@@ -62,6 +66,28 @@ beforeEach(() => {
   mocks.registered = false;
   vi.clearAllMocks();
 });
+
+function enabledNodeSeek(identityKey = 'nodeseek:7') {
+  const state = defaultNotificationState();
+  state.globalEnabled = true;
+  state.sources.nodeseek = { ...state.sources.nodeseek, intentEnabled: true, identityKey };
+  return state;
+}
+
+function presentDigest(identifier: string) {
+  return presentSourceNotification(
+    'nodeseek',
+    { title: 'NodeSeek', body: '张三回复了你的主题', data: { source: 'nodeseek' } },
+    identifier,
+    async () => undefined
+  );
+}
+
+function syncNodeSeek(state: NotificationState, granted = true) {
+  return syncNotificationBackgroundRegistration(
+    notificationBackgroundRegistration(state, granted, { nodeseek: 'nodeseek:7' })
+  );
+}
 
 describe('Android notification system', () => {
   it('reads permission silently and prepares the channel before requesting permission', async () => {
@@ -111,16 +137,13 @@ describe('Android notification system', () => {
     await expect(notificationPermissionGranted()).resolves.toBe(true);
   });
   it('records a failed registration and a later successful registration without exposing the failure text', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = { ...state.sources.nodeseek, intentEnabled: true, identityKey: 'nodeseek:PRIVATE_USER' };
+    const state = enabledNodeSeek('nodeseek:PRIVATE_USER');
+    const registration = notificationBackgroundRegistration(state, true, { nodeseek: 'nodeseek:PRIVATE_USER' });
     mocks.register.mockRejectedValueOnce(new Error('PRIVATE_REGISTRATION'));
     const events = captureDiagnosticEvents();
     try {
-      await expect(syncNotificationBackgroundRegistration(state, true, ['nodeseek'])).rejects.toThrow(
-        'PRIVATE_REGISTRATION'
-      );
-      await syncNotificationBackgroundRegistration(state, true, ['nodeseek']);
+      await expect(syncNotificationBackgroundRegistration(registration)).rejects.toThrow('PRIVATE_REGISTRATION');
+      await syncNotificationBackgroundRegistration(registration);
     } finally {
       setDiagnosticWriter(null);
     }
@@ -138,81 +161,51 @@ describe('Android notification system', () => {
     expect(JSON.stringify(events)).not.toContain('PRIVATE_');
   });
   it('registers only with permission, user intent, and a bound account identity', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7'
-    };
+    const state = enabledNodeSeek();
 
-    await expect(syncNotificationBackgroundRegistration(state, true, ['nodeseek'])).resolves.toBe(true);
+    await expect(syncNodeSeek(state)).resolves.toBe(true);
     expect(mocks.register).toHaveBeenCalledWith('wz-message-notifications', { minimumInterval: 15 });
 
     mocks.registered = true;
-    await expect(syncNotificationBackgroundRegistration(state, false, ['nodeseek'])).resolves.toBe(false);
+    await syncNodeSeek(state);
+    expect(mocks.register).toHaveBeenCalledTimes(1);
+    mocks.registered = false;
+    await syncNodeSeek(state);
+    expect(mocks.register).toHaveBeenCalledTimes(2);
+
+    mocks.registered = true;
+    await expect(syncNodeSeek(state, false)).resolves.toBe(false);
     expect(mocks.unregister).toHaveBeenCalledWith('wz-message-notifications');
   });
 
   it('leaves background registration at the latest requested intent', async () => {
-    const enabled = defaultNotificationState();
-    enabled.globalEnabled = true;
-    enabled.sources.nodeseek = {
-      ...enabled.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7'
-    };
+    const enabled = enabledNodeSeek();
     const disabled = { ...enabled, globalEnabled: false };
-    let releaseRegistration!: () => void;
-    const registrationBlocked = new Promise<void>((resolve) => {
-      releaseRegistration = resolve;
-    });
-    let registrationStarted!: () => void;
-    const registrationDidStart = new Promise<void>((resolve) => {
-      registrationStarted = resolve;
-    });
-    mocks.register.mockImplementationOnce(async () => {
-      registrationStarted();
-      await registrationBlocked;
-      mocks.registered = true;
-    });
-    mocks.unregister.mockImplementationOnce(async () => {
-      mocks.registered = false;
-    });
+    async function raceRegistration(enableFirst: boolean) {
+      const blocked = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const [first, second] = enableFirst ? [mocks.register, mocks.unregister] : [mocks.unregister, mocks.register];
+      first.mockImplementationOnce(async () => {
+        started.resolve();
+        await blocked.promise;
+        mocks.registered = enableFirst;
+      });
+      second.mockImplementationOnce(async () => {
+        mocks.registered = !enableFirst;
+      });
+      const firstSync = syncNodeSeek(enableFirst ? enabled : disabled);
+      await started.promise;
+      const secondSync = syncNodeSeek(enableFirst ? disabled : enabled);
+      blocked.resolve();
+      await Promise.all([firstSync, secondSync]);
+    }
 
-    const enableOperation = syncNotificationBackgroundRegistration(enabled, true, ['nodeseek']);
-    await registrationDidStart;
-    const disableOperation = syncNotificationBackgroundRegistration(disabled, true, ['nodeseek']);
-    releaseRegistration();
-    await Promise.all([enableOperation, disableOperation]);
-
+    await raceRegistration(true);
     expect(mocks.registered).toBe(false);
     expect(mocks.unregister).toHaveBeenCalledWith('wz-message-notifications');
 
     mocks.registered = true;
-    let releaseUnregistration!: () => void;
-    const unregistrationBlocked = new Promise<void>((resolve) => {
-      releaseUnregistration = resolve;
-    });
-    let unregistrationStarted!: () => void;
-    const unregistrationDidStart = new Promise<void>((resolve) => {
-      unregistrationStarted = resolve;
-    });
-    mocks.unregister.mockImplementationOnce(async () => {
-      unregistrationStarted();
-      await unregistrationBlocked;
-      mocks.registered = false;
-    });
-    mocks.register.mockImplementationOnce(async () => {
-      mocks.registered = true;
-    });
-
-    const disableAgain = syncNotificationBackgroundRegistration(disabled, true, ['nodeseek']);
-    await unregistrationDidStart;
-    const enableAgain = syncNotificationBackgroundRegistration(enabled, true, ['nodeseek']);
-    releaseUnregistration();
-    await Promise.all([disableAgain, enableAgain]);
-
+    await raceRegistration(false);
     expect(mocks.registered).toBe(true);
     expect(mocks.register).toHaveBeenCalledTimes(2);
   });
@@ -220,9 +213,7 @@ describe('Android notification system', () => {
   it.each(['fulfilled', 'rejected'] as const)(
     'keeps captured registration intent and observer order during diagnostic reentry after %s',
     async (outcome) => {
-      const enabled = defaultNotificationState();
-      enabled.globalEnabled = true;
-      enabled.sources.nodeseek = { ...enabled.sources.nodeseek, intentEnabled: true, identityKey: 'nodeseek:7' };
+      const enabled = enabledNodeSeek();
       const disabled = { ...enabled, globalEnabled: false };
       const failure = new Error('registration failed after applying');
       const events: string[] = [];
@@ -243,7 +234,7 @@ describe('Android notification system', () => {
         if (event.phase === 'intent') {
           events.push(`intent:${++intents}`);
           if (intents === 1) {
-            nested = syncNotificationBackgroundRegistration(disabled, true, ['nodeseek']);
+            nested = syncNodeSeek(disabled);
             disabled.globalEnabled = true;
           }
         } else if (event.phase === 'finish') {
@@ -257,7 +248,7 @@ describe('Android notification system', () => {
       };
 
       try {
-        const outer = syncNotificationBackgroundRegistration(enabled, true, ['nodeseek']);
+        const outer = syncNodeSeek(enabled);
         expect(await outer.then(observe, observe)).toBe(outcome === 'fulfilled' ? true : failure);
         expect(await nested).toBe(false);
       } finally {
@@ -278,16 +269,21 @@ describe('Android notification system', () => {
     }
   );
 
-  it('does not register when the only intended source is not currently eligible', async () => {
+  it.each([
+    { intentEnabled: true, identityKey: undefined },
+    { intentEnabled: true, identityKey: 'nodeseek:8' },
+    { intentEnabled: false, identityKey: 'nodeseek:7' }
+  ])('does not register without a matching opted-in account (%j)', async (source) => {
     const state = defaultNotificationState();
     state.globalEnabled = true;
+    state.sources.nodeseek = { ...state.sources.nodeseek, ...source };
     state.sources.linuxdo = {
       ...state.sources.linuxdo,
       intentEnabled: true,
       identityKey: 'linuxdo:7'
     };
 
-    await expect(syncNotificationBackgroundRegistration(state, true, [])).resolves.toBe(false);
+    await expect(syncNodeSeek(state)).resolves.toBe(false);
     expect(mocks.register).not.toHaveBeenCalled();
   });
 
@@ -308,12 +304,7 @@ describe('Android notification system', () => {
   it('presents a staged digest without dismissing the current digest', async () => {
     const identityIdentifier = 'wz-message-nodeseek-nodeseek%3A7';
     await ensureMessageNotificationChannel();
-    await presentSourceNotification(
-      'nodeseek',
-      { title: 'NodeSeek', body: '张三回复了你的主题', data: { source: 'nodeseek' } },
-      `${identityIdentifier}-a`,
-      async () => undefined
-    );
+    await presentDigest(`${identityIdentifier}-a`);
 
     expect(mocks.setChannel).toHaveBeenCalledWith(
       'message-notifications',
@@ -363,12 +354,7 @@ describe('Android notification system', () => {
     mocks.nativePresent.mockReturnValueOnce(nativeAcknowledgement.promise);
     let settled = false;
 
-    const presentation = presentSourceNotification(
-      'nodeseek',
-      { title: 'NodeSeek', body: '张三回复了你的主题', data: { source: 'nodeseek' } },
-      'wz-message-nodeseek-nodeseek%3A7-a',
-      async () => undefined
-    ).finally(() => {
+    const presentation = presentDigest('wz-message-nodeseek-nodeseek%3A7-a').finally(() => {
       settled = true;
     });
 

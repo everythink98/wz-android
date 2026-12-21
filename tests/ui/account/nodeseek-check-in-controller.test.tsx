@@ -22,7 +22,7 @@ import {
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { NetworkProxyState } from '@/platform/network/networkProxy';
 import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
-import { prepareRequestToSend } from '@/platform/network/request';
+import { RequestCanceledError, prepareRequestToSend } from '@/platform/network/request';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
 const mockLoadProxy = jest.fn<() => Promise<NetworkProxyState>>();
@@ -55,6 +55,19 @@ function attendanceBoardForUser(userId: string, signed = false): NodeSeekAttenda
   return { ...board, userId, record: board.record ? { ...board.record, memberId: userId } : null };
 }
 
+function attendanceReads(...boards: NodeSeekAttendanceBoard[]) {
+  const read = jest.fn<() => Promise<NodeSeekAttendanceBoard>>();
+  for (const board of boards) read.mockResolvedValueOnce(board);
+  return read;
+}
+
+function mockActualAttendanceTransport() {
+  mockRunNodeSeekAction.mockImplementation(
+    jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient')
+      .runNodeSeekAction
+  );
+}
+
 async function renderController(
   options: {
     current?: (candidate: WritableSessionTicket) => boolean;
@@ -71,11 +84,7 @@ async function renderController(
   const onSessionExpired = options.onSessionExpired || jest.fn();
   const ensureWritableSession = options.ensureWritableSession || jest.fn(async () => ticket);
   const readAttendance =
-    options.readAttendance ||
-    jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockResolvedValue(attendanceBoard(true));
+    options.readAttendance || attendanceReads(attendanceBoard()).mockResolvedValue(attendanceBoard(true));
   const onConfirmed = options.onConfirmed || jest.fn();
   const onCommit = jest.fn();
   const hook = await renderHook(
@@ -104,7 +113,15 @@ async function renderController(
   return { hook, notify, onSessionExpired, ensureWritableSession, readAttendance, onConfirmed, onCommit };
 }
 
-function checkIn(hook: Awaited<ReturnType<typeof renderController>>['hook']) {
+type AttendanceHook = Awaited<ReturnType<typeof renderController>>['hook'];
+
+function observeBoard(hook: AttendanceHook, board: NodeSeekAttendanceBoard) {
+  return act(async () => {
+    hook.result.current.observeBoard(board, ticket);
+  });
+}
+
+function checkIn(hook: AttendanceHook) {
   return actAndWait(() => hook.result.current.checkIn());
 }
 
@@ -183,16 +200,13 @@ describe('NodeSeek account check-in controller', () => {
   it.each(['identity', 'epoch', 'source-disabled', 'auth-surface', 'unchanged'])(
     'rechecks attendance after proxy preparation (%s)',
     async (change) => {
-      mockRunNodeSeekAction.mockImplementation(
-        jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient')
-          .runNodeSeekAction
-      );
+      mockActualAttendanceTransport();
       const loaded = Promise.withResolvers<NetworkProxyState>();
       mockLoadProxy.mockReturnValue(loaded.promise);
       const snapshot: WritableSessionSnapshot = {
         ...ticket,
         authenticated: true,
-        authSurfaceOpen: false,
+        sessionTransitionPending: false,
         identityTrust: 'confirmed',
         sourceEnabled: true
       };
@@ -207,7 +221,7 @@ describe('NodeSeek account check-in controller', () => {
       if (change === 'identity') snapshot.identityKey = 'nodeseek:bob';
       if (change === 'epoch') snapshot.sessionEpoch++;
       if (change === 'source-disabled') snapshot.sourceEnabled = false;
-      if (change === 'auth-surface') snapshot.authSurfaceOpen = true;
+      if (change === 'auth-surface') snapshot.sessionTransitionPending = true;
       await actResolveAndWait(loaded, () => pending, { enabled: false, activeId: null, profiles: [] });
       expect(baseFetcher).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
       if (change !== 'unchanged') expect(notify).not.toHaveBeenCalled();
@@ -305,9 +319,7 @@ describe('NodeSeek account check-in controller', () => {
 
   it('automatically confirms the reward after a transient read failure without submitting again', async () => {
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true, current: 50 });
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
+    const readAttendance = attendanceReads(attendanceBoard())
       .mockRejectedValueOnce(new Error('Network request failed'))
       .mockResolvedValueOnce(attendanceBoard(true));
     const { hook, ensureWritableSession, notify } = await renderController({ readAttendance });
@@ -321,12 +333,12 @@ describe('NodeSeek account check-in controller', () => {
 
   it.each([true, false])('confirms a temporarily invisible record using GET only (success=%s)', async (success) => {
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: success || undefined });
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockResolvedValueOnce(attendanceBoard(true));
+    const readAttendance = attendanceReads(
+      attendanceBoard(),
+      attendanceBoard(),
+      attendanceBoard(),
+      attendanceBoard(true)
+    );
     const { hook } = await renderController({ readAttendance });
     await checkIn(hook);
 
@@ -348,13 +360,10 @@ describe('NodeSeek account check-in controller', () => {
       error: Object.assign(new Error('签到数据格式不正确'), { reason: 'invalid_response' })
     },
     { label: 'stale', error: Object.assign(new Error('旧请求'), { reason: 'stale' }) },
-    { label: 'canceled', error: Object.assign(new Error('请求已取消'), { reason: 'canceled' }) }
+    { label: 'canceled', error: Object.assign(new RequestCanceledError(), { reason: 'canceled' }) }
   ])('does not retry a blocked reward read ($label)', async ({ error }) => {
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockRejectedValue(error);
+    const readAttendance = attendanceReads(attendanceBoard()).mockRejectedValue(error);
     const { hook } = await renderController({ readAttendance });
     await checkIn(hook);
 
@@ -367,10 +376,7 @@ describe('NodeSeek account check-in controller', () => {
     jest.useFakeTimers();
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
     let current = true;
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockRejectedValue(new Error('Network request failed'));
+    const readAttendance = attendanceReads(attendanceBoard()).mockRejectedValue(new Error('Network request failed'));
     const options = {
       current: () => current,
       currentSessionTicket: ticket as WritableSessionTicket | null,
@@ -401,10 +407,7 @@ describe('NodeSeek account check-in controller', () => {
 
   it('blocks both modes after three failed reward reads without submitting again', async () => {
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true, current: 50 });
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockRejectedValue(new Error('Network request failed'));
+    const readAttendance = attendanceReads(attendanceBoard()).mockRejectedValue(new Error('Network request failed'));
     const { hook, ensureWritableSession, notify } = await renderController({ readAttendance });
 
     await checkIn(hook);
@@ -420,18 +423,12 @@ describe('NodeSeek account check-in controller', () => {
   });
 
   it.each([false, true])('reconciles a possibly sent network failure by reading only (signed=%s)', async (signed) => {
-    mockRunNodeSeekAction.mockImplementation(
-      jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient')
-        .runNodeSeekAction
-    );
+    mockActualAttendanceTransport();
     const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
       prepareRequestToSend(init);
       throw new Error('响应丢失');
     });
-    const readAttendance = jest
-      .fn<() => Promise<NodeSeekAttendanceBoard>>()
-      .mockResolvedValueOnce(attendanceBoard())
-      .mockResolvedValue(attendanceBoard(signed));
+    const readAttendance = attendanceReads(attendanceBoard()).mockResolvedValue(attendanceBoard(signed));
     const { hook, ensureWritableSession, onConfirmed, onSessionExpired } = await renderController({
       fetcher,
       readAttendance
@@ -545,13 +542,9 @@ describe('NodeSeek account check-in controller', () => {
   it('updates observed signed records and accepts an unsigned record after a signed day', async () => {
     const { hook, ensureWritableSession, readAttendance } = await renderController();
 
-    await act(async () => {
-      hook.result.current.observeBoard(attendanceBoard(true), ticket);
-    });
+    await observeBoard(hook, attendanceBoard(true));
     expect(hook.result.current.state.kind).toBe('signed');
-    await act(async () => {
-      hook.result.current.observeBoard(attendanceBoard(), ticket);
-    });
+    await observeBoard(hook, attendanceBoard());
 
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
     expectNoCalls({ mockRunNodeSeekAction, ensureWritableSession, readAttendance });
@@ -568,9 +561,7 @@ describe('NodeSeek account check-in controller', () => {
       await hook.result.current.checkIn(true);
     });
     expect(hook.result.current.state).toEqual({ kind: 'result-unknown' });
-    await act(async () => {
-      hook.result.current.observeBoard(attendanceBoard(true), ticket);
-    });
+    await observeBoard(hook, attendanceBoard(true));
 
     expect(hook.result.current.state.kind).toBe('signed');
     expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
@@ -583,13 +574,9 @@ describe('NodeSeek account check-in controller', () => {
       currentSessionTicket: ticket
     };
     const { hook } = await renderController(options);
-    await act(async () => {
-      hook.result.current.observeBoard({ ...attendanceBoard(true), userId: '8' }, ticket);
-    });
+    await observeBoard(hook, { ...attendanceBoard(true), userId: '8' });
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
-    await act(async () => {
-      hook.result.current.observeBoard(attendanceBoard(true), ticket);
-    });
+    await observeBoard(hook, attendanceBoard(true));
     expect(hook.result.current.state.kind).toBe('signed');
     epoch++;
     options.currentSessionTicket = { ...ticket, sessionEpoch: epoch };
@@ -635,10 +622,9 @@ describe('NodeSeek account check-in controller', () => {
     'retains the first known day from %s after an undated attendance receipt',
     async (stage) => {
       const empty = { ...attendanceBoard(), list: [] };
-      const readAttendance = jest
-        .fn<() => Promise<NodeSeekAttendanceBoard>>()
-        .mockResolvedValueOnce(empty)
-        .mockResolvedValue(stage === 'reconciliation' ? attendanceBoard(false, 120) : empty);
+      const readAttendance = attendanceReads(empty).mockResolvedValue(
+        stage === 'reconciliation' ? attendanceBoard(false, 120) : empty
+      );
       mockRunNodeSeekAction.mockResolvedValue({ message: '结果未确认' });
       const { hook } = await renderController({ readAttendance });
       await checkIn(hook);
@@ -657,14 +643,14 @@ describe('NodeSeek account check-in controller', () => {
     'unlocks a pending result only after a proven new server day (confirmed=%s)',
     async (confirmed) => {
       mockRunNodeSeekAction.mockResolvedValue({ success: confirmed || undefined });
-      const readAttendance = jest
-        .fn<() => Promise<NodeSeekAttendanceBoard>>()
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard(false, 121))
-        .mockResolvedValueOnce(attendanceBoard(true, 121));
+      const readAttendance = attendanceReads(
+        attendanceBoard(),
+        attendanceBoard(),
+        attendanceBoard(),
+        attendanceBoard(),
+        attendanceBoard(false, 121),
+        attendanceBoard(true, 121)
+      );
       const { hook } = await renderController({ readAttendance });
       await act(async () => {
         await hook.result.current.checkIn();
@@ -679,9 +665,7 @@ describe('NodeSeek account check-in controller', () => {
         hook.result.current.observeBoard(attendanceBoard(false, 120), ticket);
       });
       expect(hook.result.current.state.kind).toBe(confirmed ? 'confirmed-pending' : 'result-unknown');
-      await act(async () => {
-        hook.result.current.observeBoard(attendanceBoard(false, 121), ticket);
-      });
+      await observeBoard(hook, attendanceBoard(false, 121));
       expect(hook.result.current.state).toEqual({ kind: 'idle' });
       expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
       await actAndWait(() => hook.result.current.checkIn(true));
@@ -698,10 +682,7 @@ describe('NodeSeek account check-in controller', () => {
   ])(
     'reads back an explicit server refusal before a safe manual retry (HTTP $status, signed=$signed)',
     async ({ signed, status }) => {
-      mockRunNodeSeekAction.mockImplementation(
-        jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient')
-          .runNodeSeekAction
-      );
+      mockActualAttendanceTransport();
       const fetcher = jest
         .fn<typeof fetch>()
         .mockImplementationOnce(async (_input, init) => {
@@ -712,12 +693,12 @@ describe('NodeSeek account check-in controller', () => {
           prepareRequestToSend(init);
           return new Response('{"success":true}');
         });
-      const readAttendance = jest
-        .fn<() => Promise<NodeSeekAttendanceBoard>>()
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard(signed))
-        .mockResolvedValueOnce(attendanceBoard())
-        .mockResolvedValueOnce(attendanceBoard(true));
+      const readAttendance = attendanceReads(
+        attendanceBoard(),
+        attendanceBoard(signed),
+        attendanceBoard(),
+        attendanceBoard(true)
+      );
       const { hook } = await renderController({ fetcher, readAttendance });
       await checkIn(hook);
       expect(hook.result.current.state.kind).toBe(signed ? 'signed' : 'idle');
@@ -729,10 +710,7 @@ describe('NodeSeek account check-in controller', () => {
   );
 
   it.each([408, 409])('keeps an ambiguous HTTP %s attendance result locked after dispatch', async (status) => {
-    mockRunNodeSeekAction.mockImplementation(
-      jest.requireActual<typeof import('@/sources/nodeseek/actionClient')>('@/sources/nodeseek/actionClient')
-        .runNodeSeekAction
-    );
+    mockActualAttendanceTransport();
     const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
       prepareRequestToSend(init);
       return new Response('{}', { status });
@@ -835,10 +813,7 @@ describe('NodeSeek account check-in controller', () => {
         .fn<() => Promise<WritableSessionTicket>>()
         .mockReturnValueOnce(firstSession.promise)
         .mockResolvedValue(nextTicket),
-      readAttendance: jest
-        .fn<() => Promise<NodeSeekAttendanceBoard>>()
-        .mockResolvedValueOnce(attendanceBoardForUser('8'))
-        .mockResolvedValueOnce(attendanceBoardForUser('8', true))
+      readAttendance: attendanceReads(attendanceBoardForUser('8'), attendanceBoardForUser('8', true))
     };
     const { hook } = await renderController(options);
     let first!: Promise<void>;

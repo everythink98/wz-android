@@ -1,12 +1,22 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import type { StoreSystemStatus } from '@/domain/store/catalog';
 import type { StoreOrder } from '@/domain/store/commerce';
 import { StoreError } from '@/domain/store/store';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useOrderVisit } from './useOrderVisit';
 
-type Action = 'paying' | 'cancelling' | 'checking';
+export function availableOrderActions(order: StoreOrder, status: StoreSystemStatus | undefined) {
+  const features = status?.features.orderRead ? status.features : undefined;
+  return {
+    paying: order.canPay && order.amount !== undefined && features?.orderPayment === true,
+    checking: order.canRefresh && features?.orderPayment === true,
+    cancelling: order.canCancel && features?.orderCancel === true
+  };
+}
+
+type Action = keyof ReturnType<typeof availableOrderActions>;
 type Feedback = 'cashier-closed' | { error: string };
 type Detail =
   | { phase: 'opening'; feedback?: Feedback }
@@ -71,17 +81,14 @@ export function useOrderDetail(orderNo: string) {
     const signal = ready();
     if (!signal || state.phase !== 'ready') return;
     const { order } = state;
-    const features = live.current.status?.features;
-    if (phase === 'cancelling' && (!features?.orderCancel || !order.canCancel)) return;
-    if (phase === 'checking' && (!features?.orderPayment || !order.canRefresh)) return;
-    if (phase === 'paying' && (!features?.orderPayment || !order.canPay || order.amount === undefined)) return;
+    if (!availableOrderActions(order, live.current.status)[phase]) return;
     publish({ phase, order });
     let feedback: Feedback | undefined;
     try {
       if (phase === 'paying') {
         const url = await gateway.paymentUrl(orderNo, signal, order.amount);
         if (!resume(signal)) return;
-        if (live.current.status?.features.orderPayment) {
+        if (availableOrderActions(order, live.current.status).paying) {
           // Only a mounted cashier may survive backgrounding. Until then the
           // foreground signal must still cancel LDC checks and WebView setup.
           await live.current.pay(url, signal, () => {
@@ -111,7 +118,8 @@ export function useOrderDetail(orderNo: string) {
   }
   function cancel() {
     const signal = ready();
-    if (!signal || state.phase !== 'ready' || !state.order.canCancel) return;
+    if (!signal || state.phase !== 'ready' || !availableOrderActions(state.order, live.current.status).cancelling)
+      return;
     AppDialog.confirm(
       '取消这笔订单？',
       `取消后无法继续支付「${state.order.productName}」。`,

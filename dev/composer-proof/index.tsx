@@ -1,6 +1,5 @@
 import '@/platform/diagnostics/diagnosticBootstrap';
 import { registerRootComponent } from 'expo';
-import { hideAsync } from 'expo-splash-screen';
 import { File, Paths } from 'expo-file-system';
 import { useEffect, useRef, useState } from 'react';
 import { AppState, Button, Keyboard, Linking, Text, View } from 'react-native';
@@ -90,7 +89,6 @@ function Proof({ scenario }: { scenario: Scenario }) {
   const theme = createTheme(settings);
   const styles = createAppStyles(theme);
   useEffect(() => {
-    void hideAsync();
     transport.setObserver(() => refresh((value) => value + 1));
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardShown(true));
     const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardShown(false));

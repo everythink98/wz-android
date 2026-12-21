@@ -22,14 +22,14 @@ import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { loadNodeSeekTopicEditContext } from '@/sources/nodeseek/topicEditing';
 import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import { persistTopicDraftAttachment } from '@/platform/media/topicDraftAttachments';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import {
   ensureWritableSessionTicket,
   validateWritableSessionTicket,
   type WritableSessionSnapshot
 } from '@/domain/session/writableSessionGate';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { loadTopicDraft, readTopicSubmissionAttempt, saveTopicDraft } from '@/platform/persistence/topicDrafts';
+import { loadTopicDraft, readTopicDraftAndAttempt, saveTopicDraft } from '@/platform/persistence/topicDrafts';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { projectTestAccountSessions, createSiteSessionStates } from '../helpers/accountSessions';
 import {
@@ -44,7 +44,9 @@ const lateEditBody = '另一页在旧回执返回前保存的新正文';
 export type TopicProofObservation = {
   ready: boolean;
   route: string;
-  drafts: Partial<Record<TopicCreationSource, { exists: boolean; retained: boolean; empty: boolean; body?: string }>>;
+  drafts: Partial<
+    Record<TopicCreationSource, { exists: boolean; retained: boolean; empty: boolean; title?: string; body?: string }>
+  >;
   attempts: Partial<Record<TopicCreationSource, string>>;
   writes: number;
   uploads: number;
@@ -132,8 +134,8 @@ export function TopicCreationFixture({
     const snapshot = (site: TopicCreationSource): WritableSessionSnapshot => ({
       source: site,
       authenticated: true,
-      authSurfaceOpen: false,
-      identityKey: siteSessionIdentityKey(sessions[site]),
+      sessionTransitionPending: false,
+      identityKey: accountSessionIdentityKey(sessions[site]),
       identityTrust: sessions[site].identityTrust,
       sessionEpoch: 0,
       sourceEnabled: true
@@ -154,7 +156,7 @@ export function TopicCreationFixture({
             new URL(input).pathname === '/api/content/edit-discussion'
           ) {
             // A second editor flushes after dispatch, before this route receives its successful response.
-            const identity = siteSessionIdentityKey(sessions[source]);
+            const identity = accountSessionIdentityKey(sessions[source]);
             const draft = await loadTopicDraft(source, identity, 'edit:123');
             if (
               !draft?.edit ||
@@ -230,6 +232,7 @@ export function TopicCreationFixture({
         operation,
         state: 'ready',
         lane: 'authenticated',
+        sessionEpoch: 0,
         transport: 'managed-session',
         cacheScope: 'authenticated:0'
       }),
@@ -268,11 +271,11 @@ export function TopicCreationFixture({
           return;
         }
         for (const site of TOPIC_PROOF_SOURCES) {
-          const identity = siteSessionIdentityKey(sessions[site]);
-          if (await loadTopicDraft(site, identity)) continue;
+          const identity = accountSessionIdentityKey(sessions[site]);
           // Per-run synthetic identities keep all existing local accounts/drafts untouched.
           // A completed run is never reused as a new scenario token.
-          if (await readTopicSubmissionAttempt(site, identity)) continue;
+          const { stored, attempt } = await readTopicDraftAndAttempt(site, identity, 'create');
+          if (stored || attempt) continue;
           const draft = {
             ...emptyTopicDraft(site, identity),
             title: topicProofTitle(site),
@@ -369,13 +372,14 @@ export function TopicCreationFixture({
       try {
         if (ready)
           for (const site of TOPIC_PROOF_SOURCES) {
-            const identity = siteSessionIdentityKey(sessions[site]);
-            const draft = await loadTopicDraft(site, identity);
-            const attempt = await readTopicSubmissionAttempt(site, identity);
+            const identity = accountSessionIdentityKey(sessions[site]);
+            // A confirmation can clear the submitted revision in the same transaction as the receipt.
+            const { stored: draft, attempt } = await readTopicDraftAndAttempt(site, identity, 'create');
             if (site === source && !editTransport && kind === 'upload-ack')
               value.image = inspectPickedImage(draft, topicProofBody(site));
             value.drafts[site] = {
               exists: Boolean(draft),
+              ...(kind === 'inactive-receipt' && site === source ? { title: draft?.title, body: draft?.body } : {}),
               ...((kind === 'pinyin' || kind === 'ubb-roundtrip') && site === source ? { body: draft?.body } : {}),
               retained: draft?.title === topicProofTitle(site) && draft.body === topicProofBody(site),
               empty: !draft || (!draft.title && !draft.body)
@@ -383,11 +387,10 @@ export function TopicCreationFixture({
             if (attempt) value.attempts[site] = attempt.status;
           }
         if (ready && editTransport) {
-          const identity = siteSessionIdentityKey(sessions[source]);
-          const draft = await loadTopicDraft(source, identity, 'edit:123');
+          const identity = accountSessionIdentityKey(sessions[source]);
+          const { stored: draft, attempt } = await readTopicDraftAndAttempt(source, identity, 'edit:123');
           if (kind === 'upload-ack') value.image = inspectPickedImage(draft, editOriginalBody ?? '');
           const other = await loadTopicDraft(source, identity, 'edit:456');
-          const attempt = await readTopicSubmissionAttempt(source, identity, 'edit:123');
           value.edit = {
             exists: Boolean(draft),
             title: draft?.title,

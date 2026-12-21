@@ -16,7 +16,7 @@ import { getNodeSeekPageAccountOverview } from '@/sources/nodeseek/accountData';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import { searchNodeSeek } from '@/sources/nodeseek/reader';
 import { NODESEEK_LOGIN_PROBE_SCRIPT } from '@/platform/network/loginWebViewScripts';
-import { normalizeCategories, parseHtmlTopics } from '@/sources/nodeseek/feedParser';
+import { normalizeCategories, parseNodeSeekList } from '@/sources/nodeseek/feedParser';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation';
 import {
@@ -45,6 +45,33 @@ function expectBrowserResponse(
   return payload;
 }
 
+function setNodeSeekConfig(value: object) {
+  Object.defineProperty(window, '__config__', { configurable: true, value });
+}
+
+function nodeSeekResponse({ html, challenge, url }: { html: string; challenge: boolean; url: string }) {
+  return forumBrowserResponse(html, challenge, undefined, url);
+}
+
+function prepareBrowserPage(
+  url: URL,
+  title: string,
+  html: string,
+  innerText?: string,
+  receive?: (raw: string) => void
+) {
+  jsdom.reconfigure({ url: url.href });
+  document.title = title;
+  document.body.innerHTML = html;
+  Object.defineProperty(document.body, 'innerText', {
+    configurable: true,
+    value: innerText ?? document.body.textContent ?? ''
+  });
+  const postMessage = vi.fn((raw: string) => receive?.(raw));
+  Object.defineProperty(window, 'ReactNativeWebView', { configurable: true, value: { postMessage } });
+  return postMessage;
+}
+
 function runNodeSeekBrowserFetchScript(
   url: string,
   html: string,
@@ -52,47 +79,23 @@ function runNodeSeekBrowserFetchScript(
   title = '',
   bridge?: { id: number; receive: (raw: string) => void }
 ) {
-  jsdom.reconfigure({ url: new URL(url, 'https://www.nodeseek.com/').href });
-  document.title = title;
-  document.body.innerHTML = html;
-  Object.defineProperty(document.body, 'innerText', {
-    configurable: true,
-    value: document.body.textContent ?? ''
-  });
-  const postMessage = vi.fn((raw: string) => bridge?.receive(raw));
-  Object.defineProperty(window, 'ReactNativeWebView', {
-    configurable: true,
-    value: { postMessage }
-  });
+  const postMessage = prepareBrowserPage(
+    new URL(url, 'https://www.nodeseek.com/'),
+    title,
+    html,
+    undefined,
+    bridge?.receive
+  );
   const stop = vi.spyOn(window, 'stop').mockImplementation(() => undefined);
-
   const script = nodeSeekBrowserDocument(bridge?.id ?? 7, owner);
   window.eval(script);
-
-  return {
-    evaluateAgain: () => window.eval(script),
-    postMessage,
-    stop
-  };
+  return { postMessage, stop, evaluateAgain: () => window.eval(script) };
 }
 
 function runLinuxDoBrowserFetchScript(url: string, html: string, innerText?: string, title = '', owner?: 'feed') {
-  jsdom.reconfigure({ url: new URL(url, 'https://linux.do/').href });
-  document.title = title;
-  document.body.innerHTML = html;
-  Object.defineProperty(document.body, 'innerText', {
-    configurable: true,
-    value: innerText ?? document.body.textContent ?? ''
-  });
-  const postMessage = vi.fn();
-  Object.defineProperty(window, 'ReactNativeWebView', {
-    configurable: true,
-    value: { postMessage }
-  });
-
+  const postMessage = prepareBrowserPage(new URL(url, 'https://linux.do/'), title, html, innerText);
   const script = linuxDoBrowserDocument(9, owner);
   window.eval(script);
-
   return { postMessage, evaluateAgain: () => window.eval(script) };
 }
 
@@ -103,18 +106,13 @@ function runLinuxDoBrowserFetchJson(url: string, body: string) {
 describe('hidden browser fetch scripts', () => {
   it('delivers an expected Connect HTML document immediately even with passive detection enabled', () => {
     vi.useFakeTimers();
-    try {
-      const body =
-        '<main>Connect 账号信息</main><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
-      const { postMessage } = runLinuxDoBrowserFetchScript('https://connect.linux.do/', body, undefined, '请稍候');
-      expect(singleBrowserMessage(postMessage)).toMatchObject({
-        challenge: false,
-        body: expect.stringContaining('Connect 账号信息')
-      });
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+    const body = '<main>Connect 账号信息</main><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
+    const { postMessage } = runLinuxDoBrowserFetchScript('https://connect.linux.do/', body, undefined, '请稍候');
+    expect(singleBrowserMessage(postMessage)).toMatchObject({
+      challenge: false,
+      body: expect.stringContaining('Connect 账号信息')
+    });
+    expect(vi.getTimerCount()).toBe(0);
   });
   const nodeSeekAccountScripts = [
     {
@@ -169,53 +167,43 @@ describe('hidden browser fetch scripts', () => {
     { site: 'linuxdo', deadline: 8_000 }
   ] as const)('settles one $site document at its original deadline after reinjection', ({ site, deadline }) => {
     vi.useFakeTimers();
-    try {
-      const browser =
-        site === 'nodeseek'
-          ? runNodeSeekBrowserFetchScript('/', '<main>Loading</main>', 'account-overview')
-          : runLinuxDoBrowserFetchScript('/latest.json', '<main>Loading</main>');
-      vi.advanceTimersByTime(4_000);
-      browser.evaluateAgain();
-      vi.setSystemTime(Date.now() - 60_000);
-      vi.advanceTimersByTime(deadline - 4_000);
-      expect(browser.postMessage).toHaveBeenCalledTimes(1);
-      expect(vi.getTimerCount()).toBe(0);
-      vi.advanceTimersByTime(deadline);
-      expect(browser.postMessage).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const browser =
+      site === 'nodeseek'
+        ? runNodeSeekBrowserFetchScript('/', '<main>Loading</main>', 'account-overview')
+        : runLinuxDoBrowserFetchScript('/latest.json', '<main>Loading</main>');
+    vi.advanceTimersByTime(4_000);
+    browser.evaluateAgain();
+    vi.setSystemTime(Date.now() - 60_000);
+    vi.advanceTimersByTime(deadline - 4_000);
+    expect(browser.postMessage).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(deadline);
+    expect(browser.postMessage).toHaveBeenCalledTimes(1);
   });
 
   it.each(['Just a moment...', '  Just a moment...  ', '\t请完成验证…\n', '  checking your browser!  '])(
     'recognizes a challenge title in both generated scripts: %j',
     (title) => {
       vi.useFakeTimers();
-      try {
-        vi.spyOn(document, 'title', 'get').mockReturnValue(title);
-        const nodeSeek = runNodeSeekBrowserFetchScript('/', 'challenge', undefined, title);
-        const linuxDo = runLinuxDoBrowserFetchScript('/latest', 'challenge', undefined, title);
-        for (const { postMessage } of [nodeSeek, linuxDo]) {
-          expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true });
-        }
-      } finally {
-        vi.clearAllTimers();
-        vi.useRealTimers();
+      vi.spyOn(document, 'title', 'get').mockReturnValue(title);
+      const nodeSeek = runNodeSeekBrowserFetchScript('/', 'challenge', undefined, title);
+      const linuxDo = runLinuxDoBrowserFetchScript('/latest', 'challenge', undefined, title);
+      for (const { postMessage } of [nodeSeek, linuxDo]) {
+        expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true });
       }
     }
   );
 
   afterEach(() => {
+    if (vi.isFakeTimers()) {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
     document.body.innerHTML = '';
     Reflect.deleteProperty(window, '__wzNodeSeekBrowserFetchDocument');
     Reflect.deleteProperty(window, '__wzLinuxDoBrowserFetchDocument');
-    delete (window as typeof window & { __config__?: unknown }).__config__;
-    delete (
-      window as typeof window & {
-        __wzNodeSeekBrowserFetchRequestId?: number;
-      }
-    ).__wzNodeSeekBrowserFetchRequestId;
+    Reflect.deleteProperty(window, '__config__');
+    Reflect.deleteProperty(window, '__wzNodeSeekBrowserFetchRequestId');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -238,10 +226,9 @@ describe('hidden browser fetch scripts', () => {
 
   it('waits for visible NodeSeek guest navigation before confirming a browser account probe', async () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/',
-        `
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/',
+      `
         <ul class="post-list">
           <li class="post-list-item"><article><header>
             <a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>
@@ -250,30 +237,26 @@ describe('hidden browser fetch scripts', () => {
         <style>.desktop-account { display: none }</style>
         <nav class="desktop-account"><a href="/signIn.html">登录</a><a href="/register.html">注册</a></nav>
       `,
-        'account'
-      );
+      'account'
+    );
 
-      expect(postMessage).not.toHaveBeenCalled();
+    expect(postMessage).not.toHaveBeenCalled();
 
-      document.body.innerHTML += `
+    document.body.innerHTML += `
         <header>
           <a class="btn" href="/signIn.html">登录</a>
           <a class="btn" href="/register.html">注册</a>
         </header>
       `;
-      vi.advanceTimersByTime(500);
+    vi.advanceTimersByTime(500);
 
-      const payload = singleBrowserMessage(postMessage);
-      expectIncludes(payload.html, '/signIn.html', '/register.html');
-      const fetcher = vi.fn(async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url));
-      await expect(
-        getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
-      ).rejects.toMatchObject({ reason: 'expired' });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = singleBrowserMessage(postMessage);
+    expectIncludes(payload.html, '/signIn.html', '/register.html');
+    const fetcher = vi.fn(async () => nodeSeekResponse(payload));
+    await expect(
+      getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
+    ).rejects.toMatchObject({ reason: 'expired' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('keeps browser-hidden guest controls unknown after the deadline and checks settings', async () => {
@@ -292,7 +275,7 @@ describe('hidden browser fetch scripts', () => {
       const payload = singleBrowserMessage(postMessage);
       const fetcher = vi.fn(async (url: string) =>
         new URL(url).pathname === '/'
-          ? forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url)
+          ? nodeSeekResponse(payload)
           : new Response('<a class="Username" href="/space/7">测试账号</a>')
       );
       await expect(
@@ -301,8 +284,6 @@ describe('hidden browser fetch scripts', () => {
       expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/', '/setting']);
     } finally {
       css.remove();
-      vi.clearAllTimers();
-      vi.useRealTimers();
     }
   });
 
@@ -323,11 +304,7 @@ describe('hidden browser fetch scripts', () => {
         paths.push(path);
         setTimeout(() => {
           if (path === '/') queue.documentLoaded(request.id);
-          if (path === '/setting')
-            Object.defineProperty(window, '__config__', {
-              configurable: true,
-              value: { user: { member_id: 7, member_name: 'fixture' } }
-            });
+          if (path === '/setting') setNodeSeekConfig({ user: { member_id: 7, member_name: 'fixture' } });
           runNodeSeekBrowserFetchScript(
             path,
             '<main><ul><li class="post-list-item">Public topic</li></ul></main>',
@@ -337,11 +314,7 @@ describe('hidden browser fetch scripts', () => {
               id: request.id,
               receive(raw) {
                 const data = JSON.parse(raw);
-                accepted.push(
-                  queue.complete(data.id, (pending) =>
-                    pending.resolve(forumBrowserResponse(data.html, data.challenge, undefined, data.url))
-                  )
-                );
+                accepted.push(queue.complete(data.id, (pending) => pending.resolve(nodeSeekResponse(data))));
               }
             }
           );
@@ -364,16 +337,11 @@ describe('hidden browser fetch scripts', () => {
       await expect(result).resolves.toMatchObject({ id: '7', username: 'fixture' });
     } finally {
       queue.dispose();
-      vi.clearAllTimers();
-      vi.useRealTimers();
     }
   });
 
   it('settles an explicit null NodeSeek runtime user without waiting for mobile guest controls', () => {
-    Object.defineProperty(window, '__config__', {
-      configurable: true,
-      value: { user: null }
-    });
+    setNodeSeekConfig({ user: null });
 
     const { evaluateAgain, postMessage } = runNodeSeekBrowserFetchScript(
       '/',
@@ -397,27 +365,19 @@ describe('hidden browser fetch scripts', () => {
 
   it.each([false, undefined, {}])('keeps an unproven NodeSeek runtime user %o unknown', (user) => {
     vi.useFakeTimers();
-    try {
-      Object.defineProperty(window, '__config__', {
-        configurable: true,
-        value: { user }
-      });
+    setNodeSeekConfig({ user });
 
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/',
-        `
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/',
+      `
           <ul class="post-list">
             <li class="post-list-item">Public topic</li>
           </ul>
         `,
-        'account'
-      );
+      'account'
+    );
 
-      expect(postMessage).not.toHaveBeenCalled();
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    expect(postMessage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -425,17 +385,14 @@ describe('hidden browser fetch scripts', () => {
     { name: 'runtime-only negative balances', coin: -2, stardust: -4, staleEmbedded: false },
     { name: 'runtime identity over stale embedded data', coin: 17, stardust: 8, staleEmbedded: true }
   ])('returns a usable NodeSeek account overview with $name while preserving the homepage', async (scenario) => {
-    Object.defineProperty(window, '__config__', {
-      configurable: true,
-      value: {
-        user: {
-          member_id: 7,
-          member_name: '当前用户',
-          coin: scenario.coin,
-          stardust: scenario.stardust,
-          nPost: 5,
-          nComment: 64
-        }
+    setNodeSeekConfig({
+      user: {
+        member_id: 7,
+        member_name: '当前用户',
+        coin: scenario.coin,
+        stardust: scenario.stardust,
+        nPost: 5,
+        nComment: 64
       }
     });
     const staleEmbedded = encodeNodeSeekPayload({
@@ -452,7 +409,7 @@ describe('hidden browser fetch scripts', () => {
     );
 
     const payload = singleBrowserMessage(postMessage);
-    const fetcher = async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url);
+    const fetcher = async () => nodeSeekResponse(payload);
     await expect(getNodeSeekPageAccountOverview({ userId: '7', fetcher })).resolves.toMatchObject({
       userId: '7',
       coin: scenario.coin,
@@ -462,7 +419,9 @@ describe('hidden browser fetch scripts', () => {
     await expect(getNodeSeekPageAccountOverview({ userId: '8', fetcher })).rejects.toThrow('身份不匹配');
 
     const page = parseNodeSeekPageDocument(payload.html);
-    expect(parseHtmlTopics(page)).toEqual([expect.objectContaining({ id: '832584', title: '保留首页主题' })]);
+    expect(parseNodeSeekList(page, 'feed').items).toEqual([
+      expect.objectContaining({ id: '832584', title: '保留首页主题' })
+    ]);
     if (scenario.staleEmbedded) {
       expect(normalizeCategories(page.embedded ?? {})).toEqual([{ source: 'nodeseek', id: 'tech', name: '技术' }]);
     }
@@ -470,67 +429,54 @@ describe('hidden browser fetch scripts', () => {
 
   it('waits for delayed NodeSeek runtime user while ordinary browser detection runs', async () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-        '/',
-        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><ul class="post-list"><li class="post-list-item"><div class="post-title"><a href="/post-42-1">Already rendered homepage</a></div></li></ul>',
-        'account-overview'
-      );
-      const prematureMessages = postMessage.mock.calls.length;
-      const prematureStops = stop.mock.calls.length;
-      setTimeout(() => {
-        Object.defineProperty(window, '__config__', {
-          configurable: true,
-          value: { user: { member_id: 7, member_name: '当前用户', coin: 4, stardust: 2 } }
-        });
-      }, 500);
-      await vi.advanceTimersByTimeAsync(1000);
+    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
+      '/',
+      '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><ul class="post-list"><li class="post-list-item"><div class="post-title"><a href="/post-42-1">Already rendered homepage</a></div></li></ul>',
+      'account-overview'
+    );
+    const prematureMessages = postMessage.mock.calls.length;
+    const prematureStops = stop.mock.calls.length;
+    setTimeout(() => {
+      setNodeSeekConfig({ user: { member_id: 7, member_name: '当前用户', coin: 4, stardust: 2 } });
+    }, 500);
+    await vi.advanceTimersByTimeAsync(1000);
 
-      const payload = singleBrowserMessage(postMessage);
-      await expect(
-        getNodeSeekPageAccountOverview({
-          userId: '7',
-          fetcher: async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url)
-        })
-      ).resolves.toMatchObject({ userId: '7', coin: 4, stardust: 2 });
-      expect(prematureMessages).toBe(0);
-      expect(prematureStops).toBe(0);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = singleBrowserMessage(postMessage);
+    await expect(
+      getNodeSeekPageAccountOverview({
+        userId: '7',
+        fetcher: async () => nodeSeekResponse(payload)
+      })
+    ).resolves.toMatchObject({ userId: '7', coin: 4, stardust: 2 });
+    expect(prematureMessages).toBe(0);
+    expect(prematureStops).toBe(0);
   });
 
   it.each([null, undefined])('rejects a stale NodeSeek overview when the runtime user is %s', async (user) => {
     vi.useFakeTimers();
-    try {
-      Object.defineProperty(window, '__config__', { configurable: true, value: { user } });
-      const embedded = encodeNodeSeekPayload({
-        user: { member_id: 7, member_name: '旧用户', coin: 999, stardust: 999 }
-      });
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/',
-        `<script id="temp-script">${embedded}</script><li class="post-list-item">Already rendered homepage</li>`,
-        'account-overview'
-      );
-      await vi.advanceTimersByTimeAsync(15000);
+    setNodeSeekConfig({ user });
+    const embedded = encodeNodeSeekPayload({
+      user: { member_id: 7, member_name: '旧用户', coin: 999, stardust: 999 }
+    });
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/',
+      `<script id="temp-script">${embedded}</script><li class="post-list-item">Already rendered homepage</li>`,
+      'account-overview'
+    );
+    await vi.advanceTimersByTimeAsync(15000);
 
-      const payload = singleBrowserMessage(postMessage);
-      await expect(
-        getNodeSeekPageAccountOverview({
-          userId: '7',
-          fetcher: async () => {
-            if (payload.error) throw new Error(payload.error);
-            return forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url);
-          }
-        })
-      ).rejects.toThrow(user === null ? '身份不匹配' : '账号资料没有加载完成');
-      if (user === undefined) expect(payload.error).toContain('账号资料没有加载完成');
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = singleBrowserMessage(postMessage);
+    await expect(
+      getNodeSeekPageAccountOverview({
+        userId: '7',
+        fetcher: async () => {
+          if (payload.error) throw new Error(payload.error);
+          return nodeSeekResponse(payload);
+        }
+      })
+    ).rejects.toThrow(user === null ? '身份不匹配' : '账号资料没有加载完成');
+    if (user === undefined) expect(payload.error).toContain('账号资料没有加载完成');
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('returns a NodeSeek feed homepage immediately without waiting for runtime account data', () => {
@@ -540,7 +486,7 @@ describe('hidden browser fetch scripts', () => {
       'feed'
     );
     const payload = singleBrowserMessage(postMessage);
-    expect(parseHtmlTopics(parseNodeSeekPageDocument(payload.html))).toEqual([
+    expect(parseNodeSeekList(parseNodeSeekPageDocument(payload.html), 'feed').items).toEqual([
       expect.objectContaining({ id: '832584', title: 'Public homepage' })
     ]);
   });
@@ -576,7 +522,7 @@ describe('hidden browser fetch scripts', () => {
       html: '<main>Checking this request</main>'
     }
   ] as const)('keeps a strong $marker as verification-required for $owner', async ({ owner, title, html }) => {
-    Object.defineProperty(window, '__config__', { configurable: true, value: { user: null } });
+    setNodeSeekConfig({ user: null });
     const { evaluateAgain, postMessage } = runNodeSeekBrowserFetchScript('/', html, owner, title);
     const payload = singleBrowserMessage(postMessage);
     expect(payload).toMatchObject({ challenge: true, html: '' });
@@ -584,7 +530,7 @@ describe('hidden browser fetch scripts', () => {
       getCurrentUserIdentity({
         source: 'nodeseek',
         nodeSeekAuthenticated: true,
-        fetcher: async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url)
+        fetcher: async () => nodeSeekResponse(payload)
       })
     ).rejects.toMatchObject({ source: 'nodeseek', reason: 'cloudflare' });
     evaluateAgain();
@@ -593,24 +539,19 @@ describe('hidden browser fetch scripts', () => {
 
   it('delivers a NodeSeek search rejection to the reader as soon as the page message is present', async () => {
     vi.useFakeTimers();
-    try {
-      const message = '无合理搜索词字段😭';
-      const body = nodeSeekSearchRejectionHtml(message);
-      const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'NodeSeek');
+    const message = '无合理搜索词字段😭';
+    const body = nodeSeekSearchRejectionHtml(message);
+    const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'NodeSeek');
 
-      const payload = singleBrowserMessage(postMessage);
-      expect(payload).toMatchObject({ challenge: false, html: expect.stringContaining(message) });
-      // Android can deliver the page before the HTTP error event reaches the bridge.
-      await expect(
-        searchNodeSeek('3 折', {
-          fetcher: async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url),
-          authenticated: true
-        })
-      ).rejects.toMatchObject({ message });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = singleBrowserMessage(postMessage);
+    expect(payload).toMatchObject({ challenge: false, html: expect.stringContaining(message) });
+    // Android can deliver the page before the HTTP error event reaches the bridge.
+    await expect(
+      searchNodeSeek('3 折', {
+        fetcher: async () => nodeSeekResponse(payload),
+        authenticated: true
+      })
+    ).rejects.toMatchObject({ message });
   });
 
   it('keeps NodeSeek search verification ahead of the search rejection page', () => {
@@ -620,103 +561,63 @@ describe('hidden browser fetch scripts', () => {
     expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true, html: '' });
   });
 
-  it('waits for NodeSeek search results instead of returning the bare search form', () => {
+  const bareSearchForm = `<form action="/search"><input name="q" value="ai" /></form>`;
+  const searchConfig = '<script id="temp-script" type="application/json">eyJhbGxDYXRlZ29yeSI6W119</script>';
+  it.each([
+    ['waits for NodeSeek search results instead of returning the bare search form', '', false],
+    ['does not treat NodeSeek search page config as post detail data', searchConfig, false],
+    ['fails bare NodeSeek search pages at the read deadline instead of returning them as empty results', '', true]
+  ] as const)('%s', (_, config, timeout) => {
     vi.useFakeTimers();
-    try {
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/search?q=ai',
-        `
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/search?q=ai',
+      `
         <main>
-          <form action="/search"><input name="q" value="ai" /></form>
+          ${config ? config + '\n          ' : ''}${bareSearchForm}
         </main>
       `
-      );
-
-      expect(postMessage).not.toHaveBeenCalled();
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it('does not treat NodeSeek search page config as post detail data', () => {
-    vi.useFakeTimers();
-    try {
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/search?q=ai',
-        `
-        <main>
-          <script id="temp-script" type="application/json">eyJhbGxDYXRlZ29yeSI6W119</script>
-          <form action="/search"><input name="q" value="ai" /></form>
-        </main>
-      `
-      );
-
-      expect(postMessage).not.toHaveBeenCalled();
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
-  });
-
-  it('fails bare NodeSeek search pages at the read deadline instead of returning them as empty results', () => {
-    vi.useFakeTimers();
-    try {
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/search?q=ai',
-        `
-        <main>
-          <form action="/search"><input name="q" value="ai" /></form>
-        </main>
-      `
-      );
-
+    );
+    expect(postMessage).not.toHaveBeenCalled();
+    if (timeout) {
       vi.advanceTimersByTime(15000);
-
       const payload = expectBrowserResponse(postMessage, 'nodeseek', {
         error: 'NodeSeek 搜索页结果没有加载完成，请重试'
       });
       expect(payload.html).toBeUndefined();
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
     }
   });
 
   it('waits for the NodeSeek security check to yield readable content without stopping the page', () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-        '/post-42-1',
-        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><p>Checking your connection</p>',
-        undefined,
-        'NodeSeek | security check'
-      );
-      vi.advanceTimersByTime(4000);
-      expectNoCalls({ postMessage, stop });
+    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
+      '/post-42-1',
+      '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><p>Checking your connection</p>',
+      undefined,
+      'NodeSeek | security check'
+    );
+    vi.advanceTimersByTime(4000);
+    expectNoCalls({ postMessage, stop });
 
-      document.title = 'Recovered topic';
-      document.body.innerHTML = '<article class="post-content"><p>Recovered body</p></article>';
-      vi.advanceTimersByTime(500);
+    document.title = 'Recovered topic';
+    document.body.innerHTML = '<article class="post-content"><p>Recovered body</p></article>';
+    vi.advanceTimersByTime(500);
 
-      expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: false });
-      expect(JSON.parse(postMessage.mock.calls[0]![0]).html).toContain('Recovered body');
-      expect(stop).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = singleBrowserMessage(postMessage);
+    expect(payload).toMatchObject({ challenge: false });
+    expect(payload.html).toContain('Recovered body');
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
-  it('returns interactive Cloudflare challenge pages immediately', () => {
-    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-      '/search?q=plasma%E6%95%99%E7%A8%8B',
-      `
+  const interactiveChallenge = `
       <main>
         <h1>Just a moment...</h1>
         <div class="cf-turnstile"></div>
       </main>
-    `
+    `;
+  it('returns interactive Cloudflare challenge pages immediately', () => {
+    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
+      '/search?q=plasma%E6%95%99%E7%A8%8B',
+      interactiveChallenge
     );
 
     const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: true });
@@ -726,43 +627,33 @@ describe('hidden browser fetch scripts', () => {
 
   it('rejects a NodeSeek detection page that never yields readable content', () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-        '/post-42-1',
-        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><p>Checking your connection</p>',
-        'topic'
-      );
-      vi.advanceTimersByTime(14500);
-      expectNoCalls({ postMessage, stop });
-      vi.advanceTimersByTime(500);
-      const payload = singleBrowserMessage(postMessage);
-      expect(forumBrowserResponse(payload.html, payload.challenge).status).toBe(403);
-      expect(payload).toMatchObject({ challenge: true, html: '' });
-      expect(stop).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
+      '/post-42-1',
+      '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><p>Checking your connection</p>',
+      'topic'
+    );
+    vi.advanceTimersByTime(14500);
+    expectNoCalls({ postMessage, stop });
+    vi.advanceTimersByTime(500);
+    const payload = singleBrowserMessage(postMessage);
+    expect(forumBrowserResponse(payload.html, payload.challenge).status).toBe(403);
+    expect(payload).toMatchObject({ challenge: true, html: '' });
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it.each([undefined, 'account'] as const)('returns raw NodeSeek JSON bodies immediately for owner %s', (owner) => {
     vi.useFakeTimers();
-    try {
-      const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-        '/session/csrf',
-        `
+    const { postMessage, stop } = runNodeSeekBrowserFetchScript(
+      '/session/csrf',
+      `
       <pre>{"csrf":"dynamic-token"}</pre>
     `,
-        owner
-      );
+      owner
+    );
 
-      expectBrowserResponse(postMessage, 'nodeseek', { challenge: false, html: '{"csrf":"dynamic-token"}' });
-      expect(stop).toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    expectBrowserResponse(postMessage, 'nodeseek', { challenge: false, html: '{"csrf":"dynamic-token"}' });
+    expect(stop).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('keeps Cloudflare marker text inside NodeSeek browser-fetched JSON as data', () => {
@@ -773,24 +664,25 @@ describe('hidden browser fetch scripts', () => {
     expect(stop).toHaveBeenCalled();
   });
 
-  it.each([10000, 12000, 20000])('preserves a %i-character JSON payload across the NodeSeek bridge', (size) => {
+  it.each([
+    [10000, '文'],
+    [12000, '文'],
+    [20000, '文'],
+    [900000, 'x']
+  ] as const)('keeps the NodeSeek JSON bridge atomic for a %i-character message', (size, character) => {
     // Synthetic payload exercises the bridge boundary, not a claimed upstream response field.
-    const body = JSON.stringify({ message: '文'.repeat(size) });
+    const body = JSON.stringify({ message: character.repeat(size) });
     const { postMessage, evaluateAgain } = runNodeSeekBrowserFetchScript('/api/account/status', `<pre>${body}</pre>`);
     evaluateAgain();
     const payload = singleBrowserMessage(postMessage);
+    if (size === 900000) {
+      expect(payload.error).toBe('NodeSeek 页面内容过大，已停止读取');
+      expect(payload.html).toBeUndefined();
+      return;
+    }
     expect(payload.error).toBeUndefined();
     expect(payload.challenge).toBe(false);
     expect(JSON.parse(payload.html)).toEqual(JSON.parse(body));
-  });
-
-  it('rejects oversized NodeSeek JSON instead of returning a truncated success', () => {
-    const body = JSON.stringify({ message: 'x'.repeat(900000) });
-    const { postMessage, evaluateAgain } = runNodeSeekBrowserFetchScript('/api/account/status', `<pre>${body}</pre>`);
-    evaluateAgain();
-    const payload = singleBrowserMessage(postMessage);
-    expect(payload.error).toBe('NodeSeek 页面内容过大，已停止读取');
-    expect(payload.html).toBeUndefined();
   });
 
   it('returns readable NodeSeek content before its subresources finish loading', () => {
@@ -831,31 +723,25 @@ describe('hidden browser fetch scripts', () => {
     expect(stop).toHaveBeenCalled();
   });
 
-  it('returns a clear error instead of sending oversized WebView bridge messages', () => {
-    const { postMessage } = runNodeSeekBrowserFetchScript(
-      '/post-777283-1',
-      `
-      <main>
-        <article class="post-content">${'x'.repeat(950000)}</article>
-      </main>
-    `
-    );
-
-    const payload = expectBrowserResponse(postMessage, 'nodeseek', { error: 'NodeSeek 页面内容过大，已停止读取' });
-    expect(payload.html).toBeUndefined();
-  });
-
-  it('returns only NodeSeek embedded post data when the rendered page is huge', () => {
+  it.each([
+    ['/post-777283-1', false],
+    ['/post-777284-1', true]
+  ] as const)('bounds a huge NodeSeek page at %s (embedded post = %s)', (url, embedded) => {
+    const article = `<article class="post-content">${'x'.repeat(950000)}</article>`;
+    const script = '<script id="temp-script" type="application/json">eyJwb3N0RGF0YSI6eyJwb3N0SWQiOjc3NzI4NH19</script>';
     const { postMessage, stop } = runNodeSeekBrowserFetchScript(
-      '/post-777284-1',
+      url,
       `
       <main>
-        <script id="temp-script" type="application/json">eyJwb3N0RGF0YSI6eyJwb3N0SWQiOjc3NzI4NH19</script>
-        <article class="post-content">${'x'.repeat(950000)}</article>
+        ${embedded ? script + '\n        ' : ''}${article}
       </main>
     `
     );
-
+    if (!embedded) {
+      const payload = expectBrowserResponse(postMessage, 'nodeseek', { error: 'NodeSeek 页面内容过大，已停止读取' });
+      expect(payload.html).toBeUndefined();
+      return;
+    }
     const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: false });
     expect(payload.html).toContain('id="temp-script"');
     expect(payload.html.length).toBeLessThan(1000);
@@ -864,26 +750,23 @@ describe('hidden browser fetch scripts', () => {
 
   it('returns NodeSeek window config post data when the rendered page has no temp script', () => {
     const encode = vi.spyOn(window, 'btoa');
-    Object.defineProperty(window, '__config__', {
-      configurable: true,
-      value: {
-        postData: {
-          postId: 777286,
-          comments: [
-            {
-              commentId: 10990421,
-              floorIndex: 9,
-              markdown: '原始 **Markdown**',
-              poster: { uid: 54874, isMe: true }
-            },
-            {
-              commentId: 10990422,
-              floorIndex: 10,
-              content: '@KWEOO #6 最新版没找到',
-              poster: { uid: 1 }
-            }
-          ]
-        }
+    setNodeSeekConfig({
+      postData: {
+        postId: 777286,
+        comments: [
+          {
+            commentId: 10990421,
+            floorIndex: 9,
+            markdown: '原始 **Markdown**',
+            poster: { uid: 54874, isMe: true }
+          },
+          {
+            commentId: 10990422,
+            floorIndex: 10,
+            content: '@KWEOO #6 最新版没找到',
+            poster: { uid: 1 }
+          }
+        ]
       }
     });
     const { postMessage, stop } = runNodeSeekBrowserFetchScript(
@@ -923,52 +806,23 @@ describe('hidden browser fetch scripts', () => {
     expect(stop).toHaveBeenCalled();
   });
 
+  const originalBodies = ['original main', 'original Alice', 'original Bob'] as const;
+  const mainRow = [100, '0', 'main'] as const;
+  const aliceRow = [101, '1', 'Alice'] as const;
+  const bobRow = [102, '2', 'Bob'] as const;
+  const conflictingRow = [101, '1', 'wrong'] as const;
   it.each([
-    {
-      name: 'missing reply',
-      rows: [
-        [100, '0', 'main'],
-        [102, '2', 'Bob']
-      ],
-      expected: ['main', 'original Alice', 'Bob']
-    },
-    {
-      name: 'reordered replies',
-      rows: [
-        [102, '2', 'Bob'],
-        [100, '0', 'main'],
-        [101, '1', 'Alice']
-      ],
-      expected: ['main', 'Alice', 'Bob']
-    },
-    {
-      name: 'duplicate comment ID',
-      rows: [
-        [101, '1', 'wrong'],
-        [101, '1', 'Alice']
-      ],
-      expected: ['original main', 'original Alice', 'original Bob']
-    },
-    {
-      name: 'duplicate floor',
-      rows: [
-        [101, '1', 'Alice'],
-        [null, '1', 'wrong']
-      ],
-      expected: ['original main', 'original Alice', 'original Bob']
-    },
-    {
-      name: 'conflicting ID and floor',
-      rows: [[101, '2', 'wrong']],
-      expected: ['original main', 'original Alice', 'original Bob']
-    },
+    { name: 'missing reply', rows: [mainRow, bobRow], expected: ['main', 'original Alice', 'Bob'] },
+    { name: 'reordered replies', rows: [bobRow, mainRow, aliceRow], expected: ['main', 'Alice', 'Bob'] },
+    { name: 'duplicate comment ID', rows: [conflictingRow, aliceRow] },
+    { name: 'duplicate floor', rows: [aliceRow, [null, '1', 'wrong']] },
+    { name: 'conflicting ID and floor', rows: [[101, '2', 'wrong']] },
     {
       name: 'ID and floor in different rows',
       rows: [
         [101, 'comment-101', 'wrong'],
         [null, '1', 'also wrong']
-      ],
-      expected: ['original main', 'original Alice', 'original Bob']
+      ]
     },
     {
       name: 'comment-prefixed element ID',
@@ -986,34 +840,16 @@ describe('hidden browser fetch scripts', () => {
     {
       name: 'ambiguous rendered ID when the payload has only a floor',
       omit: 'id',
-      rows: [
-        [101, '1', 'wrong'],
-        [101, '40', 'other']
-      ],
-      expected: ['original main', 'original Alice', 'original Bob']
+      rows: [conflictingRow, [101, '40', 'other']]
     },
     {
       name: 'ambiguous rendered floor when the payload has only an ID',
       omit: 'floor',
-      rows: [
-        [101, '1', 'wrong'],
-        [140, '1', 'other']
-      ],
-      expected: ['original main', 'original Alice', 'original Bob']
+      rows: [conflictingRow, [140, '1', 'other']]
     },
-    {
-      name: 'duplicate embedded ID',
-      duplicate: 'id',
-      rows: [[101, '1', 'wrong']],
-      expected: ['original main', 'original Alice', 'original Bob']
-    },
-    {
-      name: 'duplicate embedded floor',
-      duplicate: 'floor',
-      rows: [[101, '1', 'wrong']],
-      expected: ['original main', 'original Alice', 'original Bob']
-    }
-  ])('keeps NodeSeek author and body identity with $name', ({ rows, expected, duplicate, omit }) => {
+    { name: 'duplicate embedded ID', duplicate: 'id', rows: [conflictingRow] },
+    { name: 'duplicate embedded floor', duplicate: 'floor', rows: [conflictingRow] }
+  ])('keeps NodeSeek author and body identity with $name', ({ rows, expected = originalBodies, duplicate, omit }) => {
     const comments = ['main', 'Alice', 'Bob'].map((name, floorIndex) => ({
       commentId: omit === 'id' && floorIndex === 1 ? null : 100 + floorIndex,
       floorIndex: omit === 'floor' && floorIndex === 1 ? null : floorIndex,
@@ -1022,10 +858,7 @@ describe('hidden browser fetch scripts', () => {
     }));
     if (duplicate === 'id') comments[2].commentId = 101;
     if (duplicate === 'floor') comments[2].floorIndex = 1;
-    Object.defineProperty(window, '__config__', {
-      configurable: true,
-      value: { postData: { postId: 123, comments } }
-    });
+    setNodeSeekConfig({ postData: { postId: 123, comments } });
     const html = rows
       .map(
         ([commentId, id, body]) =>
@@ -1121,22 +954,19 @@ describe('hidden browser fetch scripts', () => {
       <div class="nsk-magic-tab-title">Image</div>
       <div class="nsk-magic-tab-body"><img src="https://example.com/report.png" alt="report"></div>
     </div>`;
-    Object.defineProperty(window, '__config__', {
-      configurable: true,
-      value: {
-        postData: {
-          postId: 777286,
-          title: 'Report',
-          comments: [
-            { commentId: 1, floorIndex: 0, markdown, poster: { name: 'alice' } },
-            {
-              commentId: 2,
-              floorIndex: 1,
-              markdown: markdown.replace('first line', 'reply first line').replace('last line', 'reply last line'),
-              poster: { name: 'bob' }
-            }
-          ]
-        }
+    setNodeSeekConfig({
+      postData: {
+        postId: 777286,
+        title: 'Report',
+        comments: [
+          { commentId: 1, floorIndex: 0, markdown, poster: { name: 'alice' } },
+          {
+            commentId: 2,
+            floorIndex: 1,
+            markdown: markdown.replace('first line', 'reply first line').replace('last line', 'reply last line'),
+            poster: { name: 'bob' }
+          }
+        ]
       }
     });
     const { postMessage, stop } = runNodeSeekBrowserFetchScript(
@@ -1181,9 +1011,7 @@ describe('hidden browser fetch scripts', () => {
         'Report',
         'Image'
       ]);
-      expect(prepared.contentHtml).toContain('https://example.com/report.png');
-      expect(prepared.contentHtml).toContain('/member?t=alice');
-      expect(prepared.contentHtml).toContain('/post-777286-1#6');
+      expectIncludes(prepared.contentHtml, 'https://example.com/report.png', '/member?t=alice', '/post-777286-1#6');
       expect(prepared.contentHtml).not.toContain('xterm-helpers');
     }
   });
@@ -1251,74 +1079,57 @@ describe('hidden browser fetch scripts', () => {
 
   it('does not turn marker text on an incomplete NodeSeek page into a challenge', () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage } = runNodeSeekBrowserFetchScript(
-        '/search?q=cf-turnstile',
-        `
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/search?q=cf-turnstile',
+      `
         <main>
           <form action="/search"><input name="q" value="cf-turnstile" /></form>
           <p>普通页面文字提到 cf-turnstile 和 challenge-platform。</p>
         </main>
       `
-      );
+    );
 
-      vi.advanceTimersByTime(15000);
+    vi.advanceTimersByTime(15000);
 
-      expectBrowserResponse(postMessage, 'nodeseek', {
-        challenge: false,
-        error: 'NodeSeek 搜索页结果没有加载完成，请重试'
-      });
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    expectBrowserResponse(postMessage, 'nodeseek', {
+      challenge: false,
+      error: 'NodeSeek 搜索页结果没有加载完成，请重试'
+    });
   });
 
   it('does not send linux.do challenge page HTML through the bridge', () => {
-    const { postMessage } = runLinuxDoBrowserFetchScript(
-      '/latest.json',
-      `
-      <main>
-        <h1>Just a moment...</h1>
-        <div class="cf-turnstile"></div>
-      </main>
-    `
-    );
+    const { postMessage } = runLinuxDoBrowserFetchScript('/latest.json', interactiveChallenge);
 
     const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: true });
     expect(payload.body).toBe('');
   });
+
+  function feedPreload(path: string, currentUser: string, owner?: 'feed') {
+    const { postMessage } = runLinuxDoBrowserFetchScript(
+      path,
+      '<meta name="shared_session_key" content="test-only"><script id="data-preloaded" type="application/json">' +
+        JSON.stringify({ siteSettings: { test: true }, currentUser }) +
+        '</script>',
+      undefined,
+      '',
+      owner
+    );
+    return String(singleBrowserMessage(postMessage).body);
+  }
 
   it.each([
     ['/latest', 'feed', true],
     ['/latest', undefined, false],
     ['https://connect.linux.do/latest', 'feed', false]
   ] as const)('keeps the subscription meta only for the linux.do feed (%s, %s)', (path, owner, retained) => {
-    const { postMessage } = runLinuxDoBrowserFetchScript(
-      path,
-      '<meta name="shared_session_key" content="test-only"><script id="data-preloaded" type="application/json">' +
-        '{"siteSettings":{"test":true},"currentUser":"private-user"}</script>',
-      undefined,
-      '',
-      owner
-    );
-    const body = String(singleBrowserMessage(postMessage).body);
+    const body = feedPreload(path, 'private-user', owner);
     expect(body.includes('test-only')).toBe(retained);
     expect(body).not.toContain('private-user');
   });
 
   it('forwards only numeric category mutes with a signed feed subscription', () => {
     const user = { username: 'private-user', muted_category_ids: [12], indirectly_muted_category_ids: [13] };
-    const { postMessage } = runLinuxDoBrowserFetchScript(
-      '/latest',
-      '<meta name="shared_session_key" content="test-only"><script id="data-preloaded" type="application/json">' +
-        JSON.stringify({ siteSettings: { test: true }, currentUser: JSON.stringify(user) }) +
-        '</script>',
-      undefined,
-      '',
-      'feed'
-    );
-    const body = String(singleBrowserMessage(postMessage).body);
+    const body = feedPreload('/latest', JSON.stringify(user), 'feed');
     const doc = new DOMParser().parseFromString(body, 'text/html');
     const result = JSON.parse(doc.querySelector('#data-preloaded')!.textContent!);
     expect(result.currentUser).toEqual({ muted_category_ids: [12], indirectly_muted_category_ids: [13] });
@@ -1381,10 +1192,12 @@ describe('hidden browser fetch scripts', () => {
     }
   );
 
-  it('returns linux.do JSON bodies larger than 12 KB without truncating them', () => {
-    const body = JSON.stringify({ items: ['x'.repeat(13000)] });
-    const { postMessage } = runLinuxDoBrowserFetchJson('/latest.json', body);
-
+  it.each([
+    ['/latest.json', 'more than 12 KB', 'x'.repeat(13000)],
+    ['/search.json', 'Cloudflare marker text', 'ordinary cf-turnstile challenge-platform data']
+  ])('returns a complete linux.do %s JSON body containing %s', (path, _scenario, value) => {
+    const body = JSON.stringify({ items: [value] });
+    const { postMessage } = runLinuxDoBrowserFetchJson(path, body);
     expectBrowserResponse(postMessage, 'linuxdo', { challenge: false, body });
   });
 
@@ -1398,31 +1211,19 @@ describe('hidden browser fetch scripts', () => {
     expect(singleBrowserMessage(postMessage)).toMatchObject({ body, challenge: false });
   });
 
-  it('keeps Cloudflare marker text inside linux.do browser-fetched JSON as data', () => {
-    const body = JSON.stringify({ items: ['ordinary cf-turnstile challenge-platform data'] });
-    const { postMessage } = runLinuxDoBrowserFetchJson('/search.json', body);
-
-    expectBrowserResponse(postMessage, 'linuxdo', { challenge: false, body });
-  });
-
   it('does not turn marker text on an ordinary linux.do HTML page into a challenge', () => {
     vi.useFakeTimers();
-    try {
-      const { postMessage } = runLinuxDoBrowserFetchScript(
-        '/search?q=cf-turnstile',
-        `
+    const { postMessage } = runLinuxDoBrowserFetchScript(
+      '/search?q=cf-turnstile',
+      `
         <main><article>普通页面文字提到 cf-turnstile 和 challenge-platform。</article></main>
       `
-      );
+    );
 
-      vi.advanceTimersByTime(8000);
+    vi.advanceTimersByTime(8000);
 
-      const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: false });
-      expect(payload.body).toContain('普通页面文字');
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: false });
+    expect(payload.body).toContain('普通页面文字');
   });
 
   it('reports an oversized linux.do bridge payload without classifying it as Cloudflare', () => {

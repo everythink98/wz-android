@@ -1,4 +1,5 @@
-import { isRecord, parseHtml, sortTopicsByCreatedAt, sortTopicsByTime, toIsoString } from '@/domain/forum/html';
+import type { Topic } from '@/domain/forum/models';
+import { parseHtml, sortTopicsByCreatedAt, sortTopicsByTime, toIsoString } from '@/domain/forum/html';
 import { getFeed } from '@/sources/feedRead';
 import { getLinuxDoUserTopics } from '@/sources/linuxdo/account';
 import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
@@ -8,7 +9,7 @@ import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../../tests/helpers/y
 import { parseYaohuoUserProfileDocument } from '@/sources/yaohuo/userParser';
 import { check } from '../proofCheck';
 
-export async function scopedAggregateFeedFixtureCursor(source: 'linuxdo' | 'v2ex', fixture: object) {
+export async function scopedAggregateFeedFixtureCursor(source: 'linuxdo' | 'v2ex', buffer: unknown[], page?: number) {
   const seed = await getFeed({
     source: 'all',
     includedSources: [source],
@@ -35,10 +36,9 @@ export async function scopedAggregateFeedFixtureCursor(source: 'linuxdo' | 'v2ex
       });
     }
   });
-  check(seed.nextCursor, `Missing scoped ${source} aggregate fixture cursor`);
-  const wire: unknown = JSON.parse(decodeURIComponent(seed.nextCursor));
-  check(isRecord(wire) && typeof wire.bind === 'string', 'Missing aggregate fixture binding');
-  return encodeURIComponent(JSON.stringify({ ...fixture, bind: wire.bind }));
+  const cursor = seed.nextCursor;
+  check(typeof cursor === 'object' && cursor?.kind === 'aggregate', 'Missing aggregate fixture binding');
+  return { ...cursor, states: [{ source, buffer: buffer as Topic[], continuation: page ? { page } : undefined }] };
 }
 
 export async function verifySourcePaginationReview() {
@@ -64,10 +64,11 @@ export async function verifySourcePaginationReview() {
   }
   check(ids.join(',') === '1,2,3,4,5' && !result.hasMore, 'V2EX 最新主题分页漏项或重复');
   const buffered = { source: 'v2ex', id: '8', title: '缓存主题', url: 'https://www.v2ex.com/t/8', createdAt: '' };
-  const cursor = await scopedAggregateFeedFixtureCursor('v2ex', {
-    buffers: { v2ex: [buffered, { ...buffered, source: 'yaohuo', id: '9' }, { ...buffered, id: '10', url: 42 }] },
-    sourceCursors: { v2ex: 'orphan' }
-  });
+  const cursor = await scopedAggregateFeedFixtureCursor('v2ex', [
+    buffered,
+    { ...buffered, source: 'yaohuo', id: '9' },
+    { ...buffered, id: '10', url: 42 }
+  ]);
   const drained = await getFeed({
     source: 'all',
     includedSources: ['v2ex'],
@@ -116,10 +117,10 @@ export async function verifySourcePaginationReview() {
     }
   };
   const first = await getLinuxDoUserTopics(profile, linuxDo);
-  check(first.nextTopicsCursor === '3', 'linux.do 用户页没有保留明确的下一页');
-  const last = await getLinuxDoUserTopics(profile, { ...linuxDo, cursor: first.nextTopicsCursor });
+  check(first.nextCursor === '3', 'linux.do 用户页没有保留明确的下一页');
+  const last = await getLinuxDoUserTopics(profile, { ...linuxDo, cursor: first.nextCursor });
   check(
-    pages.join(',') === '0,3' && last.topics[0]?.id === '103' && !last.hasMoreTopics && last.nextTopicsCursor === null,
+    pages.join(',') === '0,3' && last.items[0]?.id === '103' && last.nextCursor === null,
     'linux.do 用户页重复加载同一个 continuation'
   );
   const restricted = await getLinuxDoTopic('123', {

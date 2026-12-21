@@ -4,16 +4,15 @@ import { onlineManager, QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
 import { Dimensions, StatusBar, StyleSheet, View } from 'react-native';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { morePanelFixture } from '../more/morePanelFixture';
 import { appQueryClient } from '@/platform/query/serverState';
 import { AppearancePanel } from '@/features/more/components/AppearancePanel';
 import { ReadingSettingsScreen } from '@/features/more/ReadingSettingsScreen';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
+import { resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { localReaderFontCatalog } from '@/ui/theme/useReaderFonts';
-import { createMoreScreenStyles } from '@/features/more/styles';
 import { createTopicStyles } from '@/features/topic/styles';
 import { createQueryTestWrapper, QueryTestWrapper } from '../QueryTestWrapper';
 import {
@@ -43,11 +42,31 @@ jest.mock('@react-native-community/slider', () => {
   };
 });
 
-const readerData = createEmptyReaderData();
-const theme = createTheme(readerData.settings);
-const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
+const { readerData, styles, theme } = morePanelFixture();
 
 const appearanceProps = { settings: readerData.settings, showSettingsPanel: true, styles, theme };
+
+function measureFontMenu(x: number, y: number, width: number, height: number) {
+  return jest
+    .spyOn(nativeHostMocks.view, 'measureInWindow')
+    .mockImplementation((callback) => callback(x, y, width, height));
+}
+
+function renderAppearance(onUpdateSettings: jest.Mock, wrapper = QueryTestWrapper) {
+  return render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, { wrapper });
+}
+
+function pendingFontDownload() {
+  const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
+  const installed = { family: font.family, name: font.name };
+  const result = Promise.withResolvers<typeof installed>();
+  const subscription = Promise.withResolvers<(event: ReaderFontDownloadProgress) => void>();
+  const download = jest.mocked(downloadReaderFont).mockImplementationOnce((_font, onProgress) => {
+    subscription.resolve(onProgress);
+    return result.promise;
+  });
+  return { font, installed, result, subscription, download };
+}
 
 describe('Topic and More controls', () => {
   beforeEach(() => {
@@ -160,6 +179,28 @@ describe('Topic and More controls', () => {
     await view.rerender(screen('removed'));
     await act(() => contentReady.resolve({ default: View }));
     expect(currentTarget()).toBeUndefined();
+  });
+
+  it('binds the local button to its mounted backdrop once across a round trip', async () => {
+    const setLocalTarget =
+      jest.fn<NonNullable<React.ComponentProps<typeof NavigationBackdropTarget>['setLocalTarget']>>();
+    const page = (active: boolean) => (
+      <NavigationBackdropProvider>
+        <NavigationBackdropTarget active={active} setLocalTarget={setLocalTarget}>
+          <View />
+        </NavigationBackdropTarget>
+        <NavigationGlass variant="control" />
+      </NavigationBackdropProvider>
+    );
+    const view = await render(page(true));
+    const target: unknown = view.getByTestId('navigation-glass-control').props.blurTarget?.current;
+    expect(target).toBeTruthy();
+    expect(setLocalTarget.mock.calls[0]?.[0]).toBe(target);
+
+    await view.rerender(page(false));
+    await view.rerender(page(true));
+    expect(view.getByTestId('navigation-glass-control').props.blurTarget?.current).toBe(target);
+    expect(setLocalTarget).toHaveBeenCalledTimes(1);
   });
 
   it('retains a mounted backdrop until replacement and clears only the current unmounted target', async () => {
@@ -308,13 +349,9 @@ describe('Topic and More controls', () => {
   });
 
   it('offers direct theme and layout choices and reserves the dropdown for fonts', async () => {
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(20, 160, 225, 210);
-    });
+    const measurement = measureFontMenu(20, 160, 225, 210);
     const onUpdateSettings = jest.fn();
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderAppearance(onUpdateSettings);
 
     try {
       expect(view.getByRole('radio', { name: '主题，浅色', checked: true })).toBeVisible();
@@ -348,9 +385,7 @@ describe('Topic and More controls', () => {
   });
 
   it('shares imported fonts while offline and handles a canceled picker', async () => {
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(20, 160, 225, 225);
-    });
+    const measurement = measureFontMenu(20, 160, 225, 225);
     const family = `WzLocalFont_${'a'.repeat(64)}` as const;
     const localFont = { family, name: '本地阅读字体' };
     const chooseFont = jest.mocked(pickLocalReaderFont);
@@ -361,9 +396,7 @@ describe('Topic and More controls', () => {
     const onUpdateSettings = jest.fn();
     const wasOnline = onlineManager.isOnline();
     onlineManager.setOnline(false);
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderAppearance(onUpdateSettings);
     try {
       await fireEvent.press(view.getByTestId('appearance-reading-font-dropdown'));
       await fireEvent.press(await view.findByRole('menuitem', { name: '新增字体' }));
@@ -414,17 +447,8 @@ describe('Topic and More controls', () => {
       scale: 3,
       fontScale: 1
     });
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(180, 160, 164, 48);
-    });
-    const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
-    const installed = { family: font.family, name: font.name };
-    const result = Promise.withResolvers<typeof installed>();
-    const subscription = Promise.withResolvers<(event: ReaderFontDownloadProgress) => void>();
-    const download = jest.mocked(downloadReaderFont).mockImplementationOnce((_font, onProgress) => {
-      subscription.resolve(onProgress);
-      return result.promise;
-    });
+    const measurement = measureFontMenu(180, 160, 164, 48);
+    const { font, installed, result, subscription, download } = pendingFontDownload();
     const onUpdateSettings = jest.fn();
     const wasOnline = onlineManager.isOnline();
     const appearance = (fontFamily = readerData.settings.fontFamily) => (
@@ -501,16 +525,8 @@ describe('Topic and More controls', () => {
   it.each(['success', 'failure'] as const)(
     'observes the same font download after reading settings is removed and reopened (%s)',
     async (outcome) => {
-      const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-        callback(180, 160, 164, 48);
-      });
-      const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
-      const result = Promise.withResolvers<{ family: typeof font.family; name: string }>();
-      const subscription = Promise.withResolvers<(event: ReaderFontDownloadProgress) => void>();
-      const download = jest.mocked(downloadReaderFont).mockImplementationOnce((_font, progress) => {
-        subscription.resolve(progress);
-        return result.promise;
-      });
+      const measurement = measureFontMenu(180, 160, 164, 48);
+      const { font, result, subscription, download } = pendingFontDownload();
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const onUpdateSettings = jest.fn();
       const page = <ReadingSettingsScreen settings={readerData.settings} onUpdateSettings={onUpdateSettings} />;
@@ -554,18 +570,14 @@ describe('Topic and More controls', () => {
   );
 
   it('keeps the chosen font after a failed download and allows another tap to retry', async () => {
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(20, 160, 225, 225);
-    });
+    const measurement = measureFontMenu(20, 160, 225, 225);
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
     const download = jest
       .mocked(downloadReaderFont)
       .mockRejectedValueOnce(new Error('字体下载失败，请重试。'))
       .mockResolvedValueOnce({ family: font.family, name: font.name });
     const onUpdateSettings = jest.fn();
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderAppearance(onUpdateSettings);
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter，安装' }));
@@ -582,17 +594,13 @@ describe('Topic and More controls', () => {
   });
 
   it('offers an installed font without the download error after importing it from the other group', async () => {
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(180, 160, 164, 48);
-    });
+    const measurement = measureFontMenu(180, 160, 164, 48);
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
     const download = jest.mocked(downloadReaderFont).mockRejectedValueOnce(new Error('字体下载失败，请重试。'));
     const picker = jest.mocked(pickLocalReaderFont).mockResolvedValueOnce({ family: font.family, name: font.name });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const onUpdateSettings = jest.fn();
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: createQueryTestWrapper(client)
-    });
+    const view = await renderAppearance(onUpdateSettings, createQueryTestWrapper(client));
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter，安装' }));
@@ -617,9 +625,7 @@ describe('Topic and More controls', () => {
   });
 
   it('offers to reinstall a catalog font that cannot be opened', async () => {
-    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
-      callback(20, 160, 225, 44);
-    });
+    const measurement = measureFontMenu(20, 160, 225, 44);
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
     const stored = { family: font.family, name: font.name };
     jest.mocked(listLocalReaderFonts).mockResolvedValue([stored]);
@@ -627,9 +633,7 @@ describe('Topic and More controls', () => {
     const download = jest.mocked(downloadReaderFont).mockResolvedValueOnce(stored);
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
     const onUpdateSettings = jest.fn();
-    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
-      wrapper: createQueryTestWrapper(client)
-    });
+    const view = await renderAppearance(onUpdateSettings, createQueryTestWrapper(client));
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter' }));

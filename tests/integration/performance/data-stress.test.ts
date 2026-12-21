@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createReaderCommandQueue } from '@/app/readerCommandQueue';
 import type { Topic } from '@/domain/forum/models';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
@@ -14,7 +15,7 @@ import {
 } from '@/domain/reader/readerData';
 import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
-import { sortNotifications } from '@/features/notifications/notificationPresentation';
+import { createNotificationPageProjection } from '@/features/notifications/notificationPresentation';
 import { advanceNotificationDelivery } from '@/platform/notifications/notificationStore';
 import { informationNotification } from '../../helpers/notificationFixtures';
 
@@ -264,6 +265,40 @@ describe('production data stress (host SQLite timings, not Android frame or brid
     60_000
   );
 
+  it.each([MAX_HISTORY_RECORDS, MAX_HISTORY_RECORDS + 2])(
+    'keeps %i records through distinct pending visits, rollback and SQLite eviction',
+    async (count) => {
+      const store = await import('@/platform/storage/readerDataStore');
+      const queue = createReaderCommandQueue();
+      const base = await store.importReaderDataBackup(JSON.stringify(dataset(count)));
+      queue.restored(base, 'ready');
+      const burst = Array.from({ length: 10 }, (_, offset) => {
+        const command = { type: 'visit' as const, topic: topic(count + offset), at: date(100000 + offset) };
+        const operation = queue.enqueue(command)!;
+        expect(queue.dataRef.current.history[topicKey(command.topic)]).toBeTruthy();
+        expect(queue.snapshot.data.counts.history).toBe(count);
+        return { command, operation };
+      });
+      const clear = queue.enqueue({
+        type: 'clear-history',
+        confirmedHistory: queue.snapshot.data.history,
+        at: date(110000)
+      })!;
+      expect(queue.snapshot.data.counts.history).toBe(0);
+      queue.settled(clear);
+      for (const [index, { command, operation }] of burst.entries()) {
+        queue.settled(operation, index === 3 ? undefined : await store.commitReaderCommand(command));
+        expect(queue.snapshot.data.counts.history).toBe(count);
+      }
+      const final = await store.loadReaderState();
+      expect(queue.snapshot.data.history).toEqual(final.history);
+      expect(final.history[topicKey(topic(count + 3))]).toBeUndefined();
+      expect(Object.keys(final.history)).toHaveLength(count);
+      expect(Object.keys(base.history)).toHaveLength(count);
+    },
+    30000
+  );
+
   it('serializes bursts of visits at the history limit and clears every record without resurrection', async () => {
     const store = await import('@/platform/storage/readerDataStore');
     const data = dataset(MAX_HISTORY_RECORDS);
@@ -292,7 +327,11 @@ describe('production data stress (host SQLite timings, not Android frame or brid
     expect(Object.keys(exported.history)).toHaveLength(MAX_HISTORY_RECORDS);
     const started = performance.now();
     const calls = harness.calls;
-    const cleared = await store.commitReaderCommand({ type: 'clear-history', at: date(200_000) });
+    const cleared = await store.commitReaderCommand({
+      type: 'clear-history',
+      confirmedHistory: exported.history,
+      at: date(200_000)
+    });
     process.stdout.write(
       `PERF ${JSON.stringify({ name: 'reader.clear.5000', samples: 1, elapsedMs: Number((performance.now() - started).toFixed(3)), sqlCalls: harness.calls - calls })}\n`
     );
@@ -353,7 +392,9 @@ describe('production data stress (host SQLite timings, not Android frame or brid
           unread: true
         });
       });
-      const sorted = await measure(`notifications.sort.${count}`, () => sortNotifications(items));
+      const sorted = await measure(`notifications.sort.${count}`, () =>
+        createNotificationPageProjection()([{ items, errors: {}, hasMore: false, nextPage: {} }])
+      );
       expect(new Set(sorted.map((item) => item.id)).size).toBe(count);
       const known = sorted.filter((item) => item.createdAt !== null);
       expect(sorted.slice(known.length)).toEqual(items.filter((item) => item.createdAt === null));

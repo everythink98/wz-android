@@ -15,7 +15,7 @@ import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { CustomLoginFormView } from '@/features/account/components/CustomLoginFormView';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';
 import { LoginFormHeader } from '@/features/account/components/LoginFormLayout';
-import { LegacyLoginWebViewSurface } from '@/features/account/components/LegacyLoginWebViewSurface';
+import { SiteLoginWebViewSurface } from '@/features/account/components/SiteLoginWebViewSurface';
 import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 import { TwoFactorStepView } from '@/features/account/components/TwoFactorStepView';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
@@ -309,8 +309,8 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
       {site === 'nodeseek' ? (
         <NodeSeekLoginHost {...props} />
       ) : visible ? (
-        <LegacyLoginWebViewSurface
-          state={{ phase: 'legacy_webview', site, notice: null }}
+        <SiteLoginWebViewSurface
+          state={{ phase: 'site_login_webview', site, notice: null }}
           sessionSummary={props.session.summaryLabel}
           loading={false}
           checking={false}
@@ -332,16 +332,19 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
 function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?: boolean }) {
   const { theme } = useReaderThemeStyles(createAccountHostStyles);
   const sessionId = 'visual-login';
-  const state = reduceCustomLoginState(
+  const form = reduceCustomLoginState(
     createCustomLoginState({
       site,
       sessionId,
       entryMode: 'account',
-      baseline: createUnknownAuthBaseline(site),
-      yaohuoEngine: 'engagelab'
+      baseline: createUnknownAuthBaseline(site)
     }),
     { type: 'prepare-ready', sessionId }
   );
+  const state =
+    site === 'yaohuo'
+      ? reduceCustomLoginState(form, { type: 'select-yaohuo-engine', sessionId, engine: 'engagelab' })
+      : form;
   return (
     <View style={[loginScenarioStyles.surface, { backgroundColor: theme.surface }]}>
       <LoginFormHeader
@@ -358,7 +361,7 @@ function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?:
             codeValue=""
             onCodeChange={noop}
             onSubmit={noop}
-            onFallbackLegacy={noop}
+            onOpenSiteLogin={noop}
           />
         ) : (
           <CustomLoginFormView
@@ -387,7 +390,7 @@ function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?:
               onSwitchBrowserOtpToGitHub: noop,
               onCancelBrowserOtpWait: noop,
               onOpenGitHubPathA: noop,
-              onOpenLegacyWebView: noop,
+              onOpenSiteLoginWebView: noop,
               onConfirmAmbiguousAccount: noopAsync,
               onRetryAmbiguousAccount: noop
             }}

@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:label="Playback Proof" android:usesCleartextTraffic="true">
+    <activity android:name="expo.modules.video.ReaderPlaybackTestActivity" android:exported="false" />
+  </application>
+</manifest>

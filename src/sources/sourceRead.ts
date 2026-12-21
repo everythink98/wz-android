@@ -19,7 +19,7 @@ import {
 } from '@/sources/yaohuo/reader';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
-import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
+import { isDiscourseSource, supportsRemoteReply } from '@/domain/forum/sourceCatalog';
 import type {
   Reply,
   RepliesResponse,
@@ -29,7 +29,10 @@ import type {
   Topic,
   TopicDetail,
   UserIdentity,
-  UserDetails
+  UserDetails,
+  UserActivityTab,
+  UserTopicsPage,
+  UserRepliesPage
 } from '@/domain/forum/models';
 import { type RequestOptions } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
@@ -211,7 +214,7 @@ export function getReply({
   signal,
   timeoutMs
 }: ReadOptions & { id: string; floor: number }): Promise<Reply> {
-  if (!isDiscourseSource(source)) throw new Error('该来源不支持按楼层读取引用');
+  if (!supportsRemoteReply(source)) throw new Error('该来源不支持按楼层读取引用');
   return getLinuxDoReply(id, floor, { linuxDoAccess: discourseAuth, fetcher, signal, timeoutMs });
 }
 
@@ -248,29 +251,35 @@ export async function getUserDetails(options: UserReadOptions): Promise<UserDeta
   return unsupportedSourceRead(source);
 }
 
-export async function getUserTopics(options: UserActivityReadOptions) {
+function getUserActivity(tab: 'topics', options: UserActivityReadOptions): Promise<UserTopicsPage>;
+function getUserActivity(tab: 'replies', options: UserActivityReadOptions): Promise<UserRepliesPage>;
+async function getUserActivity(tab: UserActivityTab, options: UserActivityReadOptions) {
   const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  if (source === 'linuxdo')
-    return (await loadLinuxDoAccount()).getLinuxDoUserTopics(profile, { ...request, linuxDoAccess: discourseAuth });
-  if (source === 'nodeseek')
-    return getNodeSeekUserTopics(profile, { ...request, authenticated: nodeSeekAuthenticated });
-  if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserTopics(profile, request);
-  if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserTopics(profile, request);
+  if (source === 'linuxdo') {
+    const site = await loadLinuxDoAccount();
+    const read = tab === 'topics' ? site.getLinuxDoUserTopics : site.getLinuxDoUserReplies;
+    return read(profile, { ...request, linuxDoAccess: discourseAuth });
+  }
+  if (source === 'nodeseek') {
+    const read = tab === 'topics' ? getNodeSeekUserTopics : getNodeSeekUserReplies;
+    return read(profile, { ...request, authenticated: nodeSeekAuthenticated });
+  }
+  if (source === 'v2ex') {
+    const site = await loadV2exAccount();
+    const read = tab === 'topics' ? site.getV2exUserTopics : site.getV2exUserReplies;
+    return read(profile, request);
+  }
+  if (source === 'yaohuo') {
+    const site = await loadYaohuoUser();
+    const read = tab === 'topics' ? site.getYaohuoUserTopics : site.getYaohuoUserReplies;
+    return read(profile, request);
+  }
   return unsupportedSourceRead(source);
 }
 
-export async function getUserReplies(options: UserActivityReadOptions) {
-  const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
-  if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  if (source === 'linuxdo')
-    return (await loadLinuxDoAccount()).getLinuxDoUserReplies(profile, { ...request, linuxDoAccess: discourseAuth });
-  if (source === 'nodeseek')
-    return getNodeSeekUserReplies(profile, { ...request, authenticated: nodeSeekAuthenticated });
-  if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserReplies(profile, request);
-  if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserReplies(profile, request);
-  return unsupportedSourceRead(source);
-}
+export const getUserTopics = (options: UserActivityReadOptions) => getUserActivity('topics', options);
+export const getUserReplies = (options: UserActivityReadOptions) => getUserActivity('replies', options);
 
 export function getCurrentUserIdentity(
   input: SiteReadOptions & {

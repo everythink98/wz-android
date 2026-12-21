@@ -11,6 +11,7 @@ import {
   buildNodeSeekStardustSendRequest
 } from './actionRequest';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import type { Fetcher } from '@/platform/network/request';
 import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 function jsonResponse(body: unknown, status = 200) {
@@ -20,6 +21,10 @@ function jsonResponse(body: unknown, status = 200) {
       'content-type': 'application/json'
     }
   });
+}
+
+function checkIn(fetcher: Fetcher, timeoutMs?: number) {
+  return runNodeSeekAction({ request: buildNodeSeekAttendanceRequest({ random: false }), fetcher, timeoutMs });
 }
 
 describe('runNodeSeekAction', () => {
@@ -36,10 +41,7 @@ describe('runNodeSeekAction', () => {
   it('delegates NodeSeek write authentication to the native exact-url cookie jar', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ success: true }));
 
-    await runNodeSeekAction({
-      request: buildNodeSeekAttendanceRequest({ random: false }),
-      fetcher
-    });
+    await checkIn(fetcher);
 
     expect(fetcher).toHaveBeenCalledTimes(1);
     const calls = fetcher.mock.calls as unknown as [string, RequestInit?][];
@@ -218,12 +220,7 @@ describe('runNodeSeekAction', () => {
   it('surfaces the high risk action message without retrying repeatedly', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ message: 'high risk action' }, 403));
 
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher
-      })
-    ).rejects.toThrow('high risk action');
+    await expect(checkIn(fetcher)).rejects.toThrow('high risk action');
 
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
@@ -242,12 +239,7 @@ describe('runNodeSeekAction', () => {
 
   it('marks rejected login cookies and times out stuck write requests', async () => {
     const rejectedFetcher = vi.fn(async () => jsonResponse({}, 401));
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: rejectedFetcher
-      })
-    ).rejects.toMatchObject({
+    await expect(checkIn(rejectedFetcher)).rejects.toMatchObject({
       source: 'nodeseek',
       loginRequired: true
     });
@@ -260,13 +252,7 @@ describe('runNodeSeekAction', () => {
           });
         })
     );
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: stuckFetcher,
-        timeoutMs: 1
-      })
-    ).rejects.toThrow('请求超时，请稍后重试');
+    await expect(checkIn(stuckFetcher, 1)).rejects.toThrow('请求超时，请稍后重试');
   });
 
   it('identifies a verification page after one write attempt', async () => {
@@ -289,21 +275,19 @@ describe('runNodeSeekAction', () => {
           headers: { 'content-type': 'text/html' }
         })
     );
-    await expect(
-      runNodeSeekAction({ request: buildNodeSeekAttendanceRequest({ random: false }), fetcher })
-    ).rejects.toMatchObject({ source: 'nodeseek', reason: 'cloudflare', status, serverRejected: false });
+    await expect(checkIn(fetcher)).rejects.toMatchObject({
+      source: 'nodeseek',
+      reason: 'cloudflare',
+      status,
+      serverRejected: false
+    });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('does not mark generic 403 refusals as expired login cookies', async () => {
     const rejectedFetcher = vi.fn(async () => jsonResponse({}, 403));
 
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: rejectedFetcher
-      })
-    ).rejects.not.toMatchObject({
+    await expect(checkIn(rejectedFetcher)).rejects.not.toMatchObject({
       source: 'nodeseek',
       loginRequired: true
     });
@@ -317,28 +301,13 @@ describe('runNodeSeekAction', () => {
       })
     );
 
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: failedSuccessFetcher
-      })
-    ).rejects.toMatchObject({ message: '今日已签到', serverRejected: true });
+    await expect(checkIn(failedSuccessFetcher)).rejects.toMatchObject({ message: '今日已签到', serverRejected: true });
 
     const errorFetcher = vi.fn(async () => jsonResponse({ error: 'csrf invalid' }));
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: errorFetcher
-      })
-    ).rejects.toThrow('csrf invalid');
+    await expect(checkIn(errorFetcher)).rejects.toThrow('csrf invalid');
 
     const messageFetcher = vi.fn(async () => jsonResponse({ message: 'high risk action' }));
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: messageFetcher
-      })
-    ).rejects.toThrow('high risk action');
+    await expect(checkIn(messageFetcher)).rejects.toThrow('high risk action');
   });
 
   it.each([
@@ -365,18 +334,8 @@ describe('runNodeSeekAction', () => {
     const clientFailure = vi.fn(async () => jsonResponse({ message: 'invalid poll' }, 422));
     const serverFailure = vi.fn(async () => jsonResponse({ message: 'upstream failed' }, 503));
 
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: clientFailure
-      })
-    ).rejects.toMatchObject({ status: 422, serverRejected: true });
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher: serverFailure
-      })
-    ).rejects.toMatchObject({ status: 503, serverRejected: false });
+    await expect(checkIn(clientFailure)).rejects.toMatchObject({ status: 422, serverRejected: true });
+    await expect(checkIn(serverFailure)).rejects.toMatchObject({ status: 503, serverRejected: false });
   });
 
   it.each([408, 409, 503])('requires an explicit attendance rejection for HTTP %s to be retry-safe', async (status) => {
@@ -428,12 +387,7 @@ describe('runNodeSeekAction', () => {
       }
     });
 
-    await expect(
-      runNodeSeekAction({
-        request: buildNodeSeekAttendanceRequest({ random: false }),
-        fetcher
-      })
-    ).rejects.toThrow('NodeSeek 返回内容格式不正确');
+    await expect(checkIn(fetcher)).rejects.toThrow('NodeSeek 返回内容格式不正确');
   });
 });
 it.each(['8', undefined])(

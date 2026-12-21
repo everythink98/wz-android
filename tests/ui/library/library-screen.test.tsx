@@ -9,7 +9,7 @@ import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import type { Category, Topic, UserProfile, UserReference } from '@/domain/forum/models';
+import type { Category, Topic } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
@@ -158,10 +158,22 @@ const followedUsers: FollowedUserRecord[] = [
   }
 ];
 const noop = () => undefined;
-const noopTopic = (_topic: Topic) => undefined;
-const noopLibraryTopic = (_topic: Topic, _section: 'favorites' | 'history') => undefined;
-const noopUserReference = (_user: UserReference) => undefined;
-const noopUserProfile = (_user: UserProfile) => undefined;
+type ScreenProps = React.ComponentProps<typeof LibraryScreen>;
+const defaultActions = {
+  onClearHistory: noop,
+  onManageContentSources: noop,
+  onOpenTopic: noop,
+  onOpenUser: noop,
+  onRemove: noop,
+  onRemoveUser: noop
+};
+function removalSpies() {
+  return {
+    onClearHistory: jest.fn<ScreenProps['onClearHistory']>(),
+    onRemove: jest.fn<ScreenProps['onRemove']>(),
+    onRemoveUser: jest.fn<ScreenProps['onRemoveUser']>()
+  };
+}
 const allTestSources: readonly Source[] = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'];
 
 function LibraryHarness({
@@ -173,13 +185,8 @@ function LibraryHarness({
   followedUsers: libraryUsers = followedUsers,
   favoriteRecords = records,
   historyRecords = records,
-  onClearHistory = noop,
-  onManageContentSources = noop,
-  onOpenTopic = noopTopic,
-  onOpenUser = noopUserReference,
-  onRemove = noopLibraryTopic,
-  onRemoveUser = noopUserProfile
-}: {
+  ...actions
+}: Partial<Pick<ScreenProps, keyof typeof defaultActions>> & {
   active?: boolean;
   initialTab?: LibraryTab;
   loaded?: boolean;
@@ -188,12 +195,6 @@ function LibraryHarness({
   followedUsers?: FollowedUserRecord[];
   favoriteRecords?: TopicRecord[];
   historyRecords?: TopicRecord[];
-  onClearHistory?: () => void;
-  onManageContentSources?: () => void;
-  onOpenTopic?: (topic: Topic) => void;
-  onOpenUser?: (user: UserReference) => void;
-  onRemove?: (topic: Topic, section: 'favorites' | 'history') => void;
-  onRemoveUser?: (user: UserProfile) => void;
 } = {}) {
   const [libraryTab, setLibraryTab] = useState<LibraryTab>(initialTab);
   const [filters, setFilters] = useState(allLibraryFilters);
@@ -226,12 +227,8 @@ function LibraryHarness({
         libraryTab={libraryTab}
         loaded={loaded}
         topicStateIndex={topicStateIndex}
-        onClearHistory={onClearHistory}
-        onManageContentSources={onManageContentSources}
-        onOpenTopic={onOpenTopic}
-        onOpenUser={onOpenUser}
-        onRemove={onRemove}
-        onRemoveUser={onRemoveUser}
+        {...defaultActions}
+        {...actions}
         onTabChange={(tab) => {
           setFilters(allLibraryFilters);
           setLibraryTab(tab);
@@ -239,6 +236,27 @@ function LibraryHarness({
       />
     </View>
   );
+}
+
+type LibraryView = Awaited<ReturnType<typeof render>>;
+function sourceButtons(view: LibraryView) {
+  return view
+    .getAllByRole('button')
+    .map((button) => button.props.testID)
+    .filter((testID) => String(testID).startsWith('library-source-'));
+}
+
+async function openUnmeasuredMenu() {
+  const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+  jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
+  const view = await render(<LibraryHarness />);
+  await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
+  return { view, measurements };
+}
+
+async function selectV2exQuestions(view: LibraryView) {
+  await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
+  await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
 }
 
 afterEach(() => {
@@ -348,10 +366,7 @@ describe('Library presentation', () => {
   });
 
   it('shows the category menu only after its current anchor has been measured', async () => {
-    const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
-    jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
-    const view = await render(<LibraryHarness />);
-    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
+    const { view, measurements } = await openUnmeasuredMenu();
 
     expect(measurements).toHaveLength(1);
     expect(view.queryByLabelText('关闭分类菜单')).toBeNull();
@@ -389,10 +404,7 @@ describe('Library presentation', () => {
   it.each(['source', 'tab', 'inactive'] as const)(
     'ignores a delayed category measurement after the %s changes',
     async (change) => {
-      const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
-      jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
-      const view = await render(<LibraryHarness />);
-      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
+      const { view, measurements } = await openUnmeasuredMenu();
 
       if (change === 'source') await fireEvent.press(view.getByTestId('library-source-linuxdo'));
       else if (change === 'tab') await fireEvent.press(view.getByTestId('library-tab-history'));
@@ -406,11 +418,7 @@ describe('Library presentation', () => {
   );
 
   it('keeps the current menu placement when an earlier measurement finishes last', async () => {
-    const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
-    jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
-    const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    const { view, measurements } = await openUnmeasuredMenu();
     await fireEvent.press(view.getByTestId('library-source-linuxdo'));
     await fireEvent.press(view.getByTestId('library-category-menu-button'));
     expect(measurements).toHaveLength(2);
@@ -426,12 +434,7 @@ describe('Library presentation', () => {
   it('renders supplied collection pages and source rails in user order', async () => {
     const view = await render(<LibraryHarness enabledSources={['linuxdo']} favoriteRecords={[records[2]]} />);
 
-    expect(
-      view
-        .getAllByRole('button')
-        .map((button) => button.props.testID)
-        .filter((testID) => String(testID).startsWith('library-source-'))
-    ).toEqual(['library-source-all', 'library-source-linuxdo']);
+    expect(sourceButtons(view)).toEqual(['library-source-all', 'library-source-linuxdo']);
     expect(view.queryByText('V2EX 问答主题')).toBeNull();
     expect(view.getByText('linux.do 开发主题')).toBeTruthy();
 
@@ -447,43 +450,19 @@ describe('Library presentation', () => {
   });
 
   it('reorders the rail without changing selection, category or local data actions', async () => {
-    const onClearHistory = jest.fn();
-    const onRemove = jest.fn<(topic: Topic, section: 'favorites' | 'history') => void>();
-    const onRemoveUser = jest.fn<(user: UserProfile) => void>();
-    const view = await render(
-      <LibraryHarness
-        enabledSources={['v2ex', 'linuxdo']}
-        onClearHistory={onClearHistory}
-        onRemove={onRemove}
-        onRemoveUser={onRemoveUser}
-      />
-    );
-    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
-
-    await view.rerender(
-      <LibraryHarness
-        enabledSources={['linuxdo', 'v2ex']}
-        onClearHistory={onClearHistory}
-        onRemove={onRemove}
-        onRemoveUser={onRemoveUser}
-      />
-    );
+    const actions = removalSpies();
+    const view = await render(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} {...actions} />);
+    await selectV2exQuestions(view);
+    await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} {...actions} />);
     expect(view.getByTestId('library-source-v2ex').props.accessibilityState.selected).toBe(true);
     expect(view.getByLabelText('分类：问与答')).toBeTruthy();
-    expect(
-      view
-        .getAllByRole('button')
-        .map((button) => button.props.testID)
-        .filter((testID) => String(testID).startsWith('library-source-'))
-    ).toEqual(['library-source-all', 'library-source-linuxdo', 'library-source-v2ex']);
-    expectNoCalls({ onClearHistory, onRemove, onRemoveUser });
+    expect(sourceButtons(view)).toEqual(['library-source-all', 'library-source-linuxdo', 'library-source-v2ex']);
+    expectNoCalls(actions);
   });
 
   it('resets unavailable source and category controls without restoring stale selections', async () => {
     const view = await render(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} />);
-    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
+    await selectV2exQuestions(view);
     expect(view.getByLabelText('分类：问与答')).toBeTruthy();
 
     await view.rerender(<LibraryHarness enabledSources={['linuxdo']} favoriteRecords={[records[2]]} />);
@@ -498,29 +477,20 @@ describe('Library presentation', () => {
   });
 
   it('shows management guidance with no destructive action when every source is disabled', async () => {
-    const onClearHistory = jest.fn();
+    const actions = removalSpies();
     const onManageContentSources = jest.fn();
-    const onRemove = jest.fn<(topic: Topic) => void>();
-    const onRemoveUser = jest.fn<(user: UserProfile) => void>();
     const view = await render(
       <LibraryHarness
         enabledSources={[]}
         favoriteRecords={[]}
         followedUsers={[]}
         historyRecords={[]}
-        onClearHistory={onClearHistory}
+        {...actions}
         onManageContentSources={onManageContentSources}
-        onRemove={onRemove}
-        onRemoveUser={onRemoveUser}
       />
     );
 
-    expect(
-      view
-        .getAllByRole('button')
-        .map((button) => button.props.testID)
-        .filter((testID) => String(testID).startsWith('library-source-'))
-    ).toEqual(['library-source-all']);
+    expect(sourceButtons(view)).toEqual(['library-source-all']);
     expect(view.getByText('尚未启用内容源')).toBeTruthy();
     expect(view.getByTestId('recoverable-empty-state')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('管理内容源'));
@@ -530,7 +500,7 @@ describe('Library presentation', () => {
     await fireEvent.press(view.getByTestId('library-tab-history'));
     expect(view.getByText('尚未启用内容源')).toBeTruthy();
     expect(view.queryByLabelText('清空历史')).toBeNull();
-    expectNoCalls({ onClearHistory, onRemove, onRemoveUser });
+    expectNoCalls(actions);
   });
 
   it('gives each tab one stable viewport while Library stays focused', async () => {
@@ -560,22 +530,14 @@ describe('Library presentation', () => {
   it('retains each populated dataset item array across tab switches', async () => {
     mockFlashListRenders.length = 0;
     const view = await render(<LibraryHarness />);
-    const firstFavoriteData = mockFlashListRenders.find(
-      (renderState) => renderState.testID === 'library-favorites-ready'
-    )?.data;
-
+    const dataFor = (tab: LibraryTab) =>
+      mockFlashListRenders.filter((frame) => frame.testID === `library-${tab}-ready`);
+    const firstFavoriteData = dataFor('favorites')[0]?.data;
     await fireEvent.press(view.getByTestId('library-tab-history'));
-    const firstHistoryData = mockFlashListRenders.find(
-      (renderState) => renderState.testID === 'library-history-ready'
-    )?.data;
+    const firstHistoryData = dataFor('history')[0]?.data;
     await pressTestIds(view, 'library-tab-favorites', 'library-tab-history');
-
-    expect(
-      mockFlashListRenders.filter((renderState) => renderState.testID === 'library-favorites-ready').at(-1)?.data
-    ).toBe(firstFavoriteData);
-    expect(
-      mockFlashListRenders.filter((renderState) => renderState.testID === 'library-history-ready').at(-1)?.data
-    ).toBe(firstHistoryData);
+    expect(dataFor('favorites').at(-1)?.data).toBe(firstFavoriteData);
+    expect(dataFor('history').at(-1)?.data).toBe(firstHistoryData);
   });
 
   it('changes viewport visibility without reordering or rendering any populated FlashList again', async () => {
@@ -658,8 +620,7 @@ describe('Library presentation', () => {
 
   it('enters the next tab with source and category filters already reset', async () => {
     const view = await render(<LibraryHarness />);
-    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
+    await selectV2exQuestions(view);
     mockFlashListRenders.length = 0;
 
     await fireEvent.press(view.getByTestId('library-tab-history'));
@@ -694,8 +655,7 @@ describe('Library presentation', () => {
 
   it('leaves filters and position unchanged when the selected tab is pressed again', async () => {
     const view = await render(<LibraryHarness favoriteRecords={[records[0]]} />);
-    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
-    await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
+    await selectV2exQuestions(view);
     mockFlashListScrollToOffset.mockClear();
 
     await fireEvent.press(view.getByTestId('library-tab-favorites'));
@@ -930,18 +890,10 @@ describe('Library presentation', () => {
   });
 
   it('applies single-item history and follow removals without opening the row', async () => {
-    const onOpenTopic = jest.fn<(topic: Topic) => void>();
-    const onOpenUser = jest.fn<(user: UserReference) => void>();
-    const onRemove = jest.fn<(topic: Topic, section: 'favorites' | 'history') => void>();
-    const onRemoveUser = jest.fn<(user: UserProfile) => void>();
-    const view = await render(
-      <LibraryHarness
-        onOpenTopic={onOpenTopic}
-        onOpenUser={onOpenUser}
-        onRemove={onRemove}
-        onRemoveUser={onRemoveUser}
-      />
-    );
+    const onOpenTopic = jest.fn<ScreenProps['onOpenTopic']>();
+    const onOpenUser = jest.fn<ScreenProps['onOpenUser']>();
+    const { onRemove, onRemoveUser } = removalSpies();
+    const view = await render(<LibraryHarness {...{ onOpenTopic, onOpenUser, onRemove, onRemoveUser }} />);
 
     await fireEvent.press(view.getByTestId('library-tab-history'));
     await fireEvent.press(view.getAllByLabelText('删除')[0]);

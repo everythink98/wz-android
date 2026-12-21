@@ -1,3 +1,5 @@
+import { androidInputs, assertSameInputs, recordAndroidArtifact } from './android-artifact.mjs';
+import { requireSmokeReplays } from './replay-selection.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -25,6 +27,7 @@ import {
   listDependencyPatches,
   parseJavaVersionOutput,
   releaseEnvironment,
+  releaseVerification,
   resolveReleaseKeystorePath,
   restorePackageJsonAfterPrebuild,
   runReleaseBuildStages,
@@ -213,12 +216,12 @@ function writeReleaseManifest(
   directory,
   { buildId, sha256, signerSha256, gitSha, packageLockSha256, npmVersion, javaVersion, gradleVersion, builtAbis }
 ) {
-  const defaultReplayDirectory = path.join(rootDir, 'tests', 'device');
-  const replayDirectory = path.resolve(rootDir, releaseOptions['replay-directory'] || defaultReplayDirectory);
   const manifest = {
     buildId,
     apkName: releaseApkName(releaseAbi),
     sha256,
+    artifact: { ...origin, purpose: 'release', sha256 },
+    smokeArtifact: smokeIdentity,
     packageName: appConfig.expo.android.package,
     versionName: appConfig.expo.version,
     versionCode: appConfig.expo.android.versionCode,
@@ -230,8 +233,8 @@ function writeReleaseManifest(
     javaVersion,
     gradleVersion,
     builtAbis,
-    verificationScope:
-      releaseOptions['skip-verify'] || path.relative(defaultReplayDirectory, replayDirectory) ? 'targeted' : 'full'
+    verification,
+    verificationScope: verification.offline === 'verify' && verification.replay === 'tests/device' ? 'full' : 'targeted'
   };
   writeFileSync(path.join(directory, releaseManifestFileName), `${JSON.stringify(manifest, null, 2)}\n`);
 }
@@ -251,6 +254,7 @@ function publishRelease({ buildId, delivery, symbols, smokeApk, sharedSmoke }) {
       renameSync(source, target);
       moved.push([source, target]);
     }
+    recordAndroidArtifact(sharedSmoke, smokeIdentity);
     renameSync(smokeApk, sharedSmoke);
     return published;
   } catch (error) {
@@ -380,7 +384,10 @@ verifySmokeEnv(releaseEnv);
 const smokeApkAbi = requestedSmokeApkAbi(releaseEnv.WZ_ANDROID_SMOKE_ABI);
 const releaseApkAbis = [...new Set([releaseAbi, smokeApkAbi])];
 
-if (releaseOptions['skip-verify']) {
+const verification = releaseVerification(rootDir, releaseOptions);
+requireSmokeReplays(rootDir, releaseOptions['replay-directory']);
+const inputs = androidInputs(rootDir);
+if (verification.offline !== 'verify') {
   console.log('Explicit --skip-verify: using separately completed targeted regression; full verify is not run.');
   run('npm', ['test', '--', 'tests/tooling/patch-artifacts.test.ts']);
   run('npm', ['run', 'build:composer']);
@@ -446,6 +453,10 @@ const sharedSmoke = sharedSmokeApkPath(rootDir, smokeApkAbi);
 const smokeApkPath = path.join(staging, path.basename(sharedSmoke));
 signDevelopmentSmokeApk(smoke.snapshot, smokeApkPath, apkSignerJar);
 const smokeSha256 = fileSha256(smokeApkPath);
+const origin = { ...inputs, buildId, revision: gitSha, dirty: false };
+const smokeIdentity = { ...origin, purpose: 'smoke', sha256: smokeSha256 };
+assertSameInputs(inputs, androidInputs(rootDir));
+recordAndroidArtifact(smokeApkPath, smokeIdentity);
 verifyReleaseApk(smokeApkPath, apkSignerJar, smokeApkAbi);
 const smokeSignerSha256 = verifyReleaseApkSignature(smokeApkPath, apkSignerJar);
 if (smokeSignerSha256 === expectedReleaseSignerSha256) {
@@ -487,6 +498,7 @@ writeReleaseManifest(delivery, {
   builtAbis: releaseApkAbis
 });
 verifyStagedApks();
+assertSameInputs(inputs, androidInputs(rootDir));
 const published = publishRelease({
   buildId,
   delivery,
@@ -496,4 +508,5 @@ const published = publishRelease({
 });
 console.log(`release APK: ${path.join(published, releaseApkName(releaseAbi))}`);
 console.log(`release manifest: ${path.join(published, releaseManifestFileName)}`);
+console.log('[release:android] PASS', verification);
 console.log(`release APK SHA-256: ${release.sha256}`);

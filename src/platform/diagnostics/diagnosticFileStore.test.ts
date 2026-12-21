@@ -193,6 +193,8 @@ import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnos
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 it('retains socket failure categories and actual request budgets without exporting exception text', async () => {
+  const budgets = { connectTimeoutMs: 0, readTimeoutMs: 15000, writeTimeoutMs: 20000, callTimeoutMs: 0 };
+  const reset = { callId: 'abc123', socketFailure: 'reset', socketErrno: 'ECONNRESET' };
   const lines = await readNativeReadNetworkDiagnosticLines({
     readNetworkDiagnosticEvents: async () => [
       {
@@ -200,18 +202,13 @@ it('retains socket failure categories and actual request budgets without exporti
         operation: 'request',
         phase: 'request-config',
         callId: 'abc123',
-        connectTimeoutMs: 0,
-        readTimeoutMs: 15000,
-        writeTimeoutMs: 20000,
-        callTimeoutMs: 0
+        ...budgets
       },
       {
         timeMs: 1001,
         operation: 'request',
         phase: 'connect-failed',
-        callId: 'abc123',
-        socketFailure: 'reset',
-        socketErrno: 'ECONNRESET',
+        ...reset,
         message: 'PRIVATE_HOST_AND_TOKEN'
       },
       {
@@ -232,23 +229,9 @@ it('retains socket failure categories and actual request budgets without exporti
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   expect(events).toHaveLength(3);
-  expect(events[0]).toMatchObject({
-    nativePhase: 'request-config',
-    callId: 'abc123',
-    connectTimeoutMs: 0,
-    readTimeoutMs: 15000,
-    writeTimeoutMs: 20000,
-    callTimeoutMs: 0
-  });
-  expect(events[1]).toMatchObject({ callId: 'abc123', socketFailure: 'reset', socketErrno: 'ECONNRESET' });
-  for (const key of [
-    'socketFailure',
-    'socketErrno',
-    'connectTimeoutMs',
-    'readTimeoutMs',
-    'writeTimeoutMs',
-    'callTimeoutMs'
-  ])
+  expect(events[0]).toMatchObject({ nativePhase: 'request-config', callId: 'abc123', ...budgets });
+  expect(events[1]).toMatchObject(reset);
+  for (const key of ['socketFailure', 'socketErrno', ...Object.keys(budgets)])
     expect(events[2]).not.toHaveProperty(key);
   expect(lines).not.toContain('PRIVATE_HOST_AND_TOKEN');
 });
@@ -294,6 +277,10 @@ function installJournal(options: Pick<NativeJournal, 'snapshot'> & Partial<Nativ
     persistCrashSync: () => true,
     ...options
   };
+}
+
+function exportedCoverage(index = 0) {
+  return JSON.parse(boundary.shared.at(index)!.content.split('\n')[1]);
 }
 
 function exportedEvents() {
@@ -415,7 +402,7 @@ describe('diagnostic file store', () => {
       expect(completed).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(completed).toHaveBeenCalledOnce();
-      expect(JSON.parse(boundary.shared[0].content.split('\n')[1])).toMatchObject({
+      expect(exportedCoverage()).toMatchObject({
         journalStatus: 'failed',
         legacyNativeStatus: 'timeout'
       });
@@ -446,7 +433,7 @@ describe('diagnostic file store', () => {
       await vi.advanceTimersByTimeAsync(5_001);
       expect(completed).toHaveBeenCalledOnce();
       expect(boundary.shared[0].content).toContain('"sequence":"buffered-local-stage"');
-      expect(JSON.parse(boundary.shared[0].content.split('\n')[1])).toMatchObject({
+      expect(exportedCoverage()).toMatchObject({
         legacyReadFailures: 1,
         sources: { legacyCurrent: { status: 'timeout' } }
       });
@@ -507,7 +494,7 @@ describe('diagnostic file store', () => {
         'timeout',
         'timeout'
       ]);
-      const coverage = JSON.parse(boundary.shared[0].content.split('\n')[1]);
+      const coverage = exportedCoverage();
       expect(coverage.droppedCount).toBeGreaterThan(0);
       expect(coverage.writeFailureCount).toBeGreaterThan(0);
       expect(appendBatch).toHaveBeenCalledTimes(1);
@@ -522,7 +509,7 @@ describe('diagnostic file store', () => {
       expect(appendBatch).toHaveBeenCalledTimes(2);
       expect(appendBatch.mock.calls[1][0]).toContain('"sequence":91828');
       await exportDiagnosticLog(metadata);
-      expect(JSON.parse(boundary.shared.at(-1)!.content.split('\n')[1]).writerStatus).toBe('settled');
+      expect(exportedCoverage(-1).writerStatus).toBe('settled');
     } finally {
       appendBatch.mockImplementation(async () => undefined);
       releases.splice(0).forEach((release) => release());
@@ -540,7 +527,7 @@ describe('diagnostic file store', () => {
       appendBatch,
       snapshot: async () => ({ health: { available: true } })
     });
-    const coverage = () => JSON.parse(boundary.shared.at(-1)!.content.split('\n')[1]);
+    const coverage = () => exportedCoverage(-1);
     const exporting: Promise<void>[] = [];
     const getter = vi.spyOn(NativeModules, 'DiagnosticsModule', 'get');
     try {
@@ -609,7 +596,7 @@ describe('diagnostic file store', () => {
       await vi.advanceTimersByTimeAsync(5_001);
       expect(completed).toHaveBeenCalledOnce();
       expect(boundary.shared[0]?.content).toContain('"sequence":"pending-stage"');
-      const coverage = JSON.parse(boundary.shared[0].content.split('\n')[1]);
+      const coverage = exportedCoverage();
       expect(coverage).toMatchObject({ writerStatus: 'timeout', journalStatus: 'timeout' });
       appendDiagnosticEvent({ ...fileEvent, sequence: 'queued-after-export' });
       snapshot.resolve({ jsLines: '{"sequence":"late-snapshot"}', health: { available: true } });
@@ -938,8 +925,8 @@ describe('diagnostic file store', () => {
     });
 
     expect(boundary.shared).toHaveLength(1);
-    const lines = boundary.shared[0].content.trim().split('\n');
-    expect(JSON.parse(lines[0])).toEqual(
+    const [header, coverage, summary, ...events] = exportedEvents();
+    expect(header).toEqual(
       expect.objectContaining({
         androidApiLevel: 35,
         appVersion: '1.3.54',
@@ -949,9 +936,9 @@ describe('diagnostic file store', () => {
         type: 'diagnostic-metadata'
       })
     );
-    expect(JSON.parse(lines[1])).toMatchObject({ type: 'diagnostic-coverage', journalStatus: 'unavailable' });
-    expect(JSON.parse(lines[2])).toMatchObject({ type: 'diagnostic-account-summary', lastCheckResult: 'unknown' });
-    expect(lines.slice(3).map((line) => JSON.parse(line))).toEqual(
+    expect(coverage).toMatchObject({ type: 'diagnostic-coverage', journalStatus: 'unavailable' });
+    expect(summary).toMatchObject({ type: 'diagnostic-account-summary', lastCheckResult: 'unknown' });
+    expect(events).toEqual(
       [1, 2].map((sequence) => ({
         ...fileEvent,
         sequence,
@@ -1099,6 +1086,8 @@ describe('diagnostic file store', () => {
 
   it('exports allowlisted native runtime phases without network secrets', async () => {
     const secret = 'NATIVE_RUNTIME_SECRET_91827';
+    const rotation = { operation: 'rotate-read-runtime', traceIdentity: 'trace-42', source: 'linuxdo' };
+    const transition = { ...rotation, previousGeneration: 3, generation: 4 };
     const connectionPhases = [
       'request-headers-start',
       'request-headers-end',
@@ -1119,12 +1108,8 @@ describe('diagnostic file store', () => {
     }
     boundary.nativeEvents.push({
       timeMs: 1_786_199_367_265,
-      operation: 'rotate-read-runtime',
-      phase: 'intent',
-      traceIdentity: 'trace-42',
-      source: 'linuxdo',
-      previousGeneration: 3,
-      generation: 4
+      ...transition,
+      phase: 'intent'
     });
     boundary.nativeEvents.push({
       timeMs: 1_786_199_367_267,
@@ -1164,12 +1149,8 @@ describe('diagnostic file store', () => {
     }
     boundary.nativeEvents.push({
       timeMs: 1_786_199_367_268,
-      operation: 'rotate-read-runtime',
+      ...transition,
       phase: 'publish',
-      traceIdentity: 'trace-42',
-      source: 'linuxdo',
-      previousGeneration: 3,
-      generation: 4,
       dispatcherId: '6f7081',
       forumPoolId: '708192',
       mediaPoolId: '8192a3',
@@ -1177,10 +1158,8 @@ describe('diagnostic file store', () => {
     });
     boundary.nativeEvents.push({
       timeMs: 1_786_199_367_269,
-      operation: 'rotate-read-runtime',
+      ...rotation,
       phase: 'drain',
-      traceIdentity: 'trace-42',
-      source: 'linuxdo',
       generation: 3,
       queuedCount: 0,
       runningCount: 0,
@@ -1189,35 +1168,17 @@ describe('diagnostic file store', () => {
     });
     boundary.nativeEvents.push({
       timeMs: 1_786_199_367_270,
-      operation: 'rotate-read-runtime',
+      ...transition,
       phase: 'finish',
-      traceIdentity: 'trace-42',
-      source: 'linuxdo',
-      previousGeneration: 3,
-      generation: 4,
       outcome: 'retired'
     });
-    boundary.nativeEvents.push({
-      timeMs: 1_786_199_367_271,
-      operation: 'cookie-response',
-      phase: 'finish',
-      source: 'linuxdo',
-      traceId: 'trace-42',
+    const cookieEvidence = {
       cookieCount: 2,
-      cookieRevision: 7,
       cookieResult: 'applied',
-      cookieEpoch: 3,
       requestCookieEpoch: 2,
-      cookieWriteSequence: 5,
       cookieKind: 'login',
       cookieAction: 'delete',
-      cookieLifetime: 'expired',
-      cookieAccepted: 'accepted',
       hasLoginCookie: false,
-      cookie: secret,
-      cookieHash: secret,
-      cfClearanceHash: '1234abcd',
-      cfClearanceValues: [secret],
       cookieEndpoint: 'site-config',
       loginCookieCount: 2,
       storedLoginCookieCount: 1,
@@ -1234,7 +1195,24 @@ describe('diagnostic file store', () => {
       cfClearanceUnpartitionedCount: 2,
       cfClearanceInfoResult: 'success',
       didCfClearanceChange: true,
-      userAgentHash: '0123abcd',
+      userAgentHash: '0123abcd'
+    };
+    boundary.nativeEvents.push({
+      timeMs: 1_786_199_367_271,
+      operation: 'cookie-response',
+      phase: 'finish',
+      source: 'linuxdo',
+      traceId: 'trace-42',
+      ...cookieEvidence,
+      cookieRevision: 7,
+      cookieEpoch: 3,
+      cookieWriteSequence: 5,
+      cookieLifetime: 'expired',
+      cookieAccepted: 'accepted',
+      cookie: secret,
+      cookieHash: secret,
+      cfClearanceHash: '1234abcd',
+      cfClearanceValues: [secret],
       headers: { 'Set-Cookie': secret },
       url: `https://linux.do/private?${secret}`
     });
@@ -1253,34 +1231,11 @@ describe('diagnostic file store', () => {
       exported,
       '"nativePhase":"connection-acquired"',
       '"operation":"cookie-response"',
-      '"cookieCount":2',
-      '"cookieResult":"applied"',
-      '"cookieKind":"login"',
-      '"cookieAction":"delete"',
-      '"hasLoginCookie":false',
-      '"requestCookieEpoch":2',
       '"checkedInCurrentProcess":false'
     );
     expectExcludes(exported, 'cookieHash', 'cfClearanceHash');
     expectIncludes(
       exported,
-      '"cookieEndpoint":"site-config"',
-      '"loginCookieCount":2',
-      '"storedLoginCookieCount":1',
-      '"isLoginCookieCurrent":false',
-      '"hasCfClearance":true',
-      '"hasDiscoursePresent":false',
-      '"hasStoredCfClearance":true',
-      '"isCfClearanceCurrent":false',
-      '"cfClearanceCount":3',
-      '"storedCfClearanceCount":2',
-      '"cfClearanceDistinctCount":2',
-      '"storedCfClearanceDistinctCount":1',
-      '"cfClearancePartitionedCount":1',
-      '"cfClearanceUnpartitionedCount":2',
-      '"cfClearanceInfoResult":"success"',
-      '"didCfClearanceChange":true',
-      '"userAgentHash":"0123abcd"',
       '"traceId":"trace-43"',
       '"appSessionId":"session-native-91827"',
       '"mediaRef":"media-43"',
@@ -1292,15 +1247,15 @@ describe('diagnostic file store', () => {
       '"forumPoolId":"708192"',
       '"mediaPoolId":"8192a3"'
     );
-    const exportedEvents = exported
-      .trim()
-      .split('\n')
-      .slice(1)
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    const rotationEvents = exportedEvents.filter((event) => event.operation === 'rotate-read-runtime');
-    expect(
-      exportedEvents.flatMap((event) => event.socketLocalPort ?? []).sort((a, b) => Number(a) - Number(b))
-    ).toEqual([1, 41022, 65535]);
+    const events = exportedEvents().slice(1);
+    expect(events.find((event) => event.operation === 'cookie-response')).toMatchObject(cookieEvidence);
+    for (const [name, value] of Object.entries(cookieEvidence)) {
+      expect(exported).toContain(JSON.stringify(name) + ':' + JSON.stringify(value));
+    }
+    const rotationEvents = events.filter((event) => event.operation === 'rotate-read-runtime');
+    expect(events.flatMap((event) => event.socketLocalPort ?? []).sort((a, b) => Number(a) - Number(b))).toEqual([
+      1, 41022, 65535
+    ]);
     expect(rotationEvents.map((event) => event.phase)).toEqual(['intent', 'apply', 'apply', 'finish']);
     expect(new Set(rotationEvents.map((event) => event.traceId))).toEqual(new Set(['trace-42']));
     expect(rotationEvents.filter((event) => event.phase === 'finish')).toHaveLength(1);

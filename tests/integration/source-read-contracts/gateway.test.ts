@@ -1,9 +1,16 @@
+import { inactiveReadingDependencies } from '../../helpers/reading';
+import { aggregateQueryPlan } from '../../helpers/readPlans';
 import { nodeSeekComment, encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../helpers/nodeSeekPayload';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { htmlResponse, jsonResponse } from '../../helpers/jsonResponse';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { initialForumSessionEpochs as scope } from '@/platform/query/sessionEpochs';
+import { removeDeletedYaohuoTopic } from '@/platform/query/topicViews';
+import * as v2exReader from '@/sources/v2ex/reader';
 import { getFeed } from '@/sources/feedRead';
-import type { Fetcher } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
 import { registerForumReadResponseEvidence, runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
 import { loadLinuxDoInteractionConfig } from '@/sources/linuxdo/interactionConfig';
@@ -69,6 +76,10 @@ function linuxDoFallback(
 
 function readGateway(fetcher: Fetcher) {
   return createReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
     anonymousFetcher: fetcher,
     fetcher,
     linuxDoUserAgent: () => 'LinuxDo UA',
@@ -139,14 +150,8 @@ function pollTopicPayload(postId: number, title: string) {
   });
 }
 
-async function withFakeTimers(run: () => Promise<void>) {
-  vi.useFakeTimers();
-  try {
-    await run();
-  } finally {
-    vi.clearAllTimers();
-    vi.useRealTimers();
-  }
+function linuxDoAccountFallback(webViewFetcher: Fetcher, recoverReadChannel: () => Promise<unknown>) {
+  return linuxDoFallback(failedDirectFetcher(), webViewFetcher, { recoverReadChannel });
 }
 
 function callArg<T = string>(mock: { mock: { calls: unknown[][] } }, callIndex = 0, argIndex = 0) {
@@ -168,6 +173,54 @@ function readAccountWith(
     signal: new AbortController().signal
   });
 }
+
+it.each([3, 4])(
+  'does not restore a deleted Yaohuo topic from %i original entries on the next aggregate page (WRITE-07)',
+  async (count) => {
+    const list = Array.from(
+      { length: count },
+      (_, index) =>
+        `<div class="listdata"><a href="/bbs-${index + 1}.html">topic ${index + 1}</a>/alice/阅1/05-20 10:0${index}</div>`
+    ).join('');
+    const options = {
+      source: 'all',
+      includedSources: ['yaohuo', 'v2ex'],
+      limit: 2,
+      fetcher: vi.fn(async (url: string) => {
+        if (!url.includes('book_list.aspx')) throw new Error('Unexpected request');
+        return new Response(list);
+      })
+    } as const;
+    const client = new QueryClient();
+    const key = forumQueryKeys.feed(aggregateQueryPlan('feed'));
+    const adapter = vi.spyOn(v2exReader, 'getV2exFeed').mockResolvedValue({ items: [], errors: {}, hasMore: false });
+    try {
+      const first = await getFeed(options);
+      expect(first.items).toHaveLength(2);
+      const next = { ...options, page: first.nextPage!, cursor: first.nextCursor! };
+      const before = await getFeed(next);
+      expect(before.items).toHaveLength(count - 2);
+      const [deleted, ...others] = before.items;
+      const data = { pages: [first], pageParams: [{ page: 1 }] };
+      client.setQueryData(key, data);
+      removeDeletedYaohuoTopic(client, { sessionEpoch: scope.yaohuo, topicId: deleted.id, authorId: '7' });
+      const page = client.getQueryData<typeof data>(key)!.pages[0];
+      expect(page.items).toEqual(first.items);
+      if (others.length) {
+        const after = await getFeed({ ...options, page: page.nextPage!, cursor: page.nextCursor! });
+        expect(after.items).toEqual(others);
+      } else {
+        expect(page.hasMore).toBe(false);
+        expect(page.nextPage).toBeNull();
+        expect(page.nextCursor).toBeFalsy();
+      }
+      expect(options.fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      adapter.mockRestore();
+      client.clear();
+    }
+  }
+);
 
 describe('Android local sources', () => {
   it.each(['interaction', 'creation', 'edit', 'node-edit', 'credit', 'level'] as const)(
@@ -237,6 +290,10 @@ describe('Android local sources', () => {
   );
 
   afterEach(() => {
+    if (vi.isFakeTimers()) {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
     setDiagnosticWriter(null);
   });
 
@@ -280,7 +337,7 @@ describe('Android local sources', () => {
     ],
     ['explicit-null account bridge', '<meta name="nodeseekAccountState" content="anonymous">']
   ])('recognizes a NodeSeek guest from rendered %s', async (_source, content) => {
-    const normalFetcher = vi.fn(async () => html(nodeSeekListHtml(743010, 'Public topic')));
+    const normalFetcher = htmlFetcher(nodeSeekListHtml(743010, 'Public topic'));
     const webViewFetcher = htmlFetcher(content);
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
@@ -309,7 +366,7 @@ describe('Android local sources', () => {
   });
 
   it('uses normal fetch for NodeSeek when the HTML is already readable', async () => {
-    const normalFetcher = vi.fn(async () => html(nodeSeekDetailHtml(743010, 'NodeSeek normal detail', '正常正文')));
+    const normalFetcher = htmlFetcher(nodeSeekDetailHtml(743010, 'NodeSeek normal detail', '正常正文'));
     const webViewFetcher = htmlFetcher('<html>webview fallback should not be used</html>');
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
@@ -336,16 +393,14 @@ describe('Android local sources', () => {
   });
 
   it('uses normal fetch for readable NodeSeek lists that include challenge scripts', async () => {
-    const normalFetcher = vi.fn(async () =>
-      html(
-        nodeSeekListHtml(
-          743013,
-          'NodeSeek direct list row',
-          '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
-        )
+    const normalFetcher = htmlFetcher(
+      nodeSeekListHtml(
+        743013,
+        'NodeSeek direct list row',
+        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
       )
     );
-    const webViewFetcher = vi.fn(async () => html(nodeSeekListHtml(743014, 'NodeSeek WebView list row')));
+    const webViewFetcher = htmlFetcher(nodeSeekListHtml(743014, 'NodeSeek WebView list row'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await getFeed({ source: 'nodeseek', fetcher });
@@ -355,17 +410,15 @@ describe('Android local sources', () => {
   });
 
   it('uses normal fetch for readable NodeSeek details despite security titles and challenge scripts', async () => {
-    const normalFetcher = vi.fn(async () =>
-      html(
-        nodeSeekDetailHtml(
-          743015,
-          'NodeSeek direct detail',
-          '直接正文讨论“正在进行安全验证”提示',
-          '<title>NodeSeek | security check</title><div class="cf-turnstile"></div>'
-        )
+    const normalFetcher = htmlFetcher(
+      nodeSeekDetailHtml(
+        743015,
+        'NodeSeek direct detail',
+        '直接正文讨论“正在进行安全验证”提示',
+        '<title>NodeSeek | security check</title><div class="cf-turnstile"></div>'
       )
     );
-    const webViewFetcher = vi.fn(async () => html(nodeSeekDetailHtml(743015, 'NodeSeek WebView detail', '兜底正文')));
+    const webViewFetcher = htmlFetcher(nodeSeekDetailHtml(743015, 'NodeSeek WebView detail', '兜底正文'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const topic = await getTopic({ source: 'nodeseek', id: '743015', fetcher });
@@ -435,10 +488,8 @@ describe('Android local sources', () => {
       op: { name: 'alice' },
       comments: [nodeSeekComment(1, 'alice', '直接嵌入正文', { createdDate: '2026-05-21T00:00:00.000Z' })]
     });
-    const normalFetcher = vi.fn(async () => html(`<script>${directPayload}</script><div class="cf-turnstile"></div>`));
-    const webViewFetcher = vi.fn(async () =>
-      html(nodeSeekDetailHtml(743016, 'NodeSeek WebView embedded detail', '兜底正文'))
-    );
+    const normalFetcher = htmlFetcher(`<script>${directPayload}</script><div class="cf-turnstile"></div>`);
+    const webViewFetcher = htmlFetcher(nodeSeekDetailHtml(743016, 'NodeSeek WebView embedded detail', '兜底正文'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const decode = vi.spyOn(JSON, 'parse');
@@ -499,32 +550,29 @@ describe('Android local sources', () => {
   it.each(['timeout', 'cancel', 'body-error'] as const)(
     'settles a NodeSeek HTML body inspection on %s',
     async (reason) => {
-      await withFakeTimers(async () => {
-        const body = Promise.withResolvers<string>();
-        const response = htmlResponse('fixture');
-        const clone = new Response();
-        const read = vi.spyOn(clone, 'text').mockReturnValue(body.promise);
-        vi.spyOn(response, 'clone').mockReturnValue(clone);
-        const web = htmlFetcher('recovered');
-        const controller = new AbortController();
-        const fetcher = nodeSeekFallback(async () => response, web);
-        const operation = fetcher('https://www.nodeseek.com/post-1-1', { signal: controller.signal });
-        const check =
-          reason === 'cancel'
-            ? expect(operation).rejects.toThrow()
-            : expect(operation).resolves.toBeInstanceOf(Response);
-        try {
-          await vi.advanceTimersByTimeAsync(0);
-          expect(read).toHaveBeenCalledOnce();
-          if (reason === 'cancel') controller.abort();
-          else if (reason === 'body-error') body.reject(new Error('body read failed'));
-          else await vi.advanceTimersByTimeAsync(8_100);
-          await check;
-          expect(web).toHaveBeenCalledTimes(reason === 'cancel' ? 0 : 1);
-        } finally {
-          body.resolve('');
-        }
-      });
+      vi.useFakeTimers();
+      const body = Promise.withResolvers<string>();
+      const response = htmlResponse('fixture');
+      const clone = new Response();
+      const read = vi.spyOn(clone, 'text').mockReturnValue(body.promise);
+      vi.spyOn(response, 'clone').mockReturnValue(clone);
+      const web = htmlFetcher('recovered');
+      const controller = new AbortController();
+      const fetcher = nodeSeekFallback(async () => response, web);
+      const operation = fetcher('https://www.nodeseek.com/post-1-1', { signal: controller.signal });
+      const check =
+        reason === 'cancel' ? expect(operation).rejects.toThrow() : expect(operation).resolves.toBeInstanceOf(Response);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(read).toHaveBeenCalledOnce();
+        if (reason === 'cancel') controller.abort();
+        else if (reason === 'body-error') body.reject(new Error('body read failed'));
+        else await vi.advanceTimersByTimeAsync(8_100);
+        await check;
+        expect(web).toHaveBeenCalledTimes(reason === 'cancel' ? 0 : 1);
+      } finally {
+        body.resolve('');
+      }
     }
   );
 
@@ -616,13 +664,11 @@ describe('Android local sources', () => {
       expected: '普通文档'
     }
   ])('does not treat $label as a NodeSeek challenge page', async ({ expected, path, text }) => {
-    const normalFetcher = vi.fn(async () =>
-      html(`
+    const normalFetcher = htmlFetcher(`
       <html><body><article>
         ${text}
       </article></body></html>
-    `)
-    );
+    `);
     const webViewFetcher = htmlFetcher('<html>unexpected fallback</html>');
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
@@ -644,9 +690,7 @@ describe('Android local sources', () => {
               { status: 403 }
             )
       );
-      const webViewFetcher = vi.fn(async () =>
-        html(nodeSeekDetailHtml(743011, 'NodeSeek fallback detail', '兜底正文'))
-      );
+      const webViewFetcher = htmlFetcher(nodeSeekDetailHtml(743011, 'NodeSeek fallback detail', '兜底正文'));
       const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const topic = await getTopic({ source: 'nodeseek', id: '743011', fetcher });
@@ -672,32 +716,31 @@ describe('Android local sources', () => {
   );
 
   it('starts the caller timeout handoff when NodeSeek enters the WebView fallback', async () => {
-    await withFakeTimers(async () => {
-      const fallback = Promise.withResolvers<Response>();
-      const normalFetcher = vi.fn(async () => challengeResponse());
-      const webViewFetcher = vi.fn(() => fallback.promise);
-      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
+    vi.useFakeTimers();
+    const fallback = Promise.withResolvers<Response>();
+    const normalFetcher = vi.fn(async () => challengeResponse());
+    const webViewFetcher = vi.fn(() => fallback.promise);
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
-      const topicPromise = getTopic({ source: 'nodeseek', id: '743023', fetcher, timeoutMs: 100 });
-      let outcome: { topic?: Awaited<typeof topicPromise>; error?: unknown } | undefined;
-      void topicPromise.then(
-        (topic) => {
-          outcome = { topic };
-        },
-        (error) => {
-          outcome = { error };
-        }
-      );
+    const topicPromise = getTopic({ source: 'nodeseek', id: '743023', fetcher, timeoutMs: 100 });
+    let outcome: { topic?: Awaited<typeof topicPromise>; error?: unknown } | undefined;
+    void topicPromise.then(
+      (topic) => {
+        outcome = { topic };
+      },
+      (error) => {
+        outcome = { error };
+      }
+    );
 
-      await vi.advanceTimersByTimeAsync(200);
-      expect(webViewFetcher).toHaveBeenCalledTimes(1);
-      expect(outcome).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(webViewFetcher).toHaveBeenCalledTimes(1);
+    expect(outcome).toBeUndefined();
 
-      fallback.resolve(
-        html(nodeSeekDetailHtml(743023, 'NodeSeek queued fallback detail', 'fallback timeout starts after dispatch'))
-      );
-      await expect(topicPromise).resolves.toMatchObject({ title: 'NodeSeek queued fallback detail' });
-    });
+    fallback.resolve(
+      html(nodeSeekDetailHtml(743023, 'NodeSeek queued fallback detail', 'fallback timeout starts after dispatch'))
+    );
+    await expect(topicPromise).resolves.toMatchObject({ title: 'NodeSeek queued fallback detail' });
   });
 
   it('keeps NodeSeek direct and WebView fallback stages on the caller trace', async () => {
@@ -748,9 +791,7 @@ describe('Android local sources', () => {
       ]
     });
     const normalFetcher = vi.fn(async () => challengeResponse(JUST_A_MOMENT_TURNSTILE_HTML));
-    const webViewFetcher = vi.fn(async () =>
-      html(`<script id="temp-script" type="application/json">${payload}</script>`)
-    );
+    const webViewFetcher = htmlFetcher(`<script id="temp-script" type="application/json">${payload}</script>`);
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const replies = await getNodeSeekReplies('806638', {
@@ -773,78 +814,69 @@ describe('Android local sources', () => {
   });
 
   it('retries NodeSeek topic details through the WebView fallback when normal fetch stalls', async () => {
-    await withFakeTimers(async () => {
-      const normalFetcher = abortableHangingFetcher(() => Object.assign(new Error('aborted'), { name: 'AbortError' }));
-      const webViewFetcher = vi.fn(async () =>
-        html(nodeSeekDetailHtml(743012, 'NodeSeek slow fallback detail', '慢请求兜底正文'))
-      );
-      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
+    vi.useFakeTimers();
+    const normalFetcher = abortableHangingFetcher(() => Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    const webViewFetcher = htmlFetcher(nodeSeekDetailHtml(743012, 'NodeSeek slow fallback detail', '慢请求兜底正文'));
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
-      const topicPromise = getTopic({ source: 'nodeseek', id: '743012', fetcher });
-      await vi.advanceTimersByTimeAsync(8000);
-      const topic = await topicPromise;
+    const topicPromise = getTopic({ source: 'nodeseek', id: '743012', fetcher });
+    await vi.advanceTimersByTimeAsync(8000);
+    const topic = await topicPromise;
 
-      expect(topic.title).toBe('NodeSeek slow fallback detail');
-      expectCalledOnce({ normalFetcher, webViewFetcher });
-      expect(callArg(webViewFetcher)).toBe('https://www.nodeseek.com/post-743012-1');
-    });
+    expect(topic.title).toBe('NodeSeek slow fallback detail');
+    expectCalledOnce({ normalFetcher, webViewFetcher });
+    expect(callArg(webViewFetcher)).toBe('https://www.nodeseek.com/post-743012-1');
   });
 
   it('retries NodeSeek feed through the WebView fallback when normal fetch stalls', async () => {
-    await withFakeTimers(async () => {
-      const normalFetcher = vi.fn(() => new Promise<Response>(() => undefined));
-      const webViewFetcher = vi.fn(async () => html(nodeSeekListHtml(743018, 'NodeSeek slow fallback list row')));
-      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
+    vi.useFakeTimers();
+    const normalFetcher = vi.fn(() => new Promise<Response>(() => undefined));
+    const webViewFetcher = htmlFetcher(nodeSeekListHtml(743018, 'NodeSeek slow fallback list row'));
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
-      const feedPromise = getFeed({ source: 'nodeseek', fetcher });
-      await vi.advanceTimersByTimeAsync(8_000);
-      expect(webViewFetcher).toHaveBeenCalledTimes(1);
-      const feed = await feedPromise;
+    const feedPromise = getFeed({ source: 'nodeseek', fetcher });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(webViewFetcher).toHaveBeenCalledTimes(1);
+    const feed = await feedPromise;
 
-      expect(feed.items.map((item) => item.title)).toEqual(['NodeSeek slow fallback list row']);
-      expect(normalFetcher).toHaveBeenCalledTimes(1);
-      expect(callArg(webViewFetcher)).toBe('https://www.nodeseek.com/?sortBy=postTime');
-    });
+    expect(feed.items.map((item) => item.title)).toEqual(['NodeSeek slow fallback list row']);
+    expect(normalFetcher).toHaveBeenCalledTimes(1);
+    expect(callArg(webViewFetcher)).toBe('https://www.nodeseek.com/?sortBy=postTime');
   });
 
   it('recovers after the configured qualified fallback threshold and resets on direct success', async () => {
-    await withFakeTimers(async () => {
-      let directMode: 'hang' | 'success' = 'hang';
-      const feedHtml = nodeSeekListHtml(743018, 'qualified fallback row');
-      const defaultFetcher = vi.fn(() =>
-        directMode === 'success' ? Promise.resolve(html(feedHtml)) : new Promise<Response>(() => undefined)
-      );
-      const recoverReadChannel = recoverySpy(2);
-      const fetcher = nodeSeekFallback(
-        defaultFetcher,
-        vi.fn(async () => html(feedHtml)),
-        {
-          recoveryThreshold: 2,
-          recoverReadChannel
-        }
-      );
-      const gateway = readGateway(fetcher);
-
-      const firstFallback = gateway.getFeed({ source: 'nodeseek' });
-      await vi.advanceTimersByTimeAsync(8_000);
-      await expect(firstFallback).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
-      expect(recoverReadChannel).not.toHaveBeenCalled();
-
-      const secondFallback = gateway.getFeed({ source: 'nodeseek' });
-      await vi.advanceTimersByTimeAsync(8_000);
-      await expect(secondFallback).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
-      expect(recoverReadChannel).toHaveBeenCalledTimes(1);
-
-      directMode = 'success';
-      await expect(gateway.getFeed({ source: 'nodeseek' })).resolves.toMatchObject({
-        items: [expect.objectContaining({ source: 'nodeseek' })]
-      });
-      directMode = 'hang';
-      const afterReset = gateway.getFeed({ source: 'nodeseek' });
-      await vi.advanceTimersByTimeAsync(8_000);
-      await expect(afterReset).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
-      expect(recoverReadChannel).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    let directMode: 'hang' | 'success' = 'hang';
+    const feedHtml = nodeSeekListHtml(743018, 'qualified fallback row');
+    const defaultFetcher = vi.fn(() =>
+      directMode === 'success' ? Promise.resolve(html(feedHtml)) : new Promise<Response>(() => undefined)
+    );
+    const recoverReadChannel = recoverySpy(2);
+    const fetcher = nodeSeekFallback(defaultFetcher, htmlFetcher(feedHtml), {
+      recoveryThreshold: 2,
+      recoverReadChannel
     });
+    const gateway = readGateway(fetcher);
+
+    const firstFallback = gateway.getFeed({ source: 'nodeseek' });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(firstFallback).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
+    expect(recoverReadChannel).not.toHaveBeenCalled();
+
+    const secondFallback = gateway.getFeed({ source: 'nodeseek' });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(secondFallback).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
+    expect(recoverReadChannel).toHaveBeenCalledTimes(1);
+
+    directMode = 'success';
+    await expect(gateway.getFeed({ source: 'nodeseek' })).resolves.toMatchObject({
+      items: [expect.objectContaining({ source: 'nodeseek' })]
+    });
+    directMode = 'hang';
+    const afterReset = gateway.getFeed({ source: 'nodeseek' });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(afterReset).resolves.toMatchObject({ items: [expect.objectContaining({ source: 'nodeseek' })] });
+    expect(recoverReadChannel).toHaveBeenCalledTimes(1);
   });
 
   it.each(['succeeds', 'fails'])(
@@ -859,7 +891,7 @@ describe('Android local sources', () => {
           if (directMode === 'success') return html(feedHtml);
           throw new TypeError('Network request failed');
         }),
-        vi.fn(async () => html(feedHtml)),
+        htmlFetcher(feedHtml),
         { recoveryThreshold: 2, recoverReadChannel }
       );
       const gateway = readGateway(fetcher);
@@ -888,14 +920,10 @@ describe('Android local sources', () => {
   );
 
   function recoveryGateway(recoverReadChannel: () => Promise<unknown>) {
-    const fetcher = nodeSeekFallback(
-      failedDirectFetcher(),
-      vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
-      {
-        recoveryThreshold: 2,
-        recoverReadChannel
-      }
-    );
+    const fetcher = nodeSeekFallback(failedDirectFetcher(), htmlFetcher(`<script>${nodeSeekPayload}</script>`), {
+      recoveryThreshold: 2,
+      recoverReadChannel
+    });
     return readGateway(fetcher);
   }
 
@@ -941,11 +969,10 @@ describe('Android local sources', () => {
 
   it('preserves a successful WebView result when native recovery fails', async () => {
     const recoverReadChannel = failingRecoverySpy();
-    const fetcher = nodeSeekFallback(
-      failedDirectFetcher(),
-      vi.fn(async () => html(nodeSeekListHtml(743018, 'usable fallback'))),
-      { recoveryThreshold: 1, recoverReadChannel }
-    );
+    const fetcher = nodeSeekFallback(failedDirectFetcher(), htmlFetcher(nodeSeekListHtml(743018, 'usable fallback')), {
+      recoveryThreshold: 1,
+      recoverReadChannel
+    });
     const gateway = readGateway(fetcher);
 
     const response = await gateway.getFeed({ source: 'nodeseek' });
@@ -971,7 +998,7 @@ describe('Android local sources', () => {
     const recoverReadChannel = recoverySpy(2);
     const fallbackFetcher = nodeSeekFallback(
       failedDirectFetcher(),
-      vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
+      htmlFetcher(`<script>${nodeSeekPayload}</script>`),
       { recoveryThreshold: 1, recoverReadChannel }
     );
 
@@ -1020,7 +1047,7 @@ describe('Android local sources', () => {
           if (String(input).includes('/api/vote/info/2443')) throw new TypeError('Network request failed');
           return html(`<script>${payload}</script>`);
         }),
-        vi.fn(async () => html(body)),
+        htmlFetcher(body),
         { recoveryThreshold: 1, recoverReadChannel }
       );
       const gateway = readGateway(fallbackFetcher);
@@ -1045,7 +1072,7 @@ describe('Android local sources', () => {
         }
         throw new TypeError('Network request failed');
       }),
-      vi.fn(async () => html(`<script>${payload}</script>`)),
+      htmlFetcher(`<script>${payload}</script>`),
       { recoveryThreshold: 1, recoverReadChannel }
     );
     const gateway = readGateway(fallbackFetcher);
@@ -1096,49 +1123,48 @@ describe('Android local sources', () => {
   });
 
   it('keeps repeated NodeSeek direct failures isolated from shared proxy state', async () => {
-    await withFakeTimers(async () => {
-      const linuxDoPending = Promise.withResolvers<Response>();
-      const sharedDefaultFetcher = vi.fn((input: string | URL | Request) =>
-        String(input).startsWith('https://linux.do/') ? linuxDoPending.promise : new Promise<Response>(() => undefined)
-      );
-      const linuxDoRequest = sharedDefaultFetcher('https://linux.do/latest.json').then((response) => response.text());
-      const legacyGlobalRecovery = vi.fn(() => {
-        linuxDoPending.reject(new Error('shared OkHttp dispatcher was cancelled'));
-      });
-      const webViewFetcher = vi.fn(async (input: string) =>
-        new URL(input).pathname === '/'
-          ? html(nodeSeekListHtml(743019, 'NodeSeek first slow fallback'))
-          : html(nodeSeekDetailHtml(743020, 'NodeSeek second slow fallback', 'second fallback body'))
-      );
-      const options = {
-        defaultFetcher: sharedDefaultFetcher,
-        webViewFetcher,
-        recoverNodeSeekNetwork: legacyGlobalRecovery
-      } as Parameters<typeof createNodeSeekWebViewFallbackFetcher>[0] & {
-        recoverNodeSeekNetwork: () => void;
-      };
-      const fetcher = createNodeSeekWebViewFallbackFetcher(options);
-
-      const feedPromise = getFeed({ source: 'nodeseek', fetcher });
-      await vi.advanceTimersByTimeAsync(8_000);
-      await expect(feedPromise).resolves.toMatchObject({
-        items: [expect.objectContaining({ title: 'NodeSeek first slow fallback' })]
-      });
-      const topicPromise = getTopic({ source: 'nodeseek', id: '743020', fetcher });
-      await vi.advanceTimersByTimeAsync(8_000);
-      await expect(topicPromise).resolves.toMatchObject({ title: 'NodeSeek second slow fallback' });
-      expect(webViewFetcher).toHaveBeenCalledTimes(2);
-      expect(legacyGlobalRecovery).not.toHaveBeenCalled();
-
-      linuxDoPending.resolve(jsonResponse(EMPTY_LINUXDO_FEED));
-      await expect(linuxDoRequest).resolves.toBe('{"topic_list":{"topics":[]}}');
+    vi.useFakeTimers();
+    const linuxDoPending = Promise.withResolvers<Response>();
+    const sharedDefaultFetcher = vi.fn((input: string | URL | Request) =>
+      String(input).startsWith('https://linux.do/') ? linuxDoPending.promise : new Promise<Response>(() => undefined)
+    );
+    const linuxDoRequest = sharedDefaultFetcher('https://linux.do/latest.json').then((response) => response.text());
+    const legacyGlobalRecovery = vi.fn(() => {
+      linuxDoPending.reject(new Error('shared OkHttp dispatcher was cancelled'));
     });
+    const webViewFetcher = vi.fn(async (input: string) =>
+      new URL(input).pathname === '/'
+        ? html(nodeSeekListHtml(743019, 'NodeSeek first slow fallback'))
+        : html(nodeSeekDetailHtml(743020, 'NodeSeek second slow fallback', 'second fallback body'))
+    );
+    const options = {
+      defaultFetcher: sharedDefaultFetcher,
+      webViewFetcher,
+      recoverNodeSeekNetwork: legacyGlobalRecovery
+    } as Parameters<typeof createNodeSeekWebViewFallbackFetcher>[0] & {
+      recoverNodeSeekNetwork: () => void;
+    };
+    const fetcher = createNodeSeekWebViewFallbackFetcher(options);
+
+    const feedPromise = getFeed({ source: 'nodeseek', fetcher });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(feedPromise).resolves.toMatchObject({
+      items: [expect.objectContaining({ title: 'NodeSeek first slow fallback' })]
+    });
+    const topicPromise = getTopic({ source: 'nodeseek', id: '743020', fetcher });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect(topicPromise).resolves.toMatchObject({ title: 'NodeSeek second slow fallback' });
+    expect(webViewFetcher).toHaveBeenCalledTimes(2);
+    expect(legacyGlobalRecovery).not.toHaveBeenCalled();
+
+    linuxDoPending.resolve(jsonResponse(EMPTY_LINUXDO_FEED));
+    await expect(linuxDoRequest).resolves.toBe('{"topic_list":{"topics":[]}}');
   });
 
   it('falls back independently for repeated NodeSeek Cloudflare challenge responses', async () => {
     const normalFetcher = vi.fn(async () => challengeResponse(JUST_A_MOMENT_TURNSTILE_HTML));
-    const webViewFetcher = vi.fn(async () =>
-      html(nodeSeekDetailHtml(743021, 'NodeSeek Cloudflare fallback detail', 'cloudflare fallback body'))
+    const webViewFetcher = htmlFetcher(
+      nodeSeekDetailHtml(743021, 'NodeSeek Cloudflare fallback detail', 'cloudflare fallback body')
     );
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
@@ -1159,13 +1185,9 @@ describe('Android local sources', () => {
     const normalFetcher = searchRow('direct');
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
-    const aiSearch = await searchTopics({ source: 'nodeseek', query: 'ai', fetcher, nodeSeekAuthenticated: true });
-    const codexSearch = await searchTopics({
-      source: 'nodeseek',
-      query: 'codex',
-      fetcher,
-      nodeSeekAuthenticated: true
-    });
+    const search = (query: string) => searchTopics({ source: 'nodeseek', query, fetcher, nodeSeekAuthenticated: true });
+    const aiSearch = await search('ai');
+    const codexSearch = await search('codex');
 
     expect(aiSearch.items.map((item) => item.id)).toEqual(['809']);
     expect(codexSearch.items.map((item) => item.id)).toEqual(['810']);
@@ -1182,7 +1204,7 @@ describe('Android local sources', () => {
       <div class="post-list"></div>
       <div class="empty-state">没有找到相关内容</div>
     `);
-    const webViewFetcher = vi.fn(async () => html(nodeSeekListHtml(743017, 'NodeSeek WebView search row')));
+    const webViewFetcher = htmlFetcher(nodeSeekListHtml(743017, 'NodeSeek WebView search row'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'missing', fetcher, nodeSeekAuthenticated: true });
@@ -1195,7 +1217,7 @@ describe('Android local sources', () => {
     const normalFetcher = htmlFetcher(
       '<html><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></html>'
     );
-    const webViewFetcher = vi.fn(async () => html(nodeSeekListHtml(743018, 'soft challenge WebView search result')));
+    const webViewFetcher = htmlFetcher(nodeSeekListHtml(743018, 'soft challenge WebView search result'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'soft', fetcher, nodeSeekAuthenticated: true });
@@ -1206,7 +1228,7 @@ describe('Android local sources', () => {
 
   it('uses the NodeSeek WebView fallback for search only after Cloudflare', async () => {
     const normalFetcher = vi.fn(async () => challengeResponse(JUST_A_MOMENT_TURNSTILE_HTML));
-    const webViewFetcher = vi.fn(async () => html(nodeSeekListHtml(811, 'cf WebView search result')));
+    const webViewFetcher = htmlFetcher(nodeSeekListHtml(811, 'cf WebView search result'));
     const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'cf', fetcher, nodeSeekAuthenticated: true });
@@ -1238,114 +1260,108 @@ describe('Android local sources', () => {
   });
 
   it('does not turn a timed-out HEAD into a GET through the WebView', async () => {
-    await withFakeTimers(async () => {
-      const webViewFetcher = textFetcher('');
-      const fetcher = linuxDoFallback(abortableHangingFetcher(), webViewFetcher);
-      const read = expect(fetcher('https://linux.do/site.json', { method: 'HEAD' })).rejects.toThrow();
-      await vi.advanceTimersByTimeAsync(15_000);
-      await read;
-      expect(webViewFetcher).not.toHaveBeenCalled();
-    });
+    vi.useFakeTimers();
+    const webViewFetcher = textFetcher('');
+    const fetcher = linuxDoFallback(abortableHangingFetcher(), webViewFetcher);
+    const read = expect(fetcher('https://linux.do/site.json', { method: 'HEAD' })).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await read;
+    expect(webViewFetcher).not.toHaveBeenCalled();
   });
 
   it('rotates only after the eight-second timeout is recovered by WebView', async () => {
-    await withFakeTimers(async () => {
-      const recordedEvents = captureDiagnosticEvents();
-      const defaultFetcher = abortableHangingFetcher();
-      const webView = Promise.withResolvers<Response>();
-      const webViewFetcher = vi.fn(() => webView.promise);
-      const recoverReadChannel = recoverySpy(4);
-      const fetcher = linuxDoFallback(defaultFetcher, webViewFetcher, { recoverReadChannel });
-      const gateway = readGateway(fetcher);
-      const request = gateway.getFeed({ source: 'linuxdo' });
+    vi.useFakeTimers();
+    const recordedEvents = captureDiagnosticEvents();
+    const defaultFetcher = abortableHangingFetcher();
+    const webView = Promise.withResolvers<Response>();
+    const webViewFetcher = vi.fn(() => webView.promise);
+    const recoverReadChannel = recoverySpy(4);
+    const fetcher = linuxDoFallback(defaultFetcher, webViewFetcher, { recoverReadChannel });
+    const gateway = readGateway(fetcher);
+    const request = gateway.getFeed({ source: 'linuxdo' });
 
-      await vi.advanceTimersByTimeAsync(8_000);
-      expectCalledOnce({ defaultFetcher, webViewFetcher });
-      expect(recoverReadChannel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expectCalledOnce({ defaultFetcher, webViewFetcher });
+    expect(recoverReadChannel).not.toHaveBeenCalled();
 
-      webView.resolve(jsonResponse(EMPTY_LINUXDO_FEED));
+    webView.resolve(jsonResponse(EMPTY_LINUXDO_FEED));
 
-      await expect(request).resolves.toMatchObject({ items: [] });
-      expect(recoverReadChannel).toHaveBeenCalledTimes(1);
-      const recoveryEvents = recordedEvents.filter((event) => event.source === 'linuxdo');
-      expect(recoveryEvents.filter((event) => event.recoveryDecision === 'commit')).toHaveLength(1);
-      expect(recoveryEvents.filter((event) => event.recoveryDecision === 'direct-reset')).toHaveLength(0);
-    });
+    await expect(request).resolves.toMatchObject({ items: [] });
+    expect(recoverReadChannel).toHaveBeenCalledTimes(1);
+    const recoveryEvents = recordedEvents.filter((event) => event.source === 'linuxdo');
+    expect(recoveryEvents.filter((event) => event.recoveryDecision === 'commit')).toHaveLength(1);
+    expect(recoveryEvents.filter((event) => event.recoveryDecision === 'direct-reset')).toHaveLength(0);
   });
 
   it('does not revive an older linux.do fallback after a newer direct proof', async () => {
-    await withFakeTimers(async () => {
-      const fallbackBody = Promise.withResolvers<string>();
-      const fallbackResponse = jsonResponse(EMPTY_LINUXDO_FEED);
-      const readFallbackBody = vi.spyOn(fallbackResponse, 'text').mockImplementation(() => fallbackBody.promise);
-      let directMode: 'hang' | 'success' = 'hang';
-      const recoverReadChannel = recoverySpy(2);
-      const fetcher = linuxDoFallback(
-        vi.fn(() =>
-          directMode === 'success'
-            ? Promise.resolve(jsonResponse(EMPTY_LINUXDO_FEED))
-            : new Promise<Response>(() => undefined)
-        ),
-        vi.fn(async () => fallbackResponse),
-        { recoverReadChannel }
-      );
-      const gateway = readGateway(fetcher);
-      const olderRead = gateway.getFeed({ source: 'linuxdo' });
-      await vi.advanceTimersByTimeAsync(8_000);
-      expect(readFallbackBody).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    const fallbackBody = Promise.withResolvers<string>();
+    const fallbackResponse = jsonResponse(EMPTY_LINUXDO_FEED);
+    const readFallbackBody = vi.spyOn(fallbackResponse, 'text').mockImplementation(() => fallbackBody.promise);
+    let directMode: 'hang' | 'success' = 'hang';
+    const recoverReadChannel = recoverySpy(2);
+    const fetcher = linuxDoFallback(
+      vi.fn(() =>
+        directMode === 'success'
+          ? Promise.resolve(jsonResponse(EMPTY_LINUXDO_FEED))
+          : new Promise<Response>(() => undefined)
+      ),
+      vi.fn(async () => fallbackResponse),
+      { recoverReadChannel }
+    );
+    const gateway = readGateway(fetcher);
+    const olderRead = gateway.getFeed({ source: 'linuxdo' });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(readFallbackBody).toHaveBeenCalledTimes(1);
 
-      directMode = 'success';
-      await expect(gateway.getFeed({ source: 'linuxdo' })).resolves.toMatchObject({ items: [] });
-      fallbackBody.resolve(JSON.stringify(EMPTY_LINUXDO_FEED));
-      await expect(olderRead).resolves.toMatchObject({ items: [] });
+    directMode = 'success';
+    await expect(gateway.getFeed({ source: 'linuxdo' })).resolves.toMatchObject({ items: [] });
+    fallbackBody.resolve(JSON.stringify(EMPTY_LINUXDO_FEED));
+    await expect(olderRead).resolves.toMatchObject({ items: [] });
 
-      expect(recoverReadChannel).not.toHaveBeenCalled();
-    });
+    expect(recoverReadChannel).not.toHaveBeenCalled();
   });
 
   it('returns successful WebView content even when runtime rotation fails', async () => {
-    await withFakeTimers(async () => {
-      const defaultFetcher = abortableHangingFetcher();
-      const webViewFetcher = vi.fn(async () => jsonResponse(EMPTY_LINUXDO_FEED));
-      const recoverReadChannel = failingRecoverySpy('rotation failed');
-      const fetcher = linuxDoFallback(defaultFetcher, webViewFetcher, { recoverReadChannel });
-      const gateway = readGateway(fetcher);
-      const request = gateway.getFeed({ source: 'linuxdo' });
+    vi.useFakeTimers();
+    const defaultFetcher = abortableHangingFetcher();
+    const webViewFetcher = vi.fn(async () => jsonResponse(EMPTY_LINUXDO_FEED));
+    const recoverReadChannel = failingRecoverySpy('rotation failed');
+    const fetcher = linuxDoFallback(defaultFetcher, webViewFetcher, { recoverReadChannel });
+    const gateway = readGateway(fetcher);
+    const request = gateway.getFeed({ source: 'linuxdo' });
 
-      await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(8_000);
 
-      await expect(request).resolves.toMatchObject({ items: [] });
-      expectCalledOnce({ defaultFetcher, webViewFetcher, recoverReadChannel });
-    });
+    await expect(request).resolves.toMatchObject({ items: [] });
+    expectCalledOnce({ defaultFetcher, webViewFetcher, recoverReadChannel });
   });
 
   it('does not rotate when a timed-out linux.do WebView response fails JSON parsing', async () => {
-    await withFakeTimers(async () => {
-      const recoverReadChannel = recoverySpy(5);
-      const fallbackFetcher = linuxDoFallback(
-        abortableHangingFetcher(),
-        htmlFetcher('<html><body>temporary shell</body></html>'),
-        { recoverReadChannel }
-      );
-      const gateway = readGateway(fallbackFetcher);
-      const feedOutcome = gateway.getFeed({ source: 'linuxdo' }).then(
-        (value) => ({ value, error: undefined }),
-        (error: unknown) => ({ value: undefined, error })
-      );
+    vi.useFakeTimers();
+    const recoverReadChannel = recoverySpy(5);
+    const fallbackFetcher = linuxDoFallback(
+      abortableHangingFetcher(),
+      htmlFetcher('<html><body>temporary shell</body></html>'),
+      { recoverReadChannel }
+    );
+    const gateway = readGateway(fallbackFetcher);
+    const feedOutcome = gateway.getFeed({ source: 'linuxdo' }).then(
+      (value) => ({ value, error: undefined }),
+      (error: unknown) => ({ value: undefined, error })
+    );
 
-      await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(8_000);
 
-      expect((await feedOutcome).error).toMatchObject({ message: 'linux.do 返回内容格式不正确' });
-      expect(recoverReadChannel).not.toHaveBeenCalled();
-    });
+    expect((await feedOutcome).error).toMatchObject({ message: 'linux.do 返回内容格式不正确' });
+    expect(recoverReadChannel).not.toHaveBeenCalled();
   });
 
   it('commits a source-readable linux.do anonymous Account result', async () => {
     const recoverReadChannel = recoverySpy(5);
-    const fallbackFetcher = linuxDoFallback(
-      failedDirectFetcher(),
+    const fallbackFetcher = linuxDoAccountFallback(
       vi.fn(async () => jsonResponse({ current_user: null })),
-      { recoverReadChannel }
+      recoverReadChannel
     );
 
     const account = await readAccountWith('linuxdo', fallbackFetcher);
@@ -1356,10 +1372,9 @@ describe('Android local sources', () => {
 
   it('rejects malformed linux.do Account JSON before recovery commit', async () => {
     const recoverReadChannel = recoverySpy(5);
-    const fallbackFetcher = linuxDoFallback(
-      failedDirectFetcher(),
+    const fallbackFetcher = linuxDoAccountFallback(
       htmlFetcher('<html><body>temporary shell</body></html>'),
-      { recoverReadChannel }
+      recoverReadChannel
     );
 
     await expect(readAccountWith('linuxdo', fallbackFetcher)).rejects.toThrow('linux.do 当前用户返回内容格式不正确');
@@ -1479,10 +1494,9 @@ describe('Android local sources', () => {
   it('preserves the recovered Account result when runtime rotation fails', async () => {
     const fallbackResponse = jsonResponse({ current_user: { id: 42, username: 'alice' } });
     const recoverReadChannel = failingRecoverySpy('rotation failed');
-    const fetcher = linuxDoFallback(
-      failedDirectFetcher(),
+    const fetcher = linuxDoAccountFallback(
       vi.fn(async () => fallbackResponse),
-      { recoverReadChannel }
+      recoverReadChannel
     );
 
     await expect(readAccountWith('linuxdo', fetcher)).resolves.toMatchObject({
@@ -1493,10 +1507,9 @@ describe('Android local sources', () => {
 
   it('preserves trusted CF evidence returned by the hidden Account probe', async () => {
     const recoverReadChannel = recoverySpy(8);
-    const fetcher = linuxDoFallback(
-      failedDirectFetcher(),
+    const fetcher = linuxDoAccountFallback(
       vi.fn(async () => challengeResponse('<div class="cf-turnstile"></div>')),
-      { recoverReadChannel }
+      recoverReadChannel
     );
 
     const error = await getLinuxDoCurrentUserIdentity({ fetcher }).catch((caught) => caught);
@@ -1508,12 +1521,11 @@ describe('Android local sources', () => {
   it('keeps an ordinary hidden Account failure ordinary', async () => {
     const hiddenError = new Error('hidden renderer unavailable');
     const recoverReadChannel = recoverySpy(9);
-    const fetcher = linuxDoFallback(
-      failedDirectFetcher(),
+    const fetcher = linuxDoAccountFallback(
       vi.fn(async () => {
         throw hiddenError;
       }),
-      { recoverReadChannel }
+      recoverReadChannel
     );
 
     await expect(getLinuxDoCurrentUserIdentity({ fetcher })).rejects.toBe(hiddenError);
@@ -1592,7 +1604,7 @@ describe('Android local sources', () => {
       'cancel',
       'https://linux.do/session/current.json',
       { owner: 'account', priority: 'background' } as const,
-      new Error('请求已取消'),
+      new RequestCanceledError(),
       'GET'
     ],
     [
@@ -1652,20 +1664,19 @@ describe('Android local sources', () => {
   });
 
   it('allows a slow ordinary direct read to use the full budget when no WebView is available', async () => {
-    await withFakeTimers(async () => {
-      const webViewFetcher = vi.fn<Fetcher>();
-      const fetcher = linuxDoFallback(
-        () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ valid: true })), 10_000)),
-        webViewFetcher,
-        { allowWebViewFallback: () => false }
-      );
-      const result = expect(fetcher('https://linux.do/latest.json')).resolves.toMatchObject({ status: 200 });
-      const settled = Promise.allSettled([result]);
-      await vi.advanceTimersByTimeAsync(10_000);
-      await settled;
-      await result;
-      expect(webViewFetcher).not.toHaveBeenCalled();
-    });
+    vi.useFakeTimers();
+    const webViewFetcher = vi.fn<Fetcher>();
+    const fetcher = linuxDoFallback(
+      () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ valid: true })), 10_000)),
+      webViewFetcher,
+      { allowWebViewFallback: () => false }
+    );
+    const result = expect(fetcher('https://linux.do/latest.json')).resolves.toMatchObject({ status: 200 });
+    const settled = Promise.allSettled([result]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+    await result;
+    expect(webViewFetcher).not.toHaveBeenCalled();
   });
 
   it.each([200, 403])(
@@ -1712,84 +1723,73 @@ describe('Android local sources', () => {
   );
 
   it('returns a verification response from the fallback after a direct timeout without reopening the same page', async () => {
-    await withFakeTimers(async () => {
-      const direct = Promise.withResolvers<Response>();
-      const blocked = htmlResponse('<title>Just a moment...</title>', { status: 403 });
-      const webViewFetcher = vi.fn(async () => blocked);
-      const fetcher = linuxDoFallback(() => direct.promise, webViewFetcher);
-      try {
-        const result = fetcher('https://linux.do/latest.json');
-        await vi.advanceTimersByTimeAsync(8000);
-        expect(await result).toBe(blocked);
-        expect(webViewFetcher).toHaveBeenCalledTimes(1);
-      } finally {
-        direct.resolve(new Response(''));
-      }
-    });
+    vi.useFakeTimers();
+    const direct = Promise.withResolvers<Response>();
+    const blocked = htmlResponse('<title>Just a moment...</title>', { status: 403 });
+    const webViewFetcher = vi.fn(async () => blocked);
+    const fetcher = linuxDoFallback(() => direct.promise, webViewFetcher);
+    try {
+      const result = fetcher('https://linux.do/latest.json');
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(await result).toBe(blocked);
+      expect(webViewFetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      direct.resolve(new Response(''));
+    }
   });
 
+  async function hiddenBrowserFailure(failure: Error) {
+    const fetcher = linuxDoFallback(
+      async () => challengeResponse('challenge'),
+      vi.fn<Fetcher>().mockRejectedValue(failure)
+    );
+    return fetcher('https://linux.do/latest.json').catch((caught) => caught);
+  }
+
   it('keeps a confirmed direct challenge typed when the hidden renderer cannot inspect it', async () => {
-    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
-    const webViewFetcher = vi.fn(async () => {
-      throw new Error('linux.do 页面读取进程已停止');
-    });
-    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
-
-    const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
-
+    const error = await hiddenBrowserFailure(new Error('linux.do 页面读取进程已停止'));
     expect(isLinuxDoCloudflareError(error)).toBe(true);
   });
 
   it('hands off a header-confirmed linux.do topic challenge while its response body is still pending', async () => {
-    await withFakeTimers(async () => {
-      let stream!: ReadableStreamDefaultController<Uint8Array>;
-      const cancel = vi.fn();
-      const body = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          stream = controller;
-        },
-        cancel
-      });
-      const browser = vi.fn(async () => {
-        throw new Error('renderer unavailable');
-      });
-      const fetcher = linuxDoFallback(
-        async () => new Response(body, { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
-        browser
-      );
-      const result = getTopic({ source: 'linuxdo', id: '42', fetcher }).catch((error: unknown) => error);
-      try {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(browser).toHaveBeenCalledTimes(1);
-        expect(isLinuxDoCloudflareError(await result)).toBe(true);
-        expect(cancel).toHaveBeenCalledTimes(1);
-      } finally {
-        if (!cancel.mock.calls.length) stream.close();
-        await result;
-      }
+    vi.useFakeTimers();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        stream = controller;
+      },
+      cancel
     });
+    const browser = vi.fn(async () => {
+      throw new Error('renderer unavailable');
+    });
+    const fetcher = linuxDoFallback(
+      async () => new Response(body, { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+      browser
+    );
+    const result = getTopic({ source: 'linuxdo', id: '42', fetcher }).catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(browser).toHaveBeenCalledTimes(1);
+      expect(isLinuxDoCloudflareError(await result)).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      if (!cancel.mock.calls.length) stream.close();
+      await result;
+    }
   });
 
   it('keeps a confirmed direct challenge typed after an explicit renderer failure', async () => {
-    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
-    const webViewFetcher = vi.fn(async () => {
-      throw new LinuxDoHiddenBrowserFailureError('renderer', 'renderer stopped');
-    });
-    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
-
-    const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
+    const error = await hiddenBrowserFailure(new LinuxDoHiddenBrowserFailureError('renderer', 'renderer stopped'));
 
     expect(isLinuxDoCloudflareError(error)).toBe(true);
   });
 
   it('preserves an explicit hidden-browser size failure', async () => {
-    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
-    const webViewFetcher = vi.fn(async () => {
-      throw new LinuxDoHiddenBrowserFailureError('content-too-large', 'response exceeds bridge limit');
-    });
-    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
-
-    const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
+    const error = await hiddenBrowserFailure(
+      new LinuxDoHiddenBrowserFailureError('content-too-large', 'response exceeds bridge limit')
+    );
 
     expect(error).toBeInstanceOf(LinuxDoHiddenBrowserFailureError);
     expect(error).toMatchObject({ reason: 'content-too-large' });

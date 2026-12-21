@@ -6,6 +6,7 @@ import { FORUM_IMAGE_SPACING, FORUM_PROSE_SPACING } from '@/ui/content/forumHtml
 import { contentBoundaryForContinuation } from './htmlStyles';
 
 type TopicContentPresentation = {
+  mediaGroup?: boolean;
   imageMaxHeight?: number;
   continuation: ForumContentPart;
   previousSiblingTag?: ForumProseTag;
@@ -23,24 +24,19 @@ export function TopicContentPresentationProvider({
   children,
   continuation,
   imageMaxHeight,
+  mediaGroup,
   previousSiblingTag,
   trimTrailing = false
-}: {
-  children: ReactNode;
-  continuation: ForumContentPart;
-  imageMaxHeight?: number;
-  previousSiblingTag?: ForumProseTag;
-  trimTrailing?: boolean;
-}) {
+}: Omit<TopicContentPresentation, 'trimTrailing'> & { children: ReactNode; trimTrailing?: boolean }) {
   const value = useMemo<TopicContentPresentation>(
-    () => ({ continuation, imageMaxHeight, previousSiblingTag, trimTrailing }),
-    [continuation, imageMaxHeight, previousSiblingTag, trimTrailing]
+    () => ({ continuation, imageMaxHeight, mediaGroup, previousSiblingTag, trimTrailing }),
+    [continuation, imageMaxHeight, mediaGroup, previousSiblingTag, trimTrailing]
   );
   return <TopicContentPresentationContext.Provider value={value}>{children}</TopicContentPresentationContext.Provider>;
 }
 
-export function useContentImageMaxHeight() {
-  return useContext(TopicContentPresentationContext).imageMaxHeight;
+export function useContentImageSizing() {
+  return useContext(TopicContentPresentationContext);
 }
 
 function isEdgeChild(child: TNode, parent: TNode, edge: 'leading' | 'trailing') {

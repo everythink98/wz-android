@@ -1,3 +1,4 @@
+import { testReadAccess } from '../../helpers/readPlans';
 import { lastTopicPage } from '../../helpers/topicPage';
 import {
   createLoggedInSession,
@@ -114,13 +115,13 @@ export function mockSemanticTopics(impl?: ReadGateway['searchSemanticTopics']) {
 }
 
 function buildReadPlan({
-  getEnabledSources = () => defaultSearchSources,
+  getVisibleContentSources = () => defaultSearchSources,
   getSessions = () => loggedInYaohuoSessions,
   getSessionEpochs = () => initialForumSessionEpochs,
   getAuthSurfaceOpen = () => false,
   getForegroundReadDuringHandoff = () => false
 }: {
-  getEnabledSources?: () => readonly Source[];
+  getVisibleContentSources?: () => readonly Source[];
   getSessions?: () => SiteSessionViewModels;
   getSessionEpochs?: () => ForumSessionEpochs;
   getAuthSurfaceOpen?: (source: SessionSource) => boolean;
@@ -131,12 +132,12 @@ function buildReadPlan({
     return resolveForumReadPlan(
       source,
       operation,
-      getEnabledSources().includes(source),
+      getVisibleContentSources().includes(source),
       session && isSessionSource(source)
         ? {
             source,
             authenticated: session.isLoggedIn,
-            authSurfaceOpen: getAuthSurfaceOpen(source),
+            sessionTransitionPending: getAuthSurfaceOpen(source),
             identityKey: session.isLoggedIn ? `${source}:test` : `${source}:anonymous`,
             identityTrust: session.identityTrust,
             sessionEpoch: getSessionEpochs()[source],
@@ -205,6 +206,7 @@ export async function renderSearch({
   const notify = jest.fn<(message: string) => void>();
   const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
   const showNodeSeekVerification = jest.fn<(message: string, recovery: ReadRecovery) => void>();
+  const requestYaohuoVerification = jest.fn<(message: string, recovery: ReadRecovery) => void>();
   const showYaohuoLoginMock = showYaohuoLogin
     ? jest.fn<(message?: string, recovery?: ReadRecovery) => void>(showYaohuoLogin)
     : jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
@@ -220,14 +222,14 @@ export async function renderSearch({
   const baseGateway =
     gateway ??
     ({
-      getReadPlan: buildReadPlan(),
+      ...testReadAccess(buildReadPlan()),
       searchTopics: searchTopicsMock,
       searchSemanticTopics: searchSemanticTopicsMock,
       searchTagOptions: searchTagOptionsMock,
       searchUserOptions: searchUserOptionsMock
     } as unknown as ReadGateway);
   const getReadPlan = buildReadPlan({
-    getEnabledSources: getEnabledSearchSources,
+    getVisibleContentSources: getEnabledSearchSources,
     getSessions: getSessionViewModels,
     getSessionEpochs,
     getAuthSurfaceOpen,
@@ -237,7 +239,7 @@ export async function renderSearch({
     ? baseGateway
     : ({
         ...baseGateway,
-        getReadPlan,
+        ...testReadAccess(getReadPlan),
         searchTopics: async (
           request: Parameters<ReadGateway['searchTopics']>[0],
           context?: Parameters<ReadGateway['searchTopics']>[1]
@@ -260,7 +262,6 @@ export async function renderSearch({
       const controller = useSearchController({
         categories,
         enabledSearchSources: getEnabledSearchSources(),
-        sessionEpochs: getSessionEpochs(),
         linuxDoVerificationActive: getLinuxDoVerificationActive(),
         notify,
         onOpenExternalSearch,
@@ -269,6 +270,7 @@ export async function renderSearch({
         sessionViewModels: getSessionViewModels(),
         showLinuxDoVerification,
         showNodeSeekVerification,
+        requestYaohuoVerification,
         showYaohuoLogin: showYaohuoLoginMock,
         readGateway
       });
@@ -287,6 +289,7 @@ export async function renderSearch({
     notify,
     showLinuxDoVerification,
     showNodeSeekVerification,
+    requestYaohuoVerification,
     showYaohuoLogin: showYaohuoLoginMock,
     onOpenExternalSearch,
     reconcileIdentityStatus: reconcileIdentityStatusMock

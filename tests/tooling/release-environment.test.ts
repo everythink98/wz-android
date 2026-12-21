@@ -1,8 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 import {
   RELEASE_REQUIRED_TRACKED_INPUTS,
@@ -17,24 +16,13 @@ import {
   signingReleaseChildEnv,
   unsignedReleaseChildEnv
 } from '../../scripts/release-environment.mjs';
+import { expectExcludes, expectIncludes } from '../unit/checks';
+import { temporaryDirectory } from './temporaryDirectory';
 
-const temporaryProjects: string[] = [];
 const nodeRequire = createRequire(import.meta.url);
 const { singleApkSignerSha256 } = nodeRequire('../../scripts/apk-signing.cjs') as {
   singleApkSignerSha256: (output: string) => string;
 };
-
-function createReleaseProject() {
-  const project = mkdtempSync(path.join(tmpdir(), 'wz-release-signing-'));
-  temporaryProjects.push(project);
-  return project;
-}
-
-afterEach(() => {
-  for (const project of temporaryProjects.splice(0)) {
-    rmSync(project, { recursive: true, force: true });
-  }
-});
 
 const signing = {
   WZ_ANDROID_KEYSTORE_PATH: 'signing/release.jks',
@@ -67,6 +55,34 @@ function writeAppTestReports(androidDir: string) {
     );
   }
   return directory;
+}
+
+function releaseBuildFixture(
+  prefix: string,
+  ordinaryEnv: Record<string, string | undefined>,
+  alterReports?: (directory: string) => void
+) {
+  const directory = temporaryDirectory(prefix);
+  const androidDir = path.join(directory, 'android');
+  const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  writeAppTestSources(directory);
+  const build = () =>
+    runReleaseBuildStages({
+      androidDir,
+      appBuildDir: path.join(directory, 'isolated-app'),
+      buildId: 'a'.repeat(32),
+      builtAbis: ['arm64-v8a', 'x86_64'],
+      ordinaryEnv,
+      releaseEnv: signing,
+      run: (_command: string, args: string[], { env }: { env: NodeJS.ProcessEnv }) => {
+        calls.push({ args, env });
+        if (args.includes(':app:testReleaseUnitTest')) {
+          const reports = writeAppTestReports(androidDir);
+          alterReports?.(reports);
+        }
+      }
+    });
+  return { build, calls, directory };
 }
 
 describe('Java version provenance', () => {
@@ -229,17 +245,13 @@ describe('release environment boundary', () => {
       rejected: true
     }
   ])('restores exact package bytes and validates $name', ({ original, prebuilt, rejected }) => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-package-'));
+    const directory = temporaryDirectory('wz-release-package-');
     const packageJsonPath = path.join(directory, 'package.json');
     writeFileSync(packageJsonPath, prebuilt);
-    try {
-      const restore = () => restorePackageJsonAfterPrebuild(packageJsonPath, original);
-      if (rejected) expect(restore).toThrow('package.json');
-      else expect(restore).not.toThrow();
-      expect(readFileSync(packageJsonPath, 'utf8')).toBe(original);
-    } finally {
-      rmSync(directory, { force: true, recursive: true });
-    }
+    const restore = () => restorePackageJsonAfterPrebuild(packageJsonPath, original);
+    if (rejected) expect(restore).toThrow('package.json');
+    else expect(restore).not.toThrow();
+    expect(readFileSync(packageJsonPath, 'utf8')).toBe(original);
   });
 
   it.each(['22.22.2', '22.23.0', '24.15.0', '24.22.1', '26.0.0', '26.12.1'])(
@@ -305,53 +317,38 @@ describe('release environment boundary', () => {
     (entryOverride) => {
       const inherited = { PATH: 'tools', ...signing, ...entryOverride };
       const ordinary = unsignedReleaseChildEnv(inherited, {});
-      const calls: { command: string; args: string[]; options: { cwd: string; env: Record<string, string> } }[] = [];
-      const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-stages-'));
-      const androidDir = path.join(directory, 'android');
-      try {
-        writeAppTestSources(directory);
-        runReleaseBuildStages({
-          androidDir,
-          appBuildDir: path.join(directory, 'isolated-app'),
-          buildId: 'a'.repeat(32),
-          builtAbis: ['arm64-v8a', 'x86_64'],
-          ordinaryEnv: ordinary,
-          releaseEnv: signing,
-          run: (command: string, args: string[], options: { cwd: string; env: Record<string, string> }) => {
-            calls.push({ command, args, options });
-            if (args.includes(':app:testReleaseUnitTest')) writeAppTestReports(androidDir);
-          }
-        });
+      const { build, calls, directory } = releaseBuildFixture('wz-release-stages-', ordinary);
+      build();
 
-        expect(calls).toHaveLength(2);
-        expect(calls[0]?.args).toContain(':app:testReleaseUnitTest');
-        expect(calls[0]?.args).not.toContain(':app:clean');
-        expect(calls[0]?.args).not.toContain(':app:compileReleaseKotlin');
-        expect(calls[0]?.args).not.toContain(':app:assembleRelease');
-        expect(calls[0]?.args).toEqual(expect.arrayContaining(['-I', '../tests/native/composer-keyboard.gradle']));
-        expect(calls[0]?.args.filter((arg) => arg.startsWith('-PreactNativeArchitectures='))).toEqual([
-          '-PreactNativeArchitectures=arm64-v8a,x86_64'
-        ]);
-        expect(calls[1]?.args).toContain(':app:assembleRelease');
-        expect(calls[1]?.args).toContain(`-PwzReleaseBuildDir=${path.join(directory, 'isolated-app')}`);
-        expect(calls[1]?.args).toContain(`-PwzReleaseBuildId=${'a'.repeat(32)}`);
-        expect(calls[0]?.args.some((arg) => arg.startsWith('-PwzReleaseBuildDir='))).toBe(false);
-        for (const call of calls) {
-          expect(call.args).toContain('-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false');
-          expect(call.args).not.toContain('-PnewArchEnabled=true');
-          expect(call.options.env.NODE_ENV).toBe('production');
-          const names = Object.keys(call.options.env).map((name) => name.toUpperCase());
-          expect(names).not.toContain('ENTRY_FILE');
-          expect(names).not.toContain('EXPO_OVERRIDE_METRO_CONFIG');
-        }
-        for (const name of Object.keys(signing)) {
-          expect(calls[0]?.options.env).not.toHaveProperty(name);
-          expect(calls[1]?.options.env[name]).toBe(signing[name as keyof typeof signing]);
-        }
-        expect(inherited).toMatchObject(entryOverride);
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
+      expect(calls).toHaveLength(2);
+      const [validation, assembly] = calls;
+      expectIncludes(validation.args, ':app:testReleaseUnitTest', '-I', '../tests/native/composer-keyboard.gradle');
+      expectExcludes(validation.args, ':app:clean', ':app:compileReleaseKotlin', ':app:assembleRelease');
+      expect(validation.args.filter((arg) => arg.startsWith('-PreactNativeArchitectures='))).toEqual([
+        '-PreactNativeArchitectures=arm64-v8a,x86_64'
+      ]);
+      expect(validation.args.some((arg) => arg.startsWith('-PwzReleaseBuildDir='))).toBe(false);
+      expectIncludes(
+        assembly.args,
+        ':app:assembleRelease',
+        `-PwzReleaseBuildDir=${path.join(directory, 'isolated-app')}`,
+        `-PwzReleaseBuildId=${'a'.repeat(32)}`
+      );
+      for (const { args, env } of calls) {
+        expect(args).toContain('-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false');
+        expect(args).not.toContain('-PnewArchEnabled=true');
+        expect(env.NODE_ENV).toBe('production');
+        expectExcludes(
+          Object.keys(env).map((name) => name.toUpperCase()),
+          'ENTRY_FILE',
+          'EXPO_OVERRIDE_METRO_CONFIG'
+        );
       }
+      for (const [name, value] of Object.entries(signing)) {
+        expect(validation.env).not.toHaveProperty(name);
+        expect(assembly.env[name]).toBe(value);
+      }
+      expect(inherited).toMatchObject(entryOverride);
     }
   );
 
@@ -361,49 +358,29 @@ describe('release environment boundary', () => {
     ['missing method', 'recovery'],
     ['unexpected method', 'outsideThisRun']
   ])('rejects %s App Native evidence before signed assembly even when Gradle exits successfully', (failure, method) => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-evidence-'));
-    const androidDir = path.join(directory, 'android');
-    const calls: string[][] = [];
     const owner = nativeTestTasks[':app:testReleaseUnitTest'].classes[0];
-    try {
-      writeAppTestSources(directory);
-      expect(() =>
-        runReleaseBuildStages({
-          androidDir,
-          appBuildDir: path.join(directory, 'isolated-app'),
-          buildId: 'a'.repeat(32),
-          builtAbis: ['arm64-v8a', 'x86_64'],
-          ordinaryEnv: {},
-          releaseEnv: signing,
-          run: (_command: string, args: string[]) => {
-            calls.push(args);
-            if (!args.includes(':app:testReleaseUnitTest')) return;
-            const reports = writeAppTestReports(androidDir);
-            const file = path.join(reports, `TEST-${owner}.xml`);
-            if (failure === 'stale') utimesSync(file, new Date(0), new Date(0));
-            else if (failure === 'unexpected method')
-              writeFileSync(
-                path.join(reports, 'TEST-extra.xml'),
-                `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="outsideThisRun"/></testsuite>`
-              );
-            else if (failure === 'missing method')
-              writeFileSync(
-                file,
-                `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="behavior"/></testsuite>`
-              );
-            else
-              writeFileSync(
-                file,
-                `<testsuite name="${owner}" tests="1" skipped="1"><testcase classname="${owner}" name="behavior"><skipped/></testcase></testsuite>`
-              );
-          }
-        })
-      ).toThrow(`${owner}#${method}`);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]).not.toContain(':app:assembleRelease');
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+    const { build, calls } = releaseBuildFixture('wz-release-evidence-', {}, (reports) => {
+      const file = path.join(reports, `TEST-${owner}.xml`);
+      if (failure === 'stale') utimesSync(file, new Date(0), new Date(0));
+      else if (failure === 'unexpected method')
+        writeFileSync(
+          path.join(reports, 'TEST-extra.xml'),
+          `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="outsideThisRun"/></testsuite>`
+        );
+      else if (failure === 'missing method')
+        writeFileSync(
+          file,
+          `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="behavior"/></testsuite>`
+        );
+      else
+        writeFileSync(
+          file,
+          `<testsuite name="${owner}" tests="1" skipped="1"><testcase classname="${owner}" name="behavior"><skipped/></testcase></testsuite>`
+        );
+    });
+    expect(build).toThrow(`${owner}#${method}`);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args).not.toContain(':app:assembleRelease');
   });
 });
 
@@ -423,7 +400,7 @@ describe('Android release signing preflight', () => {
   });
 
   it('rejects a missing repository-relative keystore', () => {
-    const project = createReleaseProject();
+    const project = temporaryDirectory('wz-release-signing-');
 
     expect(() => resolveReleaseKeystorePath(project, 'signing/release.jks')).toThrow(
       `keystore 不存在：${path.join(project, 'signing', 'release.jks')}`
@@ -431,7 +408,7 @@ describe('Android release signing preflight', () => {
   });
 
   it('rejects a directory used as the release keystore', () => {
-    const project = createReleaseProject();
+    const project = temporaryDirectory('wz-release-signing-');
     mkdirSync(path.join(project, 'signing'));
 
     expect(() => resolveReleaseKeystorePath(project, 'signing')).toThrow('keystore 不是普通文件');

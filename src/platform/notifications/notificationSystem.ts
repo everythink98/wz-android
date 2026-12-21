@@ -12,7 +12,7 @@ import {
 } from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { NotificationState } from './notificationStore';
+import type { notificationBackgroundRegistration } from './notificationStore';
 import { notificationIdentifiersForIdentity } from './notificationWorker';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
@@ -122,24 +122,19 @@ export function openNotificationSystemSettings() {
 
 const backgroundRegistrationRunner = createKeyedSerialRunner<null>();
 
-export function syncNotificationBackgroundRegistration(
-  state: NotificationState,
-  permissionGranted: boolean,
-  eligibleSources: readonly NotificationSource[]
-) {
-  const shouldRun =
-    state.globalEnabled &&
-    permissionGranted &&
-    eligibleSources.some((source) => state.sources[source].intentEnabled && state.sources[source].identityKey);
-  const operation = backgroundRegistrationRunner.run(null, async () => {
+export function syncNotificationBackgroundRegistration({
+  shouldRun,
+  permissionGranted
+}: ReturnType<typeof notificationBackgroundRegistration>) {
+  return backgroundRegistrationRunner.run(null, async () => {
     const trace = beginDiagnosticTrace('app', 'notification-registration', { shouldRun, isGranted: permissionGranted });
     try {
       const registered = await TaskManager.isTaskRegisteredAsync(NOTIFICATION_BACKGROUND_TASK);
       const state = shouldRun && !registered ? 'register' : !shouldRun && registered ? 'unregister' : 'unchanged';
       markDiagnosticStage(trace, 'apply', { state });
-      if (shouldRun && !registered) {
+      if (state === 'register') {
         await BackgroundTask.registerTaskAsync(NOTIFICATION_BACKGROUND_TASK, { minimumInterval: 15 });
-      } else if (!shouldRun && registered) {
+      } else if (state === 'unregister') {
         await BackgroundTask.unregisterTaskAsync(NOTIFICATION_BACKGROUND_TASK);
       }
       finishDiagnosticTrace(trace, state === 'unchanged' ? 'noop' : 'success', { state });
@@ -149,7 +144,6 @@ export function syncNotificationBackgroundRegistration(
       throw error;
     }
   });
-  return operation;
 }
 
 export async function presentSourceNotification(

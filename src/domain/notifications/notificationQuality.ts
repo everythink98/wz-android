@@ -5,10 +5,10 @@ export const NOTIFICATION_DELIVERY_ROW_LIMIT = 60;
 export function notificationPageQuality(
   candidateCount: number,
   validCount: number,
-  ambiguousIdentity = false
+  incomplete = false
 ): NotificationPage['quality'] {
   if (candidateCount > 0 && validCount === 0) return 'invalid';
-  return validCount < candidateCount || ambiguousIdentity ? 'partial' : 'complete';
+  return validCount < candidateCount || incomplete ? 'partial' : 'complete';
 }
 
 export function notificationPageError(quality: NotificationPage['quality']) {

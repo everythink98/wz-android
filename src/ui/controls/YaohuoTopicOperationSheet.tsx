@@ -6,8 +6,8 @@ import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderT
 import { AppButton } from './ButtonControls';
 import { ModalSheetFrame, ModalSheetHeader } from './ModalSheetFrame';
 
-type Phase = 'confirm' | 'password' | 'rejected' | 'sending' | 'unknown' | 'verification-lost';
-type Completed = Exclude<YaohuoOperationResult, 'password' | 'unknown' | 'verification-lost'>;
+type Phase = 'confirm' | 'password' | 'rejected' | 'sending' | 'not-sent' | 'unknown' | 'verification-lost';
+type Completed = Exclude<YaohuoOperationResult, 'not-sent' | 'password' | 'unknown' | 'verification-lost'>;
 
 export function YaohuoTopicOperationSheet({
   target,
@@ -34,7 +34,8 @@ export function YaohuoTopicOperationSheet({
   const asking = phase === 'password' || phase === 'rejected';
   const busy = phase === 'sending';
   const unknown = phase === 'unknown' || phase === 'verification-lost';
-  const disabled = busy || unknown || (asking && !password);
+  const finished = unknown || phase === 'not-sent';
+  const disabled = busy || finished || (asking && !password);
   const close = () => {
     if (!request.current) onClose(unknown);
   };
@@ -48,7 +49,7 @@ export function YaohuoTopicOperationSheet({
       const result = await onSubmit(asking ? password : undefined, controller.signal);
       if (controller.signal.aborted) return;
       if (result === 'password') setPhase(asking ? 'rejected' : 'password');
-      else if (result === 'unknown' || result === 'verification-lost') setPhase(result);
+      else if (result === 'not-sent' || result === 'unknown' || result === 'verification-lost') setPhase(result);
       else onComplete(result);
     } catch {
       if (!controller.signal.aborted) setPhase('unknown');
@@ -66,13 +67,15 @@ export function YaohuoTopicOperationSheet({
         contentContainerStyle={styles.stack}
       >
         {title ? <Text style={styles.title}>{title}</Text> : null}
-        {unknown ? (
+        {finished ? (
           <Text accessibilityRole="alert" style={styles.error}>
-            {phase === 'verification-lost'
-              ? '妖火验证后仍要求输入密码，本次验证未生效。请关闭后重新打开。'
-              : editing
-                ? '暂时无法确认验证结果，请关闭后重新打开编辑。'
-                : '暂时无法确认操作结果。关闭后将刷新帖子，请核对后再操作。'}
+            {phase === 'not-sent'
+              ? '操作未发送，请检查账号和网络后重新打开。'
+              : phase === 'verification-lost'
+                ? '妖火验证后仍要求输入密码，本次验证未生效。请关闭后重新打开。'
+                : editing
+                  ? '暂时无法确认验证结果，请关闭后重新打开编辑。'
+                  : '暂时无法确认操作结果。关闭后将刷新帖子，请核对后再操作。'}
           </Text>
         ) : (
           <>
@@ -110,12 +113,12 @@ export function YaohuoTopicOperationSheet({
         <View style={styles.buttons}>
           <AppButton
             style={styles.button}
-            label={unknown ? '知道了' : '取消'}
+            label={finished ? '知道了' : '取消'}
             size="lg"
             disabled={busy}
             onPress={close}
           />
-          {!unknown ? (
+          {!finished ? (
             <AppButton
               style={styles.button}
               label={confirm}

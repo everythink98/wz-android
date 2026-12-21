@@ -1,3 +1,4 @@
+import { authenticatedMediaLanes } from '../../helpers/media';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actResolveAndWait } from '../../helpers/actAndWait';
@@ -104,7 +105,10 @@ describe('Avatar image fallback', () => {
     const firstUri = 'https://www.nodeseek.com/avatar/58161.png';
     const secondUri = 'https://www.nodeseek.com/avatar/58162.png';
     const avatar = (uri: string, sessionEpoch: number) => (
-      <ForumSessionEpochProvider sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: sessionEpoch }}>
+      <ForumSessionEpochProvider
+        readLanes={authenticatedMediaLanes}
+        sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: sessionEpoch }}
+      >
         <Avatar contentSource="nodeseek" name="Alice" uri={uri} />
       </ForumSessionEpochProvider>
     );
@@ -136,7 +140,11 @@ describe('Avatar image fallback', () => {
     mockLoadRemoteAvatarSvgText.mockResolvedValue(null);
     const uri = 'https://www.nodeseek.com/avatar/58164.png';
     const avatar = (transportIdentity: string) => (
-      <ForumSessionEpochProvider sessionEpochs={initialForumSessionEpochs} transportIdentity={transportIdentity}>
+      <ForumSessionEpochProvider
+        readLanes={authenticatedMediaLanes}
+        sessionEpochs={initialForumSessionEpochs}
+        transportIdentity={transportIdentity}
+      >
         <Avatar contentSource="nodeseek" name="Alice" uri={uri} />
       </ForumSessionEpochProvider>
     );
@@ -172,7 +180,10 @@ describe('Avatar request ownership', () => {
   const firstUri = 'https://www.nodeseek.com/avatar/58161.png';
   const secondUri = 'https://www.nodeseek.com/avatar/58162.png';
   const avatar = (uri: string, sessionEpoch: number) => (
-    <ForumSessionEpochProvider sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: sessionEpoch }}>
+    <ForumSessionEpochProvider
+      readLanes={authenticatedMediaLanes}
+      sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: sessionEpoch }}
+    >
       <Avatar contentSource="nodeseek" name="Alice" uri={uri} />
     </ForumSessionEpochProvider>
   );
@@ -180,7 +191,7 @@ describe('Avatar request ownership', () => {
   it('consumes each native attempt once before retrying or starting a fallback', async () => {
     const pending = Promise.withResolvers<string | null>();
     mockLoadRemoteAvatarSvgText.mockReturnValue(pending.promise);
-    const view = await render(<Avatar contentSource="nodeseek" name="Alice" uri={firstUri} />);
+    const view = await render(avatar(firstUri, 0));
     const initialError = view.getByTestId('native-avatar', includeHidden).props.onError;
     await act(async () => {
       initialError();
@@ -201,7 +212,8 @@ describe('Avatar request ownership', () => {
       signal: expect.any(AbortSignal),
       mediaContext: {
         contentSource: 'nodeseek',
-        sessionIdentity: mediaSessionIdentityForSource('nodeseek', initialForumSessionEpochs)
+        readLane: 'authenticated' as const,
+        sessionIdentity: mediaSessionIdentityForSource('nodeseek', initialForumSessionEpochs, 'ready', 'authenticated')
       }
     });
   });

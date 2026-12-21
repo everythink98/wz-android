@@ -17,6 +17,7 @@ import {
   NOTIFICATION_STORAGE_KEY,
   normalizeNotificationState,
   notificationWorkerStore,
+  type NotificationDeliveryCommit,
   readNotificationDeliveryScope,
   recordNotificationDelivery,
   recordNotificationSnapshot,
@@ -37,6 +38,17 @@ import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
 beforeEach(() => storage.clear());
 const legacyNodeSeekScope = { identityKey: 'nodeseek:7', deliveryGeneration: 0 };
+
+const firstScanAt = '2026-08-03T00:00:00Z';
+const nextScanAt = '2026-08-03T00:01:00Z';
+
+function commitNodeSeek(lastSuccessAt: string, scannedIds: string[], delivery: NotificationDeliveryCommit) {
+  return recordNotificationDelivery('nodeseek', legacyNodeSeekScope, scannedIds, { lastSuccessAt }, delivery);
+}
+
+function stagedDigest(previousIdentifier?: string) {
+  return { expectedNewIds: ['new'], previousIdentifier, notificationIdentifier: 'staged-id' };
+}
 
 function storedNodeSeekDelivery(notificationIdentifier?: string) {
   const state = defaultNotificationState();
@@ -600,13 +612,7 @@ describe('notification delivery state', () => {
       const state = storedNodeSeekDelivery('old-id');
       state.hasOptedIn = true;
       await saveNotificationState(state);
-      const delivered = await recordNotificationDelivery(
-        'nodeseek',
-        legacyNodeSeekScope,
-        ['new'],
-        { lastSuccessAt: '2026-11-20T00:00:00Z' },
-        { expectedNewIds: ['new'], previousIdentifier: 'old-id', notificationIdentifier: 'staged-id' }
-      );
+      const delivered = await commitNodeSeek('2026-11-20T00:00:00Z', ['new'], stagedDigest('old-id'));
       expect(delivered.committed).toBe(true);
       const setEnabled =
         scope === 'global'
@@ -707,21 +713,9 @@ describe('notification delivery state', () => {
     const state = storedNodeSeekDelivery();
     await saveNotificationState(state);
 
-    const first = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['new'],
-      { lastSuccessAt: '2026-08-03T00:00:00Z' },
-      { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'staged-id' }
-    );
+    const first = await commitNodeSeek(firstScanAt, ['new'], stagedDigest());
     await first.rollback();
-    const retried = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['new'],
-      { lastSuccessAt: '2026-08-03T00:01:00Z' },
-      { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'staged-id' }
-    );
+    const retried = await commitNodeSeek(nextScanAt, ['new'], stagedDigest());
 
     expect(first.committed).toBe(true);
     expect(first.newIds).toEqual(['new']);
@@ -733,17 +727,7 @@ describe('notification delivery state', () => {
     const state = storedNodeSeekDelivery('old-id');
     await saveNotificationState(state);
 
-    const committed = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['new'],
-      { lastSuccessAt: '2026-08-03T00:01:00Z' },
-      {
-        expectedNewIds: ['new'],
-        previousIdentifier: 'old-id',
-        notificationIdentifier: 'staged-id'
-      }
-    );
+    const committed = await commitNodeSeek(nextScanAt, ['new'], stagedDigest('old-id'));
 
     expect(committed.committed).toBe(true);
     expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
@@ -776,13 +760,11 @@ describe('notification delivery state', () => {
       };
       await saveNotificationState(state);
 
-      const committed = await recordNotificationDelivery(
-        'nodeseek',
-        legacyNodeSeekScope,
-        ['new'],
-        { lastSuccessAt: '2026-08-03T00:00:00Z' },
-        { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'stale-id' }
-      );
+      const committed = await commitNodeSeek(firstScanAt, ['new'], {
+        expectedNewIds: ['new'],
+        previousIdentifier: undefined,
+        notificationIdentifier: 'stale-id'
+      });
       const updated = await loadNotificationState();
 
       expect(committed.committed).toBe(false);
@@ -794,20 +776,16 @@ describe('notification delivery state', () => {
     const state = storedNodeSeekDelivery('old-id');
     await saveNotificationState(state);
 
-    const first = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['one'],
-      { lastSuccessAt: '2026-08-03T00:00:00Z' },
-      { expectedNewIds: ['one'], previousIdentifier: 'old-id', notificationIdentifier: 'staged-a' }
-    );
-    const second = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['two', 'one'],
-      { lastSuccessAt: '2026-08-03T00:01:00Z' },
-      { expectedNewIds: ['two'], previousIdentifier: 'staged-a', notificationIdentifier: 'staged-b' }
-    );
+    const first = await commitNodeSeek(firstScanAt, ['one'], {
+      expectedNewIds: ['one'],
+      previousIdentifier: 'old-id',
+      notificationIdentifier: 'staged-a'
+    });
+    const second = await commitNodeSeek(nextScanAt, ['two', 'one'], {
+      expectedNewIds: ['two'],
+      previousIdentifier: 'staged-a',
+      notificationIdentifier: 'staged-b'
+    });
 
     await first.rollback();
     expect(first.committed).toBe(true);
@@ -824,17 +802,11 @@ describe('notification delivery state', () => {
       const state = storedNodeSeekDelivery('old-id');
       await saveNotificationState(state);
 
-      const declined = await recordNotificationDelivery(
-        'nodeseek',
-        legacyNodeSeekScope,
-        ['new', 'old'],
-        { lastSuccessAt: '2026-08-03T00:01:00Z' },
-        {
-          expectedNewIds: mismatch === 'expected ids' ? ['other'] : ['new'],
-          previousIdentifier: mismatch === 'previous identifier' ? 'other-id' : 'old-id',
-          notificationIdentifier: 'staged-id'
-        }
-      );
+      const declined = await commitNodeSeek(nextScanAt, ['new', 'old'], {
+        expectedNewIds: mismatch === 'expected ids' ? ['other'] : ['new'],
+        previousIdentifier: mismatch === 'previous identifier' ? 'other-id' : 'old-id',
+        notificationIdentifier: 'staged-id'
+      });
       const reads = vi.mocked(AsyncStorage.getItem).mock.calls.length;
       const writes = vi.mocked(AsyncStorage.setItem).mock.calls.length;
 
@@ -851,21 +823,17 @@ describe('notification delivery state', () => {
   it('allows repeated compensation while the same notification identifier remains current', async () => {
     const state = storedNodeSeekDelivery('same-id');
     await saveNotificationState(state);
-    const first = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['one'],
-      { lastSuccessAt: '2026-08-03T00:00:00Z' },
-      { expectedNewIds: ['one'], previousIdentifier: 'same-id', notificationIdentifier: 'same-id' }
-    );
+    const first = await commitNodeSeek(firstScanAt, ['one'], {
+      expectedNewIds: ['one'],
+      previousIdentifier: 'same-id',
+      notificationIdentifier: 'same-id'
+    });
     await first.rollback();
-    const second = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['two'],
-      { lastSuccessAt: '2026-08-03T00:01:00Z' },
-      { expectedNewIds: ['two'], previousIdentifier: 'same-id', notificationIdentifier: 'same-id' }
-    );
+    const second = await commitNodeSeek(nextScanAt, ['two'], {
+      expectedNewIds: ['two'],
+      previousIdentifier: 'same-id',
+      notificationIdentifier: 'same-id'
+    });
     expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['two', 'old']);
 
     await first.rollback();
@@ -907,14 +875,7 @@ describe('notification delivery state', () => {
     await saveNotificationState(state);
     const failure = new Error('storage unavailable');
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(failure);
-    const record = () =>
-      recordNotificationDelivery(
-        'nodeseek',
-        legacyNodeSeekScope,
-        ['new'],
-        { lastSuccessAt: '2026-08-03T00:00:00Z' },
-        { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'staged-id' }
-      );
+    const record = () => commitNodeSeek(firstScanAt, ['new'], stagedDigest());
 
     await expect(record()).rejects.toBe(failure);
     expect(await loadNotificationState()).toEqual(state);
@@ -928,13 +889,7 @@ describe('notification delivery state', () => {
     state.sources.nodeseek.deliveredIds = previousIds;
     await saveNotificationState(state);
 
-    const committed = await recordNotificationDelivery(
-      'nodeseek',
-      legacyNodeSeekScope,
-      ['new', ...previousIds],
-      { lastSuccessAt: '2026-08-03T00:01:00Z' },
-      { expectedNewIds: ['new'], previousIdentifier: 'old-id', notificationIdentifier: 'staged-id' }
-    );
+    const committed = await commitNodeSeek(nextScanAt, ['new', ...previousIds], stagedDigest('old-id'));
     await committed.rollback();
 
     expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(previousIds);

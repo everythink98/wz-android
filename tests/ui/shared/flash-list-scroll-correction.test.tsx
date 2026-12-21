@@ -8,7 +8,7 @@ import {
   useRecyclerViewController,
   type ScrollCorrectionStamp
 } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { createNativeScrollAnchor } from './nativeScrollAnchor';
+import { createNativeScrollAnchor, measuredList } from './nativeScrollAnchor';
 
 function createList(initialScrollIndex?: number) {
   const data = Array.from({ length: 20 }, (_, index) => ({ id: String(index) }));
@@ -262,5 +262,326 @@ describe('FlashList layout correction', () => {
       await hook.unmount();
       manager.dispose();
     }
+  });
+});
+
+// An insertion can reach the data, measured layout and native scroll view on different frames.
+async function scrollingList(defaultPolicy = false) {
+  const head = { key: 'head', height: 320 },
+    controls = { key: 'controls', height: 64 },
+    earlier = { key: 'earlier', height: 264 };
+  const content = { key: 'current', height: 64 };
+  const tail = [content, { key: 'tail', height: 640 }];
+  let rows = [head, controls, ...tail];
+  const { manager, mount, updateRows, measure } = measuredList(
+    () => rows,
+    defaultPolicy ? undefined : (row) => row !== controls,
+    160
+  );
+  const screen = { y: head.height + (defaultPolicy ? 0 : controls.height) + 16, pending: 0, mounted: 0 };
+  manager.updateScrollOffset(screen.y);
+  const move = jest.fn((dy: number) => {
+    screen.pending += dy;
+  });
+  const { hook, nativeAnchor: anchor } = await mount(move, {
+    scrollTo: ({ y, animated }) => {
+      if (!animated) screen.y = y;
+    }
+  });
+  const controller = hook.result.current;
+  const remember = () => controller.computeFirstVisibleIndexForOffsetCorrection();
+  const logical = () => manager.getAbsoluteLastScrollOffset();
+  const y = (row = content) => manager.getLayout(rows.indexOf(row)).y - screen.y;
+  const layout = () => {
+    measure();
+    controller.applyOffsetCorrection();
+  };
+  function mountDelta() {
+    screen.y += screen.pending;
+    screen.pending = 0;
+    screen.mounted = anchor.requestId;
+  }
+  function scroll(value: number, time: number, id = screen.mounted) {
+    if (!controller.acceptScrollOffset(value, time, manager.getMaxScrollOffset(), anchor.stamp(id))) return false;
+    manager.updateScrollOffset(value);
+    screen.y = value;
+    remember();
+    return true;
+  }
+  function commit(time = 100) {
+    layout();
+    mountDelta();
+    expect(scroll(screen.y, time)).toBe(true);
+  }
+  function prepend(keepControl = false) {
+    rows = keepControl ? [head, controls, earlier, ...tail] : [head, earlier, ...tail];
+    updateRows();
+  }
+  remember();
+  return {
+    anchor,
+    controller,
+    remember,
+    logical,
+    y,
+    layout,
+    measure,
+    mountDelta,
+    scroll,
+    commit,
+    prepend,
+    head,
+    earlier,
+    screen,
+    move,
+    insertMore: () => {
+      rows = [head, controls, { key: 'more', height: 64 }, earlier, ...tail];
+      updateRows();
+    },
+    append: () => {
+      rows = [...rows, { key: 'last', height: 64 }];
+      updateRows();
+    }
+  };
+}
+
+describe('scroll ownership across native layout commits', () => {
+  it('anchors the first visible row by default', async () => {
+    const x = await scrollingList(true);
+    x.prepend(true);
+    x.commit();
+    for (const dy of [60, 40]) {
+      x.head.height += dy;
+      x.commit();
+    }
+    expect(x.move.mock.calls).toEqual([[60], [40]]);
+  });
+
+  it.each(['before layout', 'after layout', 'movement', 'new drag'] as const)(
+    'retains the old offset through a prepend with %s',
+    async (change) => {
+      const x = await scrollingList();
+      const originalY = x.y();
+      x.prepend(true);
+      if (change !== 'before layout') x.measure();
+      const movement = change === 'movement' || change === 'new drag' ? 10 : 0;
+      x.screen.y -= movement;
+      if (change === 'new drag')
+        expect(x.controller.beginScrollInteraction('drag', 1, x.screen.y, x.anchor.stamp(0))).toBe(true);
+      else expect(x.scroll(x.screen.y, 1)).toBe(true);
+      const expected = originalY + movement;
+      x.commit();
+      expect(x.y()).toBe(expected);
+      for (const dy of [60, 40]) {
+        x.head.height += dy;
+        x.commit();
+        expect(x.y()).toBe(expected);
+      }
+      expect(x.move.mock.calls).toEqual([[264], [60], [40]]);
+    }
+  );
+
+  it('honors a command between prepend and correction', async () => {
+    const x = await scrollingList();
+    x.prepend(true);
+    x.measure();
+    x.controller.handlerMethods.scrollToOffset({ offset: 0, animated: false });
+    x.remember();
+    x.layout();
+    expect(x.move).not.toHaveBeenCalled();
+    expect([x.logical(), x.screen.y]).toEqual([0, 0]);
+  });
+
+  it('keeps the reader movement between two prepends when the first receipt is late', async () => {
+    const x = await scrollingList();
+    const before = x.y();
+    x.prepend(true);
+    x.layout();
+    expect(x.screen.pending).toBe(264);
+    x.mountDelta();
+    x.insertMore();
+    x.measure();
+    expect(x.scroll(x.screen.y - 10, 1)).toBe(true);
+    x.commit(2);
+    expect(x.y()).toBe(before + 10);
+    expect(x.move.mock.calls).toEqual([[264], [64]]);
+  });
+
+  it('settles a zero-diff append before the reader enters the inserted row', async () => {
+    const x = await scrollingList();
+    x.prepend(true);
+    x.measure();
+    expect(x.scroll(x.screen.y, 1)).toBe(true);
+    x.commit();
+    x.append();
+    x.measure();
+    x.remember();
+    x.layout();
+    expect(x.screen.pending).toBe(0);
+    expect(x.scroll(x.head.height + 64 + 16, 101)).toBe(true);
+    x.earlier.height += 60;
+    x.commit(102);
+    expect(x.y(x.earlier)).toBe(-16);
+    expect(x.move.mock.calls).toEqual([[264]]);
+  });
+
+  it.each([
+    ['drag', 'offset'],
+    ['momentum', 'offset'],
+    ['idle', 'offset'],
+    ['drag', 'ack'],
+    ['momentum', 'ack'],
+    ['drag', 'takeover'],
+    ['momentum', 'takeover']
+  ] as const)('follows the reader after %s with a delayed %s', async (phase, arrival) => {
+    const x = await scrollingList();
+    const { controller, screen, anchor } = x;
+    expect(controller.beginScrollInteraction(phase === 'idle' ? 'drag' : phase, 1, screen.y, anchor.stamp(0))).toBe(
+      true
+    );
+    if (phase === 'idle') expect(controller.endScrollInteraction('drag', 2)).toBe('sync');
+    const before = x.y();
+    x.prepend();
+    x.layout();
+    expect(screen.pending).toBe(200);
+    screen.y -= 10;
+    const stale = screen.y;
+    if (arrival === 'ack') x.mountDelta();
+    if (arrival === 'takeover')
+      expect(controller.beginScrollInteraction('drag', 2, screen.y, anchor.stamp(0))).toBe(true);
+    expect(x.scroll(stale, 3, 0)).toBe(false);
+    x.earlier.height += 60;
+    x.commit(4);
+    expect(x.y()).toBe(before + 10);
+    expect(screen.y - stale).toBe(260);
+    let time = 5;
+    for (const height of [364, 224]) {
+      x.earlier.height = height;
+      x.layout();
+      expect(x.scroll(screen.y, time++)).toBe(false);
+      x.mountDelta();
+      expect(x.scroll(screen.y, time++)).toBe(true);
+      expect(controller.getPendingScroll()).toBeUndefined();
+      expect(x.y()).toBe(before + 10);
+    }
+    expect(x.scroll(x.head.height + 16, time++)).toBe(true);
+    x.earlier.height = 364;
+    x.layout();
+    expect(screen.pending).toBe(0);
+    expect(x.y(x.earlier)).toBe(-16);
+    expect(controller.beginScrollInteraction('drag', time++, screen.y, anchor.stamp(screen.mounted))).toBe(true);
+    expect(x.scroll(screen.y - 12, time++)).toBe(true);
+    x.head.height += 60;
+    x.commit(time++);
+    expect(x.y(x.earlier)).toBe(-4);
+    expect(controller.endScrollInteraction('drag', time)).toBe('sync');
+  });
+
+  it.each([false, true])('lets an explicit scroll replace the anchor (animated=%s)', async (animated) => {
+    const x = await scrollingList();
+    x.prepend();
+    x.commit();
+    x.controller.handlerMethods.scrollToOffset({ offset: 0, animated });
+    x.remember();
+    x.head.height += 60;
+    x.move.mockClear();
+    x.layout();
+    if (animated) {
+      expect(x.scroll(100, 401)).toBe(true);
+      x.head.height += 40;
+      x.layout();
+      expect(x.scroll(0, 402)).toBe(true);
+    }
+    expect(x.move).not.toHaveBeenCalled();
+    expect([x.logical(), x.screen.y]).toEqual([0, 0]);
+  });
+
+  it('ignores the last momentum end and older drag events after a new touch', async () => {
+    const x = await scrollingList();
+    const { controller, screen, anchor } = x;
+    x.prepend();
+    x.commit();
+    expect(controller.beginScrollInteraction('momentum', 200, screen.y, anchor.stamp())).toBe(true);
+    expect(controller.beginScrollInteraction('drag', 300, screen.y, anchor.stamp())).toBe(true);
+    x.remember();
+    expect(controller.endScrollInteraction('momentum', 301)).toBe('ignore');
+    expect(controller.endScrollInteraction('drag', 299)).toBe('ignore');
+    expect(controller.beginScrollInteraction('momentum', 302)).toBe(false);
+    const before = x.y();
+    x.head.height += 60;
+    x.commit(303);
+    expect(x.y()).toBe(before);
+    expect(x.scroll(screen.y + 32, 304)).toBe(true);
+    expect(controller.endScrollInteraction('drag', 305)).toBe('sync');
+  });
+
+  it.each(['drag', 'zero-distance'] as const)('keeps the anchor for %s at the native offset', async (action) => {
+    const x = await scrollingList();
+    const { controller, screen } = x;
+    if (action === 'drag') {
+      screen.y -= 24;
+      controller.beginScrollInteraction('drag', 1, screen.y);
+    }
+    const before = x.y();
+    x.prepend();
+    x.commit();
+    if (action === 'zero-distance') {
+      controller.handlerMethods.scrollToOffset({ offset: x.logical(), animated: true });
+      x.remember();
+    }
+    for (const dy of [60, 40]) {
+      x.head.height += dy;
+      x.commit();
+      expect(x.y()).toBe(before);
+    }
+    expect(x.move.mock.calls).toEqual([[200], [60], [40]]);
+  });
+
+  it.each(['resize', 'rounding', 'reader'] as const)('follows the reached row during %s', async (change) => {
+    const x = await scrollingList();
+    const before = x.y();
+    x.prepend();
+    x.commit();
+    if (change === 'rounding') expect(x.scroll(x.screen.y + 0.001, 101)).toBe(true);
+    if (change === 'reader') expect(x.scroll(x.head.height + 16, 101)).toBe(true);
+    for (const height of [324, 224]) {
+      x.earlier.height = height;
+      x.commit(102);
+      if (change === 'reader') expect(x.y(x.earlier)).toBe(-16);
+      else expect(x.y()).toBeCloseTo(before, 2);
+    }
+  });
+
+  it('rejects stale layouts until the current native stamp hands off to a new drag', async () => {
+    const x = await scrollingList();
+    const { controller, screen, anchor } = x;
+    const before = x.y();
+    x.prepend();
+    let time = 10;
+    for (const [height, delta] of [
+      [264, 200],
+      [324, 60],
+      [224, -100]
+    ]) {
+      x.earlier.height = height;
+      x.layout();
+      x.mountDelta();
+      x.remember();
+      expect(x.y()).toBe(before);
+      if (delta > 0) {
+        expect(x.scroll(x.logical() - delta, time, 0)).toBe(false);
+        expect(x.scroll(x.logical() + 0.001, time + 10, 0)).toBe(false);
+      }
+      time += 160;
+    }
+    expect(controller.beginScrollInteraction('drag', 300, screen.y, anchor.stamp())).toBe(true);
+    expect(x.scroll(screen.y - 100, 299)).toBe(false);
+    expect(x.scroll(x.head.height + 16, 301)).toBe(true);
+    expect(controller.endScrollInteraction('drag', 299)).toBe('ignore');
+    expect(controller.beginScrollInteraction('drag', 298)).toBe(false);
+    expect(controller.endScrollInteraction('drag', 302)).toBe('sync');
+    x.earlier.height = 344;
+    x.commit(303);
+    expect(x.y(x.earlier)).toBe(-16);
   });
 });

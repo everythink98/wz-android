@@ -9,6 +9,25 @@ import {
 import type { Reply, Topic, TopicDetail } from './models';
 import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
+const savedFields = { createdAt: '2026-06-04T06:58:00.000Z', replyCount: 0 };
+const privateTopic = { type: 'permission', label: '需权限', detail: 'This topic is private.' } as const;
+const level2 = { type: 'level', label: '需等级', detail: 'Lv2' } as const;
+const bugsSpaceUrl = 'https://www.nodeseek.com/space/15105#/discussions';
+
+function bugsTopic() {
+  return createTestTopic('nodeseek', '746779', {
+    title: 'NodeSeek topic',
+    author: 'Bugs',
+    createdAt: '2026-05-25T03:34:00.000Z',
+    replyCount: 9
+  });
+}
+
+function mergeDetail(list: Topic, contentHtml: string, fields: Partial<Topic>) {
+  const detail: TopicDetail = { ...list, ...fields, contentHtml, replies: [] };
+  return topicWithAuthorFallback(detail, list);
+}
+
 describe('Android user navigation helpers', () => {
   it.each([
     ['avatar/ab/cd/123_xlarge.png?m=7', 'avatar/ab/cd/123_large.png?m=7'],
@@ -25,7 +44,7 @@ describe('Android user navigation helpers', () => {
   });
 
   it('extracts NodeSeek numeric user IDs from space URLs with discussion hashes', () => {
-    expect(nodeSeekUserIdFromValue('https://www.nodeseek.com/space/15105#/discussions')).toBe('15105');
+    expect(nodeSeekUserIdFromValue(bugsSpaceUrl)).toBe('15105');
     expect(nodeSeekUserIdFromValue('/space/15105#/discussions')).toBe('15105');
     expect(nodeSeekUserIdFromValue('Bugs')).toBe('');
   });
@@ -34,9 +53,9 @@ describe('Android user navigation helpers', () => {
     expect(
       normalizeUserReference({
         source: 'nodeseek',
-        id: 'https://www.nodeseek.com/space/15105#/discussions',
+        id: bugsSpaceUrl,
         username: ' Bugs ',
-        url: 'https://www.nodeseek.com/space/15105#/discussions'
+        url: bugsSpaceUrl
       })
     ).toMatchObject({ source: 'nodeseek', id: '15105', username: 'Bugs' });
     expect(
@@ -50,24 +69,8 @@ describe('Android user navigation helpers', () => {
   });
 
   it('keeps NodeSeek author navigation available when detail data loses the list author ID', () => {
-    const listTopic: Topic = createTestTopic('nodeseek', '746779', {
-      title: 'NodeSeek topic',
-      author: 'Bugs',
-      authorId: '15105',
-      authorLevelLabel: 'Lv6',
-      authorUrl: 'https://www.nodeseek.com/space/15105#/discussions',
-      createdAt: '2026-05-25T03:34:00.000Z',
-      replyCount: 9
-    });
-    const detailTopic: TopicDetail = {
-      ...listTopic,
-      authorId: undefined,
-      authorUrl: undefined,
-      contentHtml: '<p>body</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
+    const listTopic = { ...bugsTopic(), authorId: '15105', authorLevelLabel: 'Lv6', authorUrl: bugsSpaceUrl };
+    const merged = mergeDetail(listTopic, '<p>body</p>', { authorId: undefined, authorUrl: undefined });
     expect(merged).not.toBeNull();
     const user = userFromTopic(merged!);
 
@@ -77,7 +80,7 @@ describe('Android user navigation helpers', () => {
       source: 'nodeseek',
       id: '15105',
       username: 'Bugs',
-      url: 'https://www.nodeseek.com/space/15105#/discussions'
+      url: bugsSpaceUrl
     });
   });
 
@@ -112,25 +115,14 @@ describe('Android user navigation helpers', () => {
       authorId: '123',
       categoryId: 'inside',
       category: '内版',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0
+      ...savedFields
     });
-    const detailTopic: TopicDetail = {
-      ...listTopic,
+    const merged = mergeDetail(listTopic, '<p>查看本帖需要Lv2</p>', {
       title: '受限帖子',
       categoryId: 'daily',
       category: '日常',
-      accessRequirement: {
-        type: 'level',
-        label: '需权限',
-        detail: '查看本帖需要Lv2'
-      },
-      contentHtml: '<p>查看本帖需要Lv2</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
+      accessRequirement: { type: 'level', label: '需权限', detail: '查看本帖需要Lv2' }
+    });
     expect(merged?.title).toBe('求新闻类app分流域名合集');
     expect(merged?.author).toBe('江shan-123');
     expect(merged?.categoryId).toBe('inside');
@@ -138,29 +130,12 @@ describe('Android user navigation helpers', () => {
   });
 
   it('keeps a list access requirement when a V2EX detail response omits it', () => {
-    const listTopic: Topic = {
-      source: 'v2ex',
-      id: '123',
+    const listTopic = createTestTopic('v2ex', '123', {
+      ...savedFields,
       title: 'V2EX restricted topic',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/123',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0,
-      accessRequirement: {
-        type: 'permission',
-        label: '需权限',
-        detail: 'This topic is private.'
-      }
-    };
-    const detailTopic: TopicDetail = {
-      ...listTopic,
-      accessRequirement: undefined,
-      contentHtml: '<p>This topic is private.</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
+      accessRequirement: { ...privateTopic }
+    });
+    const merged = mergeDetail(listTopic, '<p>This topic is private.</p>', { accessRequirement: undefined });
     expect(merged?.accessRequirement).toEqual(listTopic.accessRequirement);
   });
 
@@ -170,7 +145,7 @@ describe('Android user navigation helpers', () => {
       'nodeseek',
       '7202',
       '新版块“内版”，以及试行版规',
-      { type: 'level', label: '需等级', detail: 'Lv2' },
+      level2,
       '<p>为什么会有这个版块，以及这里的试行版规。</p>'
     ],
     [
@@ -178,7 +153,7 @@ describe('Android user navigation helpers', () => {
       'nodeseek',
       '7203',
       '登录教程',
-      { type: 'level', label: '需等级', detail: 'Lv2' },
+      level2,
       '<p>这篇公开内容说明需要登录后才能同步某个外部服务。</p>'
     ],
     [
@@ -186,7 +161,7 @@ describe('Android user navigation helpers', () => {
       'v2ex',
       '7204',
       '权限说明讨论',
-      { type: 'permission', label: '需权限', detail: 'This topic is private.' },
+      privateTopic,
       `<p>${'公开正文'.repeat(60)} Some users call this a private topic, but this page is readable.</p>`
     ],
     [
@@ -194,166 +169,61 @@ describe('Android user navigation helpers', () => {
       'v2ex',
       '7205',
       '权限说明讨论',
-      { type: 'permission', label: '需权限', detail: 'This topic is private.' },
+      privateTopic,
       '<p>We call this a private topic in our docs.</p>'
     ]
   ] as const)(
     'keeps a readable detail free of a stale list access requirement: %s',
     (_case, source, id, title, accessRequirement, contentHtml) => {
-      const listTopic: Topic = {
-        source,
-        id,
+      const listTopic = createTestTopic(source, id, {
+        ...savedFields,
         title,
-        author: 'alice',
-        url: source === 'nodeseek' ? `https://www.nodeseek.com/post-${id}-1` : `https://www.v2ex.com/t/${id}`,
-        createdAt: '2026-06-04T06:58:00.000Z',
-        replyCount: 0,
         accessRequirement: { ...accessRequirement }
-      };
-      const detailTopic: TopicDetail = {
-        ...listTopic,
-        accessRequirement: undefined,
-        contentHtml,
-        replies: []
-      };
-
-      const merged = topicWithAuthorFallback(detailTopic, listTopic);
+      });
+      const merged = mergeDetail(listTopic, contentHtml, { accessRequirement: undefined });
       expect(merged).toMatchObject({ source, id, contentHtml });
       expect(merged?.accessRequirement).toBeUndefined();
     }
   );
 
-  it('uses a more specific list level when a restricted detail only has a generic permission notice', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '760814',
-      title: '需要更高等级的帖子',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-760814-1',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0,
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: 'Lv5'
-      }
-    };
-    const detailTopic: TopicDetail = {
-      ...listTopic,
-      title: '受限帖子',
-      accessRequirement: {
-        type: 'permission',
-        label: '需权限',
-        detail: '权限不足'
-      },
-      contentHtml: '<p>权限不足</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
-    expect(merged?.accessRequirement).toEqual(listTopic.accessRequirement);
-  });
-
-  it('uses a list level when a restricted detail only has a generic level marker', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '760816',
-      title: '需要更高等级的帖子',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-760816-1',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0,
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: 'Lv5'
-      }
-    };
-    const detailTopic: TopicDetail = {
-      ...listTopic,
-      title: '受限帖子',
-      accessRequirement: {
-        type: 'level',
-        label: '需等级'
-      },
-      contentHtml: '<p>权限不足</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
-    expect(merged?.accessRequirement).toEqual(listTopic.accessRequirement);
-  });
-
-  it('keeps the detail level when an older fallback topic has a different level', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '760815',
-      title: '旧收藏里的帖子',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-760815-1',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0,
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: 'Lv5'
-      }
-    };
-    const detailTopic: TopicDetail = {
-      ...listTopic,
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: '查看本帖需要Lv2'
-      },
-      contentHtml: '<p>查看本帖需要Lv2</p>',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
-    expect(merged?.accessRequirement).toEqual(detailTopic.accessRequirement);
-  });
+  const listLevel = { type: 'level', label: '需等级', detail: 'Lv5' } as const;
+  const detailLevel = { type: 'level', label: '需等级', detail: '查看本帖需要Lv2' } as const;
+  it.each([
+    ['760814', '受限帖子', { type: 'permission', label: '需权限', detail: '权限不足' }, '权限不足', listLevel],
+    ['760816', '受限帖子', { type: 'level', label: '需等级' }, '权限不足', listLevel],
+    ['760815', '旧收藏里的帖子', detailLevel, '查看本帖需要Lv2', detailLevel]
+  ] as const)(
+    'prefers the specific detail level and otherwise keeps the saved one for %s',
+    (id, title, accessRequirement, notice, expected) => {
+      const listTopic = createTestTopic('nodeseek', id, {
+        title: '需要更高等级的帖子',
+        ...savedFields,
+        accessRequirement: listLevel
+      });
+      const merged = mergeDetail(listTopic, '<p>' + notice + '</p>', { title, accessRequirement });
+      expect(merged?.accessRequirement).toEqual(expected);
+    }
+  );
 
   it('keeps a linux.do list title when a restricted detail uses a placeholder title', () => {
-    const listTopic: Topic = {
-      source: 'linuxdo',
-      id: '123',
+    const listTopic = createTestTopic('linuxdo', '123', {
+      ...savedFields,
       title: 'linux.do 限制主题',
-      author: 'alice',
       categoryId: '12',
       category: '开发调优',
-      url: 'https://linux.do/t/topic/123',
-      createdAt: '2026-06-04T06:58:00.000Z',
-      replyCount: 0
-    };
-    const detailTopic: TopicDetail = {
-      ...listTopic,
+      url: 'https://linux.do/t/topic/123'
+    });
+    const notice = 'You are not permitted to view this topic.';
+    const merged = mergeDetail(listTopic, notice, {
       title: '受限帖子',
-      accessRequirement: {
-        type: 'permission',
-        label: '需权限',
-        detail: 'You are not permitted to view this topic.'
-      },
-      contentHtml: 'You are not permitted to view this topic.',
-      replies: []
-    };
-
-    const merged = topicWithAuthorFallback(detailTopic, listTopic);
-
+      accessRequirement: { type: 'permission', label: '需权限', detail: notice }
+    });
     expect(merged?.title).toBe('linux.do 限制主题');
     expect(merged?.category).toBe('开发调优');
   });
 
   it('keeps a NodeSeek username as a non-canonical user reference', () => {
-    const topic: Topic = createTestTopic('nodeseek', '746779', {
-      title: 'NodeSeek topic',
-      author: 'Bugs',
-      createdAt: '2026-05-25T03:34:00.000Z',
-      replyCount: 9
-    });
+    const topic = bugsTopic();
     const reply: Reply = {
       author: 'Bugs',
       contentHtml: '<p>reply</p>',

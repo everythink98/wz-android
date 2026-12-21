@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseInstalledBaseApkPath, parseRetainedInstallation } from './adb-runtime.mjs';
 import { aapt2FromApkSigner, deviceApkSignerSha256, findApkSignerJar, parseApkBadging } from './device-apk-signer.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 
-export function inspectDeviceApk(apk) {
-  const signer = findApkSignerJar();
+export function inspectDeviceApk(apk, signer = findApkSignerJar()) {
   if (!signer) throw new Error('Android apksigner unavailable');
   const badging = execFileSync(aapt2FromApkSigner(signer), ['dump', 'badging', apk], {
     env: unsignedReleaseChildEnv(process.env, {}),
@@ -27,6 +27,7 @@ export function inspectDeviceApk(apk) {
   return {
     package: metadata.package,
     versionCode: metadata.versionCode,
+    ...(metadata.versionName ? { versionName: metadata.versionName } : {}),
     certificate,
     apkSha256: createHash('sha256').update(readFileSync(apk)).digest('hex')
   };
@@ -39,17 +40,8 @@ export function readInstalledDeviceApk(adb, pkg, phase = '') {
   } catch {
     // Avoid attaching dumpsys output to errors returned by the proof runners.
   }
-  const times = [...dump.matchAll(/^[ \t]*firstInstallTime=([^\r\n]*)$/gmu)];
-  const firstInstallTime = times[0]?.[1].trim();
-  if (times.length !== 1 || !firstInstallTime)
-    throw new Error(`BLOCKED_BY_ENV：覆盖安装${phase}无法读取 ${pkg} 的 firstInstallTime，已停止设备变更。`);
-  const uid = /^[ \t]*(?:appId|userId)=(\d+)\b/mu.exec(dump)?.[1];
-  const user = /^[ \t]*User 0:([^\r\n]*)/mu.exec(dump)?.[1] ?? '';
-  if (!uid || !/\binstalled=true\b/u.test(user) || /\b(?:hidden|suspended)=true\b/u.test(user))
-    throw new Error('Incomplete installation identity (UID or User 0); device changes frozen');
-  const paths = adb('shell', 'pm', 'path', pkg).trim().split(/\r?\n/u);
-  const apkPath = /^package:(\/data\/app\/[^\s]+\/base\.apk)$/u.exec(paths[0])?.[1];
-  if (!apkPath || paths.length !== 1) throw new Error('Expected one installed base APK; device changes frozen');
+  const { uid, firstInstallTime } = parseRetainedInstallation(dump, pkg, phase);
+  const apkPath = parseInstalledBaseApkPath(adb('shell', 'pm', 'path', pkg));
   const apkSha256 = adb('shell', 'sha256sum', apkPath).trim().split(/\s/u)[0];
   if (!/^[a-f0-9]{64}$/u.test(apkSha256)) throw new Error('Missing installed APK SHA-256; device changes frozen');
   return { uid, firstInstallTime, apkPath, apkSha256 };
@@ -87,7 +79,8 @@ export function readIsolatedDeviceApk(adb, pkg) {
  * Only dedicated instrumentation devices admit an initial install. A package with retained data
  * is still known to PackageManager and must pass the ordinary replacement checks.
  * @param {{
- *   adb: (...args: string[]) => string, pkg: string, apk: string, previousApk?: string,
+ *   adb: (...args: string[]) => string, pkg: string, apk: string, candidateSha256?: string, previousApk?: string,
+ *   targetVersion?: {versionCode: number, versionName: string},
  *   expected?: Pick<ReturnType<typeof readInstalledDeviceApk>, 'uid' | 'firstInstallTime' | 'apkSha256'> | null,
  *   allowNew?: boolean, inspectApk?: typeof inspectDeviceApk, install?: () => unknown
  * }} options
@@ -96,6 +89,8 @@ export function installDeviceApk({
   adb,
   pkg,
   apk,
+  candidateSha256,
+  targetVersion,
   previousApk,
   expected,
   allowNew = false,
@@ -106,7 +101,14 @@ export function installDeviceApk({
   const before = readBeforeInstall();
   if (expected !== undefined) assertSameInstalledApk(before, expected);
   const candidate = inspectApk(apk);
+  if (candidateSha256 !== undefined && candidate.apkSha256 !== candidateSha256)
+    throw new Error('BLOCKED_BY_ENV 验收前 APK 已变化');
   if (candidate.package !== pkg) throw new Error('APK package mismatch; installation frozen');
+  if (
+    targetVersion &&
+    (candidate.versionCode !== targetVersion.versionCode || candidate.versionName !== targetVersion.versionName)
+  )
+    throw new Error('BLOCKED_BY_ENV 验收包版本与当前应用不符');
   if (before) {
     const scratch = previousApk ? undefined : mkdtempSync(path.join(os.tmpdir(), 'wz-device-apk-'));
     try {

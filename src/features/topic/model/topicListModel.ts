@@ -14,7 +14,7 @@ export type TopicListItem =
   | { type: 'topicContent'; key: string; content: TopicContentItem }
   | { type: 'topicQuoteSummary'; key: string; content: TopicQuoteSummaryItem; previewVisible: boolean }
   | { type: 'topicQuoteContent'; key: string; content: TopicContentItem; instanceKey: string; source: Source }
-  | { type: 'topicAcceptedAnswer'; key: string; content: TopicContentItem[]; preview: boolean }
+  | { type: 'topicAcceptedAnswer'; key: string; content: TopicContentItem[]; preview: boolean; readingFloor?: number }
   | { type: 'topicPostlude'; key: string };
 
 export function topicListContentScope(item: TopicListItem, purpose: 'body' | 'media' = 'body') {
@@ -71,7 +71,7 @@ export function unresolvedLinuxDoAuthorReferences(
   return references;
 }
 
-export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: number): number | undefined {
+export function topicListReadingFloor(item: TopicListItem): number | undefined {
   if (
     (item.type === 'topicContent' || item.type === 'topicQuoteContent') &&
     (item.content.type === 'content' || item.content.type === 'poll')
@@ -82,7 +82,7 @@ export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: numbe
     !item.preview &&
     item.content.some((content) => content.type !== 'accessNotice')
   )
-    return acceptedFloor;
+    return item.readingFloor;
   if (item.type === 'reply' || item.type === 'replyContent' || item.type === 'replyQuoteContent') {
     if (item.reply.hidden || item.reply.systemAction || item.reply.postType === 4) return;
     return item.reply.floor;
@@ -92,7 +92,7 @@ export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: numbe
 const readingRevisions = new WeakMap<CompiledForumContentRow | TopicContentItem[], string>();
 const mediaOnlyRows = new WeakMap<CompiledForumContentRow | TopicContentItem[], boolean>();
 
-function rowNeedsDisplayedMedia(row: CompiledForumContentRow) {
+function isMediaOnlyRow(row: CompiledForumContentRow) {
   let mediaOnly = mediaOnlyRows.get(row);
   if (mediaOnly === undefined) {
     mediaOnly =
@@ -104,19 +104,31 @@ function rowNeedsDisplayedMedia(row: CompiledForumContentRow) {
   return mediaOnly;
 }
 
+function topicListBodyRow(item: TopicListItem) {
+  return topicListCompiledRow(item) || (item.type === 'reply' ? item.bodyContent : undefined);
+}
+
+export function isMediaGroupRow(row: CompiledForumContentRow | null | undefined) {
+  return row?.type === 'richText' && row.networkMediaCount - (row.inlineImages ?? 0) > 1 && isMediaOnlyRow(row);
+}
+
+export function isTopicMediaGroup(item: TopicListItem | undefined) {
+  return isMediaGroupRow(item && topicListBodyRow(item));
+}
+
 export function topicListReadingNeedsDisplayedMedia(item: TopicListItem) {
   if (item.type === 'topicAcceptedAnswer') {
     let mediaOnly = mediaOnlyRows.get(item.content);
     if (mediaOnly === undefined) {
       mediaOnly =
         item.content.length > 0 &&
-        item.content.every((content) => content.type === 'content' && rowNeedsDisplayedMedia(content.row));
+        item.content.every((content) => content.type === 'content' && isMediaOnlyRow(content.row));
       mediaOnlyRows.set(item.content, mediaOnly);
     }
     return mediaOnly;
   }
-  const row = topicListCompiledRow(item) || (item.type === 'reply' ? item.bodyContent : undefined);
-  return row ? rowNeedsDisplayedMedia(row) : false;
+  const row = topicListBodyRow(item);
+  return row ? isMediaOnlyRow(row) : false;
 }
 
 export function topicListReadingRevision(item: TopicListItem) {
@@ -133,7 +145,7 @@ export function topicListReadingRevision(item: TopicListItem) {
     }
     return revision;
   }
-  const row = topicListCompiledRow(item) || (item.type === 'reply' ? item.bodyContent : undefined);
+  const row = topicListBodyRow(item);
   if (!row) return;
   let revision = readingRevisions.get(row);
   if (!revision) {
@@ -175,10 +187,8 @@ export function topicListItemType(item: TopicListItem) {
 export function projectTopicListItems(items: readonly TopicListItem[], isVisible: (item: TopicListItem) => boolean) {
   const visibleItems: TopicListItem[] = [];
   const selectionItems: TopicSelectionItem[] = [];
-  const selectionRowKeys = new Set<string>();
   const selectOpeningRow = (rowKey: string, selectionToken: string) => {
     selectionItems.push({ documentId: 'opening', rowKey, selectionToken });
-    selectionRowKeys.add(rowKey);
   };
   let networkMediaCount = 0;
   let plannedRowCount = 0;
@@ -208,7 +218,6 @@ export function projectTopicListItems(items: readonly TopicListItem[], isVisible
   return {
     items: visibleItems,
     selectionItems,
-    selectionRowKeys,
     mediaPlanStats: { networkMediaCount, plannedRowCount }
   };
 }

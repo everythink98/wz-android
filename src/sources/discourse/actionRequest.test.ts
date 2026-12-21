@@ -97,28 +97,14 @@ describe('Discourse action requests', () => {
   });
 
   it('builds standard bookmark and unbookmark requests', () => {
-    expect(
-      buildDiscourseActionRequest({
-        type: 'set-bookmark',
-        targetId: 42,
-        targetType: 'Topic',
-        active: true
-      })
-    ).toEqual({
+    const bookmark = { type: 'set-bookmark', targetId: 42, targetType: 'Topic' } as const;
+    expect(buildDiscourseActionRequest({ ...bookmark, active: true })).toEqual({
       path: '/bookmarks.json',
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'bookmarkable_id=42&bookmarkable_type=Topic'
     });
-    expect(
-      buildDiscourseActionRequest({
-        type: 'set-bookmark',
-        targetId: 42,
-        targetType: 'Topic',
-        active: false,
-        bookmarkId: 900
-      })
-    ).toEqual({
+    expect(buildDiscourseActionRequest({ ...bookmark, active: false, bookmarkId: 900 })).toEqual({
       path: '/bookmarks/900.json',
       method: 'DELETE',
       headers: {},
@@ -165,6 +151,10 @@ describe('Discourse action requests', () => {
     ]);
   });
 
+  function linuxDoImage(payload: unknown) {
+    return discourseImageUrlFromUploadResponse(payload, 'https://linux.do', 'linux.do');
+  }
+
   it('retains the complete upload destination when the filename contains parentheses or escaped parentheses', () => {
     const path = '/uploads/example (copy).png';
     for (const response of [
@@ -172,57 +162,20 @@ describe('Discourse action requests', () => {
       { markdown: '![photo](/wrong)', short_url: path },
       { url: '/wrong', short_url: path }
     ]) {
-      expect(discourseImageUrlFromUploadResponse(response, 'https://linux.do', 'linux.do')).toBe(
-        'https://linux.do/uploads/example%20(copy).png'
-      );
+      expect(linuxDoImage(response)).toBe('https://linux.do/uploads/example%20(copy).png');
     }
 
     const escapedMarkdown = String.raw`![photo](/uploads/file\(v2\).png)`;
-    expect(discourseImageUrlFromUploadResponse({ markdown: escapedMarkdown }, 'https://linux.do', 'linux.do')).toBe(
-      'https://linux.do/uploads/file(v2).png'
-    );
+    expect(linuxDoImage({ markdown: escapedMarkdown })).toBe('https://linux.do/uploads/file(v2).png');
   });
 
   it('reads Discourse upload URLs from known response shapes', () => {
-    expect(
-      discourseImageUrlFromUploadResponse(
-        {
-          markdown: '![demo.png](upload://abc.png)'
-        },
-        'https://linux.do',
-        'linux.do'
-      )
-    ).toBe('upload://abc.png');
+    expect(linuxDoImage({ markdown: '![demo.png](upload://abc.png)' })).toBe('upload://abc.png');
+    expect(linuxDoImage({ short_url: 'upload://abc.png' })).toBe('upload://abc.png');
 
-    expect(
-      discourseImageUrlFromUploadResponse(
-        {
-          short_url: 'upload://abc.png'
-        },
-        'https://linux.do',
-        'linux.do'
-      )
-    ).toBe('upload://abc.png');
-
-    expect(
-      discourseImageUrlFromUploadResponse(
-        {
-          url: '//linux.do/uploads/default/original/1X/a.png'
-        },
-        'https://linux.do',
-        'linux.do'
-      )
-    ).toBe('https://linux.do/uploads/default/original/1X/a.png');
-
-    expect(
-      discourseImageUrlFromUploadResponse(
-        {
-          url: '/uploads/default/original/1X/a.png'
-        },
-        'https://linux.do',
-        'linux.do'
-      )
-    ).toBe('https://linux.do/uploads/default/original/1X/a.png');
+    const expected = 'https://linux.do/uploads/default/original/1X/a.png';
+    expect(linuxDoImage({ url: '//linux.do/uploads/default/original/1X/a.png' })).toBe(expected);
+    expect(linuxDoImage({ url: '/uploads/default/original/1X/a.png' })).toBe(expected);
 
     expect(
       discourseImageUrlFromUploadResponse(

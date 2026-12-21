@@ -44,6 +44,10 @@ function runNodeSeekLoginProbe(html: string, config?: unknown) {
   return { page, postMessage, fetch, script, evaluate, messages, readCookie, writeCookie, writeStorage, xhr, submit };
 }
 
+afterEach(() => {
+  if (vi.isFakeTimers()) vi.useRealTimers();
+});
+
 describe('NodeSeek login document hints', () => {
   afterEach(() => {
     for (const dom of loginProbeDocuments.splice(0)) {
@@ -160,46 +164,42 @@ describe('NodeSeek login document hints', () => {
 
   it('observes without characterData and throttles bursts of NodeSeek DOM mutations', async () => {
     vi.useFakeTimers();
-    try {
-      const dom = new JSDOM('<main>普通页面</main>', {
-        url: 'https://www.nodeseek.com/',
-        runScripts: 'outside-only'
-      });
-      loginProbeDocuments.push(dom);
-      const page = dom.window;
-      const postMessage = vi.fn();
-      Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage }, configurable: true });
-      const observeSpy = vi.spyOn(page.MutationObserver.prototype, 'observe');
-      const querySpy = vi.spyOn(page.document, 'querySelector');
+    const dom = new JSDOM('<main>普通页面</main>', {
+      url: 'https://www.nodeseek.com/',
+      runScripts: 'outside-only'
+    });
+    loginProbeDocuments.push(dom);
+    const page = dom.window;
+    const postMessage = vi.fn();
+    Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage }, configurable: true });
+    const observeSpy = vi.spyOn(page.MutationObserver.prototype, 'observe');
+    const querySpy = vi.spyOn(page.document, 'querySelector');
 
-      page.eval(NODESEEK_LOGIN_PROBE_SCRIPT);
-      expect(observeSpy).toHaveBeenCalledOnce();
-      expect(observeSpy.mock.calls[0]?.[1]).not.toHaveProperty('characterData');
-      expect(postMessage).toHaveBeenCalledTimes(1);
+    page.eval(NODESEEK_LOGIN_PROBE_SCRIPT);
+    expect(observeSpy).toHaveBeenCalledOnce();
+    expect(observeSpy.mock.calls[0]?.[1]).not.toHaveProperty('characterData');
+    expect(postMessage).toHaveBeenCalledTimes(1);
 
-      querySpy.mockClear();
-      postMessage.mockClear();
+    querySpy.mockClear();
+    postMessage.mockClear();
 
-      // Burst of mutations inside the throttle window must coalesce into one trailing check.
-      page.document.body.innerHTML = '<form id="challenge-form"></form>';
-      await Promise.resolve();
-      page.document.body.innerHTML = '<a class="Username" href="/space/48872">PRIVATE_NAME</a>';
-      await Promise.resolve();
-      page.document.body.appendChild(page.document.createElement('div'));
-      await Promise.resolve();
+    // Burst of mutations inside the throttle window must coalesce into one trailing check.
+    page.document.body.innerHTML = '<form id="challenge-form"></form>';
+    await Promise.resolve();
+    page.document.body.innerHTML = '<a class="Username" href="/space/48872">PRIVATE_NAME</a>';
+    await Promise.resolve();
+    page.document.body.appendChild(page.document.createElement('div'));
+    await Promise.resolve();
 
-      expectNoCalls({ querySpy, postMessage });
+    expectNoCalls({ querySpy, postMessage });
 
-      vi.advanceTimersByTime(120);
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
-        type: 'nodeseek-login',
-        status: 'logged-in',
-        hasChallengeMarker: false
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    vi.advanceTimersByTime(120);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+      type: 'nodeseek-login',
+      status: 'logged-in',
+      hasChallengeMarker: false
+    });
   });
 
   it('replaces the observer after its document key changes', async () => {
@@ -222,6 +222,17 @@ describe('NodeSeek login document hints', () => {
     expect(probe.messages()).toHaveLength(2);
   });
 });
+
+function closeLoginDocuments() {
+  for (const dom of loginProbeDocuments.splice(0)) {
+    Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
+    Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
+    dom.window.close();
+  }
+  vi.restoreAllMocks();
+}
+
+const loggedInHeader = '<header class="d-header"><li class="current-user"></li></header>';
 
 function createLinuxDoProbeDocument(
   html: string,
@@ -268,22 +279,13 @@ function runLinuxDoLoginProbe(
 }
 
 function createLinuxDoSessionDocument(url = 'https://linux.do/latest') {
-  const dom = new JSDOM('<header class="d-header"><li class="current-user"></li></header>', {
-    url,
-    runScripts: 'outside-only'
-  });
-  loginProbeDocuments.push(dom);
-  const page = dom.window;
-  const postMessage = vi.fn();
+  const { page, postMessage, evaluate: probe, messages } = createLinuxDoProbeDocument(loggedInHeader, url);
   const fetch = vi.fn<typeof globalThis.fetch>();
   const open = vi.spyOn(page.XMLHttpRequest.prototype, 'open').mockImplementation(() => {});
   const send = vi.spyOn(page.XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
-  Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
   Object.defineProperty(page, 'fetch', { value: fetch, writable: true });
   const inject = () => page.eval(LINUXDO_SESSION_INIT_OBSERVER_SCRIPT);
-  const probe = () => page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
   const initialized = () => Reflect.get(page, '__WZ_LINUXDO_SESSION_INITIALIZED__');
-  const messages = () => postMessage.mock.calls.map(([message]) => JSON.parse(message));
   const startXhr = (method = 'POST', target = '/dynamic-endpoint', body = 'visitor_id=PRIVATE_FINGERPRINT') => {
     const xhr = new page.XMLHttpRequest();
     xhr.open(method, target, true);
@@ -298,14 +300,7 @@ function createLinuxDoSessionDocument(url = 'https://linux.do/latest') {
 }
 
 describe('linux.do current-document session initialization', () => {
-  afterEach(() => {
-    for (const dom of loginProbeDocuments.splice(0)) {
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
-      dom.window.close();
-    }
-    vi.restoreAllMocks();
-  });
+  afterEach(closeLoginDocuments);
 
   it('reports completion after the observed XHR succeeds without reading or forwarding private state', () => {
     const session = createLinuxDoSessionDocument();
@@ -466,16 +461,9 @@ describe('linux.do current-document session initialization', () => {
 });
 
 describe('linux.do login WebView probe script', () => {
-  afterEach(() => {
-    for (const dom of loginProbeDocuments.splice(0)) {
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
-      dom.window.close();
-    }
-    vi.restoreAllMocks();
-  });
+  afterEach(closeLoginDocuments);
 
-  it('emits cdk.linux.do/login completion receipt without wrapping history, reports linux.do/latest, and stays silent on github.com/login', () => {
+  it('emits cdk.linux.do/login completion receipt without wrapping history, reports linux.do/latest', () => {
     // 1. cdk.linux.do/login emits the exact completion receipt contract entering `returning`, without wrapping history.
     const cdk = createLinuxDoProbeDocument('<main>Redirecting to forum...</main>', 'https://cdk.linux.do/login');
     const cdkPushState = cdk.page.history.pushState;
@@ -499,11 +487,7 @@ describe('linux.do login WebView probe script', () => {
     expect(Reflect.get(cdk.page, '__WZ_LINUXDO_HISTORY_PATCHED__')).toBeUndefined();
 
     // 2. linux.do/latest reports normally and wraps history on https://linux.do.
-    const forum = createLinuxDoProbeDocument(
-      '<header class="d-header"><li class="current-user"></li></header>',
-      'https://linux.do/latest',
-      { sessionInitialized: true }
-    );
+    const forum = createLinuxDoProbeDocument(loggedInHeader, 'https://linux.do/latest', { sessionInitialized: true });
     const forumPushState = forum.page.history.pushState;
     const forumReplaceState = forum.page.history.replaceState;
     forum.evaluate();
@@ -519,22 +503,10 @@ describe('linux.do login WebView probe script', () => {
     ]);
     expect(forum.page.history.pushState).not.toBe(forumPushState);
     expect(forum.page.history.replaceState).not.toBe(forumReplaceState);
-
-    // 3. github.com/login emits 0 receipts, installs 0 observers, and leaves history untouched.
-    const github = createLinuxDoProbeDocument('<main>Sign in to GitHub</main>', 'https://github.com/login');
-    const githubPushState = github.page.history.pushState;
-    const githubReplaceState = github.page.history.replaceState;
-    const githubObserve = vi.spyOn(github.page.MutationObserver.prototype, 'observe');
-    github.evaluate();
-    expect(github.messages()).toHaveLength(0);
-    expect(github.page.history.pushState).toBe(githubPushState);
-    expect(github.page.history.replaceState).toBe(githubReplaceState);
-    expect(githubObserve).not.toHaveBeenCalled();
-    expect(Reflect.get(github.page, '__WZ_LINUXDO_PAGE_OBSERVER__')).toBeUndefined();
-    expect(Reflect.get(github.page, '__WZ_LINUXDO_HISTORY_PATCHED__')).toBeUndefined();
   });
 
   it.each([
+    'https://github.com/login',
     'https://github.com/sessions/two-factor/app',
     'https://challenges.cloudflare.com/cdn-cgi/challenge-platform',
     'https://evil.example/login',
@@ -542,7 +514,8 @@ describe('linux.do login WebView probe script', () => {
     'https://www.linux.do/latest',
     'https://evil.cdk.linux.do/login'
   ])('emits 0 receipts and leaves history untouched on disallowed origin %s', (url) => {
-    const doc = createLinuxDoProbeDocument('<header class="d-header"><li class="current-user"></li></header>', url);
+    const html = url === 'https://github.com/login' ? '<main>Sign in to GitHub</main>' : loggedInHeader;
+    const doc = createLinuxDoProbeDocument(html, url);
     const originalPush = doc.page.history.pushState;
     const originalReplace = doc.page.history.replaceState;
     const observe = vi.spyOn(doc.page.MutationObserver.prototype, 'observe');
@@ -551,6 +524,8 @@ describe('linux.do login WebView probe script', () => {
     expect(doc.page.history.pushState).toBe(originalPush);
     expect(doc.page.history.replaceState).toBe(originalReplace);
     expect(observe).not.toHaveBeenCalled();
+    expect(Reflect.get(doc.page, '__WZ_LINUXDO_PAGE_OBSERVER__')).toBeUndefined();
+    expect(Reflect.get(doc.page, '__WZ_LINUXDO_HISTORY_PATCHED__')).toBeUndefined();
   });
 
   it('ignores child iframes even on https://linux.do', () => {
@@ -577,7 +552,7 @@ describe('linux.do login WebView probe script', () => {
     ['transparent ancestor', '<div style="opacity:0"><div class="cf-turnstile"></div></div>']
   ])('does not treat a %s as an unfinished challenge on a loaded forum page', (_label, widget) => {
     expect(
-      runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>' + widget, {
+      runLinuxDoLoginProbe(loggedInHeader + widget, {
         sessionInitialized: true,
         boundingRect: new DOMRect(0, 0, 300, 65)
       })
@@ -594,189 +569,148 @@ describe('linux.do login WebView probe script', () => {
     });
 
     vi.useFakeTimers();
-    try {
-      const probe = createLinuxDoProbeDocument('<div class="cf-turnstile"></div>', 'https://linux.do/latest');
-      vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 65));
-      const widget = probe.page.document.querySelector('.cf-turnstile') as HTMLElement;
-      probe.evaluate();
-      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
+    const probe = createLinuxDoProbeDocument('<div class="cf-turnstile"></div>', 'https://linux.do/latest');
+    vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 65));
+    const widget = probe.page.document.querySelector('.cf-turnstile') as HTMLElement;
+    probe.evaluate();
+    expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
 
-      widget.style.display = 'none';
+    for (const [change, visible] of [
+      [() => (widget.style.display = 'none'), false],
+      [() => widget.style.removeProperty('display'), true],
+      [() => (widget.hidden = true), false],
+      [() => (widget.hidden = false), true]
+    ] as const) {
+      change();
       await Promise.resolve();
       vi.advanceTimersByTime(120);
-      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: false });
-
-      widget.style.removeProperty('display');
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
-
-      widget.hidden = true;
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: false });
-
-      widget.hidden = false;
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
-    } finally {
-      vi.useRealTimers();
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: visible });
     }
   });
 
   it('throttles rapid DOM mutation bursts on linux.do without delaying route history hooks', async () => {
     vi.useFakeTimers();
-    try {
-      const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
-      probe.evaluate();
-      expect(probe.postMessage).toHaveBeenCalledTimes(1);
-      probe.postMessage.mockClear();
+    const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
+    probe.evaluate();
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    probe.postMessage.mockClear();
 
-      const querySpy = vi.spyOn(probe.page.document, 'querySelector');
-      probe.page.document.body.innerHTML = '<form id="challenge-form"></form>';
-      await Promise.resolve();
-      probe.page.document.body.innerHTML =
-        '<header class="d-header"><button class="login-button">登录</button></header>';
-      await Promise.resolve();
-      probe.page.document.body.appendChild(probe.page.document.createElement('div'));
-      await Promise.resolve();
+    const querySpy = vi.spyOn(probe.page.document, 'querySelector');
+    probe.page.document.body.innerHTML = '<form id="challenge-form"></form>';
+    await Promise.resolve();
+    probe.page.document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
+    await Promise.resolve();
+    probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+    await Promise.resolve();
 
-      expectNoCalls({ querySpy, postMessage: probe.postMessage });
+    expectNoCalls({ querySpy, postMessage: probe.postMessage });
 
-      vi.advanceTimersByTime(120);
-      expect(probe.postMessage).toHaveBeenCalledTimes(1);
-      expect(probe.messages()[0]).toMatchObject({
-        status: 'logged-out',
-        hasChallengeMarker: false
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    expect(probe.messages()[0]).toMatchObject({
+      status: 'logged-out',
+      hasChallengeMarker: false
+    });
   });
 
   it('reports a changed account marker against the current same-document location', async () => {
     vi.useFakeTimers();
-    try {
-      const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
-      probe.evaluate();
-      probe.postMessage.mockClear();
-      probe.page.history.replaceState(null, '', '/next-topic');
-      expect(probe.postMessage).toHaveBeenCalledTimes(1);
-      expect(probe.messages().at(-1)).toMatchObject({
-        status: 'unknown',
-        documentKey: expect.stringContaining('/next-topic:')
-      });
-      probe.page.document.body.appendChild(probe.page.document.createElement('main'));
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.postMessage).toHaveBeenCalledTimes(1);
-      probe.page.document.body.innerHTML =
-        '<header class="d-header"><button class="login-button">登录</button></header>';
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.postMessage).toHaveBeenCalledTimes(2);
-      expect(probe.messages().at(-1)).toMatchObject({
-        status: 'logged-out',
-        documentKey: expect.stringContaining('/next-topic:')
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
+    probe.evaluate();
+    probe.postMessage.mockClear();
+    probe.page.history.replaceState(null, '', '/next-topic');
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    expect(probe.messages().at(-1)).toMatchObject({
+      status: 'unknown',
+      documentKey: expect.stringContaining('/next-topic:')
+    });
+    probe.page.document.body.appendChild(probe.page.document.createElement('main'));
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledTimes(1);
+    probe.page.document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledTimes(2);
+    expect(probe.messages().at(-1)).toMatchObject({
+      status: 'logged-out',
+      documentKey: expect.stringContaining('/next-topic:')
+    });
   });
 
   it('reports pure URL-only SPA pushState, replaceState, popstate and hashchange without DOM mutations or double-wrapping', () => {
-    const dom = new JSDOM('<header class="d-header"><li class="current-user"></li></header>', {
-      url: 'https://linux.do/latest',
-      runScripts: 'outside-only'
+    const { page, postMessage, messages, evaluate } = createLinuxDoProbeDocument(loggedInHeader);
+    const origPush = page.history.pushState.bind(page.history);
+    const pushSpy = vi.fn((...args: Parameters<History['pushState']>) => {
+      origPush(...args);
+      return 'push-ok' as unknown as void;
     });
-    loginProbeDocuments.push(dom);
-    try {
-      const page = dom.window;
-      const postMessage = vi.fn();
-      Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
-      const origPush = page.history.pushState.bind(page.history);
-      const pushSpy = vi.fn((...args: Parameters<History['pushState']>) => {
-        origPush(...args);
-        return 'push-ok' as unknown as void;
-      });
-      page.history.pushState = pushSpy as unknown as History['pushState'];
-      page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
-      const wrappedPush = page.history.pushState;
-      const wrappedReplace = page.history.replaceState;
-      const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw));
-      expect(messages()).toHaveLength(1);
-      expect(messages()[0].documentKey).toMatch(/^https:\/\/linux\.do\/latest:/);
+    page.history.pushState = pushSpy as unknown as History['pushState'];
+    evaluate();
+    const wrappedPush = page.history.pushState;
+    const wrappedReplace = page.history.replaceState;
+    expect(messages()).toHaveLength(1);
+    expect(messages()[0].documentKey).toMatch(/^https:\/\/linux\.do\/latest:/);
 
-      postMessage.mockClear();
-      const pushResult = page.history.pushState(null, '', '/t/topic/1');
-      expect(pushResult).toBe('push-ok');
-      expect(messages()).toEqual([
-        expect.objectContaining({ documentKey: expect.stringMatching(/^https:\/\/linux\.do\/t\/topic\/1:/) })
-      ]);
+    postMessage.mockClear();
+    const pushResult = page.history.pushState(null, '', '/t/topic/1');
+    expect(pushResult).toBe('push-ok');
+    expect(messages()).toEqual([
+      expect.objectContaining({ documentKey: expect.stringMatching(/^https:\/\/linux\.do\/t\/topic\/1:/) })
+    ]);
 
-      page.history.replaceState(null, '', '/');
-      expect(messages()).toHaveLength(2);
-      expect(messages()[1].documentKey).toMatch(/^https:\/\/linux\.do\/:/);
+    page.history.replaceState(null, '', '/');
+    expect(messages()).toHaveLength(2);
+    expect(messages()[1].documentKey).toMatch(/^https:\/\/linux\.do\/:/);
 
-      page.location.hash = '#sec';
-      page.dispatchEvent(new page.HashChangeEvent('hashchange'));
-      expect(messages()).toHaveLength(3);
-      expect(messages()[2].documentKey).toMatch(/^https:\/\/linux\.do\/#sec:/);
+    page.location.hash = '#sec';
+    page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+    expect(messages()).toHaveLength(3);
+    expect(messages()[2].documentKey).toMatch(/^https:\/\/linux\.do\/#sec:/);
 
-      origPush(null, '', '/pop-target');
-      page.dispatchEvent(new page.PopStateEvent('popstate'));
-      expect(messages()).toHaveLength(4);
-      expect(messages()[3].documentKey).toMatch(/^https:\/\/linux\.do\/pop-target:/);
+    origPush(null, '', '/pop-target');
+    page.dispatchEvent(new page.PopStateEvent('popstate'));
+    expect(messages()).toHaveLength(4);
+    expect(messages()[3].documentKey).toMatch(/^https:\/\/linux\.do\/pop-target:/);
 
-      // Re-inject on the same document: never double-wrap history or duplicate listeners.
-      page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
-      expect(page.history.pushState).toBe(wrappedPush);
-      expect(page.history.replaceState).toBe(wrappedReplace);
-      postMessage.mockClear();
-      page.history.pushState(null, '', '/after-reinject');
-      expect(messages()).toHaveLength(1);
-      page.history.replaceState(null, '', '/after-replace');
-      expect(messages()).toHaveLength(2);
-      origPush(null, '', '/after-pop');
-      page.dispatchEvent(new page.PopStateEvent('popstate'));
-      expect(messages()).toHaveLength(3);
-      page.location.hash = '#again';
-      page.dispatchEvent(new page.HashChangeEvent('hashchange'));
-      expect(messages()).toHaveLength(4);
-    } finally {
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
-      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
-      dom.window.close();
-      loginProbeDocuments.pop();
-    }
+    // Re-inject on the same document: never double-wrap history or duplicate listeners.
+    evaluate();
+    expect(page.history.pushState).toBe(wrappedPush);
+    expect(page.history.replaceState).toBe(wrappedReplace);
+    postMessage.mockClear();
+    page.history.pushState(null, '', '/after-reinject');
+    expect(messages()).toHaveLength(1);
+    page.history.replaceState(null, '', '/after-replace');
+    expect(messages()).toHaveLength(2);
+    origPush(null, '', '/after-pop');
+    page.dispatchEvent(new page.PopStateEvent('popstate'));
+    expect(messages()).toHaveLength(3);
+    page.location.hash = '#again';
+    page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+    expect(messages()).toHaveLength(4);
   });
 
   it('reports changing challenge and login markers without forwarding page text or duplicating observers', async () => {
     vi.useFakeTimers();
-    try {
-      const probe = createLinuxDoProbeDocument(
-        '<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>',
-        'https://linux.do/latest'
-      );
-      probe.evaluate();
-      expect(probe.messages()[0]).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
-      probe.evaluate();
-      probe.postMessage.mockClear();
-      probe.page.document.body.innerHTML =
-        '<header class="d-header"><li class="current-user">PRIVATE_ACCOUNT_TEXT</li></header>';
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.postMessage).toHaveBeenCalledOnce();
-      expect(probe.messages()[0]).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
-      probe.page.document.body.appendChild(probe.page.document.createElement('div'));
-      await Promise.resolve();
-      vi.advanceTimersByTime(120);
-      expect(probe.postMessage).toHaveBeenCalledOnce();
-      expect(JSON.stringify(probe.postMessage.mock.calls)).not.toContain('PRIVATE_');
-    } finally {
-      vi.useRealTimers();
-    }
+    const probe = createLinuxDoProbeDocument(
+      '<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>',
+      'https://linux.do/latest'
+    );
+    probe.evaluate();
+    expect(probe.messages()[0]).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
+    probe.evaluate();
+    probe.postMessage.mockClear();
+    probe.page.document.body.innerHTML =
+      '<header class="d-header"><li class="current-user">PRIVATE_ACCOUNT_TEXT</li></header>';
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledOnce();
+    expect(probe.messages()[0]).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
+    probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+    await Promise.resolve();
+    vi.advanceTimersByTime(120);
+    expect(probe.postMessage).toHaveBeenCalledOnce();
+    expect(JSON.stringify(probe.postMessage.mock.calls)).not.toContain('PRIVATE_');
   });
 
   it.each([
@@ -796,9 +730,7 @@ describe('linux.do login WebView probe script', () => {
     expect(
       runLinuxDoLoginProbe('<main>Just a moment</main>', { cfChlOpt: { cvId: '3', cType: 'managed' } })
     ).toMatchObject({ hasChallengeMarker: true });
-    expect(
-      runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>', { cfChlOpt: null })
-    ).toMatchObject({
+    expect(runLinuxDoLoginProbe(loggedInHeader, { cfChlOpt: null })).toMatchObject({
       status: 'logged-in',
       hasChallengeMarker: false
     });
@@ -824,12 +756,39 @@ function runNodeImageProbe(phase: 'session' | 'verified', fetchMock: typeof fetc
   return postMessage;
 }
 
-async function singlePost(post: ReturnType<typeof vi.fn>) {
+async function nodeImageEvent(...args: Parameters<typeof runNodeImageProbe>) {
+  const post = runNodeImageProbe(...args);
   await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1), { interval: 1 });
-  return post;
+  return JSON.parse(post.mock.calls[0][0]);
 }
 
-describe('NodeImage existing-session probe script', () => {
+const keyUrl = 'https://api.nodeimage.com/api/user/api-key';
+const verifyUrl = 'https://api.nodeimage.com/api/auth/verify';
+const statusUrl = 'https://api.nodeimage.com/api/user/status';
+const documentIdentity = { documentUrl: 'https://www.nodeimage.com/', nonce: NODEIMAGE_AUTH_NONCE };
+
+function nodeImageAccountFetch() {
+  return vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === verifyUrl) return Response.json({ success: true });
+    if (url === keyUrl) return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
+    if (url === statusUrl)
+      return Response.json({ isAuthenticated: true, isAdmin: false, userId: 999, username: ' Alice ', rank: 3 });
+    throw new Error('Unexpected provider endpoint');
+  });
+}
+
+describe('NodeImage WebView probe scripts', () => {
+  function keyResponse(body: object): typeof fetch {
+    return async (input) => Response.json(String(input).endsWith('/verify') ? { success: true } : body);
+  }
+
+  async function sessionResponse(response: () => Response) {
+    const fetchMock = vi.fn(async () => response());
+    const event = await nodeImageEvent('session', fetchMock);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    return event;
+  }
   afterEach(() => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
@@ -837,34 +796,21 @@ describe('NodeImage existing-session probe script', () => {
   });
 
   it('reuses an authenticated NodeImage session without requesting NodeSeek Connect', async () => {
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            api_key: ' existing-secret ',
-            nodeseek_id: 42
-          }),
-          {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-          }
-        )
-    ) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
+    const fetchMock = vi.fn(async () => Response.json({ api_key: ' existing-secret ', nodeseek_id: 42 }));
+    const bridgeEvent = await nodeImageEvent('session', fetchMock);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.nodeimage.com/api/user/api-key',
+      keyUrl,
       expect.objectContaining({
         credentials: 'include',
         headers: { Accept: 'application/json' }
       })
     );
     expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/cAuth'), expect.anything());
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-session-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
+      ...documentIdentity,
       apiKey: 'existing-secret',
       nodeSeekUserId: '42'
     });
@@ -873,143 +819,81 @@ describe('NodeImage existing-session probe script', () => {
   it.each(['session', 'verified'] as const)(
     'passes one canonical key from nested JSON to the %s bridge',
     async (phase) => {
-      const fetcher: typeof fetch = async (input) =>
-        Response.json(
-          String(input).endsWith('/verify')
-            ? { success: true }
-            : { data: { api_key: ' fixture-only ', nodeseek_id: 42 } }
-        );
-      const post = await singlePost(runNodeImageProbe(phase, fetcher));
-      const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
-      expect(event.apiKey === 'fixture-only').toBe(true);
-      expect(event).not.toHaveProperty('data');
+      const bridgeEvent = await nodeImageEvent(
+        phase,
+        keyResponse({ data: { api_key: ' fixture-only ', nodeseek_id: 42 } })
+      );
+
+      expect(bridgeEvent.apiKey === 'fixture-only').toBe(true);
+      expect(bridgeEvent).not.toHaveProperty('data');
     }
   );
 
   it.each(['session', 'verified'] as const)(
     'keeps an explicit failed key response out of the %s bridge',
     async (phase) => {
-      const fetcher: typeof fetch = async (input) =>
-        Response.json(
-          String(input).endsWith('/verify')
-            ? { success: true }
-            : { success: false, error: '未授权', data: { api_key: 'fixture-only' } }
-        );
-      const post = await singlePost(runNodeImageProbe(phase, fetcher));
-      const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
-      expect(event).not.toHaveProperty('apiKey');
-      expect(event).not.toHaveProperty('data');
-      expect(event.type === 'nodeimage-session-error' || Boolean(event.error)).toBe(true);
+      const bridgeEvent = await nodeImageEvent(
+        phase,
+        keyResponse({ success: false, error: '未授权', data: { api_key: 'fixture-only' } })
+      );
+
+      expect(bridgeEvent).not.toHaveProperty('apiKey');
+      expect(bridgeEvent).not.toHaveProperty('data');
+      expect(bridgeEvent.type === 'nodeimage-session-error' || Boolean(bridgeEvent.error)).toBe(true);
     }
   );
 
   it('reports only the verified anonymous JSON contract as an expired session', async () => {
-    const fetchMock = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            error: '未认证，请先通过NodeSeek授权登录'
-          }),
-          {
-            status: 401,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' }
-          }
-        )
-    ) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
-      type: 'nodeimage-session-expired',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
-      status: 401
-    });
+    const bridgeEvent = await sessionResponse(() =>
+      Response.json(
+        { error: '未认证，请先通过NodeSeek授权登录' },
+        {
+          status: 401,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' }
+        }
+      )
+    );
+    expect(bridgeEvent).toEqual({ type: 'nodeimage-session-expired', ...documentIdentity, status: 401 });
   });
 
   it('requires independent provider ownership when a key is already rendered', async () => {
-    const fetchMock = vi.fn(async () => Response.json({ api_key: 'fixture', id: 42 })) as unknown as typeof fetch;
-    const postMessage = await singlePost(
-      runNodeImageProbe('session', fetchMock, '<input id="apiKeyInput" value="dom-session-secret">')
+    const fetchMock = vi.fn(async () => Response.json({ api_key: 'fixture', id: 42 }));
+    const bridgeEvent = await nodeImageEvent(
+      'session',
+      fetchMock,
+      '<input id="apiKeyInput" value="dom-session-secret">'
     );
 
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-session-owner-unconfirmed',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE
+      ...documentIdentity
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith('https://api.nodeimage.com/api/user/api-key', expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(keyUrl, expect.anything());
   });
 
   it.each([
-    [
-      'Cloudflare HTML 403',
-      () =>
-        new Response('<html>challenge</html>', {
-          status: 403,
-          headers: { 'Content-Type': 'text/html' }
-        }),
-      403
-    ],
-    [
-      'server JSON 500',
-      () =>
-        new Response(JSON.stringify({ error: 'temporary' }), {
-          status: 500,
-          headers: { 'Content-Type': 'application/json' }
-        }),
-      500
-    ],
-    [
-      'successful JSON without a key',
-      () =>
-        new Response(JSON.stringify({ success: true }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        }),
-      200
-    ],
-    [
-      'invalid JSON 401',
-      () =>
-        new Response('{', {
-          status: 401,
-          headers: { 'Content-Type': 'application/json' }
-        }),
-      401
-    ]
-  ] as const)('does not turn %s into a Connect attempt', async (_label, responseFactory, status) => {
-    const fetchMock = vi.fn(async () => responseFactory()) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
-
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
-      type: 'nodeimage-session-error',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
-      status
-    });
+    ['Cloudflare HTML 403', 403, 'text/html', '<html>challenge</html>'],
+    ['server JSON 500', 500, 'application/json', JSON.stringify({ error: 'temporary' })],
+    ['successful JSON without a key', 200, 'application/json', JSON.stringify({ success: true })],
+    ['invalid JSON 401', 401, 'application/json', '{']
+  ] as const)('does not turn %s into a Connect attempt', async (_label, status, mime, body) => {
+    const event = await sessionResponse(() => new Response(body, { status, headers: { 'Content-Type': mime } }));
+    expect(event).toEqual({ type: 'nodeimage-session-error', ...documentIdentity, status });
   });
 
   it('stops on a session-probe network error without Connect', async () => {
-    const fetchMock = vi.fn(async () => {
+    const event = await sessionResponse(() => {
       document.body.innerHTML = '<input id="apiKeyInput" value="late-dom-key">';
       throw new Error('network unavailable');
-    }) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toMatchObject({
-      type: 'nodeimage-session-error',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE
     });
+    expect(event).toMatchObject({ type: 'nodeimage-session-error', ...documentIdentity });
   });
 
   it('does not report a session result after same-document navigation', async () => {
     const response = Promise.withResolvers<Response>();
     const json = vi.fn(async () => ({ api_key: 'late-secret' }));
-    const fetchMock = vi.fn(() => response.promise) as unknown as typeof fetch;
+    const fetchMock = vi.fn(() => response.promise);
     const postMessage = runNodeImageProbe('session', fetchMock);
 
     window.history.pushState(null, '', '/account');
@@ -1024,14 +908,6 @@ describe('NodeImage existing-session probe script', () => {
 
     expect(postMessage).not.toHaveBeenCalled();
   });
-});
-
-describe('NodeImage API key WebView probe script', () => {
-  afterEach(() => {
-    document.body.innerHTML = '';
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-  });
 
   it('posts the current NodeImage API key response from the authorized page', async () => {
     const fetchMock = vi.fn(
@@ -1042,19 +918,18 @@ describe('NodeImage API key WebView probe script', () => {
           ),
           { status: 200 }
         )
-    ) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
+    );
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.nodeimage.com/api/user/api-key',
+      keyUrl,
       expect.objectContaining({
         credentials: 'include'
       })
     );
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-api-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
+      ...documentIdentity,
       apiKey: 'secret',
       nodeSeekUserId: '42'
     });
@@ -1066,27 +941,24 @@ describe('NodeImage API key WebView probe script', () => {
         new Response(JSON.stringify({ success: true }), {
           status: String(input).endsWith('/api/auth/verify') ? 200 : 401
         })
-    ) as unknown as typeof fetch;
-    const postMessage = await singlePost(
-      runNodeImageProbe('verified', fetchMock, '<input id="apiKeyInput" value="dom-secret">')
     );
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock, '<input id="apiKeyInput" value="dom-secret">');
 
-    const result = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(result).toMatchObject({
+    expect(bridgeEvent).toMatchObject({
       type: 'nodeimage-api-key',
       error: expect.any(String),
       status: 401
     });
-    expect(result).not.toHaveProperty('apiKey');
+    expect(bridgeEvent).not.toHaveProperty('apiKey');
   });
 
   it.each([{ success: false }, { error: 'denied' }, {}])(
     'requires business confirmation before reading a key (%j)',
     async (body) => {
       const fetchMock = vi.fn(async () => Response.json(body));
-      const post = await singlePost(runNodeImageProbe('verified', fetchMock));
+      const bridgeEvent = await nodeImageEvent('verified', fetchMock);
       expect(fetchMock).toHaveBeenCalledOnce();
-      expect(JSON.parse(post.mock.calls[0][0])).toMatchObject({ error: expect.any(String) });
+      expect(bridgeEvent).toMatchObject({ error: expect.any(String) });
     }
   );
 
@@ -1095,15 +967,15 @@ describe('NodeImage API key WebView probe script', () => {
       .fn()
       .mockResolvedValueOnce(Response.json({ success: true }))
       .mockResolvedValueOnce(Response.json({ nodeseek_id: 42, data: { api_key: 'sample' } }));
-    const post = await singlePost(runNodeImageProbe('verified', fetchMock));
-    const message = JSON.parse(post.mock.calls[0][0]);
-    expect(message).toMatchObject({ error: expect.any(String) });
-    expect(message).not.toHaveProperty('apiKey');
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+
+    expect(bridgeEvent).toMatchObject({ error: expect.any(String) });
+    expect(bridgeEvent).not.toHaveProperty('apiKey');
   });
 
   it('verifies NodeSeek auth data on NodeImage before reading the API key', async () => {
     const fetchMock = vi.fn(async (input, init) => {
-      if (input === 'https://api.nodeimage.com/api/auth/verify') {
+      if (input === verifyUrl) {
         expect(init).toMatchObject({
           method: 'POST',
           credentials: 'include'
@@ -1115,20 +987,19 @@ describe('NodeImage API key WebView probe script', () => {
         });
         return new Response(JSON.stringify({ success: true }), { status: 200 });
       }
-      if (input === 'https://api.nodeimage.com/api/user/api-key') {
+      if (input === keyUrl) {
         return new Response(JSON.stringify({ data: { api_key: ' verified-secret ', nodeseek_id: '42' } }), {
           status: 200
         });
       }
       throw new Error(`Unexpected fetch ${String(input)}`);
-    }) as unknown as typeof fetch;
-    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
+    });
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-api-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
+      ...documentIdentity,
       apiKey: 'verified-secret',
       nodeSeekUserId: '42'
     });
@@ -1138,11 +1009,11 @@ describe('NodeImage API key WebView probe script', () => {
     const fetchMock = vi.fn(
       async () => new Response(JSON.stringify({ error: 'authorization denied' }), { status: 403 })
     );
-    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith('https://api.nodeimage.com/api/auth/verify', expect.anything());
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toMatchObject({
+    expect(fetchMock).toHaveBeenCalledWith(verifyUrl, expect.anything());
+    expect(bridgeEvent).toMatchObject({
       type: 'nodeimage-api-key',
       nonce: NODEIMAGE_AUTH_NONCE,
       error: 'authorization denied',
@@ -1171,15 +1042,7 @@ describe('NodeImage API key WebView probe script', () => {
     const fetchMock = vi
       .fn()
       .mockImplementationOnce(() => verifyResponse.promise)
-      .mockImplementationOnce(
-        async () =>
-          new Response(
-            JSON.stringify({
-              api_key: 'late-secret'
-            }),
-            { status: 200 }
-          )
-      ) as unknown as typeof fetch;
+      .mockImplementationOnce(async () => new Response(JSON.stringify({ api_key: 'late-secret' }), { status: 200 }));
     const postMessage = runNodeImageProbe('verified', fetchMock);
 
     window.history.pushState(null, '', '/account');
@@ -1197,13 +1060,8 @@ describe('NodeImage API key WebView probe script', () => {
         new Response('{}', {
           status: String(input).endsWith('/api/auth/verify') ? 200 : 401
         })
-    ) as unknown as typeof fetch;
-    const postMessage = vi.fn();
+    );
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
-    Object.defineProperty(window, 'ReactNativeWebView', {
-      configurable: true,
-      value: { postMessage }
-    });
     for (const property of ['__wzNodeImageAuthPayload', '__wzNodeImageAuthVerified']) {
       Object.defineProperty(window, property, {
         configurable: true,
@@ -1212,160 +1070,71 @@ describe('NodeImage API key WebView probe script', () => {
         }
       });
     }
-    vi.stubGlobal('fetch', fetchMock);
-
-    window.eval(nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD));
-    await singlePost(postMessage);
-
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toMatchObject({
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+    expect(bridgeEvent).toMatchObject({
       type: 'nodeimage-api-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE
+      ...documentIdentity
     });
     expect(storageWrite).not.toHaveBeenCalled();
   });
 
   it('refuses unattributed session reuse when /api/user/api-key omits nodeseek_id (#9)', async () => {
-    const fetchMock = vi.fn(async (input) => {
-      const url = String(input);
-      if (url === 'https://api.nodeimage.com/api/user/api-key') {
-        return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
-      }
-      if (url === 'https://api.nodeimage.com/api/user/status') {
-        return Response.json({
-          isAuthenticated: true,
-          isAdmin: false,
-          userId: 999,
-          username: ' Alice ',
-          rank: 3
-        });
-      }
-      throw new Error(`Unexpected fetch ${url}`);
-    }) as unknown as typeof fetch;
-
-    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
+    const fetchMock = nodeImageAccountFetch();
+    const bridgeEvent = await nodeImageEvent('session', fetchMock);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    expect(String(fetchMock.mock.calls[0][0])).toBe(keyUrl);
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-session-owner-unconfirmed',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE
+      ...documentIdentity
     });
   });
 
   it('brackets /api/user/status around /api/user/api-key in verified phase when nodeseek_id is omitted (#9)', async () => {
-    const sequence: string[] = [];
-    const fetchMock = vi.fn(async (input) => {
-      const url = String(input);
-      sequence.push(url);
-      if (url === 'https://api.nodeimage.com/api/auth/verify') {
-        return Response.json({ success: true });
-      }
-      if (url === 'https://api.nodeimage.com/api/user/api-key') {
-        return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
-      }
-      if (url === 'https://api.nodeimage.com/api/user/status') {
-        return Response.json({
-          isAuthenticated: true,
-          isAdmin: false,
-          userId: 999,
-          username: ' Alice ',
-          rank: 3
-        });
-      }
-      throw new Error(`Unexpected fetch ${url}`);
-    }) as unknown as typeof fetch;
-
-    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
-
-    expect(sequence).toEqual([
-      'https://api.nodeimage.com/api/auth/verify',
-      'https://api.nodeimage.com/api/user/api-key',
-      'https://api.nodeimage.com/api/user/status',
-      'https://api.nodeimage.com/api/user/api-key',
-      'https://api.nodeimage.com/api/user/status'
-    ]);
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    const fetchMock = nodeImageAccountFetch();
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([verifyUrl, keyUrl, statusUrl, keyUrl, statusUrl]);
+    expect(bridgeEvent).toEqual({
       type: 'nodeimage-api-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
+      ...documentIdentity,
       apiKey: 'live-secret',
       nodeSeekUsername: 'Alice'
     });
   });
 
+  const confirmed = { isAuthenticated: true, userId: 999, username: 'Alice' };
+  const noId = { isAuthenticated: true, username: 'Alice' };
+  const blankId = { ...noId, userId: '   ' };
+  const stableKeys = ['live-secret', 'live-secret'];
   it.each([
-    [
-      'userId drifts between status reads',
-      [
-        { isAuthenticated: true, userId: 999, username: 'Alice' },
-        { isAuthenticated: true, userId: 1000, username: 'Alice' }
-      ],
-      ['live-secret', 'live-secret']
-    ],
-    [
-      'username drifts between status reads',
-      [
-        { isAuthenticated: true, userId: 999, username: 'Alice' },
-        { isAuthenticated: true, userId: 999, username: 'Bob' }
-      ],
-      ['live-secret', 'live-secret']
-    ],
-    [
-      'api_key changes during bracketed read',
-      [
-        { isAuthenticated: true, userId: 999, username: 'Alice' },
-        { isAuthenticated: true, userId: 999, username: 'Alice' }
-      ],
-      ['live-secret-a', 'live-secret-b']
-    ],
-    [
-      'unauthenticated status',
-      [{ isAuthenticated: false, userId: 42, username: 'alice' }],
-      ['live-secret', 'live-secret']
-    ],
-    ['userId without username', [{ isAuthenticated: true, userId: 42 }], ['live-secret', 'live-secret']],
-    [
-      'both status reads omit userId',
-      [
-        { isAuthenticated: true, username: 'Alice' },
-        { isAuthenticated: true, username: 'Alice' }
-      ],
-      ['live-secret', 'live-secret']
-    ],
-    [
-      'both status reads have whitespace userId',
-      [
-        { isAuthenticated: true, userId: '   ', username: 'Alice' },
-        { isAuthenticated: true, userId: '   ', username: 'Alice' }
-      ],
-      ['live-secret', 'live-secret']
-    ],
-    [
-      'status error payload',
-      [{ isAuthenticated: true, userId: 42, username: 'alice', error: 'banned' }],
-      ['live-secret', 'live-secret']
-    ]
+    ['userId drifts between status reads', [confirmed, { ...confirmed, userId: 1000 }], stableKeys],
+    ['username drifts between status reads', [confirmed, { ...confirmed, username: 'Bob' }], stableKeys],
+    ['api_key changes during bracketed read', [confirmed, confirmed], ['live-secret-a', 'live-secret-b']],
+    ['unauthenticated status', [{ isAuthenticated: false, userId: 42, username: 'alice' }], stableKeys],
+    ['userId without username', [{ isAuthenticated: true, userId: 42 }], stableKeys],
+    ['both status reads omit userId', [noId, noId], stableKeys],
+    ['both status reads have whitespace userId', [blankId, blankId], stableKeys],
+    ['status error payload', [{ isAuthenticated: true, userId: 42, username: 'alice', error: 'banned' }], stableKeys]
   ] as const)('fails closed during verified attribution when %s (#9)', async (_label, statusBodies, apiKeys) => {
     let statusIndex = 0;
     let keyIndex = 0;
     const fetchMock = vi.fn(async (input) => {
       const url = String(input);
-      if (url === 'https://api.nodeimage.com/api/auth/verify') return Response.json({ success: true });
-      if (url === 'https://api.nodeimage.com/api/user/api-key') {
+      if (url === verifyUrl) return Response.json({ success: true });
+      if (url === keyUrl) {
         const apiKey = apiKeys[Math.min(keyIndex++, apiKeys.length - 1)];
         return Response.json({ api_key: apiKey });
       }
-      if (url === 'https://api.nodeimage.com/api/user/status') {
+      if (url === statusUrl) {
         const statusBody = statusBodies[Math.min(statusIndex++, statusBodies.length - 1)];
         return Response.json(statusBody);
       }
       throw new Error(`Unexpected fetch ${url}`);
-    }) as unknown as typeof fetch;
+    });
 
-    const postVerify = await singlePost(runNodeImageProbe('verified', fetchMock));
-    const verifyEvent = JSON.parse(postVerify.mock.calls[0]?.[0] || '{}');
-    expect(verifyEvent).toMatchObject({ type: 'nodeimage-api-key', error: expect.any(String) });
-    expect(verifyEvent).not.toHaveProperty('apiKey');
+    const bridgeEvent = await nodeImageEvent('verified', fetchMock);
+
+    expect(bridgeEvent).toMatchObject({ type: 'nodeimage-api-key', error: expect.any(String) });
+    expect(bridgeEvent).not.toHaveProperty('apiKey');
   });
 });

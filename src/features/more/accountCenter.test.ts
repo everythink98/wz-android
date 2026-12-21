@@ -1,5 +1,6 @@
 import {
   createLoggedInSession,
+  createTestSiteSession,
   emptyCredentialSummaries,
   projectTestAccountSessions,
   testAccountUser,
@@ -9,30 +10,32 @@ import { describe, expect, it } from 'vitest';
 import { accountCenterSummary, createSiteAccountViews } from './accountCenter';
 import { testForumUser } from '../../../tests/helpers/topicFixtures';
 
+function sessionsFor(states?: Parameters<typeof createSiteSessionStates>[0]) {
+  return projectTestAccountSessions(createSiteSessionStates(states));
+}
+
+const linuxDoSession = () => createLoggedInSession('linuxdo', { cookieSummary: ['_t'] });
+
 function allSitesLoggedIn() {
-  return projectTestAccountSessions(
-    createSiteSessionStates({
-      nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
-      linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
-      yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['ASP.NET_SessionId'] })
-    })
-  );
+  return sessionsFor({
+    nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
+    linuxdo: linuxDoSession(),
+    yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['ASP.NET_SessionId'] })
+  });
 }
 
 function nodeSeekProfile() {
-  return projectTestAccountSessions(
-    createSiteSessionStates({
-      nodeseek: createLoggedInSession('nodeseek', {
-        cookieSummary: ['session'],
-        currentUser: testForumUser('nodeseek', '7', 'alice')
-      })
+  return sessionsFor({
+    nodeseek: createLoggedInSession('nodeseek', {
+      cookieSummary: ['session'],
+      currentUser: testForumUser('nodeseek', '7', 'alice')
     })
-  );
+  });
 }
 
 describe('account center view', () => {
   it('keeps the primary action unavailable during a check or authorization', () => {
-    const sessions = projectTestAccountSessions(createSiteSessionStates({}));
+    const sessions = sessionsFor({});
     sessions.linuxdo.isVerifying = true;
     sessions.nodeseek.status = 'authorizing';
     const views = createSiteAccountViews(sessions, emptyCredentialSummaries());
@@ -42,13 +45,11 @@ describe('account center view', () => {
   it('orders all sites and maps the primary action from session and credential state', () => {
     const credentials = emptyCredentialSummaries();
     credentials.nodeseek = { site: 'nodeseek', state: 'saved', hasCredential: true, protection: 'biometric' };
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: { site: 'nodeseek', status: 'expired', cookieSummary: [], isVerifying: false },
-        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
-        yaohuo: { site: 'yaohuo', status: 'verification-required', cookieSummary: [], isVerifying: false }
-      })
-    );
+    const sessions = sessionsFor({
+      nodeseek: createTestSiteSession('nodeseek', { status: 'expired' }),
+      linuxdo: linuxDoSession(),
+      yaohuo: createTestSiteSession('yaohuo', { status: 'verification-required' })
+    });
 
     const views = createSiteAccountViews(sessions, credentials);
 
@@ -71,7 +72,7 @@ describe('account center view', () => {
     for (const site of ['nodeseek', 'linuxdo', 'yaohuo'] as const) {
       credentials[site] = { site, state: 'saved', hasCredential: true, protection: 'biometric' };
     }
-    const sessions = projectTestAccountSessions(createSiteSessionStates());
+    const sessions = sessionsFor();
     for (const view of createSiteAccountViews(sessions, credentials)) {
       expect(view.primaryCommand).toEqual({ type: 'open-login', site: view.site });
       expect(view.primaryLabel).toBe('登录');
@@ -85,19 +86,11 @@ describe('account center view', () => {
   });
 
   it('opens the identified linux.do account profile after login', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: createLoggedInSession('linuxdo', {
-          currentUser: {
-            source: 'linuxdo',
-            id: 'alice',
-            username: 'alice',
-            displayName: 'Alice',
-            url: ''
-          }
-        })
+    const sessions = sessionsFor({
+      linuxdo: createLoggedInSession('linuxdo', {
+        currentUser: { ...testForumUser('linuxdo', 'alice', 'alice'), displayName: 'Alice', url: '' }
       })
-    );
+    });
 
     expect(
       createSiteAccountViews(sessions, emptyCredentialSummaries()).find((view) => view.site === 'linuxdo')
@@ -136,7 +129,7 @@ describe('account center view', () => {
     const sessions = nodeSeekProfile();
     sessions.nodeseek = {
       ...sessions.nodeseek,
-      canWrite: false,
+      hasConfirmedAccount: false,
       identityTrust: 'unknown',
       summaryLabel: '本次核对失败，可重试'
     };
@@ -155,11 +148,9 @@ describe('account center view', () => {
   });
 
   it('derives account summary denominators from the enabled account capability subset', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] })
-      })
-    );
+    const sessions = sessionsFor({
+      linuxdo: linuxDoSession()
+    });
     const enabledViews = createSiteAccountViews(sessions, emptyCredentialSummaries()).filter((view) =>
       ['linuxdo', 'yaohuo'].includes(view.site)
     );
@@ -168,19 +159,15 @@ describe('account center view', () => {
   });
 
   it('uses the NodeSeek web user id only while the canonical session is logged in', () => {
-    const loggedIn = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: createLoggedInSession('nodeseek', {
-          currentUser: { ...testAccountUser('nodeseek'), id: '48872', username: '' },
-          cookieSummary: ['session']
-        })
+    const loggedIn = sessionsFor({
+      nodeseek: createLoggedInSession('nodeseek', {
+        currentUser: { ...testAccountUser('nodeseek'), id: '48872', username: '' },
+        cookieSummary: ['session']
       })
-    );
-    const expired = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: { site: 'nodeseek', status: 'expired', cookieSummary: ['session'], isVerifying: false }
-      })
-    );
+    });
+    const expired = sessionsFor({
+      nodeseek: createTestSiteSession('nodeseek', { status: 'expired', cookieSummary: ['session'] })
+    });
 
     expect(createSiteAccountViews(loggedIn, emptyCredentialSummaries(), 48872)[0].identityLabel).toBe('用户 48872');
     expect(createSiteAccountViews(expired, emptyCredentialSummaries(), 48872)[0].identityLabel).toBe('已失效');

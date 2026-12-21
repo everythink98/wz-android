@@ -1,12 +1,14 @@
+import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { isDiscourseSource, isSessionSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import { yaohuoFileBytePolicy } from '@/domain/forum/topicComposer';
 import { topicKey } from '@/domain/reader/readerData';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, type UploadProgressEvent, withRequestBeforeSend } from '@/platform/network/request';
-import { createUploadReceiptAttempt, forumWriteReceiptKeys, useUploadReceiptLock } from '@/platform/query/serverState';
+import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/platform/query/forumReplyUpload';
+import { forumWrites } from '@/platform/query/forumWrites';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import {
   MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
@@ -30,9 +32,15 @@ import {
   stageReplyAttachmentFile
 } from '../replyAttachmentFiles';
 import { canSubmitReplyToTopic, topicReplyActionKey } from './actionHelpers';
-import { HandledMutationError } from './topicActionDelivery';
-import { topicReplyTargetKey } from './topicReplyWriteCache';
-import type { TopicWriteContext } from './useTopicSiteRequests';
+import { HandledMutationError, TopicWriteFailure } from './topicActionDelivery';
+import { topicReplyTargetKey } from './replyTarget';
+import type {
+  TopicMutationTools,
+  ReplyEditingTools,
+  TopicActionsRuntime,
+  TopicWriteControls
+} from './topicActionRuntime';
+import type { TopicSiteRequests } from './useTopicSiteRequests';
 
 type ReplyMediaUpload = {
   controller: AbortController;
@@ -54,7 +62,7 @@ export function useTopicReplyMedia(
     ensureNodeImageApiKey,
     linuxDoUserAgent,
     fetcher,
-    authenticatedFetcher,
+    reject401Fetcher,
     currentWritableTicket,
     assertWritableTicket,
     assertCurrentReplyEdit,
@@ -63,7 +71,11 @@ export function useTopicReplyMedia(
     executeMutation,
     getReplyComposerIntent,
     runLinuxDoRequest
-  }: TopicWriteContext,
+  }: TopicMutationTools &
+    ReplyEditingTools &
+    Pick<TopicActionsRuntime, 'isRouteFocused' | 'ensureNodeImageApiKey' | 'fetcher'> &
+    Pick<TopicWriteControls, 'assertWritableTicket'> &
+    Pick<TopicSiteRequests, 'runLinuxDoRequest'>,
   actionBusy: boolean
 ) {
   const {
@@ -87,20 +99,20 @@ export function useTopicReplyMedia(
     [cancelReplyUpload]
   );
   useEffect(() => {
-    const pickerOwnsFocus = replyUpload.current?.phase === 'picking' && isRouteFocused?.() !== false;
+    const pickerOwnsFocus = replyUpload.current?.phase === 'picking' && isRouteFocused();
     if (!active && !pickerOwnsFocus) cancelReplyUpload();
   }, [active, cancelReplyUpload, isRouteFocused]);
   const replyUploadUncertain = useUploadReceiptLock(
     actionTopic && isSessionSource(actionTopic.source)
-      ? forumWriteReceiptKeys.uploadUncertain(actionTopic.source, {
-          identityKey: siteSessionIdentityKey(siteSessionViewModels[actionTopic.source]),
-          sessionEpoch: sessionEpochs[actionTopic.source],
-          targetKey: topicReplyTargetKey(
-            actionTopic,
-            replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null
-          )
+      ? forumWrites(queryClient, {
+          source: actionTopic.source,
+          identityKey: accountSessionIdentityKey(siteSessionViewModels[actionTopic.source]),
+          sessionEpoch: sessionEpochs[actionTopic.source]
         })
-      : null
+      : undefined,
+    actionTopic
+      ? topicReplyTargetKey(actionTopic, replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null)
+      : undefined
   );
   const replyFiles = topicSession.state.replyFiles;
   const stagedFiles = useRef(replyFiles);
@@ -147,7 +159,7 @@ export function useTopicReplyMedia(
         if (
           controller.signal.aborted ||
           !focusManager.isFocused() ||
-          isRouteFocused?.() === false ||
+          !isRouteFocused() ||
           replyDismissal.isClosing() ||
           getReplyComposerIntent() !== intent
         )
@@ -239,17 +251,15 @@ export function useTopicReplyMedia(
       replyUpload.current = operation;
       const signal = controller.signal;
       const isCurrent = () =>
-        !signal.aborted &&
-        !replyDismissal.isClosing() &&
-        getReplyComposerIntent() === intent &&
-        isRouteFocused?.() !== false;
+        !signal.aborted && !replyDismissal.isClosing() && getReplyComposerIntent() === intent && isRouteFocused();
       const reportProgress = (progress: UploadProgressEvent) => {
         if (replyUpload.current === operation && !signal.aborted) setReplyUploadProgress(progress);
       };
       const actionTopicKey = topicKey(actionTopic);
-      let uploadedMarkup = '';
+      let uploaded: { ticket: WritableSessionTicket; markup: string } | undefined;
       try {
-        await executeMutation(actionTopic, {
+        const result = await executeMutation(actionTopic, {
+          intent: 'write',
           actionKey: `${topicReplyActionKey(actionTopicKey)}:${kind}`,
           busy: true,
           decision: {
@@ -261,12 +271,10 @@ export function useTopicReplyMedia(
           trace,
           isCurrent,
           task: async (ticket) => {
-            const receiptKey = forumWriteReceiptKeys.uploadUncertain(ticket.source, {
-              identityKey: ticket.identityKey,
-              sessionEpoch: ticket.sessionEpoch,
-              targetKey: topicReplyTargetKey(actionTopic, editTarget)
-            });
-            const receipt = createUploadReceiptAttempt(queryClient, receiptKey);
+            const receipt = createUploadReceiptAttempt(
+              forumWrites(queryClient, ticket),
+              topicReplyTargetKey(actionTopic, editTarget)
+            );
             const bed = receipt.needsReview
               ? await confirmUploadRetry(actionTopic.source === 'yaohuo' && kind === 'image', signal)
               : 'auto';
@@ -340,7 +348,7 @@ export function useTopicReplyMedia(
                           file,
                           {
                             fetcher: withRequestBeforeSend(
-                              withDiagnosticFetcher(trace, authenticatedFetcher),
+                              withDiagnosticFetcher(trace, reject401Fetcher),
                               assertUploadOwner
                             ),
                             userAgent: linuxDoUserAgent(),
@@ -385,7 +393,7 @@ export function useTopicReplyMedia(
                           { source: 'nodeseek', apiKey: nodeSeekApiKey },
                           {
                             fetcher: withRequestBeforeSend(
-                              withDiagnosticFetcher(trace, authenticatedFetcher),
+                              withDiagnosticFetcher(trace, reject401Fetcher),
                               () => {
                                 assertUploadOwner();
                                 if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
@@ -410,31 +418,45 @@ export function useTopicReplyMedia(
                       if (!imageUrl)
                         throw Object.assign(new Error('图片上传结果不正确'), { reason: 'invalid_response' });
                       return {
+                        receipt: 'confirmed' as const,
                         applyResult: () => {
-                          uploadedMarkup =
+                          const markup =
                             kind === 'video'
                               ? `[movie]${imageUrl}[/movie]`
                               : replyImageMarkupForSource(actionTopic.source, imageUrl, file.name);
+                          uploaded = { ticket, markup };
                           receipt.confirm();
-                        },
-                        successMessage: kind === 'video' ? '视频已上传' : '图片已插入'
+                        }
                       };
                     }
                   )
                   .catch((error: unknown) => {
-                    if (signal.aborted) throw new RequestCanceledError();
+                    const outcome = receipt.failureReceipt(error);
+                    if (signal.aborted) throw new TopicWriteFailure(outcome, new RequestCanceledError());
                     if (isNodeImageApiKeyExpiredError(error)) {
                       const message = errorMessage(error);
                       notify(message);
-                      throw new HandledMutationError(message, 'blocked', 'missing_credential');
+                      throw new TopicWriteFailure(
+                        outcome,
+                        new HandledMutationError(message, 'blocked', 'missing_credential')
+                      );
                     }
-                    throw error;
+                    throw new TopicWriteFailure(outcome, error);
                   });
               }
             );
           }
         });
-        return isCurrent() ? uploadedMarkup || undefined : undefined;
+        // The Android picker can end a foreground visit while the same composer still owns the upload.
+        if (
+          result.receipt !== 'confirmed' ||
+          result.sync !== 'applied' ||
+          !uploaded ||
+          !currentWritableTicket(uploaded.ticket) ||
+          !isCurrent()
+        )
+          return;
+        return uploaded.markup;
       } finally {
         if (!isCurrent()) controller.abort();
         if (replyUpload.current === operation) {
@@ -450,7 +472,7 @@ export function useTopicReplyMedia(
       assertCurrentReplyEdit,
       ensureNodeImageApiKey,
       executeMutation,
-      authenticatedFetcher,
+      reject401Fetcher,
       fetcher,
       linuxDoUserAgent,
       currentWritableTicket,
@@ -472,6 +494,7 @@ export function useTopicReplyMedia(
     cancelReplyUpload,
     replyUploadUncertain,
     pickReplyFiles,
+    onReplyMediaInserted: (kind: 'image' | 'video') => notify(kind === 'image' ? '图片已插入' : '视频已插入'),
     uploadReplyImageMarkup,
     uploadReplyVideoMarkup
   };

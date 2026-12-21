@@ -7,13 +7,13 @@ import type { Topic, UserProfile } from '@/domain/forum/models';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { UserRoute } from '@/features/user/UserRoute';
 import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features/user/UserRouteRuntime';
 import { UserScreen } from '@/features/user/UserScreen';
 import { useUserController } from '@/features/user/useUserController';
 import { act, fireEvent, render } from '../render';
 import { createTestTopic } from '../../helpers/topicFixtures';
+import { userDisplay } from './userDisplay';
 
 jest.mock('@/features/user/useUserController');
 let mockUseRealUserScreen = false;
@@ -32,8 +32,7 @@ const profile: UserProfile = {
   username: 'recipient',
   displayName: '收件人',
   url: 'https://www.nodeseek.com/space/23042',
-  topics: [],
-  hasMoreTopics: false
+  topics: []
 };
 const data = createEmptyReaderData();
 
@@ -45,8 +44,9 @@ function runtime(identityKey: string | undefined = 'nodeseek:123', available = t
       reconcileAccountStatus: jest.fn(async () => undefined),
       openLogin: jest.fn(),
       requestNodeSeekVerification: jest.fn(),
-      sessionEpochs: initialForumSessionEpochs,
+
       showLinuxDoVerification: jest.fn(() => undefined),
+      requestYaohuoVerification: jest.fn(() => true),
       showYaohuoLogin: jest.fn()
     },
     nodeSeekMessaging: { identityKey, available },
@@ -57,14 +57,14 @@ function runtime(identityKey: string | undefined = 'nodeseek:123', available = t
 }
 
 function setProfile(value: UserProfile | null) {
+  const { profile: details, activity } = userDisplay(value);
   jest.mocked(useUserController).mockReturnValue({
     currentUserFollowed: false,
-    userProfile: value,
+    userProfile: details,
+    activity,
     selectedUser: profile,
     userBusy: false,
     userError: null,
-    userLoadingMoreReplies: false,
-    userLoadingMoreTopics: false,
     refreshUser: jest.fn(),
     loadMoreActivity: jest.fn()
   } as unknown as ReturnType<typeof useUserController>);
@@ -92,7 +92,10 @@ describe('NodeSeek profile private conversation', () => {
       return true;
     };
     function Routes() {
-      useAppDeepLinkNavigation(linking, pushTopic);
+      useAppDeepLinkNavigation(linking, pushTopic, {
+        onDiscourseAuthRedirect: () => undefined,
+        onInitialUrlRead: () => undefined
+      });
       return (
         <NavigationContainer ref={navigation}>
           <Stack.Navigator initialRouteName="User" screenOptions={{ headerShown: false }}>

@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { expectProofCauses, type ProofOutcome } from './proofErrors';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -14,6 +15,8 @@ async function runFixture(
     animation?: { error: unknown };
     persist?: { error: unknown };
     build?: boolean;
+    pair?: boolean;
+    blocked?: boolean;
   } = {}
 ) {
   const originalArgv = process.argv;
@@ -26,13 +29,15 @@ async function runFixture(
     'base64'
   );
   const launchFailure = new Error('fixture launch failed');
-  let artifact: { sourceHash: string; apkHash: string; buildId: string } | undefined;
+  let summary: { status: string; failed: string[]; skipped: string[] } | undefined;
+  if (failures.blocked) Object.assign(launchFailure, { code: 'DEVICE_OFFLINE' });
   let report: { results: { error?: string }[] } | undefined;
   let animation = '1';
   const exec = vi.fn((_command: string, args: readonly string[], _options: { env?: NodeJS.ProcessEnv }) => {
     if (_command.endsWith('aapt2') || _command.endsWith('aapt2.exe'))
       return "package: name='com.wz.reader' versionCode='42' versionName='fixture'";
     const command = args.slice(2).join(' ');
+    if (command === 'get-state') return 'device';
     if (command.startsWith('shell sha256sum')) return createHash('sha256').update(bytes).digest('hex');
     if (args.includes('screencap')) return image;
     if (command === 'emu avd name') return 'WZ_ComposerInsets_0916\nOK\n';
@@ -62,16 +67,23 @@ async function runFixture(
     mkdirSync: vi.fn(),
     readdirSync: (directory: string, options?: { withFileTypes?: boolean }) =>
       !options?.withFileTypes && directory.endsWith('patches') ? ['fixture.patch'] : [],
-    readFileSync: (file: string, encoding?: string) =>
-      file === `${apk}.json` ? JSON.stringify(artifact) : encoding ? bytes.toString() : bytes,
+    readFileSync: (_file: string, encoding?: string) => (encoding ? bytes.toString() : bytes),
     writeFileSync: (file: string, value: string) => {
+      if (file.endsWith('summary.json')) summary = JSON.parse(value);
       if (file.endsWith('results.json')) {
         if (failures.persist) throw failures.persist.error;
         report = JSON.parse(value);
       }
     }
   }));
-  vi.doMock('../../scripts/agent-device-runtime.mjs', () => ({ runAgentDevice: agent }));
+  vi.doMock('../../scripts/agent-device-runtime.mjs', async (original) => ({
+    ...(await original<typeof import('../../scripts/agent-device-runtime.mjs')>()),
+    assertAgentDeviceVersion: () => '0.20.6',
+    runAgentDevice: agent
+  }));
+  vi.doMock('../../scripts/android-artifact.mjs', () => ({
+    checkAndroidArtifact: () => ({ buildId: 'fixture-build' })
+  }));
   vi.doMock('../../scripts/device-proof-build.mjs', () => ({
     buildDeviceProof: () => ({ apk, buildId: 'fixture-build' })
   }));
@@ -81,16 +93,11 @@ async function runFixture(
     deviceApkSignerSha256: () => 'a'.repeat(64)
   }));
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
+  let outcome: ProofOutcome = { kind: 'passed' };
   let exitCode: typeof process.exitCode;
   try {
     process.argv = [process.execPath, 'inactive-fixture'];
     const subject = await import('../../scripts/run-composer-device-proof.mjs');
-    artifact = {
-      sourceHash: subject.composerSourceHash(),
-      apkHash: createHash('sha256').update(bytes).digest('hex'),
-      buildId: 'fixture-build'
-    };
     const scenario = subject.composerCases.find((value) => 'stress' in value && value.stress === 'ime-fast')!;
     vi.resetModules();
     process.argv = [
@@ -102,7 +109,12 @@ async function runFixture(
       path.resolve('.codex-tmp/composer-lifecycle-output'),
       ...(failures.build ? ['--build'] : ['--apk', apk]),
       '--cases',
-      scenario.id
+      failures.pair
+        ? subject.composerCases
+            .slice(0, 2)
+            .map((c) => c.id)
+            .join(',')
+        : scenario.id
     ];
     const { runComposerDeviceProof } = await import('../../scripts/run-composer-device-proof.mjs');
     await runComposerDeviceProof();
@@ -117,10 +129,11 @@ async function runFixture(
     vi.doUnmock('node:fs');
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
     vi.doUnmock('../../scripts/device-proof-build.mjs');
+    vi.doUnmock('../../scripts/android-artifact.mjs');
     vi.doUnmock('../../scripts/device-apk-signer.mjs');
     vi.resetModules();
   }
-  return { outcome, exec, agent, animation, report, exitCode, launchFailure };
+  return { outcome, exec, agent, animation, report, summary, exitCode, launchFailure };
 }
 
 it('keeps signing inputs out of the composer build, inspection and device commands (RELEASE-01)', async () => {
@@ -157,11 +170,7 @@ it('restores window animation even when restoring the real IME fails', async () 
 it('retains every cleanup failure including falsy throws', async () => {
   const close = new Error('session close failed');
   const result = await runFixture({ close: { error: close }, ime: { error: false }, animation: { error: undefined } });
-  if (result.outcome.kind !== 'failed') throw new Error('Expected failures');
-  if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected all cleanup causes');
-  const causes = result.outcome.error.errors;
-  expect(causes).toHaveLength(3);
-  [close, false, undefined].forEach((error, index) => expect(causes[index]).toBe(error));
+  expectProofCauses(result.outcome, close, false, undefined);
 });
 
 it('preserves a primary persistence failure alongside every independent cleanup failure', async () => {
@@ -173,11 +182,7 @@ it('preserves a primary persistence failure alongside every independent cleanup 
     ime: { error: undefined },
     animation: { error: animation }
   });
-  if (result.outcome.kind !== 'failed') throw new Error('Expected failures');
-  if (!(result.outcome.error instanceof AggregateError)) throw new Error('Expected primary and cleanup causes');
-  const causes = result.outcome.error.errors;
-  expect(causes).toHaveLength(4);
-  [false, close, undefined, animation].forEach((error, index) => expect(causes[index]).toBe(error));
+  expectProofCauses(result.outcome, false, close, undefined, animation);
 });
 
 it.each([null, undefined])('preserves a %s session-close failure while restoring both settings', async (error) => {
@@ -208,3 +213,16 @@ it('keeps the failed scenario receipt and restores every borrowed setting exactl
     result.exec.mock.calls.filter(([, args]) => args.slice(2).join(' ') === 'shell ime set fixture.RealIME')
   ).toHaveLength(1);
 });
+
+it.each([true, false])(
+  'records attempted and skipped cases when the shared composer device is blocked=%s',
+  async (blocked) => {
+    const run = await runFixture({ pair: true, blocked });
+    expect(run.exitCode).toBe(1);
+    expect(run.summary?.status).toBe(blocked ? 'BLOCKED_BY_ENV' : 'FAIL');
+    expect(run.summary?.failed).toHaveLength(blocked ? 1 : 2);
+    expect(run.summary?.skipped).toHaveLength(blocked ? 1 : 0);
+    expect(run.report?.results).toHaveLength(blocked ? 1 : 2);
+    expect(run.animation).toBe('1');
+  }
+);

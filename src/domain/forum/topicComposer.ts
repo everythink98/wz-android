@@ -75,8 +75,6 @@ type TopicSubmissionFields = {
   confirmed?: Partial<TopicEditableFields>;
   normalizedFrom?: Partial<TopicEditableFields>;
   additionalReward?: string;
-  /** The submitting editor can still deliver a newer snapshot after this revision was removed. */
-  canResumeRemovedDraft?: true;
   id: string;
   source: TopicCreationSource;
   identityKey: string;

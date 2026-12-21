@@ -1,13 +1,23 @@
+import { queryPlan } from '../../helpers/readPlans';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createImageTouch } from '../imageTouchFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import * as Clipboard from 'expo-clipboard';
-import { inactivePostInteractionActions } from '../topicInteractionFixture';
+import { inactiveTopicActions } from '../topicInteractionFixture';
 import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import React, { type ReactNode, type RefObject } from 'react';
 import type { FlashListRef } from '@shopify/flash-list';
-import { DeviceEventEmitter, Platform, StyleSheet, Text, ToastAndroid, View } from 'react-native';
+import {
+  DeviceEventEmitter,
+  type NativeScrollEvent,
+  PixelRatio,
+  Platform,
+  StyleSheet,
+  Text,
+  ToastAndroid,
+  View
+} from 'react-native';
 import type { PanGestureHandlerEventPayload } from 'react-native-gesture-handler';
 import { createGestureController, getByGestureTestId } from 'react-native-gesture-handler/jest-utils';
 import RenderHTML, {
@@ -46,6 +56,9 @@ import { topicListReadingFloor, type TopicListItem } from '@/features/topic/mode
 let mockReadingList: {
   data: TopicListItem[];
   onLoad: () => void;
+  onScroll: (event: {
+    nativeEvent: Pick<NativeScrollEvent, 'contentOffset' | 'contentSize' | 'layoutMeasurement'>;
+  }) => void;
   showCells: (visible: boolean) => void;
   onViewableItemsChanged: (event: {
     viewableItems: { item: TopicListItem; index: number; isViewable: boolean }[];
@@ -63,6 +76,9 @@ const mockReadingImages = new Map<
     onDisplay?: () => void;
     onLoad?: (event: unknown) => void;
     originalUpgradeEnabled: boolean;
+    style?: unknown;
+    contentFit?: string;
+    contentPosition?: string;
   }
 >();
 const mockReadingImageMounts = new Map<string, number>();
@@ -94,7 +110,6 @@ jest.mock('@react-navigation/native', () => ({
 }));
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import {
   TopicSelectionSurface,
   TopicSelectionRowProvider,
@@ -154,7 +169,11 @@ jest.mock('@shopify/flash-list', () => {
     itemWrapper: 'fragment',
     onRender: (props: Omit<typeof mockReadingList, 'showCells'>) => {
       const [visible, showCells] = ReactModule.useState(true);
-      mockReadingList = { ...props, showCells };
+      mockReadingList = {
+        ...props,
+        showCells,
+        onViewableItemsChanged: (event) => flashListMock.reportSettledViewability(props, event)
+      };
       return { renderItems: visible };
     },
     renderTarget: 'Cell'
@@ -272,6 +291,7 @@ async function withReadingRuntime(
   let clock = 0;
   const send: ReadingSendSpy = jest.fn(async () => undefined);
   const reading = createDiscourseReadingRuntime({
+    onVerificationRequired: () => undefined,
     queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
     scope: () => scope,
     send,
@@ -781,43 +801,16 @@ function ProductionContentList({
       active={active}
       readingPaused={readingPaused}
       actions={{
-        ...inactivePostInteractionActions(),
-        actionBusy: false,
-        replyImageUploading: false,
-        replyUploadProgress: undefined,
-        replyUploadUncertain: false,
-        uploadReplyVideoMarkup: unexpected,
-        pickReplyFiles: unexpected,
-        loadReplyEmoji: async () => [],
-        searchReplyMentions: async () => [],
-        cancelReplyUpload: () => undefined,
-        decisionFor: () => ({ allowed: false, reason: 'login-required' }),
-        bookmarkOnDiscourseSite: unexpected,
-        collectOnNodeSeekSite: unexpected,
-        deleteReply: unexpected,
-        editReply: unexpected,
-        favoriteOnYaohuoSite: unexpected,
-        interact: unexpected,
-        loadLinuxDoPollCapabilities: unexpected,
-        loadLinuxDoTemplates: unexpected,
-        resolveLinuxDoUpload: unexpected,
-        loadNodeSeekStardustStatus: unexpected,
-        loadNodeSeekStardustPaymentPage: unexpected,
-        lockNodeSeekPoll: unexpected,
-        payNodeSeekStardust: unexpected,
-        stardustPayments,
-        stardustPayer: 'nodeseek:fixture',
+        ...inactiveTopicActions(stardustPayments, () => ({ allowed: false, reason: 'login-required' })),
         stardustReadScope: 'nodeseek:fixture:topic',
-        submitReply: unexpected,
-        uploadReplyImageMarkup: unexpected,
-        useLinuxDoTemplate: unexpected,
-        policySubmissions: {},
-        setPolicyAcceptance: unexpected,
-        votePoll: unexpected,
-        ...actions
+        ...actions,
+        payNodeSeekStardust: stardustPayments.paymentCommand(
+          actions?.stardustPayer ?? 'nodeseek:fixture',
+          actions?.stardustReadScope ?? 'nodeseek:fixture:topic',
+          actions?.payNodeSeekStardust ?? unexpected
+        )
       }}
       article={{ busy: false, error: null, topic }}
-      currentNodeSeekUser={undefined}
       discourseEmojiUrls={discourseEmojiUrls}
       headerError={null}
       html={{
@@ -833,20 +826,21 @@ function ProductionContentList({
       session={session}
       topicScrollRef={scrollRef || topicScrollRef}
       read={{
-        isReadRecoveryCurrent: () => true,
+        verifyLinuxDo: () => undefined,
         verifyNodeSeek: () => undefined,
         wholeTopicRevision: 0,
         readingRuntime,
         readingEntry: {
           ready: true,
-          positionReady: true,
-          windowReady: true,
-          windowLoaded: () => undefined,
+          canShowTopic: true,
+          canResolveTarget: true,
+          command: undefined,
+          targetReplyKey: undefined,
           anchor: undefined,
           location: undefined,
           baseline: undefined,
           highest: undefined,
-          positioned: () => undefined,
+          onViewportConfirmed: () => undefined,
           failed: () => undefined
         },
         hasNewReplies: false,
@@ -855,7 +849,7 @@ function ProductionContentList({
         loadPreviousReplies: unexpected,
         replyPreviousCursor: undefined,
         loadMoreReplies: unexpected,
-        locateReply: unexpected,
+        requestReplyLocation: unexpected,
         cancelReplyLocation: jest.fn(),
         loadedQuotedReplies: quotedReplies,
         authorOnlyQuotedReferences: undefined,
@@ -885,11 +879,7 @@ function ProductionContentList({
         topicDetail: topic,
         topicError: null,
         topicFavorite: false,
-        topicQueryKey: forumQueryKeys.topic({
-          source: topic.source,
-          topicId: topic.id,
-          scope: initialForumSessionEpochs
-        }),
+        topicQueryKey: forumQueryKeys.topic(queryPlan(topic.source, 'topic'), topic.id),
         topicReplies: topic.replies,
         unreadReplyCount: 0
       }}
@@ -897,6 +887,32 @@ function ProductionContentList({
   );
 }
 
+async function readAllRows(
+  topic: React.ComponentProps<typeof ContentListFixture>['topic'],
+  props: Omit<React.ComponentProps<typeof ContentListFixture>, 'topic'> = {}
+) {
+  const view = await render(<ContentListFixture topic={topic} {...props} />);
+  await showAllReadingRows();
+  return view;
+}
+
+function photoGroups() {
+  return mockReadingList.data.flatMap((item, index) =>
+    item.type === 'topicContent' && item.content.type === 'content' && item.content.row.networkMediaCount === 4
+      ? [{ item, index, isViewable: true }]
+      : []
+  );
+}
+
+function admittedPhotos(view: Awaited<ReturnType<typeof render>>) {
+  return view
+    .getAllByTestId(/^topic-image-(idle|frame)$/)
+    .flatMap((frame, index) => (frame.props.testID === 'topic-image-frame' ? [index] : []));
+}
+
+function htmlWithReply(html: string) {
+  return linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+}
 describe('article and reply text flow (TOPIC-01/02/03)', () => {
   const picture = (index: number) => `![图${index}](https://img.example.com/flow-${index}.jpg)`;
   const markdownTopic = (markdown: string) =>
@@ -957,6 +973,243 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     expect(flatStyle(revisit.getByTestId('topic-inline-image-attachment'))).toEqual(decoded);
   });
 
+  it('reserves space for consecutive unsized photos and replaces only the measured frame', async () => {
+    const src = 'https://img.example.com/grouped-wide.jpg';
+    const html = `<p><img src="${src}"></p><p><img src="https://img.example.com/grouped-tall.jpg"></p><p><img width="120" height="60" src="https://img.example.com/grouped-known.jpg"></p>`;
+    const view = await render(<ContentListFixture topic={linuxDoTopic({ contentHtml: html })} />);
+    const sizes = () =>
+      view.getAllByTestId(/^topic-image-(idle|frame)$/).map((node) => {
+        const { width, height } = flatStyle(node);
+        return { width, height };
+      });
+    const waiting = sizes();
+    expect(waiting).toHaveLength(3);
+    for (const frame of waiting.slice(0, 2)) expect(frame.height).toBeGreaterThanOrEqual(frame.width);
+    expect(waiting[2]).toEqual({ width: 120, height: 60 });
+    await showAllReadingRows();
+    expect(sizes()).toEqual(waiting);
+    await receiveHeader(mockReadingImages.get(src)?.source?.headers, 1000, 500);
+    const width = waiting[0]!.width;
+    const measured = [{ width, height: width / 2 }, ...waiting.slice(1)];
+    expect(sizes()).toEqual(waiting);
+    await displayReadingImage(src, 1000, 500);
+    expect(sizes()).toEqual(measured);
+    expect(mockReadingImageMounts.get(src)).toBe(1);
+  });
+
+  it('displays full-width grouped photos at their natural ratio with one stable decode size', async () => {
+    const ratio = jest.spyOn(PixelRatio, 'get').mockReturnValue(2.625);
+    try {
+      const wide = 'https://img.example.com/grouped-landscape-decode.jpg';
+      const tall = 'https://img.example.com/grouped-portrait-decode.jpg';
+      const contentHtml = `<p><img src="${wide}"></p><p><img src="${tall}"></p>`;
+      const view = await readAllRows(linuxDoTopic({ contentHtml }), { contentWidth: 975 / PixelRatio.get() });
+      const target = (uri: string) => {
+        const props = mockReadingImages.get(uri)!;
+        expect(props.contentFit).toBe('contain');
+        const { width, height } = flatStyle({ props });
+        return { width: Number(width), height: Number(height) };
+      };
+      const waiting = target(wide);
+      expect(Math.round(waiting.width * PixelRatio.get())).toBe(975);
+      await displayReadingImage(wide, 975, 696);
+      expect(target(wide)).toEqual(waiting);
+      // Settling an earlier photo shifts the target across a pixel boundary.
+      const physicalHeight = (top: number) => Math.round(top + waiting.height * PixelRatio.get()) - Math.round(top);
+      expect(physicalHeight(0.45)).toBe(physicalHeight(0.55));
+      await displayReadingImage(tall, 1200, 2850);
+      const frames = view.getAllByTestId('topic-image-frame').map(flatStyle);
+      for (const [index, uri, aspect] of [
+        [0, wide, 696 / 975],
+        [1, tall, 2850 / 1200]
+      ] as const) {
+        const frame = frames[index]!;
+        const box = target(uri);
+        const displayedWidth = Math.min(box.width, box.height / aspect);
+        expect(displayedWidth).toBeCloseTo(frame.width);
+        expect(displayedWidth * aspect).toBeCloseTo(frame.height);
+        // The fixed box can have an odd number of spare pixels. Align both top edges.
+        if (box.height > frame.height) {
+          expect(frame.justifyContent ?? 'flex-start').toBe('flex-start');
+          expect(mockReadingImages.get(uri)?.contentPosition).toBe('top');
+        }
+      }
+    } finally {
+      ratio.mockRestore();
+    }
+  });
+
+  it('covers both visible photo groups before filling the gaps and finishes each photo once', async () => {
+    const photos = Array.from({ length: 12 }, (_, i) => `https://img.example.com/coverage-${i}.jpg`);
+    const contentHtml = photos.map((uri) => `<p><img src="${uri}"></p>`).join('');
+    const view = await render(<ContentListFixture topic={linuxDoTopic({ contentHtml })} />);
+    const groups = photoGroups();
+    expect(groups).toHaveLength(3);
+    await act(async () => {
+      mockReadingList.onViewableItemsChanged({ viewableItems: groups.slice(0, 2) });
+      mockReadingList.onLoad();
+    });
+    expect(admittedPhotos(view)).toEqual([0, 2, 4, 6]);
+    await displayReadingImage(photos[0]!, 960, 540);
+    expect(admittedPhotos(view)).toEqual([0, 2, 4, 6, 8]);
+    // At rest, the four ongoing loads get to finish, then both rows fill in.
+    const displayed = new Set([0]);
+    while (displayed.size < photos.length) {
+      const next = admittedPhotos(view).filter((index) => !displayed.has(index));
+      expect(next).toHaveLength(Math.min(4, photos.length - displayed.size));
+      for (const index of next) {
+        await displayReadingImage(photos[index]!, 960, 540);
+        displayed.add(index);
+      }
+    }
+    expect(photos.map((uri) => mockReadingImageMounts.get(uri))).toEqual(photos.map(() => 1));
+  });
+
+  it.each([
+    { direction: 'down', start: 0, seen: -1, ahead: [13, 15] },
+    { direction: 'up', start: 4, seen: -1, ahead: [4, 6] },
+    { direction: 'down again', start: 0, seen: 12, ahead: [12, 15] },
+    { direction: 'up again', start: 4, seen: 5, ahead: [4, 5] }
+  ])(
+    'covers separated parts of both photo groups and reuses familiar photos while scrolling $direction',
+    async ({ start, seen, ahead }) => {
+      jest.useFakeTimers();
+      try {
+        const photos = Array.from(
+          { length: 20 },
+          (_, i) => `https://img.example.com/approach-${start}-${seen}-${i}.jpg`
+        );
+        const contentHtml = photos.map((uri) => `<p><img src="${uri}"></p>`).join('');
+        const renderGallery = () => render(<ContentListFixture topic={linuxDoTopic({ contentHtml })} />);
+        if (seen >= 0) {
+          const prior = await renderGallery();
+          const priorGroup = photoGroups()[Math.floor(seen / 4)]!;
+          await act(() => {
+            mockReadingList.onViewableItemsChanged({ viewableItems: [priorGroup] });
+            mockReadingList.onLoad();
+          });
+          await displayReadingImage(photos[seen]!, 1200, 800);
+          await prior.unmount();
+        }
+        const before = new Map(mockReadingImageMounts);
+        const view = await renderGallery();
+        const groups = photoGroups();
+        expect(groups).toHaveLength(5);
+        await act(() => {
+          mockReadingList.onViewableItemsChanged({ viewableItems: [groups[start]!] });
+          mockReadingList.onLoad();
+        });
+        await act(() => {
+          mockReadingList.onScroll({
+            nativeEvent: {
+              contentOffset: { x: 0, y: 3600 },
+              contentSize: { width: 320, height: 10000 },
+              layoutMeasurement: { width: 320, height: 800 }
+            }
+          });
+          mockReadingList.onViewableItemsChanged({ viewableItems: [groups[2]!] });
+        });
+        expect(admittedPhotos(view)).toEqual([8, 10, ...ahead].sort((a, b) => a - b));
+        await displayReadingImage(photos[ahead[0]!]!, 1200, 800);
+        expect(admittedPhotos(view)).toEqual([8, 9, 10, ...ahead].sort((a, b) => a - b));
+        await act(() => jest.advanceTimersByTime(500));
+        await displayReadingImage(photos[8]!, 1200, 800);
+        for (const index of [8, 9, 10, ...ahead])
+          expect(mockReadingImageMounts.get(photos[index]!)).toBe((before.get(photos[index]!) ?? 0) + 1);
+        expect(admittedPhotos(view)).toEqual(expect.arrayContaining([8, 9, 10, ...ahead]));
+        await view.unmount();
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it('keeps the previous group stable while it loads above the reading position', async () => {
+    const photos = Array.from({ length: 4 }, (_, i) => `https://img.example.com/previous-${i}.jpg`);
+    const topic = linuxDoTopic({
+      contentHtml: photos.map((src) => `<p><img src="${src}"></p>`).join(''),
+      replies: [linuxDoReply(2, '<p>reading here</p>')]
+    });
+    const view = await render(<ContentListFixture topic={topic} contentWidth={320} />);
+    const frames = () => view.getAllByTestId(/^topic-image-(idle|frame)$/).map(flatStyle);
+    const initial = frames().map(({ height }) => height);
+    await showAllReadingRows();
+    const index = mockReadingList.data.findIndex(
+      (row) => row.type === 'topicContent' && row.content.type === 'content' && row.content.row.networkMediaCount === 4
+    );
+    expect(index).toBeGreaterThanOrEqual(0);
+    const next = index + 1;
+    await act(async () =>
+      mockReadingList.onViewableItemsChanged({
+        viewableItems: [{ item: mockReadingList.data[next]!, index: next, isViewable: true }]
+      })
+    );
+    expect(view.getAllByTestId('topic-image-frame')).toHaveLength(4);
+    const first = photos[0]!;
+    await receiveHeader(mockReadingImages.get(first)?.source?.headers, 1280, 640);
+    expect(frames().map(({ height }) => height)).toEqual(initial);
+    await displayReadingImage(first, 1280, 640);
+    const width = Number(frames()[0]?.width);
+    expect(frames().map(({ height }) => height)).toEqual([width / 2, ...initial.slice(1)]);
+    expect(photos.map((uri) => mockReadingImageMounts.get(uri))).toEqual([1, 1, 1, 1]);
+  });
+
+  it.each(['viewport', 'recycle'] as const)(
+    'preserves the size of a pending group across %s changes within the same topic',
+    async (change) => {
+      const photos = Array.from({ length: 4 }, (_, i) => `https://img.example.com/still-${change}-${i}.jpg`);
+      const topic = linuxDoTopic({
+        contentHtml: photos.map((src) => `<p><img src="${src}"></p>`).join(''),
+        replies: [linuxDoReply(2, '<p>next</p>'), linuxDoReply(3, '<p>tail</p>')]
+      });
+      const tree = <ContentListFixture topic={topic} contentWidth={320} />;
+      const view = await render(tree);
+      const frames = () => view.getAllByTestId(/^topic-image-(idle|frame)$/).map(flatStyle);
+      const heights = () => frames().map(({ height }) => height);
+      const mounts = () => photos.map((uri) => mockReadingImageMounts.get(uri));
+      const width = Number(frames()[0]!.width);
+      const waiting = heights();
+      await showAllReadingRows();
+      const firstPhoto = photos[0]!;
+      const headers = mockReadingImages.get(firstPhoto)?.source?.headers;
+      await receiveHeader(headers, 1280, 640);
+      if (change === 'viewport') {
+        // The next row is short. When the group shrinks, the same offset lands two rows later.
+        const offset = width * 5.5;
+        const readAtRest = () => {
+          const afterNextRow = frames().reduce((height, frame) => height + Number(frame.height), width / 4);
+          return reportVisibleFloors([offset >= afterNextRow ? 3 : 1]);
+        };
+        await readAtRest();
+        await readAtRest();
+        expect(view.getAllByTestId('topic-image-frame')).toHaveLength(4);
+        expect(mounts()).toEqual([1, 1, 1, 1]);
+        expect(heights()).toEqual(waiting);
+        await reportVisibleFloors([3]);
+        expect(view.getAllByTestId('topic-image-idle')).toHaveLength(4);
+        await showAllReadingRows({ load: false });
+      } else {
+        // During scroll compensation the list can remove the group and immediately draw it again.
+        await act(async () => mockReadingList.showCells(false));
+        expect(view.queryByTestId('topic-image-frame')).toBeNull();
+        await act(async () => mockReadingList.showCells(true));
+      }
+      expect(heights()).toEqual(waiting);
+      expect(mounts()).toEqual([2, 2, 2, 2]);
+      await receiveHeader(headers, 1280, 2560);
+      expect(heights()).toEqual(waiting);
+      const second = photos[1]!;
+      await receiveHeader(mockReadingImages.get(second)?.source?.headers, 1000, 500);
+      await displayReadingImage(second, 1000, 1000);
+      expect(heights()).toEqual([waiting[0], width, ...waiting.slice(2)]);
+      await view.unmount();
+
+      const fresh = await render(tree);
+      const reopened = fresh.getAllByTestId('topic-image-idle').map((frame) => flatStyle(frame).height);
+      expect(reopened).toEqual([waiting[0], width, ...waiting.slice(2)]);
+    }
+  );
+
   it('settles an unknown block photo to its natural ratio without changing known image or emoji frames', async () => {
     const src = 'https://img.example.com/no-size-wide.png';
     const html = `<p><img src="${src}"></p><p><img width="120" height="60" src="https://img.example.com/known.jpg"></p><p>文<img class="emoji" width="20" height="20" src="https://img.example.com/smile.png"></p>`;
@@ -978,16 +1231,12 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
   });
 
   it.each([2199, 2200])('keeps distinct paragraphs separated after %i characters', async (length) => {
-    const topic = markdownTopic(`${'文'.repeat(length)}\n\n下一段`);
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(markdownTopic(`${'文'.repeat(length)}\n\n下一段`));
     expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
   });
 
   it.each([2199, 2200])('collapses the margins of a paragraph and a heading across %i characters', async (length) => {
-    const topic = markdownTopic(`${'文'.repeat(length)}\n\n# 标题`);
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(markdownTopic(`${'文'.repeat(length)}\n\n# 标题`));
     const before = paragraphs(view);
     expect(view.getAllByTestId('h1').map((heading, i) => before[i] + flatStyle(heading).marginTop)).toEqual([20, 20]);
   });
@@ -996,9 +1245,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     const image = (i: number) => `<img src="https://img.example.com/flow-${i}.png">`;
     const pictures = Array.from({ length: 4 }, (_, i) => `<p>${image(i)}</p>`).join('\n');
     const html = `<div>${pictures}\n  <h1>标题${image(4)}</h1></div>`;
-    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(htmlWithReply(html));
     const before = paragraphs(view);
     expect(view.getAllByTestId('h1').map((heading, i) => before[i * 4 + 3] + flatStyle(heading).marginTop)).toEqual([
       20, 20
@@ -1015,7 +1262,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
       const image =
         '<span><a href="https://img.example.com/a.png"><img src="https://img.example.com/a.png"></a></span>';
       const html = `<p>行高样本</p><p>${image}${'<br>'.repeat(count)}${image}</p>`;
-      const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
+      const topic = htmlWithReply(html);
       const settings = { ...selectionReaderData.settings, fontScale, lineHeight };
       const view = await render(
         <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: selectionTheme }}>
@@ -1040,9 +1287,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
 
   it('keeps both blank lines before an image at the beginning of a paragraph', async () => {
     const html = '<p><br>\n<br><img src="https://img.example.com/line.png" alt="图"></p>';
-    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(htmlWithReply(html));
     expect(view.getAllByTestId('p').map((p) => p.children.slice(0, -1).length)).toEqual([2, 2]);
   });
 
@@ -1052,9 +1297,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     '前文<br>图<em><br>后文</em>'
   ])('keeps image lines independent of inline formatting in %s', async (source) => {
     const html = '<p>' + source.replace('图', '<img src="https://img.example.com/a.png" alt="图">') + '</p>';
-    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(htmlWithReply(html));
     expect(imageMargins(view)).toEqual([
       [6, 8],
       [6, 8]
@@ -1064,9 +1307,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
   });
 
   it('leaves a single line break to the block image and keeps the following text on its first line', async () => {
-    const topic = markdownTopic(`前文\n${picture(1)}\n后文\n续行`);
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(markdownTopic(`前文\n${picture(1)}\n后文\n续行`));
     const checkFlow = () => {
       expect(imageMargins(view)).toEqual([
         [6, 8],
@@ -1080,17 +1321,13 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
   });
 
   it('uses only paragraph spacing for image paragraphs, including the fourth and fifth images', async () => {
-    const topic = markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n\n'));
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n\n')));
     expect(imageMargins(view)).toEqual(Array(10).fill([0, 0]));
     expect(paragraphs(view)).toEqual([18, 18, 18, 18, 18, 18, 18, 18, 18, 0]);
   });
 
   it('keeps the same line spacing inside a single paragraph split across image rows', async () => {
-    const topic = markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n'));
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(markdownTopic(Array.from({ length: 5 }, (_, i) => picture(i)).join('\n')));
     const block = [
       [0, 0],
       [6, 0],
@@ -1111,8 +1348,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     ).join('<br>');
     const preparedContent = prepareLinuxDoContent(html, [], { role: 'opening', topicId: '42' }).preparedContent;
     const topic = linuxDoTopic({ id: '42', contentHtml: preparedContent.contentHtml, preparedContent });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(topic);
     expect(imageMargins(view)).toEqual([...Array(4).fill([6, 0]), [6, 8]]);
   });
 
@@ -1120,9 +1356,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     const photo =
       '<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example.com/full.jpg"><img src="https://img.example.com/a.jpg"></a></div>';
     const html = `<p>文档<br></p>${photo}<p>对比一下</p>${photo}<br>配图说明<img class="emoji" src="https://linux.do/images/emoji/twemoji/smile.png"><p>下一段</p>`;
-    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(htmlWithReply(html));
     expect(imageMargins(view)).toEqual([
       [0, 18],
       [0, 8],
@@ -1136,9 +1370,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
   it('preserves the paragraphs around mixed stickers without separating lines in the same paragraph', async () => {
     const sticker = '<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01">';
     const html = `<p>一${sticker}</p><p>二${sticker}<br>三${sticker}</p>`;
-    const topic = linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(htmlWithReply(html));
     expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
     expect(view.getAllByTestId('p').map((p) => p.children.length)).toEqual([1, 2, 1, 2]);
   });
@@ -1152,19 +1384,31 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
         linuxDoReply(4, '<pre>代码</pre><p>结尾</p>')
       ]
     });
-    const view = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const view = await readAllRows(topic);
     expect(paragraphs(view)).toEqual([18, 0, 0, 0]);
   });
 });
 
+async function renderEmojiTitle(title: string, discourseEmojiUrls: Record<string, string>) {
+  const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
+  const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={discourseEmojiUrls} />);
+  await act(async () => mockReadingList.onLoad());
+  return screen;
+}
+
+function renderEmojiToggle(kind: string, title: string) {
+  const topic = linuxDoTopic({
+    contentHtml:
+      kind === 'details'
+        ? `<details><summary>${title}</summary><p>展开正文</p></details>`
+        : `<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="collapsed"><div class="forum-callout-title forum-callout-tone-warning">${title}</div><div class="forum-callout-content"><p>展开正文</p></div></blockquote>`
+  });
+  return render(<ContentListFixture topic={topic} />);
+}
 describe('topic rich-text selection', () => {
   it('copies an all-image title without Android text anchors', async () => {
     const title = ':bili_057::bili_057:';
-    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
-    const urls = { bili_057: 'https://linux.do/bili.png' };
-    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
-    await act(async () => mockReadingList.onLoad());
+    const screen = await renderEmojiTitle(title, { bili_057: 'https://linux.do/bili.png' });
     const header = screen.getByTestId('topic-opening-title');
     expect(header).toHaveProp('accessibilityLabel', title);
     expect(within(header).getAllByLabelText(':bili_057:')).toHaveLength(2);
@@ -1183,10 +1427,10 @@ describe('topic rich-text selection', () => {
 
   it('preserves leading and trailing emoji labels at the exact title boundaries', async () => {
     const title = ':bili_057:中文🙂:heart:';
-    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
-    const urls = { bili_057: 'https://linux.do/bili.png', heart: 'https://linux.do/heart.png' };
-    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
-    await act(async () => mockReadingList.onLoad());
+    const screen = await renderEmojiTitle(title, {
+      bili_057: 'https://linux.do/bili.png',
+      heart: 'https://linux.do/heart.png'
+    });
     const header = screen.getByTestId('topic-opening-title');
     expect(header).toHaveProp('accessibilityLabel', title);
     const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
@@ -1204,10 +1448,10 @@ describe('topic rich-text selection', () => {
 
   it('copies title shortcode labels separately from the opening post and tracks image fallbacks', async () => {
     const title = '标题🙂:bili_057::heart:结束';
-    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
-    const urls = { bili_057: 'https://linux.do/bili.png', heart: 'https://linux.do/heart.png' };
-    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
-    await act(async () => mockReadingList.onLoad());
+    const screen = await renderEmojiTitle(title, {
+      bili_057: 'https://linux.do/bili.png',
+      heart: 'https://linux.do/heart.png'
+    });
     const header = () => screen.getByTestId('topic-opening-title');
     const copy = () => {
       const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
@@ -1387,15 +1631,7 @@ describe('topic rich-text selection', () => {
     const onOpenExternalUrl = jest.fn();
     const onOpenImagePreview = jest.fn();
     const topic = linuxDoTopic({ contentHtml: packetCoverHtml(href, cover) });
-    const view = await render(
-      <ContentListFixture
-        topic={topic}
-        contentWidth={360}
-        onOpenExternalUrl={onOpenExternalUrl}
-        onOpenImagePreview={onOpenImagePreview}
-      />
-    );
-    await showAllReadingRows();
+    const view = await readAllRows(topic, { contentWidth: 360, onOpenExternalUrl, onOpenImagePreview });
     await displayReadingImage(cover, 420, 560);
     expect(view.getByTestId('topic-image-frame')).toHaveStyle({ width: 300, height: 400 });
     expect(view.getByTestId('a')).toHaveProp('accessibilityLabel', '红包封面');
@@ -1417,8 +1653,7 @@ describe('topic rich-text selection', () => {
       const topic = linuxDoTopic({
         contentHtml: sanitizedLinuxDo(kind === 'phrasing' ? `<p>before ${linkedImage} after</p>` : linkedImage)
       });
-      const view = await render(<ContentListFixture topic={topic} onOpenImagePreview={onOpenImagePreview} />);
-      await showAllReadingRows();
+      const view = await readAllRows(topic, { onOpenImagePreview });
       const anchor = view.getByTestId('a');
       const image = within(anchor).getByLabelText('linked image');
       const { target, touch } = createImageTouch();
@@ -1544,10 +1779,7 @@ describe('topic rich-text selection', () => {
         '<img src="https://images.invalid/touch-1.png" alt="touch gallery image" width="320" height="240">',
         '<img src="https://images.invalid/touch-2.png" width="320" height="240">'
       ]);
-      const view = await render(
-        <ContentListFixture topic={roleContentTopic(role, html)} onOpenImagePreview={onOpenImagePreview} />
-      );
-      await showAllReadingRows();
+      const view = await readAllRows(roleContentTopic(role, html), { onOpenImagePreview });
       const image = view.getByLabelText('touch gallery image');
       const { touch } = createImageTouch();
       expect(image.props.onResponderGrant).toEqual(expect.any(Function));
@@ -1686,6 +1918,49 @@ describe('topic rich-text selection', () => {
     }
   );
 
+  it('keeps the current slide, counter and preview together after a gallery shrinks and grows in place', async () => {
+    const onOpenImagePreview: ImagePreviewSpy = jest.fn();
+    const slides = Array.from(
+      { length: 10 },
+      (_, index) =>
+        `<img src="https://images.invalid/resized-${index}.png" alt="resized slide ${index}" width="230" height="500">`
+    );
+    const tree = (length: number) => (
+      <ContentListFixture
+        topic={roleContentTopic('opening', carouselHtml(slides.slice(0, length)))}
+        onOpenImagePreview={onOpenImagePreview}
+      />
+    );
+    const view = await render(tree(10));
+    const layoutGallery = async () => {
+      const carousel = view.getByTestId('topic-image-gallery-carousel');
+      const { width, height } = flatStyle(carousel);
+      await fireEvent(carousel, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width, height } } });
+    };
+    try {
+      await showAllReadingRows();
+      await layoutGallery();
+      for (let page = 0; page < 4; page++) await fireEvent.press(view.getByLabelText('下一张图片'));
+      expect(view.getByText('5 / 10')).toBeTruthy();
+      for (const length of [3, 10]) {
+        await view.rerender(tree(length));
+        await showAllReadingRows({ load: false });
+        await layoutGallery();
+        expect(view.getByText(`3 / ${length}`)).toBeTruthy();
+        expect(mockReadingImages.get('https://images.invalid/resized-2.png')?.originalUpgradeEnabled).toBe(true);
+        expect(mockReadingImages.get('https://images.invalid/resized-1.png')?.originalUpgradeEnabled).toBe(false);
+        onOpenImagePreview.mockClear();
+        await fireEvent.press(view.getByLabelText('resized slide 2'));
+        expect(onOpenImagePreview).toHaveBeenCalledTimes(1);
+        expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/resized-2.png');
+      }
+      await fireEvent.press(view.getByLabelText('下一张图片'));
+      expect(view.getByText('4 / 10')).toBeTruthy();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it('keeps prose and a clickable image in order between separate terminal sections', async () => {
     const onOpenImagePreview: ImagePreviewSpy = jest.fn();
     const imageUrl = 'https://img.example/terminal-proof.png';
@@ -1698,8 +1973,7 @@ describe('topic rich-text selection', () => {
         selectionTopic.url
       )
     });
-    const screen = await render(<ContentListFixture topic={topic} onOpenImagePreview={onOpenImagePreview} />);
-    await showAllReadingRows();
+    const screen = await readAllRows(topic, { onOpenImagePreview });
     const rendered = JSON.stringify(screen.toJSON(), (key, value) => (key === 'ref' ? undefined : value));
     const markers = [
       'first terminal output',
@@ -1985,6 +2259,7 @@ describe('topic rich-text selection', () => {
     expect(renders).toHaveBeenCalledTimes(1);
     await act(async () => mockHandleBack());
     expect(mockPreventRemove).toBe(false);
+    expect(renders).toHaveBeenCalledTimes(1);
     await view.rerender(tree(false));
     await emitSelectionActive(old);
     expect(mockPreventRemove).toBe(false);
@@ -2139,8 +2414,7 @@ describe('topic rich-text selection', () => {
         '<img class="emoji" title=":sob:" src="https://img.example/b.png">' +
         '<img class="emoji" alt="微笑" title="备用" src="https://img.example/c.png">后</p>'
     });
-    const screen = await render(<ContentListFixture topic={topic} />);
-    await showAllReadingRows();
+    const screen = await readAllRows(topic);
     const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
     const row = rows.find((item) => item.selectionToken.includes('前后'));
     const labels = ['表情', ':sob:', '微笑'];
@@ -2156,13 +2430,7 @@ describe('topic rich-text selection', () => {
     async (kind) => {
       const title =
         '前<img class="emoji" src="https://img.example/a.png"><img class="emoji" title=":sob:" src="https://img.example/b.png">后';
-      const topic = linuxDoTopic({
-        contentHtml:
-          kind === 'details'
-            ? `<details><summary>${title}</summary><p>展开正文</p></details>`
-            : `<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="collapsed"><div class="forum-callout-title forum-callout-tone-warning">${title}</div><div class="forum-callout-content"><p>展开正文</p></div></blockquote>`
-      });
-      const screen = await render(<ContentListFixture topic={topic} />);
+      const screen = await renderEmojiToggle(kind, title);
       expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(2);
       const heading = screen.getByLabelText('前表情:sob:后');
       const rows = selectionSurfaceProps(screen).rows as TopicSelectionItem[];
@@ -2185,13 +2453,7 @@ describe('topic rich-text selection', () => {
       const emoji = '<img class="emoji" alt=":sob:" src="https://img.example/sob.png" width="20" height="20">';
       const title = `标题${emoji.repeat(6)}后`;
       const label = `标题${':sob:'.repeat(6)}后`;
-      const topic = linuxDoTopic({
-        contentHtml:
-          kind === 'details'
-            ? `<details><summary>${title}</summary><p>展开正文</p></details>`
-            : `<blockquote data-forum-callout="true" data-forum-callout-type="warning" data-forum-callout-fold="collapsed"><div class="forum-callout-title forum-callout-tone-warning">${title}</div><div class="forum-callout-content"><p>展开正文</p></div></blockquote>`
-      });
-      const screen = await render(<ContentListFixture topic={topic} />);
+      const screen = await renderEmojiToggle(kind, title);
       expect(screen.getAllByTestId('topic-inline-image-attachment')).toHaveLength(6);
       expect(selectionManifest(screen)).not.toContain('展开正文');
       await fireEvent.press(screen.getByLabelText(label));
@@ -2308,6 +2570,30 @@ describe('topic rich-text selection', () => {
     expect(selectionSurfaceProps(screen).revision).toBe(revision);
     await screen.rerender(tree({ ...largerInterface, fontScale: 1.2 }));
     expect(selectionSurfaceProps(screen).revision).not.toBe(revision);
+  });
+
+  it('binds recycled cells only to rows in the current selection document', async () => {
+    const old = openingSelectionItem('<p>旧片段</p>', 'opening:old');
+    const next = openingSelectionItem('<p>新片段</p>', 'opening:new');
+    const tree = (item: TopicSelectionItem) => (
+      <SelectionSurfaceFixture items={[item]}>
+        <View>
+          <SelectionRow item={old}>
+            <View />
+          </SelectionRow>
+          <SelectionRow item={next}>
+            <View />
+          </SelectionRow>
+        </View>
+      </SelectionSurfaceFixture>
+    );
+    const screen = await render(tree(old));
+    const nativeId = (item: TopicSelectionItem) => screen.getByTestId(`selection-row-${item.rowKey}`).props.nativeID;
+    expect(nativeId(old)).toBe(selectionSurfaceProps(screen).rows[0].nativeId);
+    expect(nativeId(next)).toBeUndefined();
+    await screen.rerender(tree(next));
+    expect(nativeId(old)).toBeUndefined();
+    expect(nativeId(next)).toBe(selectionSurfaceProps(screen).rows[0].nativeId);
   });
 
   it('fails closed before mounting repeated rows into the native coordinator', async () => {

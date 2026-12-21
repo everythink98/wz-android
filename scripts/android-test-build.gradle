@@ -1,0 +1,14 @@
+allprojects { project ->
+    if (project.path != ':app' || project.gradle.parent != null) return
+    def dir = project.gradle.startParameter.projectProperties.get('wzProofBuildDir')
+    if (!dir || !new File(dir).isAbsolute()) throw new GradleException('缺少独立的验证包构建目录')
+    // BundleHermesCTask scans the entire checkout, excluding directories named build.
+    if (new File(dir).name != 'build') throw new GradleException('验证包输出必须放在独立的 build 子目录')
+    project.layout.buildDirectory.set(project.file(dir))
+    def id = project.gradle.startParameter.projectProperties.get('wzLocalBuildId')
+    if (id) project.plugins.withId('com.android.application') {
+        project.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+            dsl.defaultConfig.buildConfigField('String', 'DIAGNOSTIC_BUILD_ID', '"' + id + '"')
+        }
+    }
+}

@@ -73,12 +73,15 @@ export function MessageSubmissionFixture({
         transport.onChange();
         await transport.respond(access.signal);
         if (transport.outcome === 'rejected') throw new Error('Mock rejected');
-        if (transport.outcome === 'unconfirmed') return { confirmed: false, message: 'Mock unconfirmed' };
+        if (transport.outcome === 'unconfirmed') return { kind: 'unconfirmed' as const, message: 'Mock unconfirmed' };
         transport.confirm();
-        return { confirmed: true };
+        return { kind: 'confirmed' as const };
       }
     };
     return createNotificationGateway({
+      privateWriteAllowed: (candidate, identity) => candidate === source && identity === account.snapshot.identityKey,
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
       adapters: { nodeseek: adapter, linuxdo: adapter, yaohuo: adapter },
       sourceAllowed: (candidate) => candidate === source,
       privateAccessAllowed: (candidate, identity) => candidate === source && identity === account.snapshot.identityKey,
@@ -97,7 +100,7 @@ export function MessageSubmissionFixture({
       sessions: account.sessions,
       sessionEpochs: { ...initialForumSessionEpochs, [source]: epoch },
       activeSources: [source],
-      enabledNotificationSources: [source],
+      visibleNotificationSources: [source],
       identityKeys: { [source]: account.snapshot.identityKey },
       identitySignature: account.snapshot.identityKey,
       ready: true,

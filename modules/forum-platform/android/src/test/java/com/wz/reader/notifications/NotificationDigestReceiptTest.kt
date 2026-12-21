@@ -8,7 +8,6 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
 import expo.modules.notifications.notifications.NotificationSerializer
 import expo.modules.notifications.service.NotificationsService
-import java.lang.reflect.Proxy
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
@@ -31,13 +30,12 @@ import org.robolectric.annotation.Config
 class NotificationDigestReceiptTest {
   private fun bridgeCall(call: (Promise) -> Unit): Any? {
     val result = CompletableFuture<Any?>()
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      when (method.name) {
-        "resolve" -> result.complete(args?.firstOrNull())
-        "reject" -> result.completeExceptionally(IllegalStateException(args?.firstOrNull()?.toString()))
+    val promise = observePromise { method, args ->
+      when (method) {
+        "resolve" -> result.complete(args.firstOrNull())
+        "reject" -> result.completeExceptionally(IllegalStateException(args.firstOrNull()?.toString()))
       }
-      null
-    } as Promise
+    }
     call(promise)
     return result.get(10, TimeUnit.SECONDS)
   }

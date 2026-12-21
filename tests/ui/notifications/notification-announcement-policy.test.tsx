@@ -1,6 +1,8 @@
+import { queryPlan } from '../../helpers/readPlans';
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
+  renderWithQuery,
   mockDetailNavigationProps,
   notification,
   type FocusTestStackParamList,
@@ -21,13 +23,12 @@ import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
-  recordDiscoursePolicyReceipt
+  submitDiscoursePolicy
 } from '@/platform/query/discoursePolicyCache';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
-import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 
@@ -89,6 +90,13 @@ describe('notification announcement policy', () => {
       };
     });
     const gateway = createNotificationGateway({
+      privateWriteAllowed: (source, identityKey) =>
+        source === 'linuxdo' &&
+        runtime.identityKeys.linuxdo === identityKey &&
+        runtime.activeSources.includes('linuxdo'),
+      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
+      onSessionExpired: () => undefined,
+      requestAccountRecheck: () => undefined,
       adapters: { ...notificationAdapters, linuxdo: { ...notificationAdapters.linuxdo, loadDetail, markRead } },
       privateAccessAllowed: (source, identityKey) =>
         source === 'linuxdo' &&
@@ -105,7 +113,7 @@ describe('notification announcement policy', () => {
     };
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const tree = () => linuxDoDetailTree(runtime, item, navigation);
-    const view = await render(tree(), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(tree());
     await waitFor(() => expect(view.getByText('阅读确认')).toBeTruthy());
     return {
       view,
@@ -235,12 +243,10 @@ describe('notification announcement policy', () => {
 
   it('holds stale policy controls until a confirmed submission can be read back', async () => {
     const owner = await renderAnnouncementPolicy();
-    const topicKey = forumQueryKeys.topic({
-      source: 'linuxdo',
-      topicId: '293017',
-      scope: initialForumSessionEpochs,
-      readPlanScope: `authenticated:${initialForumSessionEpochs.linuxdo}`
-    });
+    const topicKey = forumQueryKeys.topic(
+      queryPlan('linuxdo', 'topic', `authenticated:${initialForumSessionEpochs.linuxdo}`),
+      '293017'
+    );
     const cachedTopic: TopicDetail = {
       source: 'linuxdo',
       id: '293017',
@@ -304,8 +310,8 @@ describe('notification announcement policy', () => {
       owner.navigation.reset({ index: 0, routes: [{ name: 'Other' }] });
     });
     expect(owner.view.getByText('其他页面')).toBeTruthy();
-    const enabled = { enabledSources: ['linuxdo', 'nodeseek'] as const, enabledSourcesKey: 'linuxdo|nodeseek' };
-    const disabled = { enabledSources: ['nodeseek'] as const, enabledSourcesKey: 'nodeseek' };
+    const enabled = ['linuxdo', 'nodeseek'] as const;
+    const disabled = ['nodeseek'] as const;
     cleanupContentSourceQueries(appQueryClient, enabled, disabled);
     cleanupContentSourceQueries(appQueryClient, disabled, enabled);
     owner.loadDetail.mockResolvedValueOnce(detail);
@@ -341,11 +347,7 @@ describe('notification announcement policy', () => {
     const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     try {
       await act(async () => owner.navigation.reset({ index: 0, routes: [{ name: 'Other' }] }));
-      recordDiscoursePolicyReceipt(appQueryClient, account, {
-        postId: newer.postId,
-        version: newer.version,
-        accepted: true
-      });
+      await submitDiscoursePolicy(appQueryClient, account, newer, true, async () => ({ confirmed: true }));
       owner.loadDetail.mockImplementationOnce(async () => {
         readStarted.resolve();
         await releaseRead.promise;
@@ -373,12 +375,7 @@ describe('notification announcement policy', () => {
     const owner = await renderAnnouncementPolicy();
     const account = { identityKey: 'linuxdo:7', sessionEpoch: 0 };
     const topicId = '293017';
-    const topicKey = forumQueryKeys.topic({
-      source: 'linuxdo',
-      topicId,
-      scope: initialForumSessionEpochs,
-      readPlanScope: 'authenticated:0'
-    });
+    const topicKey = forumQueryKeys.topic(queryPlan('linuxdo', 'topic', 'authenticated:0'), topicId);
     const initial = owner.loadDetail.mock.results[0];
     if (initial?.type !== 'return') throw new Error('Opening announcement read missing');
     const stale = await initial.value;
@@ -408,11 +405,7 @@ describe('notification announcement policy', () => {
     });
     try {
       await act(async () => {
-        recordDiscoursePolicyReceipt(appQueryClient, account, {
-          postId: accepted.postId,
-          version: accepted.version,
-          accepted: true
-        });
+        await submitDiscoursePolicy(appQueryClient, account, stale.policy, true, async () => ({ confirmed: true }));
         captureDiscoursePolicyRead(appQueryClient, account, topicId)({ policy: accepted });
       });
       expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);

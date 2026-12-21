@@ -1,7 +1,7 @@
-import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
+import { projectQueryData } from '@/platform/query/queryEntry';
+import { authenticatedReadAt } from '@/domain/forum/readPlan';
 import { isRecord } from '@/domain/forum/html';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
-import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
   applyBookmarkToTopic,
   applyInteractionToReplies,
@@ -18,20 +18,26 @@ import { type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { type RequestDispatchState } from '@/platform/network/request';
 import { type NodeSeekTopicAction, nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
-import { discourseLikeReceipt, discoursePostFields, nodeSeekInteractionReceipt } from '@/sources/topicInteractions';
+import { nodeSeekInteractionReceipt } from '@/sources/topicInteractions';
 import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import { siteBookmarkActionKey, siteBookmarkNeedsRead } from './actionHelpers';
-import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
+import { forumWrites } from '@/platform/query/forumWrites';
 import {
-  type TopicWriteDelivery,
   HandledMutationError,
+  TopicWriteFailure,
   unconfirmedWriteFailure,
   writeDeliveryOutcome
 } from './topicActionDelivery';
-import type { TopicWriteContext } from './useTopicSiteRequests';
+import type {
+  TopicMutationTools,
+  TopicActionsRuntime,
+  TopicWriteControls,
+  TopicActionScope
+} from './topicActionRuntime';
+import type { SiteActionRequests } from './useTopicSiteRequests';
 
-import { updateReplyCache } from './topicReplyWriteCache';
+import { updateReplyWindows } from '../model/topicReplyViews';
 
 function toggleBookmarkOptimistically(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -47,11 +53,14 @@ function updateBookmarkCache(
   queryClient: ReturnType<typeof useQueryClient>,
   queryKey: QueryKey,
   active: boolean,
-  bookmarkId?: number
+  bookmarkId: number | undefined,
+  confirmedTarget?: string
 ) {
-  queryClient.setQueryData<TopicDetail>(
+  projectQueryData<TopicDetail>(
+    queryClient,
     queryKey,
-    (current) => applyBookmarkToTopic(current || null, { bookmarked: active, bookmarkId }) || current
+    (current) => applyBookmarkToTopic(current, { bookmarked: active, bookmarkId }),
+    confirmedTarget
   );
 }
 
@@ -65,27 +74,27 @@ export function useTopicInteractions({
   assertWritableTicket,
   executeMutation,
   needsActionCheck,
-  setUnknownAction,
+
   runNodeSeekRequest,
   runLinuxDoRequest,
   runYaohuoRequest,
   queryClient,
   actionTopic
-}: TopicWriteContext) {
+}: TopicMutationTools &
+  SiteActionRequests &
+  Pick<TopicActionsRuntime, 'readGateway' | 'topicDetail' | 'topicReplies'> &
+  Pick<TopicWriteControls, 'assertWritableTicket' | 'currentWritableTicket' | 'needsActionCheck'> &
+  Pick<TopicActionScope, 'actionTopic'>) {
   const updateInteraction = useCallback(
-    (actionTopic: Topic, patch: Parameters<typeof applyInteractionToTopic>[1]) => {
-      const { detailKey, replyKeys } = cacheKeys(actionTopic);
-      const apply = (nextPatch: Parameters<typeof applyInteractionToTopic>[1]) => {
-        queryClient.setQueryData<TopicDetail>(
-          detailKey,
-          (current) => applyInteractionToTopic(current || null, nextPatch) || current
-        );
-        replyKeys.forEach((repliesKey) =>
-          updateReplyCache(queryClient, repliesKey, (replies) => applyInteractionToReplies(replies, nextPatch))
-        );
-      };
-      apply(patch);
-      return () => apply({ ...patch, mode: patch.mode === 'add' ? 'remove' : 'add' });
+    (actionTopic: Topic, patch: Parameters<typeof applyInteractionToTopic>[1], confirmedTarget?: string) => {
+      const keys = cacheKeys(actionTopic);
+      projectQueryData<TopicDetail>(
+        queryClient,
+        keys.detailKey,
+        (current) => applyInteractionToTopic(current, patch),
+        confirmedTarget
+      );
+      updateReplyWindows(queryClient, keys, (replies) => applyInteractionToReplies(replies, patch), confirmedTarget);
     },
     [cacheKeys, queryClient]
   );
@@ -96,51 +105,51 @@ export function useTopicInteractions({
       request,
       trace,
       ticket,
+      dispatchState,
       verifyOperation,
       verify
     }: {
       action: InteractionType | 'collection';
       actionKey: string;
-      request: NodeSeekTopicAction;
+      request: NodeSeekTopicAction<'interaction'>;
       trace: DiagnosticTrace;
       ticket: WritableSessionTicket;
+      dispatchState: RequestDispatchState;
       verifyOperation: 'topic' | 'replies';
       verify: (ticket: WritableSessionTicket) => Promise<ReturnType<typeof nodeSeekInteractionReceipt>>;
     }) => {
-      const checkKey = nodeSeekInteractionCheckKey(ticket.identityKey, actionKey);
-      if (nodeSeekInteractionChecks.snapshot().has(checkKey)) {
+      const checks = forumWrites(queryClient, ticket).interactions;
+      const token = checks.snapshot().get(actionKey);
+      if (token) {
         const plan = readGateway.getReadPlan('nodeseek', verifyOperation);
-        if (
-          plan.state !== 'ready' ||
-          plan.lane !== 'authenticated' ||
-          plan.cacheScope !== `authenticated:${ticket.sessionEpoch}`
-        )
-          throw new Error('登录状态暂时无法确认，请稍后核对');
+        if (!authenticatedReadAt(plan, ticket.sessionEpoch)) throw new Error('登录状态暂时无法确认，请稍后核对');
         const confirmed = await verify(ticket);
         assertWritableTicket(ticket);
+        if (checks.snapshot().get(actionKey) !== token)
+          throw new HandledMutationError('互动状态已变化', 'stale', 'stale');
         if (!confirmed) throw new Error('原站仍未返回可核对的状态');
-        nodeSeekInteractionChecks.set(checkKey, false);
+        checks.confirm(actionKey, token);
         return { confirmed, checked: true };
       }
-      const dispatchState: RequestDispatchState = { mayHaveSent: false };
       try {
         const data = await runNodeSeekRequest(request, trace, ticket, { dispatchState, notifyFailure: false });
         const confirmed = nodeSeekInteractionReceipt(data, action);
         if (!confirmed) throw new Error('NodeSeek 未确认本次操作');
         return { confirmed, checked: false };
       } catch (error) {
-        if (writeDeliveryOutcome({ dispatchState }, error) === 'uncertain') {
-          nodeSeekInteractionChecks.set(checkKey, true);
+        const receipt = writeDeliveryOutcome({ dispatchState }, error);
+        if (receipt === 'uncertain') {
+          checks.mark(actionKey);
           if (currentWritableTicket(ticket)) notify('结果待核对。再次点击此操作可读取原站状态。');
-          throw unconfirmedWriteFailure(error, '结果待核对');
+          throw new TopicWriteFailure(receipt, unconfirmedWriteFailure(error, '结果待核对'));
         }
         if (error instanceof HandledMutationError && currentWritableTicket(ticket)) notify(error.message);
-        throw error;
+        throw new TopicWriteFailure(receipt, error);
       }
     },
-    [assertWritableTicket, currentWritableTicket, notify, readGateway, runNodeSeekRequest]
+    [assertWritableTicket, currentWritableTicket, notify, queryClient, readGateway, runNodeSeekRequest]
   );
-  const interact = useCallback(
+  const interactOnNodeSeek = useCallback(
     async (type: InteractionType, commentId?: number) => {
       const trace = beginDiagnosticTrace('topic', 'interaction', {
         ...(actionTopic ? { source: actionTopic.source } : {}),
@@ -153,93 +162,6 @@ export function useTopicInteractions({
       }
       const target =
         topicDetail?.commentId === commentId ? topicDetail : topicReplies.find((item) => item?.commentId === commentId);
-      if (isDiscourseSource(actionTopic.source)) {
-        const actionKey = topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: commentId, action: 'like' });
-        const checking = needsActionCheck(actionKey);
-        if (type !== 'like' || (!checking && !canToggleDiscourseLike(target))) {
-          notify(type === 'like' ? '当前帖子不能点赞' : '当前来源暂不支持此操作');
-          finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
-          return;
-        }
-        const desired = !Boolean(target?.liked);
-        const patch = {
-          commentId,
-          type: 'like' as const,
-          mode: desired ? ('add' as const) : ('remove' as const),
-          reactionId: 'heart'
-        };
-        await executeMutation(actionTopic, {
-          actionKey,
-          busy: false,
-          decision: {
-            action: 'like',
-            actionKey,
-            interaction: 'like',
-            objectAllowed: checking || canToggleDiscourseLike(target),
-            target: target || undefined,
-            targetPresent: Boolean(commentId)
-          },
-          trace,
-          applyOptimistic: checking ? undefined : () => updateInteraction(actionTopic, patch),
-
-          task: async (ticket) => {
-            if (checking) {
-              const result = await runLinuxDoRequest({ type: 'get-post', postId: commentId }, trace, ticket);
-              const post = discoursePostFields(result);
-              if (
-                !isRecord(result) ||
-                String(result.topic_id) !== actionTopic.id ||
-                post?.commentId !== commentId ||
-                post.liked === undefined
-              )
-                throw new Error('原站仍未确认该帖子的点赞状态');
-              return {
-                applyResult: () => {
-                  setUnknownAction(actionKey, false);
-                  updateInteraction(actionTopic, {
-                    ...patch,
-                    confirmed: { active: post.liked, count: post.likeCount }
-                  });
-                },
-                successMessage: '已核对原站点赞状态'
-              };
-            }
-            const result = await runLinuxDoRequest(
-              {
-                type: 'set-like',
-                postId: commentId,
-                active: desired
-              },
-              trace,
-              ticket,
-              {
-                interactionReceipt: {
-                  key: actionKey,
-                  accepts: (body, status) => {
-                    return Boolean(discourseLikeReceipt(body, commentId, desired, status));
-                  }
-                }
-              }
-            );
-            const count = discoursePostFields(result)?.likeCount;
-            return {
-              applyResult: () => {
-                void updateInteraction(
-                  actionTopic,
-                  count === undefined
-                    ? patch
-                    : {
-                        ...patch,
-                        confirmed: { active: desired, count }
-                      }
-                );
-              },
-              successMessage: desired ? '点赞已提交' : '已取消点赞'
-            };
-          }
-        });
-        return;
-      }
       if (actionTopic.source !== 'nodeseek') {
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
         return;
@@ -249,6 +171,7 @@ export function useTopicInteractions({
       const [activeField, countField] = nodeSeekInteractionFields[type];
       const checking = needsActionCheck(actionKey);
       await executeMutation(actionTopic, {
+        intent: checking ? 'verify' : 'write',
         actionKey,
         busy: false,
         decision: {
@@ -272,8 +195,9 @@ export function useTopicInteractions({
                 });
             },
 
-        task: async (ticket) => {
+        task: async (ticket, delivery) => {
           const { confirmed, checked } = await settleNodeSeekInteraction({
+            dispatchState: delivery.dispatchState,
             action: type,
             actionKey,
             request: nodeSeekTopicActions.interact({ type, commentId, active: false }),
@@ -302,8 +226,9 @@ export function useTopicInteractions({
             }
           });
           return {
+            receipt: checked ? 'checked' : 'confirmed',
             applyResult: () => {
-              void updateInteraction(actionTopic, { ...patch, confirmed });
+              updateInteraction(actionTopic, { ...patch, confirmed }, actionKey);
             },
             successMessage: checked
               ? '已核对原站状态'
@@ -319,13 +244,11 @@ export function useTopicInteractions({
     [
       executeMutation,
       notify,
-      runLinuxDoRequest,
       readGateway,
       settleNodeSeekInteraction,
       topicDetail,
       topicReplies,
       needsActionCheck,
-      setUnknownAction,
       updateInteraction,
       actionTopic
     ]
@@ -338,15 +261,22 @@ export function useTopicInteractions({
     }
 
     const collected = Boolean(actionTopic.collected);
-    const patch = (detailKey: QueryKey, update: Parameters<typeof applyNodeSeekCollectionToTopic>[1]) => {
-      queryClient.setQueryData<TopicDetail>(
+    const patch = (
+      detailKey: QueryKey,
+      update: Parameters<typeof applyNodeSeekCollectionToTopic>[1],
+      confirmedTarget?: string
+    ) => {
+      projectQueryData<TopicDetail>(
+        queryClient,
         detailKey,
-        (current) => applyNodeSeekCollectionToTopic(current || null, update) || current
+        (current) => applyNodeSeekCollectionToTopic(current, update),
+        confirmedTarget
       );
     };
     const actionKey = siteBookmarkActionKey(actionTopic);
     const checking = needsActionCheck(actionKey);
     await executeMutation(actionTopic, {
+      intent: checking ? 'verify' : 'write',
       actionKey,
       busy: false,
       decision: { action: 'bookmark' },
@@ -357,8 +287,9 @@ export function useTopicInteractions({
             patch(detailKey, { collected: !collected });
             return () => patch(detailKey, { collected: actionTopic.collected, count: actionTopic.collectionCount });
           },
-      task: async (ticket) => {
+      task: async (ticket, delivery) => {
         const { confirmed, checked } = await settleNodeSeekInteraction({
+          dispatchState: delivery.dispatchState,
           action: 'collection',
           actionKey,
           request: nodeSeekTopicActions.collect({ postId: actionTopic.id, collected }),
@@ -377,7 +308,9 @@ export function useTopicInteractions({
           }
         });
         return {
-          applyResult: ({ detailKey }) => patch(detailKey, { collected: confirmed.active, count: confirmed.count }),
+          receipt: checked ? 'checked' : 'confirmed',
+          applyResult: ({ detailKey }) =>
+            patch(detailKey, { collected: confirmed.active, count: confirmed.count }, actionKey),
           successMessage: checked ? '已核对原站收藏状态' : confirmed.active ? '收藏已提交' : '已取消收藏'
         };
       }
@@ -404,6 +337,7 @@ export function useTopicInteractions({
         return;
       }
       await executeMutation(actionTopic, {
+        intent: checking ? 'verify' : 'write',
         actionKey,
         busy: false,
         decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionTopic.bookmarkId) },
@@ -411,7 +345,7 @@ export function useTopicInteractions({
         applyOptimistic: checking
           ? undefined
           : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionTopic),
-        task: async (ticket) => {
+        task: async (ticket, delivery) => {
           if (checking) {
             if (source === 'linuxdo') {
               const plan = readGateway.getReadPlan(source, 'topic');
@@ -429,9 +363,9 @@ export function useTopicInteractions({
                 source === 'yaohuo' ? '妖火仍未确认原站收藏状态' : '当前收藏记录不完整，请稍后刷新主题后再试。'
               );
             return {
+              receipt: 'checked' as const,
               applyResult: ({ detailKey }) => {
-                updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
-                setUnknownAction(actionKey, false);
+                updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId, actionKey);
               },
               successMessage: '已核对原站收藏状态'
             };
@@ -440,7 +374,6 @@ export function useTopicInteractions({
           if (source === 'yaohuo') {
             const categoryId = actionTopic.categoryId;
             if (!bookmarked && !categoryId) throw new Error('原站未确认妖火主题版块，请刷新后重试');
-            const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
             try {
               const receipt = await runYaohuoRequest(
                 bookmarked && actionTopic.bookmarkId
@@ -448,18 +381,21 @@ export function useTopicInteractions({
                   : yaohuoTopicActions.favorite({ topicId: actionTopic.id, classId: categoryId ?? '' }),
                 trace,
                 ticket,
-                { kind: 'favorite', delivery }
+                { delivery }
               );
               if (!bookmarked && !receipt.favoriteId) throw new Error('妖火未确认收藏记录');
               bookmarkId = receipt.favoriteId;
             } catch (error) {
-              if (writeDeliveryOutcome(delivery, error) === 'uncertain') {
-                setUnknownAction(actionKey, true);
+              const receipt = writeDeliveryOutcome(delivery, error);
+              if (receipt === 'uncertain') {
                 if (currentWritableTicket(ticket)) notify('收藏结果待核对。再次点击可读取原站状态。');
-                throw new HandledMutationError('收藏结果待核对', 'failure', 'unconfirmed');
+                throw new TopicWriteFailure(
+                  receipt,
+                  new HandledMutationError('收藏结果待核对', 'failure', 'unconfirmed')
+                );
               }
               if (error instanceof HandledMutationError && currentWritableTicket(ticket)) notify(error.message);
-              throw error;
+              throw new TopicWriteFailure(receipt, error);
             }
           } else {
             const result = await runLinuxDoRequest(
@@ -474,7 +410,7 @@ export function useTopicInteractions({
               ticket,
               {
                 interactionReceipt: {
-                  key: actionKey,
+                  delivery,
                   accepts: (body) =>
                     bookmarked
                       ? isRecord(body) && (body.success === 'OK' || body.success === true)
@@ -485,8 +421,9 @@ export function useTopicInteractions({
             bookmarkId = discourseBookmarkIdFromActionResult(result);
           }
           return {
+            receipt: 'confirmed',
             applyResult: ({ detailKey }) =>
-              updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : bookmarkId),
+              updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : bookmarkId, actionKey),
             successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
           };
         }
@@ -498,7 +435,7 @@ export function useTopicInteractions({
       queryClient,
       needsActionCheck,
       readGateway,
-      setUnknownAction,
+
       runLinuxDoRequest,
       runYaohuoRequest,
       currentWritableTicket,
@@ -507,5 +444,5 @@ export function useTopicInteractions({
   );
   const favoriteOnYaohuoSite = useCallback(() => setSiteBookmark('yaohuo'), [setSiteBookmark]);
   const bookmarkOnDiscourseSite = useCallback(() => setSiteBookmark('linuxdo'), [setSiteBookmark]);
-  return { bookmarkOnDiscourseSite, collectOnNodeSeekSite, favoriteOnYaohuoSite, interact };
+  return { bookmarkOnDiscourseSite, collectOnNodeSeekSite, favoriteOnYaohuoSite, interactOnNodeSeek };
 }

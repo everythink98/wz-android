@@ -1,13 +1,13 @@
 import { useCallback, useRef, useState } from 'react';
 import type { TopicCreationSource, TopicDraft } from '@/domain/forum/topicComposer';
-import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import { saveTopicDraft } from '@/platform/persistence/topicDrafts';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export type TopicDraftBodySource = 'local' | 'remote' | 'fresh';
 type Durability =
-  { kind: 'unknown' } | { kind: 'saved'; draftId: string; revision: number } | { kind: 'retired'; draftId: string };
+  | { kind: 'active'; draftId: string; savedRevision: number | null; source: TopicDraftBodySource }
+  | { kind: 'retired'; draftId: string };
 const messages = {
   saving: '正在保存…',
   saved: '已保存到本机',
@@ -30,11 +30,9 @@ export function useTopicDraftPersistence(input: {
   completedSubmissionId(draft: TopicDraft): string | undefined;
 }) {
   const inputRef = useCommittedRef(input);
-  const durability = useRef<Durability>({ kind: 'unknown' });
-  // The editor can show the remote original while the saved local revision is still our write baseline.
-  const remoteDraftId = useRef<string | null>(null);
+  // The visible original and the optimistic write baseline can come from different places.
+  const durability = useRef<Durability | null>(null);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
-  const issue = useRef<{ draftId: string; message: string } | null>(null);
   const [saveStatus, setSaveStatus] = useState('');
   const report = useCallback(
     (message: string) => {
@@ -51,14 +49,13 @@ export function useTopicDraftPersistence(input: {
   const alreadyDurable = useCallback((value: TopicDraft) => {
     const current = durability.current;
     return (
-      current.kind !== 'unknown' &&
-      current.draftId === value.id &&
-      (current.kind === 'retired' || current.revision >= value.revision)
+      current?.draftId === value.id &&
+      (current.kind === 'retired' || (current.savedRevision !== null && current.savedRevision >= value.revision))
     );
   }, []);
-  const hasSavedDraft = useCallback((draftId: string) => {
+  const savedRevision = useCallback((draftId: string) => {
     const current = durability.current;
-    return current.kind === 'saved' && current.draftId === draftId;
+    return current?.kind === 'active' && current.draftId === draftId ? current.savedRevision : null;
   }, []);
   const persist = useCallback(
     async (value: TopicDraft) => {
@@ -67,15 +64,11 @@ export function useTopicDraftPersistence(input: {
         .catch(() => undefined)
         .then(async () => {
           if (alreadyDurable(value)) return;
-          const baseline = durability.current;
-          const expectedRevision =
-            baseline.kind === 'saved' && baseline.draftId === value.id ? baseline.revision : null;
-          if (!(await saveTopicDraft(value, expectedRevision, inputRef.current.completedSubmissionId(value))))
+          if (!(await saveTopicDraft(value, savedRevision(value.id), inputRef.current.completedSubmissionId(value))))
             throw new TopicDraftConflictError();
           const current = inputRef.current.getDraft();
           if (current?.id !== value.id) return;
-          durability.current = { kind: 'saved', draftId: value.id, revision: value.revision };
-          remoteDraftId.current = null;
+          durability.current = { kind: 'active', draftId: value.id, savedRevision: value.revision, source: 'local' };
           if (current.revision === value.revision && inputRef.current.isMounted()) {
             report(messages.saved);
             inputRef.current.onSaved(value.source);
@@ -89,52 +82,44 @@ export function useTopicDraftPersistence(input: {
         throw cause;
       }
     },
-    [alreadyDurable, inputRef, report, saveFailed]
+    [alreadyDurable, inputRef, report, saveFailed, savedRevision]
   );
   const flush = useCallback(
-    async ({
-      capture,
-      accept
-    }: {
-      capture?: () => Promise<ComposerSnapshot | void>;
-      accept(snapshot: ComposerSnapshot, draftId: string): void;
-    }) => {
+    async (synchronize?: (draft: TopicDraft) => Promise<void>) => {
       const before = inputRef.current.getDraft();
       if (!before) return null;
       report(messages.saving);
       try {
-        if (capture) {
-          const snapshot = await capture();
-          if (inputRef.current.getDraft()?.id !== before.id) throw new Error('草稿已切换，请重试');
-          if (snapshot) accept(snapshot, before.id);
-        }
-        let latest = inputRef.current.getDraft();
-        while (latest) {
-          await persist(latest);
+        const currentDraft = () => {
           const current = inputRef.current.getDraft();
           if (current?.id !== before.id) throw new Error('草稿已切换，请重试');
+          return current;
+        };
+        if (synchronize) await synchronize(before);
+        let latest = currentDraft();
+        for (;;) {
+          await persist(latest);
+          const current = currentDraft();
           if (current.revision === latest.revision) {
-            const remote = remoteDraftId.current === latest.id && latest.revision === 0;
-            report(remote ? messages.remote : hasSavedDraft(latest.id) ? messages.saved : messages.fresh);
+            const baseline = durability.current;
+            const remote =
+              baseline?.kind === 'active' && baseline.draftId === latest.id && baseline.source === 'remote';
+            report(remote ? messages.remote : savedRevision(latest.id) !== null ? messages.saved : messages.fresh);
             return latest;
           }
           latest = current;
         }
-        return null;
       } catch (cause) {
         saveFailed(before.id, cause);
         throw cause;
       }
     },
-    [hasSavedDraft, inputRef, persist, report, saveFailed]
+    [inputRef, persist, report, saveFailed, savedRevision]
   );
   const edited = useCallback(() => report(messages.saving), [report]);
   const restored = useCallback(
     (draft: TopicDraft, stored: TopicDraft | null, source: TopicDraftBodySource = stored ? 'local' : 'fresh') => {
-      durability.current = stored
-        ? { kind: 'saved', draftId: stored.id, revision: stored.revision }
-        : { kind: 'unknown' };
-      remoteDraftId.current = source === 'remote' ? draft.id : null;
+      durability.current = { kind: 'active', draftId: draft.id, savedRevision: stored?.revision ?? null, source };
       report(messages[source]);
     },
     [report]
@@ -143,34 +128,23 @@ export function useTopicDraftPersistence(input: {
   const conflict = useCallback((draftId: string) => saveFailed(draftId, new TopicDraftConflictError()), [saveFailed]);
   const retire = useCallback((draftId: string) => {
     durability.current = { kind: 'retired', draftId };
-    if (remoteDraftId.current === draftId) remoteDraftId.current = null;
   }, []);
   const reset = useCallback(
     (reason: 'fresh' | 'discarded') => {
-      remoteDraftId.current = null;
       report(messages[reason]);
     },
     [report]
   );
-  const recordSnapshot = useCallback((draftId: string, issues: ComposerSnapshot['validationIssues']) => {
-    issue.current = issues[0] ? { draftId, message: issues[0].message } : null;
-  }, []);
-  const snapshotIssue = useCallback(
-    (draftId: string) => (issue.current?.draftId === draftId ? issue.current.message : undefined),
-    []
-  );
   return {
     saveStatus,
     persist,
-    hasSavedDraft,
+    savedRevision,
     flush,
     edited,
     restored,
     restorationFailed,
     conflict,
     retire,
-    reset,
-    recordSnapshot,
-    snapshotIssue
+    reset
   };
 }

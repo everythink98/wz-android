@@ -1,3 +1,4 @@
+import { mapChanged } from '@/domain/forum/mapChanged';
 import type { InfiniteData } from '@tanstack/react-query';
 import type {
   RepliesResponse,
@@ -15,10 +16,76 @@ export const REPLY_PAGE_SIZE = 30;
 export type ReplyPageParam = ReplyWindowPosition;
 export type ReplyCursorPosition = Extract<ReplyWindowPosition, { kind: 'cursor' }>;
 export type ReplyWindowEdge = 'start' | 'end';
+export type ReplyCommentIdRefreshTarget = { kind: 'comment-id'; commentId: number };
+export type ReplyRefreshTarget = ReplyCommentIdRefreshTarget | { kind: 'delete-path'; deletePath: string };
+export type ReplyDeletion = { target: ReplyRefreshTarget; countAtSend: number | undefined };
 export type ReplyPage = RepliesResponse & {
   requestedOffset: number | null;
   requestedPage: number;
 };
+
+export function matchesReplyRefreshTarget(reply: Reply, target: ReplyRefreshTarget) {
+  return target.kind === 'comment-id' ? reply.commentId === target.commentId : reply.deletePath === target.deletePath;
+}
+
+export function removeRepliesForRefresh(replies: Reply[], target: ReplyRefreshTarget) {
+  const keep = replies.filter((reply) => !matchesReplyRefreshTarget(reply, target));
+  return keep.length === replies.length ? replies : keep;
+}
+
+function countAfterDeletion(count: number | undefined, remaining: number) {
+  return count !== undefined && Number.isSafeInteger(count) && count > remaining ? count - 1 : count;
+}
+
+// A matching row proves presence. Only a complete set proves absence. If a
+// partial read echoes the pre-write total it cannot replace a confirmed count.
+export function removeReplyFromDetail(
+  detail: TopicDetail,
+  { target, countAtSend }: ReplyDeletion,
+  { pages, confirmedCount }: { pages?: ReplyPage[]; confirmedCount?: number }
+) {
+  const replies = removeRepliesForRefresh(detail.replies, target);
+  const current = pages?.filter((page) => page.totalCount !== undefined && page.totalCount === detail.replyCount);
+  const present = current?.length
+    ? current.some((page) => page.items.some((item) => matchesReplyRefreshTarget(item, target)))
+    : replies !== detail.replies;
+  const complete = current?.length ? current.some(pageHasAllReplies) : topicHasCompleteReplies(detail);
+  let replyCount = detail.replyCount;
+  if (present) replyCount = countAfterDeletion(replyCount, current?.length ? 0 : replies.length);
+  else if (!complete && replyCount === countAtSend) replyCount = confirmedCount ?? countAfterDeletion(countAtSend, 0);
+  return replies === detail.replies && replyCount === detail.replyCount ? detail : { ...detail, replies, replyCount };
+}
+
+export function removeReplyFromPage(page: ReplyPage, { target, countAtSend }: ReplyDeletion) {
+  const items = removeRepliesForRefresh(page.items, target);
+  let totalCount = page.totalCount;
+  if (items !== page.items) totalCount = countAfterDeletion(totalCount, items.length);
+  else if (totalCount === countAtSend && !pageHasAllReplies(page)) totalCount = undefined;
+  return items === page.items && totalCount === page.totalCount ? page : { ...page, items, totalCount };
+}
+
+export type ReplyPageChange = ((replies: Reply[]) => Reply[]) | ReplyDeletion;
+
+export function mapReplyPages(pages: ReplyPage[], update: ReplyPageChange) {
+  return mapChanged(pages, (page) => {
+    if (typeof update !== 'function') return removeReplyFromPage(page, update);
+    const items = update(page.items);
+    return items === page.items ? page : { ...page, items };
+  });
+}
+
+export function pageHasAllReplies(page: ReplyPage) {
+  return (
+    page.completeness === 'complete' &&
+    !page.preview &&
+    !page.hasMore &&
+    page.previousPage == null &&
+    page.previousOffset == null &&
+    page.currentPage === 1 &&
+    (page.currentOffset ?? 0) === 0 &&
+    page.items.length === page.totalCount
+  );
+}
 
 export function topicHasCompleteReplies(detail: TopicDetail) {
   return (

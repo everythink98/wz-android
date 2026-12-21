@@ -68,30 +68,28 @@ async function renderAction({
       onPress={onPress}
     />
   );
-  return { onPress, theme, view };
+  function expectIcon(stroke: string, fill: string, strokeWidth: number) {
+    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
+      [stroke, fill, 18, strokeWidth].join('|')
+    );
+  }
+  return { onPress, theme, view, expectIcon };
 }
 
 describe('topic post action rail', () => {
   it('keeps counts visible without showing emoji shortcodes while reaction images are unavailable', async () => {
     const { settings } = createEmptyReaderData();
     const styles = createTopicStyles(createTheme(settings), resolveReaderStyleSettings(settings));
+    const stats = [
+      { id: 'heart', label: 'heart', value: 2 },
+      { id: 'party_blob', label: 'party blob', value: 3 },
+      { id: 'boost', label: '加电', value: 4 }
+    ];
     const view = await render(
       <>
-        <DiscourseReactionPill
-          contentSource="linuxdo"
-          stat={{ id: 'heart', label: 'heart', value: 2 }}
-          styles={styles}
-        />
-        <DiscourseReactionPill
-          contentSource="linuxdo"
-          stat={{ id: 'party_blob', label: 'party blob', value: 3 }}
-          styles={styles}
-        />
-        <DiscourseReactionPill
-          contentSource="linuxdo"
-          stat={{ id: 'boost', label: '加电', value: 4 }}
-          styles={styles}
-        />
+        {stats.map((stat) => (
+          <DiscourseReactionPill key={stat.id} contentSource="linuxdo" stat={stat} styles={styles} />
+        ))}
       </>
     );
 
@@ -126,7 +124,7 @@ describe('topic post action rail', () => {
   });
 
   it('keeps a selected non-repeatable action transparent and fully legible', async () => {
-    const { theme, view } = await renderAction({ active: true, disabled: true });
+    const { theme, view, expectIcon } = await renderAction({ active: true, disabled: true });
     const button = view.getByLabelText('点赞');
 
     expect(button.props.accessibilityState).toEqual({ busy: false, disabled: true, selected: true });
@@ -144,9 +142,7 @@ describe('topic post action rail', () => {
       height: 18,
       width: 18
     });
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      [theme.primary, theme.primary, 18, 2.1].join('|')
-    );
+    expectIcon(theme.primary, theme.primary, 2.1);
     expect(StyleSheet.flatten(view.getByText('赞').props.style)).toMatchObject({
       color: theme.ink,
       fontWeight: '600'
@@ -158,51 +154,28 @@ describe('topic post action rail', () => {
   });
 
   it('keeps default outline icons neutral instead of forming a rainbow rail', async () => {
-    const { theme, view } = await renderAction();
-
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      [theme.muted, 'none', 18, 1.8].join('|')
-    );
+    const { theme, expectIcon } = await renderAction();
+    expectIcon(theme.muted, 'none', 1.8);
   });
 
   it('keeps the favorite outline in its established deep-gold color', async () => {
-    const { theme, view } = await renderAction({ tone: 'favorite' });
-
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      [theme.warning, 'none', 18, 1.8].join('|')
-    );
+    const { theme, expectIcon } = await renderAction({ tone: 'favorite' });
+    expectIcon(theme.warning, 'none', 1.8);
   });
 
   it('keeps the established yellow fill and deep-gold outline on selected favorite', async () => {
-    const { theme, view } = await renderAction({ active: true, tone: 'favorite' });
-
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      [theme.warning, theme.favorite, 18, 2.1].join('|')
-    );
+    const { theme, expectIcon } = await renderAction({ active: true, tone: 'favorite' });
+    expectIcon(theme.warning, theme.favorite, 2.1);
   });
 
-  it('uses a warm roast-red color for the selected chicken action', async () => {
-    const { view } = await renderAction({ active: true, tone: 'warning' });
-    const { view: darkView } = await renderAction({ active: true, appearance: 'dark', tone: 'warning' });
-
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      ['#B75D42', '#B75D42', 18, 2.1].join('|')
-    );
-    expect(darkView.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      ['#E09678', '#E09678', 18, 2.1].join('|')
-    );
-  });
-
-  it('uses a vivid red for the selected negative action', async () => {
-    const { view } = await renderAction({ active: true, tone: 'danger' });
-    const { view: darkView } = await renderAction({ active: true, appearance: 'dark', tone: 'danger' });
-
-    expect(view.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      ['#EB3B3B', '#EB3B3B', 18, 2.1].join('|')
-    );
-    expect(darkView.getByTestId('topic-action-icon').props.accessibilityValue.text).toBe(
-      ['#FF5C5C', '#FF5C5C', 18, 2.1].join('|')
-    );
+  it.each([
+    ['a warm roast-red color for the selected chicken action', 'warning', '#B75D42', '#E09678'],
+    ['a vivid red for the selected negative action', 'danger', '#EB3B3B', '#FF5C5C']
+  ] as const)('uses %s', async (_description, tone, light, dark) => {
+    const lightAction = await renderAction({ active: true, tone });
+    const darkAction = await renderAction({ active: true, appearance: 'dark', tone });
+    lightAction.expectIcon(light, light, 2.1);
+    darkAction.expectIcon(dark, dark, 2.1);
   });
 
   it('uses the selected glyph without changing the normal icon geometry', async () => {

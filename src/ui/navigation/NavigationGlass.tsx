@@ -56,7 +56,10 @@ export function NavigationBackdropTarget({
       setTarget((current) => (current?.current === view ? null : current));
     };
   }, [setTarget]);
-  // Replacing a local consumer must not detach the shared navigation backdrop.
+  // A page owns its local target while mounted. Only the shared bar follows focus.
+  useLayoutEffect(() => {
+    setLocalTarget?.(target.current);
+  }, [setLocalTarget]);
   useEffect(() => {
     if (!setLocalTarget) return;
     const view = target.current;
@@ -65,23 +68,18 @@ export function NavigationBackdropTarget({
     };
   }, [setLocalTarget]);
   useLayoutEffect(() => {
-    if (!active || (!setTarget && !setLocalTarget)) return;
     const view = target.current;
+    if (!active || !setTarget || !view) return;
     const activate = () => {
-      if (setTarget && view) {
-        const androidTag = Platform.OS === 'android' ? (findNodeHandle(view) ?? null) : null;
-        setTarget((current) =>
-          current?.current === view && current.androidTag === androidTag ? current : { current: view, androidTag }
-        );
-      }
-      setLocalTarget?.(view);
+      const androidTag = Platform.OS === 'android' ? (findNodeHandle(view) ?? null) : null;
+      setTarget((current) =>
+        current?.current === view && current.androidTag === androidTag ? current : { current: view, androidTag }
+      );
     };
     if (!navigation || navigation.isFocused()) activate();
-    // Frozen tabs still emit focus events without rendering their children.
-    const removeFocus = navigation?.addListener('focus', activate);
-    // Blur precedes native transitions; a mounted page must keep its drawn backdrop.
-    return () => removeFocus?.();
-  }, [active, navigation, setLocalTarget, setTarget]);
+    // Frozen tabs emit focus without rendering. Keep the outgoing target through the transition.
+    return navigation?.addListener('focus', activate);
+  }, [active, navigation, setTarget]);
   return (
     <BlurTargetView
       ref={target}

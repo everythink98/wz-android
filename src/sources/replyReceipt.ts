@@ -1,3 +1,4 @@
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { isRecord } from '@/domain/forum/html';
 import { positiveInteger } from '@/domain/forum/numericValues';
 import {
@@ -9,17 +10,6 @@ import {
 } from '@/sources/discourse/actionRequest';
 import { isConfirmedNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { nodeSeekActionErrorMessage, nodeSeekCreatedReplyTarget } from '@/sources/nodeseek/actionRequest';
-
-export type ReplyWriteReceipt =
-  | {
-      kind: 'confirmed';
-      postId?: number;
-      target?: { floor: number; commentId?: number; pageHint?: number };
-      message?: string;
-    }
-  | { kind: 'enqueued'; message: string }
-  | { kind: 'rejected'; message: string }
-  | { kind: 'unconfirmed'; message: string };
 
 export function nodeSeekReplyReceipt(data: unknown, topicId?: string): ReplyWriteReceipt {
   if (isConfirmedNodeSeekAction(data)) {

@@ -29,7 +29,7 @@ function readingHarness(fetcher: Fetcher, strict = false) {
       appActive,
       verificationVisible,
       fetcher,
-      snapshot: () => snapshot,
+      snapshot: () => ({ ...snapshot, readRecheckPending: false }),
       userAgent: () => 'local-fixture-agent',
       onSessionExpired,
       requestAccountRecheck,

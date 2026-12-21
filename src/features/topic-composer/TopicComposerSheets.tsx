@@ -471,7 +471,7 @@ export function TopicAttachmentPanel({
                 ? actionButton(
                     `${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`,
                     uploadDisabled,
-                    panelAction(() => c.uploadFiles([file])),
+                    panelAction(() => c.uploadFiles([file], 'panel')),
                     file.status === 'queued' ? (
                       <Upload size={20} color={theme.primary} />
                     ) : (

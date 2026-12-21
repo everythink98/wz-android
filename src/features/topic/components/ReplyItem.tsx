@@ -19,7 +19,6 @@ import type {
   UserReference
 } from '@/domain/forum/models';
 import { stripHtml } from '@/domain/forum/text';
-import { forumContentRowPlainText, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { formatDateTime } from '@/domain/forum/presentation';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
@@ -31,12 +30,10 @@ import {
 } from '@/domain/forum/discourseReactions';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
-  quotedPostsForSource,
   referencedPostAuthorName,
   replyForQuotedPost,
   replyTargetPost,
   topicForQuotedPost,
-  replyQuotedPostInstanceKey,
   type ToggleReplyQuoteOptions
 } from '@/domain/forum/quotedPosts';
 import { topicStatusBadgeColorStyle, type ReaderTheme } from '@/ui/theme/tokens';
@@ -53,8 +50,8 @@ import { DiscoursePolicyPanel } from '@/ui/content/DiscoursePolicyPanel';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import {
-  buildVirtualizedReplyItems,
   getReplyKey,
+  replyCopyText,
   replyQuoteSlots,
   type ReplyRenderableContent,
   type ReplyQuoteState,
@@ -227,34 +224,10 @@ type ReplyItemProps = {
   policySubmission?: TopicActionsController['policySubmissions'][string];
 };
 
-function copyReplyText({ row: { reply }, display: { source, topicId }, quotes: state }: ReplyItemProps) {
-  const { expandedQuotes, loadedQuotedReplies, repliesByFloor } = state;
-  const replyInstanceKey = getReplyKey(reply);
-  const quotes = quotedPostsForSource(reply, source);
-  const visibleQuoteText = (quote: (typeof quotes)[number]) => {
-    const { reference, occurrence } = quote;
-    if (!expandedQuotes[replyQuotedPostInstanceKey(replyInstanceKey, reference, occurrence)]) return '';
-    const quotedReply = replyForQuotedPost(reference, source, topicId, repliesByFloor, loadedQuotedReplies);
-    return quotedReply?.preparedContent ? stripHtml(quotedReply.contentHtml) : '';
-  };
-  const rows = reply.preparedContent
-    ? requirePreparedForumContent(reply.preparedContent, reply.contentHtml).rows
-    : undefined;
-  let quoteIndex = 0;
-  const text = rows?.some((row) => row.type === 'quote')
-    ? rows.map((row) => {
-        if (row.type === 'quote') {
-          const quote = quotes[quoteIndex++] ?? row.quote;
-          return visibleQuoteText(quote) || quote.preview || '';
-        }
-        return 'html' in row ? stripHtml(row.html) : forumContentRowPlainText(row);
-      })
-    : [...quotes.map(visibleQuoteText), stripHtml(reply.contentHtml)];
-  const replyCopyText = text.filter(Boolean).join('\n');
-  if (!replyCopyText) {
-    return;
-  }
-  void Clipboard.setStringAsync(replyCopyText)
+function copyReplyText({ row: { reply }, display, quotes }: ReplyItemProps) {
+  const text = replyCopyText(reply, display, quotes);
+  if (!text) return;
+  void Clipboard.setStringAsync(text)
     .then(() => ToastAndroid.show('评论已复制', ToastAndroid.SHORT))
     .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
 }
@@ -486,109 +459,95 @@ function renderReplyHeader({
   );
 }
 
-function renderReplyQuotes(props: ReplyItemProps, getMappingKey: MappingKey) {
-  const { row: section } = props;
-  const { reply, replyFloor } = section;
-  const { source, styles, theme, topicBaseUrl, topicId } = props.display;
-  const { onOpenTopic, onOpenUser, onLocateReply, onToggleReplyQuote } = props.actions;
-  const { expandedQuotes, loadedQuotedReplies, loadingQuotedFloors, repliesByFloor } = props.quotes;
-  const summary = section.type === 'replyQuoteSummary' ? section : undefined;
-  const replyQuotes = summary ? [summary] : replyQuoteSlots(reply, source);
-  if (!replyQuotes.length) return null;
+function renderReplyQuote(
+  { display, actions }: ReplyItemProps,
+  summary: Extract<ReplyRow, { type: 'replyQuoteSummary' }>
+) {
+  const { reply, replyFloor, quote, quotedReply, expanded, loading, hasContent } = summary;
+  const { source, styles, theme, topicBaseUrl, topicId } = display;
+  const { onOpenTopic, onOpenUser, onLocateReply, onToggleReplyQuote } = actions;
   const replyInstanceKey = getReplyKey(reply);
+  const { reference } = quote;
+  const quotedAuthorName = referencedPostAuthorName(quotedReply, quote.author?.label) || '未知作者';
+  const quotedUser =
+    (quotedReply && userFromReply(quotedReply, reference.source)) ||
+    (quote.author?.username
+      ? userReferenceFromUsername(reference.source, quote.author.username, quotedAuthorName)
+      : null);
+  const openQuotedAuthor = () => {
+    if (quotedUser) onOpenUser({ ...quotedUser, displayName: quotedAuthorName });
+  };
+  const sameTopic = reference.source === source && reference.topicId === topicId;
+  const quotedTopic = !sameTopic ? topicForQuotedPost(quote, topicBaseUrl) : null;
+  const openReference = () => {
+    if (quotedTopic) onOpenTopic(quotedTopic, topicLocationForReply(reference.source, { floor: reference.postNumber }));
+    else if (sameTopic) onLocateReply({ floor: reference.postNumber });
+  };
   return (
     <View style={styles.quoteStack}>
-      {replyQuotes.map(({ quote, key }, index) => {
-        const { reference } = quote;
-        const quotedReply = summary
-          ? summary.quotedReply
-          : replyForQuotedPost(reference, source, topicId, repliesByFloor, loadedQuotedReplies);
-        const quotedAuthorName = referencedPostAuthorName(quotedReply, quote.author?.label) || '未知作者';
-        const quotedUser =
-          (quotedReply && userFromReply(quotedReply, reference.source)) ||
-          (quote.author?.username
-            ? userReferenceFromUsername(reference.source, quote.author.username, quotedAuthorName)
-            : null);
-        const openQuotedAuthor = () => {
-          if (quotedUser) onOpenUser({ ...quotedUser, displayName: quotedAuthorName });
-        };
-        const sameTopic = reference.source === source && reference.topicId === topicId;
-        const quotedTopic = !sameTopic ? topicForQuotedPost(quote, topicBaseUrl) : null;
-        const openReference = () => {
-          if (quotedTopic)
-            onOpenTopic(quotedTopic, topicLocationForReply(reference.source, { floor: reference.postNumber }));
-          else if (sameTopic) onLocateReply({ floor: reference.postNumber });
-        };
-        const expanded = summary?.expanded ?? Boolean(expandedQuotes[key]);
-        const loading = summary?.loading ?? Boolean(loadingQuotedFloors[key]);
-        const hasVirtualContent = summary?.hasContent ?? false;
-        return (
-          <View
-            key={getMappingKey(key, index)}
-            style={[styles.quoteBox, styles.replyQuoteBox, hasVirtualContent && styles.quoteRowTop]}
-            testID={`reply-quote-${replyFloor}-${reference.topicId}-${reference.postNumber}`}
-          >
-            <View style={styles.quoteHeader}>
-              <View style={styles.quoteAuthorSummary}>
-                <Pressable accessibilityRole="link" disabled={!quotedUser} hitSlop={12} onPress={openQuotedAuthor}>
-                  <Avatar
-                    contentSource={reference.source}
-                    small
-                    name={quotedAuthorName}
-                    uri={quote.author?.avatar || quotedReply?.authorAvatar}
-                  />
-                </Pressable>
-                <View style={styles.quoteAuthorTextBlock}>
-                  <Pressable accessibilityRole="link" disabled={!quotedUser} hitSlop={8} onPress={openQuotedAuthor}>
-                    <Text style={styles.quoteAuthorText} numberOfLines={1}>
-                      {quotedAuthorName}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="link"
-                    hitSlop={8}
-                    disabled={!sameTopic && !quotedTopic}
-                    onPress={openReference}
-                  >
-                    <Text style={[styles.replyMeta, styles.quoteMeta]}>
-                      引用 #{reference.postNumber}
-                      {quotedReply?.postType === 4 ? ' · 工作人员私语' : ''}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-              {renderQuoteToggle({
-                expanded,
-                loading,
-                styles,
-                theme,
-                onToggle: () =>
-                  onToggleReplyQuote({
-                    replyKey: replyInstanceKey,
-                    reference,
-                    ...(quote.occurrence && { occurrence: quote.occurrence }),
-                    quotedReply
-                  })
-              })}
-            </View>
-            {quotedTopic ? (
-              <Pressable accessibilityRole="link" style={styles.quoteTopicLink} onPress={openReference}>
-                <Text style={styles.quoteTopicLinkText} numberOfLines={2}>
-                  {quotedTopic.title}
+      <View
+        style={[styles.quoteBox, styles.replyQuoteBox, hasContent && styles.quoteRowTop]}
+        testID={`reply-quote-${replyFloor}-${reference.topicId}-${reference.postNumber}`}
+      >
+        <View style={styles.quoteHeader}>
+          <View style={styles.quoteAuthorSummary}>
+            <Pressable accessibilityRole="link" disabled={!quotedUser} hitSlop={12} onPress={openQuotedAuthor}>
+              <Avatar
+                contentSource={reference.source}
+                small
+                name={quotedAuthorName}
+                uri={quote.author?.avatar || quotedReply?.authorAvatar}
+              />
+            </Pressable>
+            <View style={styles.quoteAuthorTextBlock}>
+              <Pressable accessibilityRole="link" disabled={!quotedUser} hitSlop={8} onPress={openQuotedAuthor}>
+                <Text style={styles.quoteAuthorText} numberOfLines={1}>
+                  {quotedAuthorName}
                 </Text>
               </Pressable>
-            ) : null}
-            {quote.preview && !hasVirtualContent ? (
-              <Text
-                style={styles.quotePreviewText}
-                testID={`reply-quote-preview-${replyFloor}-${reference.topicId}-${reference.postNumber}`}
+              <Pressable
+                accessibilityRole="link"
+                hitSlop={8}
+                disabled={!sameTopic && !quotedTopic}
+                onPress={openReference}
               >
-                {quote.preview}
-              </Text>
-            ) : null}
+                <Text style={[styles.replyMeta, styles.quoteMeta]}>
+                  引用 #{reference.postNumber}
+                  {quotedReply?.postType === 4 ? ' · 工作人员私语' : ''}
+                </Text>
+              </Pressable>
+            </View>
           </View>
-        );
-      })}
+          {renderQuoteToggle({
+            expanded,
+            loading,
+            styles,
+            theme,
+            onToggle: () =>
+              onToggleReplyQuote({
+                replyKey: replyInstanceKey,
+                reference,
+                ...(quote.occurrence && { occurrence: quote.occurrence }),
+                quotedReply
+              })
+          })}
+        </View>
+        {quotedTopic ? (
+          <Pressable accessibilityRole="link" style={styles.quoteTopicLink} onPress={openReference}>
+            <Text style={styles.quoteTopicLinkText} numberOfLines={2}>
+              {quotedTopic.title}
+            </Text>
+          </Pressable>
+        ) : null}
+        {quote.preview && !hasContent ? (
+          <Text
+            style={styles.quotePreviewText}
+            testID={`reply-quote-preview-${replyFloor}-${reference.topicId}-${reference.postNumber}`}
+          >
+            {quote.preview}
+          </Text>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -602,7 +561,7 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
     reply.postType !== 4 &&
     decisionFor({ action: 'reply', reply }).allowed &&
     (source !== 'yaohuo' || Boolean(reply.floor && reply.authorId));
-  const canEdit = source !== 'yaohuo' && decisionFor({ action: 'edit', reply }).allowed;
+  const canEdit = decisionFor({ action: 'edit-reply', reply }).allowed;
   const interactionDecision = (interaction: InteractionType) =>
     decisionFor({
       action: 'like',
@@ -691,7 +650,7 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
     );
   }
 
-  const deleteButton = decisionFor({ action: 'delete', reply }).allowed ? (
+  const deleteButton = decisionFor({ action: 'delete-reply', reply }).allowed ? (
     <DetailActionButton
       {...common}
       accessibilityLabel="删除回复"
@@ -748,7 +707,6 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
               styles={styles}
               theme={theme}
               disabled={actionBusy || !likeDecision.allowed}
-              onPress={() => onInteract('like', reply.commentId)}
             />
           ) : null}
           <LinuxDoBoostButton post={reply} alignStart styles={styles} theme={theme} disabled={actionBusy} />
@@ -761,29 +719,11 @@ function renderReplyInteractions(props: ReplyItemProps, getMappingKey: MappingKe
 }
 
 export function ReplyItem(props: ReplyItemProps) {
-  const { row: section, quotes, isNew, isTerminal, policySubmission } = props;
+  const { row: section, isNew, isTerminal, policySubmission } = props;
   const { reply } = section;
-  const { source, styles, topicId } = props.display;
+  const { source, styles } = props.display;
   const { getMappingKey } = useMappingHelper();
   if ('content' in section) return renderContentRow(props, section);
-  if (
-    section.type === 'reply' &&
-    source &&
-    reply.quotedPosts?.length &&
-    reply.preparedContent &&
-    requirePreparedForumContent(reply.preparedContent, reply.contentHtml).rows.some((row) => row.type === 'quote')
-  ) {
-    const sections = buildVirtualizedReplyItems({
-      ...quotes,
-      replies: [reply],
-      source,
-      topicId,
-      materializeAllQuotes: true
-    });
-    return (
-      <>{sections.map((row) => (row.type !== 'reply' ? <ReplyItem {...props} key={row.key} row={row} /> : null))}</>
-    );
-  }
   if (reply.systemAction) {
     const actionText = systemActionText(reply);
     const author = reply.author || '系统';
@@ -813,10 +753,7 @@ export function ReplyItem(props: ReplyItemProps) {
   const showStart = section.type === 'reply' || section.type === 'replyStart';
   const showTail = section.type === 'reply' || section.type === 'replyEnd';
   const target = showStart && reply.replyTarget ? renderReplyTarget(props) : null;
-  const quoteStack =
-    section.type === 'replyQuoteSummary' || (section.type === 'reply' && reply.quotedPosts?.length)
-      ? renderReplyQuotes(props, getMappingKey)
-      : null;
+  const quoteStack = section.type === 'replyQuoteSummary' ? renderReplyQuote(props, section) : null;
   const policy = showTail && source === 'linuxdo' ? reply.policy : undefined;
   return (
     <View
@@ -920,8 +857,6 @@ export const MemoizedReplyItem = memo(ReplyItem, (previous, next) => {
     return previous.pollSelections === next.pollSelections;
   }
   const { reply } = row;
-  if (row.type === 'reply' && reply.quotedPosts?.length && previous.pollSelections !== next.pollSelections)
-    return false;
   const before = previous.quotes;
   if (before === quotes) return true;
   const samePosts =
@@ -938,16 +873,9 @@ export const MemoizedReplyItem = memo(ReplyItem, (previous, next) => {
 
   // A long press on any body row copies the whole reply with its currently expanded excerpts.
   if (row.type === 'replyStart' || !reply.quotedPosts?.length) return true;
-  const sameQuoteState =
-    before.expandedQuotes === quotes.expandedQuotes &&
-    (row.type !== 'reply' || before.loadingQuotedFloors === quotes.loadingQuotedFloors);
-  if (samePosts && sameQuoteState) return true;
+  if (samePosts && before.expandedQuotes === quotes.expandedQuotes) return true;
   for (const { key, quote } of replyQuoteSlots(reply, source)) {
-    if (
-      Boolean(before.expandedQuotes[key]) !== Boolean(quotes.expandedQuotes[key]) ||
-      (row.type === 'reply' && Boolean(before.loadingQuotedFloors[key]) !== Boolean(quotes.loadingQuotedFloors[key]))
-    )
-      return false;
+    if (Boolean(before.expandedQuotes[key]) !== Boolean(quotes.expandedQuotes[key])) return false;
     if (
       !samePosts &&
       replyForQuotedPost(quote.reference, source, topicId, before.repliesByFloor, before.loadedQuotedReplies) !==

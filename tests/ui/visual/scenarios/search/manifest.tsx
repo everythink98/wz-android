@@ -1,11 +1,11 @@
+import { candidatePlans } from '../../../../helpers/readPlans';
 import { View } from 'react-native';
 
 import type { Category, Source, Topic } from '@/domain/forum/models';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { SearchFilterSheet } from '@/features/search/SearchFilterSheet';
-import type { SearchGroup } from '@/features/search/listItems';
+import type { SearchGroup } from '@/platform/query/searchPages';
 import { SearchScreen } from '@/features/search/SearchScreen';
 import { createSearchStyles } from '@/features/search/styles';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -142,9 +142,8 @@ function SearchScenario({ state }: { state: SearchScenarioState }) {
           active
           categories={[]}
           requestsEnabled={false}
-          readPlanScopes={{ tags: 'visual:tags', users: 'visual:users' }}
+          readPlans={candidatePlans('visual')}
           searchFilters={filters()}
-          sessionEpochs={initialForumSessionEpochs}
           onLoadV2exNodes={emptyCandidates}
           onSearchDiscourseTags={emptyCandidates}
           onSearchDiscourseUsers={emptyCandidates}
@@ -197,10 +196,9 @@ function LinuxDoFilterScenario() {
       <SearchFilterSheet
         active
         categories={categories}
-        readPlanScopes={{ tags: 'visual:tags', users: 'visual:users' }}
+        readPlans={candidatePlans('visual')}
         requestsEnabled={false}
         searchFilters={searchFilters}
-        sessionEpochs={{ ...initialForumSessionEpochs }}
         source="linuxdo"
         styles={styles}
         onLoadV2exNodes={emptyCandidates}

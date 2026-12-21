@@ -1,9 +1,16 @@
+vi.mock('../../scripts/android-artifact.mjs', () => ({
+  checkAndroidArtifact: () => ({
+    buildId: 'a'.repeat(32),
+    sha256: createHash('sha256').update('fixture').digest('hex')
+  })
+}));
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { temporaryDirectory } from './temporaryDirectory';
 import path from 'node:path';
 import { runAgentDevice } from '../../scripts/agent-device-runtime.mjs';
 import { waitForMediaProofChange } from '../../dev/media-pressure-proof/wait-for-change';
@@ -14,7 +21,7 @@ import {
   assertMediaPressureReceipt,
   driveMediaFullscreen,
   mediaPatternFrame,
-  mediaPressureIdentity
+  readMediaPressureIdentity
 } from '../../scripts/run-media-pressure-device-proof.mjs';
 
 const expected = { token: 'fixture-token', buildId: 'a'.repeat(32), versionCode: 7 };
@@ -82,7 +89,7 @@ it.each([
   { failure: 'proof', rounds: 100, every: true, elapsedMs: 1_400_000 },
   { failure: 'deadline', rounds: 100, every: true, elapsedMs: 3_000_000 }
 ])('saves evidence and closes on $failure at $elapsedMs ms', async ({ failure, rounds = 20, every, elapsedMs }) => {
-  const directory = mkdtempSync(path.join(tmpdir(), 'media-open-failure-'));
+  const directory = temporaryDirectory('media-open-failure-');
   const apk = path.join(directory, 'fixture.apk');
   writeFileSync(apk, 'fixture');
   const digest = createHash('sha256').update('fixture').digest('hex');
@@ -218,30 +225,34 @@ it.each([
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
     vi.doUnmock('node:child_process');
     vi.resetModules();
-    rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function playbackRound(index: number, created: number, external: boolean) {
+  return {
+    index,
+    created,
+    released: created,
+    fullscreenRetention: external
+      ? {
+          serial: created - 1,
+          retainedMs: 750,
+          startPosition: 3,
+          startedPlaying: true,
+          endPosition: 4,
+          endedPlaying: false
+        }
+      : undefined
+  };
+}
+
 function complete(externalEvery: 1 | 5 = 5) {
   let created = 0;
   const transitions = externalEvery === 1 ? 20 : 5;
   const roundResults = Array.from({ length: 20 }, (_, index) => {
     const external = index % externalEvery === 0 || index === 19;
     created += external ? 4 : 3;
-    return {
-      index,
-      created,
-      released: created,
-      fullscreenRetention: external
-        ? {
-            serial: created - 1,
-            retainedMs: 750,
-            startPosition: 3,
-            startedPlaying: true,
-            endPosition: 4,
-            endedPlaying: false
-          }
-        : undefined
-    };
+    return playbackRound(index, created, external);
   });
   return {
     ...expected,
@@ -290,6 +301,17 @@ const retainedFullscreen = (receipt: ReturnType<typeof enteringFullscreen>) => (
   fullscreenRetention: { serial: 3, committedAt: 1000 },
   players: [{ serial: 3, fullscreen: true, fullscreenActive: true, detachedAt: 990 }]
 });
+
+function exitAttempt(receipt: ReturnType<typeof retainedFullscreen>, tap: () => void) {
+  return (current: typeof receipt, label = 'Exit fullscreen') =>
+    driveMediaFullscreen({
+      receipt,
+      snapshot: () => [fullscreenButton(label)],
+      tap,
+      readReceipt: () => current,
+      wait: async () => {}
+    });
+}
 
 it('immediately taps the observed native fullscreen rectangle and requires its enter receipt', async () => {
   const receipt = enteringFullscreen();
@@ -358,45 +380,23 @@ it('requires the exit event for exiting and never retries beyond two observed bu
   expect(observations.slice(0, 4)).toEqual(['fullscreen-hold-start', 'wait:750', 'fullscreen-hold-end', 'tap']);
 
   tap.mockClear();
-  await expect(
-    driveMediaFullscreen({
-      receipt,
-      snapshot: () => [fullscreenButton('Enter fullscreen')],
-      tap,
-      readReceipt: () => receipt,
-      wait: async () => {}
-    })
-  ).rejects.toThrow('exit button');
+  const tryExit = exitAttempt(receipt, tap);
+  await expect(tryExit(receipt, 'Enter fullscreen')).rejects.toThrow('exit button');
   expect(tap).not.toHaveBeenCalled();
-  await expect(
-    driveMediaFullscreen({
-      receipt,
-      snapshot: () => [fullscreenButton('Exit fullscreen')],
-      tap,
-      readReceipt: () => ({ ...receipt, fullscreenEntries: 2 }),
-      wait: async () => {}
-    })
-  ).rejects.toThrow('after two');
+  await expect(tryExit({ ...receipt, fullscreenEntries: 2 })).rejects.toThrow('after two');
   expect(tap).toHaveBeenCalledTimes(2);
 });
 
 it('requires committed inline removal and retained native ownership before allowing fullscreen exit', async () => {
   const receipt = retainedFullscreen({ ...enteringFullscreen(), fullscreenEntries: 1 });
   const tap = vi.fn();
+  const tryExit = exitAttempt(receipt, tap);
   for (const current of [
     { ...receipt, inlineVideoMounted: true },
     { ...receipt, players: [] },
     { ...receipt, players: [{ ...receipt.players[0], fullscreenActive: false }] }
   ]) {
-    await expect(
-      driveMediaFullscreen({
-        receipt,
-        snapshot: () => [fullscreenButton('Exit fullscreen')],
-        tap,
-        readReceipt: () => current,
-        wait: async () => {}
-      })
-    ).rejects.toThrow('retention lost');
+    await expect(tryExit(current)).rejects.toThrow('retention lost');
   }
   expect(tap).not.toHaveBeenCalled();
   const completed = complete();
@@ -458,19 +458,25 @@ it('restricts driving to the dedicated AVD and a complete installed APK identity
   const dump =
     '  userId=10234\n  versionCode=7 minSdk=24\n  firstInstallTime=2026-09-22 18:00:00\n  User 0: installed=true hidden=false';
   const apk = '/data/app/~~proof/com.wz.reader-proof/base.apk';
-  expect(mediaPressureIdentity(dump, apk, 'c'.repeat(64))).toEqual({
+  const identity = (info = dump, paths = 'package:' + apk, hash = 'c'.repeat(64)) =>
+    readMediaPressureIdentity((command: string) => {
+      if (command === 'dumpsys') return info;
+      if (command === 'pm') return paths;
+      if (command === 'sha256sum') return hash;
+      throw new Error('Unexpected shell command');
+    });
+  expect(identity()).toEqual({
     uid: '10234',
     firstInstallTime: '2026-09-22 18:00:00',
     versionCode: 7,
     apkPath: apk,
     apkHash: 'c'.repeat(64)
   });
-  expect(mediaPressureIdentity(dump.replace('userId=', 'appId='), apk, 'c'.repeat(64)).uid).toBe('10234');
-  expect(() => mediaPressureIdentity(dump.replace('installed=true', 'installed=false'), apk, 'c'.repeat(64))).toThrow(
-    'user 0'
-  );
-  expect(() => mediaPressureIdentity(dump, '', 'c'.repeat(64))).toThrow('base.apk');
-  expect(() => mediaPressureIdentity(dump, apk, '')).toThrow('hash');
+  expect(identity(dump.replace('userId=', 'appId=')).uid).toBe('10234');
+  expect(() => identity(dump.replace('installed=true', 'installed=false'))).toThrow('user 0');
+  expect(() => identity(dump, '')).toThrow('base.apk');
+  expect(() => identity(dump, 'package:' + apk + '\npackage:/data/app/fixture/split.apk')).toThrow('base.apk');
+  expect(() => identity(dump, undefined, '')).toThrow('hash');
 });
 
 it('requires every fullscreen and background transition when stress testing each round', () => {
@@ -519,19 +525,7 @@ it('requires the same release process and settled real playback/fullscreen/backg
   const late = complete();
   late.completedRounds = 21;
   late.created = late.released = late.created + 4;
-  late.roundResults.push({
-    index: 20,
-    created: late.created,
-    released: late.released,
-    fullscreenRetention: {
-      serial: late.created - 1,
-      retainedMs: 750,
-      startPosition: 3,
-      startedPlaying: true,
-      endPosition: 4,
-      endedPlaying: false
-    }
-  });
+  late.roundResults.push(playbackRound(20, late.created, true));
   expect(() => assertMediaPressureReceipt(late, expected, true)).toThrow('transitions');
   expect(() =>
     assertMediaPressureReceipt(
@@ -587,7 +581,7 @@ it('requires the retained fullscreen player to come from the current recycle and
 });
 
 it.runIf(process.platform === 'win32')('bounds a stalled local agent CLI without contacting a device', () => {
-  const directory = mkdtempSync(path.join(tmpdir(), 'media-proof-timeout-'));
+  const directory = temporaryDirectory('media-proof-timeout-');
   const originalPath = process.env.PATH;
   try {
     const bin = path.join(directory, 'node_modules/agent-device/bin');
@@ -599,6 +593,5 @@ it.runIf(process.platform === 'win32')('bounds a stalled local agent CLI without
   } finally {
     process.env.PATH = originalPath;
     expect(path.dirname(path.resolve(directory))).toBe(path.resolve(tmpdir()));
-    rmSync(directory, { recursive: true, force: true });
   }
 });

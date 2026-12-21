@@ -1,63 +1,53 @@
-import { useCallback, useMemo } from 'react';
-import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
+import { useCallback } from 'react';
+import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import type { AccountOverview, NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import type { ReadGateway } from '@/sources/readGateway';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { nodeSeekAttendanceKey, nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
+import { nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
 import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type AccountOverviewGateway = Pick<
   ReadGateway,
-  | 'getReadPlan'
+  | 'getReadPlans'
   | 'getUserDetails'
   | 'getNodeSeekAccountOverview'
   | 'getYaohuoAccountOverview'
   | 'getNodeSeekAttendanceBoard'
 >;
 
+function recentNodeSeekHomepage(client: QueryClient, overviewKey: QueryKey, userId: string, sessionEpoch: number) {
+  const observed = client.getQueryState<NodeSeekAccountOverview>(forumQueryKeys.nodeSeekHomepage(userId, sessionEpoch));
+  const lastOverview = client.getQueryState(overviewKey)?.dataUpdatedAt || 0;
+  if (observed && observed.dataUpdatedAt > lastOverview && Date.now() - observed.dataUpdatedAt < 60_000)
+    return observed.data;
+}
+
 export function useAccountOverview({
   active,
   gateway,
   session,
-  sessionEpochs,
   site
 }: {
   active: boolean;
   gateway: AccountOverviewGateway;
   session: SiteSessionViewModel;
-  sessionEpochs: ForumSessionEpochs;
   site: SessionSite;
 }) {
   const queryClient = useQueryClient();
   const user = session.currentUser;
   const userId = user?.id || '';
-  const profilePlan = gateway.getReadPlan(site, 'user-profile');
-  const privatePlan = gateway.getReadPlan(site, 'account-data');
-  const identityAvailable = session.canWrite && session.identityTrust === 'confirmed' && Boolean(userId);
+  const { 'user-profile': profilePlan, 'account-data': privatePlan } = gateway.getReadPlans(
+    site,
+    'user-profile',
+    'account-data'
+  );
+  const identityAvailable = session.hasConfirmedAccount && session.identityTrust === 'confirmed' && Boolean(userId);
   const enabled = active && identityAvailable;
   const showPrivate = identityAvailable && privatePlan.state === 'ready';
   const showProfile = identityAvailable && profilePlan.state === 'ready';
-  const profileKey = useMemo(
-    () => forumQueryKeys.user({ source: site, userId, scope: sessionEpochs, readPlanScope: profilePlan.cacheScope }),
-    [site, userId, sessionEpochs, profilePlan.cacheScope]
-  );
-  const privateKey = useMemo(
-    () =>
-      forumQueryKeys.accountData({
-        source: site,
-        kind: 'overview',
-        userId,
-        sessionEpoch: sessionEpochs[site],
-        readPlanScope: privatePlan.cacheScope
-      }),
-    [site, userId, sessionEpochs, privatePlan.cacheScope]
-  );
-  const boardKey = useMemo(
-    () => nodeSeekAttendanceKey(userId, sessionEpochs.nodeseek, privatePlan.cacheScope),
-    [userId, sessionEpochs.nodeseek, privatePlan.cacheScope]
-  );
+  const profileKey = forumQueryKeys.user(profilePlan, userId);
+  const privateKey = forumQueryKeys.accountData({ plan: privatePlan, kind: 'overview', userId });
   const overviewQuery = useQuery<AccountOverview>({
     gcTime: Infinity,
     queryKey: privateKey,
@@ -65,14 +55,7 @@ export function useAccountOverview({
     queryFn: ({ signal }) => {
       const context = { plan: privatePlan };
       if (site === 'nodeseek') {
-        const observed = queryClient.getQueryState<NodeSeekAccountOverview>(
-          forumQueryKeys.nodeSeekHomepage(userId, sessionEpochs.nodeseek)
-        );
-        const lastOverview = queryClient.getQueryState(privateKey)?.dataUpdatedAt || 0;
-        const homepage =
-          observed && observed.dataUpdatedAt > lastOverview && Date.now() - observed.dataUpdatedAt < 60_000
-            ? observed.data
-            : undefined;
+        const homepage = recentNodeSeekHomepage(queryClient, privateKey, userId, privatePlan.sessionEpoch);
         return gateway.getNodeSeekAccountOverview({ userId, signal, ...(homepage ? { homepage } : {}) }, context);
       }
       if (site === 'yaohuo') return gateway.getYaohuoAccountOverview({ userId, signal }, context);
@@ -90,35 +73,37 @@ export function useAccountOverview({
     queryFn: ({ signal }) =>
       gateway.getUserDetails({ source: site, id: userId, username: user?.username, signal }, { plan: profilePlan })
   });
+  const board = nodeSeekAttendanceQuery({ gateway, userId, plan: privatePlan });
   const boardQuery = useQuery({
-    ...nodeSeekAttendanceQuery({ gateway, userId, sessionEpoch: sessionEpochs.nodeseek, plan: privatePlan }),
-    queryKey: boardKey,
+    ...board,
     enabled: enabled && privatePlan.state === 'ready' && site === 'nodeseek'
   });
-  const keys = useMemo(
-    () => [profileKey, ...(site === 'linuxdo' ? [] : [privateKey]), ...(site === 'nodeseek' ? [boardKey] : [])],
-    [profileKey, privateKey, boardKey, site]
-  );
+  const keys = [
+    profileKey,
+    ...(site === 'linuxdo' ? [] : [privateKey]),
+    ...(site === 'nodeseek' ? [board.queryKey] : [])
+  ];
+  const visit = useAccountQueryLifetime(queryClient, enabled, keys);
   const refreshKeys = useCallback(
     async (targets: readonly QueryKey[]) => {
-      if (!enabled) return;
+      if (!visit.isCurrent()) return;
       await Promise.all(
         targets.map((key) =>
           queryClient.invalidateQueries({ queryKey: key, exact: true, refetchType: 'active' }, { cancelRefetch: false })
         )
       );
     },
-    [enabled, queryClient]
+    [visit, queryClient]
   );
-  const refresh = useCallback(() => refreshKeys(keys), [keys, refreshKeys]);
-  const retryOverview = useCallback(
-    () => refreshKeys([...(profileQuery.error ? [profileKey] : []), ...(overviewQuery.error ? [privateKey] : [])]),
-    [overviewQuery.error, privateKey, profileKey, profileQuery.error, refreshKeys]
-  );
-  const retryAttendance = useCallback(() => refreshKeys([boardKey]), [boardKey, refreshKeys]);
-  useAccountQueryLifetime(queryClient, enabled, keys);
+  const refresh = () => refreshKeys(keys);
+  const retryOverview = () =>
+    refreshKeys([...(profileQuery.error ? [profileKey] : []), ...(overviewQuery.error ? [privateKey] : [])]);
+  const retryAttendance = () => refreshKeys([board.queryKey]);
 
   return {
+    owner: JSON.stringify([site, userId, privatePlan.sessionEpoch]),
+    visit,
+    privatePlan,
     profile: (showPrivate ? overviewQuery.data?.profile : undefined) || (showProfile ? profileQuery.data : undefined),
     overview: showPrivate ? overviewQuery.data : undefined,
     board: showPrivate && site === 'nodeseek' ? boardQuery.data : undefined,

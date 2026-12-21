@@ -1,6 +1,6 @@
+import { queryPlan } from '../../tests/helpers/readPlans';
 import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 
 export const topicCount = 15;
 export const catalogSize = 256;
@@ -8,7 +8,7 @@ export const pagesPerTopic = 4;
 export type TopicImageSamples = { animation: string; photos: readonly string[] };
 
 export function imageTopicKey(number: number) {
-  return forumQueryKeys.topic({ source: 'nodeseek', topicId: String(number), scope: initialForumSessionEpochs });
+  return forumQueryKeys.topic(queryPlan('nodeseek', 'topic'), String(number));
 }
 
 export function prepareImageTopic(number: number, { animation, photos }: TopicImageSamples) {

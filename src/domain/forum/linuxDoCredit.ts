@@ -37,6 +37,13 @@ export class LinuxDoCreditError extends Error {
   }
 }
 
+export function isLinuxDoCreditAccessError(error: unknown): error is LinuxDoCreditError {
+  return (
+    error instanceof LinuxDoCreditError &&
+    (error.kind === 'disconnected' || error.kind === 'authorization-required' || error.kind === 'identity-mismatch')
+  );
+}
+
 export function formatLinuxDoCreditAmount(amount: string): string {
   const [integer, fraction = ''] = amount.split('.');
   return `${integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${fraction.padEnd(2, '0')}`;

@@ -65,7 +65,7 @@ function recoveryEntryPresentation(entry: RecoveryEntry, styles: AccountHostStyl
 export function LinuxDoVerifyModal(props: Props) {
   const {
     recoveryPanel,
-    checking,
+    checking: busy,
     credentialFillPending,
     credentialSaved,
     githubAuthMode = false,
@@ -93,7 +93,6 @@ export function LinuxDoVerifyModal(props: Props) {
     mounted: mountLinuxDoWebView && !webViewBlockMessage
   });
   const verifying = !!recovery || page.stage !== 'account';
-  const busy = checking || recovery?.phase === 'checking';
   const result = recovery?.phase === 'result';
   const canRetry = recovery?.results.some(
     ({ outcome }) => outcome === 'pending' || outcome === 'verification-required'

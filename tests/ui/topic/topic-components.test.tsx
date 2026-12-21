@@ -1,3 +1,4 @@
+import { AuthenticatedMedia } from '../../helpers/media';
 import { describe, expect, it, jest } from '@jest/globals';
 import { renderHook } from '@testing-library/react-native';
 import { actResolveAndWait } from '../../helpers/actAndWait';
@@ -9,7 +10,17 @@ import { Platform, Pressable, StyleSheet, Text, ToastAndroid } from 'react-nativ
 import * as Clipboard from 'expo-clipboard';
 import { RenderHTMLConfigProvider } from 'react-native-render-html';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import {
+  readerData,
+  theme,
+  styles,
+  buildVirtualizedReplyItems,
+  deniedDecision,
+  allowReplyTargetActions,
+  replyProps,
+  replyWith,
+  VirtualizedReplyRows
+} from './replyRowFixture';
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
 import { MemoizedReplyItem, ReplyItem } from '@/features/topic/components/ReplyItem';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
@@ -19,15 +30,9 @@ import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock
 import { TopicPolls, pollSelectionBaseline } from '@/features/topic/components/TopicPolls';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
-import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
-import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
+import { resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
-import { createTopicStyles } from '@/features/topic/styles';
-import {
-  buildVirtualizedReplyItems as buildVirtualizedReplyItemsFromPlan,
-  getReplyKey,
-  type TopicReplyListItem
-} from '@/features/topic/model/replyListModel';
+import { getReplyKey, type TopicReplyListItem } from '@/features/topic/model/replyListModel';
 import {
   compileForumContent,
   prepareReplyContent,
@@ -39,11 +44,7 @@ import {
   useTopicSplitDisclosureStore
 } from '@/features/topic/rendering/TopicSplitDisclosure';
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
-import type {
-  TopicActionDecision,
-  TopicActionDecisionFor,
-  TopicActionDecisionRequest
-} from '@/features/topic/actions/topicActionDecision';
+import type { TopicActionDecisionFor, TopicActionDecisionRequest } from '@/features/topic/actions/topicActionDecision';
 import {
   DISCOURSE_CALLOUT_ATTRIBUTE,
   DISCOURSE_CALLOUT_CONTENT_CLASS,
@@ -97,28 +98,6 @@ jest.mock('@/ui/avatar/Avatar', () => {
 });
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resolve()) }));
 
-const readerData = createEmptyReaderData();
-const theme = createTheme(readerData.settings);
-const styles = createTopicStyles(theme, resolveReaderStyleSettings(readerData.settings));
-
-function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
-  const source = options.source;
-  if (!source) return buildVirtualizedReplyItemsFromPlan(options);
-  return buildVirtualizedReplyItemsFromPlan({
-    ...options,
-    loadedQuotedReplies: Object.fromEntries(
-      Object.entries(options.loadedQuotedReplies).map(([key, reply]) => [
-        key,
-        prepareReplyContent(reply, key.split(':')[0] as Source)
-      ])
-    ),
-    replies: options.replies.map((reply) => prepareReplyContent(reply, source)),
-    repliesByFloor: new Map(
-      [...options.repliesByFloor].map(([floor, reply]) => [floor, prepareReplyContent(reply, source)])
-    )
-  });
-}
-
 function compiledRichText(html: string, role: 'opening' | 'quoted-reply' | 'reply' | 'signature' = 'reply') {
   const row = compileForumContent({ html, role, source: 'nodeseek' }).rows.find(
     (candidate): candidate is Extract<CompiledForumContentRow, { type: 'richText' }> => candidate.type === 'richText'
@@ -143,22 +122,11 @@ const multiplePoll: TopicPoll = {
   ]
 };
 
-const deniedDecision = (reason: TopicActionDecision['reason']): TopicActionDecision => ({
-  allowed: false,
-  reason
-});
-
-const allowReplyTargetActions: TopicActionDecisionFor = ({ action, reply }) => {
-  const allowed =
-    action === 'edit'
-      ? reply?.canEdit === true
-      : action === 'delete'
-        ? reply?.canDelete === true
-        : reply?.canLike !== false;
-  return allowed ? { allowed: true, reason: 'allowed' } : deniedDecision('object-forbidden');
-};
-
 const denyAllActions: TopicActionDecisionFor = () => deniedDecision('unsupported');
+const allowOnly =
+  (allowed: TopicActionDecisionRequest['action']): TopicActionDecisionFor =>
+  ({ action }) =>
+    action === allowed ? { allowed: true, reason: 'allowed' } : deniedDecision('unsupported');
 const allowInteractionsOnly: TopicActionDecisionFor = (request: TopicActionDecisionRequest) =>
   request.action === 'reply' ? deniedDecision('object-forbidden') : allowReplyTargetActions(request);
 
@@ -178,91 +146,6 @@ function pollProps(overrides: Partial<ComponentProps<typeof TopicPolls>> = {}): 
   };
 }
 
-function exampleReply(): Reply {
-  return {
-    author: 'alice',
-    commentId: 22,
-    contentHtml: '<p>正文内容</p>',
-    createdAt: '2026-07-14T01:02:03.000Z',
-    floor: 2,
-    isOp: true,
-    quotedPosts: [
-      {
-        reference: { source: 'nodeseek', topicId: 'topic-1', postNumber: 1 },
-        author: { label: 'quoted-user', username: 'quoted-user' }
-      }
-    ],
-    replyTarget: { floor: 1, author: { name: 'bob', username: 'bob' } },
-    upvoteCount: 3,
-    likeCount: 4,
-    dislikeCount: 1
-  };
-}
-
-type ReplyProps = ComponentProps<typeof ReplyItem>;
-type FullReplyRow = Extract<ReplyProps['row'], { type: 'reply' }>;
-type ReplyFixture = Partial<
-  ReplyProps['display'] &
-    Pick<FullReplyRow, 'bodyContent' | 'reply' | 'replyFloor'> &
-    Pick<ReplyProps, 'row' | 'isTerminal'>
-> & {
-  actions?: Partial<ReplyProps['actions']>;
-  quotes?: Partial<ReplyProps['quotes']>;
-};
-
-const ignoreAction = () => undefined;
-
-function replyProps({
-  reply = exampleReply(),
-  replyFloor = 2,
-  bodyContent,
-  row = { type: 'reply', key: getReplyKey(reply), reply, replyFloor, bodyContent },
-  actions,
-  quotes,
-  isTerminal,
-  ...display
-}: ReplyFixture = {}): ReplyProps {
-  return {
-    row,
-    isTerminal,
-    display: {
-      contentWidth: 720,
-      query: '',
-      source: 'nodeseek',
-      topicBaseUrl: 'https://www.nodeseek.com/post-1-1',
-      topicId: 'topic-1',
-      topicAuthor: 'alice',
-      topicStateKey: 'nodeseek:topic-1',
-      styles,
-      theme,
-      ...display
-    },
-    actions: {
-      actionBusy: false,
-      decisionFor: allowReplyTargetActions,
-      onDeleteReply: ignoreAction,
-      onEditReply: ignoreAction,
-      onInteract: ignoreAction,
-      onLocateReply: ignoreAction,
-      onOpenTopic: ignoreAction,
-      onOpenUser: ignoreAction,
-      onReplyToFloor: ignoreAction,
-      onTogglePollSelection: ignoreAction,
-      onToggleReplyQuote: ignoreAction,
-      onVotePoll: ignoreAction,
-      ...actions
-    },
-    quotes: {
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      repliesByFloor: new Map(),
-      ...quotes
-    },
-    pollSelections: {}
-  };
-}
-
 function singleReplyRow(reply: Reply, source: Source) {
   const rows = buildVirtualizedReplyItems({
     expandedQuotes: {},
@@ -277,28 +160,6 @@ function singleReplyRow(reply: Reply, source: Source) {
   return rows[0];
 }
 
-function VirtualizedReplyRows({
-  contentVisible,
-  props
-}: {
-  contentVisible?: (row: CompiledForumContentRow) => boolean;
-  props: ReplyProps;
-}) {
-  const items = buildVirtualizedReplyItems({
-    ...props.quotes,
-    replies: [props.row.reply],
-    source: props.display.source,
-    topicId: props.display.topicId
-  }).filter((item) => item.type !== 'replyContent' || !contentVisible || contentVisible(item.content));
-  return (
-    <>
-      {items.map((item) => (
-        <ReplyItem {...props} key={item.key} row={item} />
-      ))}
-    </>
-  );
-}
-
 function VirtualizedTerminalReplyRows({ props }: { props: ComponentProps<typeof ReplyItem> }) {
   const store = useTopicSplitDisclosureStore(props.display.topicStateKey);
   const scopeKey = `reply:${getReplyKey(props.row.reply)}:body`;
@@ -309,9 +170,14 @@ function VirtualizedTerminalReplyRows({ props }: { props: ComponentProps<typeof 
   );
 }
 
-type StardustReceive = ComponentProps<typeof NodeSeekStardustCard>['receive'];
-type StardustStatus = Awaited<ReturnType<TopicActionsController['loadNodeSeekStardustStatus']>>;
-type StardustPaymentPage = Awaited<ReturnType<TopicActionsController['loadNodeSeekStardustPaymentPage']>>;
+type StardustCardProps = ComponentProps<typeof NodeSeekStardustCard>;
+type StardustReceive = StardustCardProps['receive'];
+type StardustActions = StardustCardProps['actions'];
+type ReadStatus = StardustActions['loadNodeSeekStardustStatus'];
+type ReadPayments = StardustActions['loadNodeSeekStardustPaymentPage'];
+type Pay = StardustActions['payNodeSeekStardust'];
+type StardustStatus = Awaited<ReturnType<ReadStatus>>;
+type StardustPaymentPage = Awaited<ReturnType<ReadPayments>>;
 
 const defaultStardustReceive: StardustReceive = {
   receiverMemberId: '42',
@@ -336,10 +202,17 @@ function stardustPage(records: StardustPaymentPage['records'], beforeId?: number
   };
 }
 
-function replyWith(overrides: Partial<Reply> = {}): Reply {
-  return { ...exampleReply(), ...overrides };
+function paymentRecord(id: number, payerId = 7, amount = 3) {
+  return { id, payerId, amount, createdAt: '' };
 }
 
+function singlePayment(overrides: Partial<StardustStatus> = {}) {
+  return stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, ...overrides });
+}
+
+function replacementReceive(description: string, oneTime: boolean) {
+  return stardustReceive({ receiverMemberId: '84', amount: 7, refId: 200, description, oneTime });
+}
 function plainReply(overrides: Partial<Reply> = {}): Reply {
   return replyWith({ quotedPosts: [], replyTarget: undefined, ...overrides });
 }
@@ -429,40 +302,73 @@ async function longPressReplyNode(node: Parameters<typeof fireEvent>[0], recogni
 }
 
 function stardustActions(
-  loadNodeSeekStardustStatus: TopicActionsController['loadNodeSeekStardustStatus'] = async () => stardustStatus(),
-  payNodeSeekStardust: TopicActionsController['payNodeSeekStardust'] = async () => 'canceled',
-  loadNodeSeekStardustPaymentPage: TopicActionsController['loadNodeSeekStardustPaymentPage'] = async () =>
-    stardustPage([])
-) {
+  loadNodeSeekStardustStatus: ReadStatus = async () => stardustStatus(),
+  payNodeSeekStardust: Pay = async () => 'canceled',
+  loadNodeSeekStardustPaymentPage: ReadPayments = async () => stardustPage([])
+): StardustActions {
+  const { paymentCommand, ...stardustPayments } = createStardustPayments();
   return {
     actionBusy: false,
     decisionFor: () => ({ allowed: true, reason: 'allowed' }),
     loadNodeSeekStardustStatus,
     loadNodeSeekStardustPaymentPage,
-    payNodeSeekStardust,
-    stardustPayments: createStardustPayments(),
+    payNodeSeekStardust: paymentCommand('7', 'nodeseek:7:topic', payNodeSeekStardust),
+    stardustPayments,
     stardustPayer: '7',
     stardustReadScope: 'nodeseek:7:topic'
-  } as unknown as TopicActionsController;
+  };
 }
 
+function stardustCard(actions: StardustActions, receive = stardustReceive()) {
+  return <NodeSeekStardustCard actions={actions} receive={receive} />;
+}
+
+function renderSharedCards(actions: StardustActions, receive: StardustReceive) {
+  return render(
+    <>
+      <NodeSeekStardustCard actions={actions} receive={receive} />
+      <NodeSeekStardustCard actions={{ ...actions }} receive={receive} />
+    </>
+  );
+}
+
+async function openPendingRecords(loadPage: ReadPayments) {
+  const original = Promise.withResolvers<StardustStatus>();
+  const actions = stardustActions(() => original.promise, undefined, loadPage);
+  const view = await render(stardustCard(actions));
+  await fireEvent.press(view.getByLabelText('付款记录'));
+  expect(loadPage).not.toHaveBeenCalled();
+  return { view, original };
+}
+
+function splitReply(body: string, signature: string) {
+  return replyWith({ contentHtml: `<p>${body}</p>`, quotedPosts: [], signatureHtml: `<p>${signature}</p>` });
+}
+function expandedReply(props: ReturnType<typeof replyProps>, key: string) {
+  const quotes = { ...props.quotes, expandedQuotes: { [key]: true } };
+  return <VirtualizedReplyRows props={{ ...props, quotes }} />;
+}
 function renderReply(overrides: Parameters<typeof replyProps>[0]) {
-  return render(<ReplyItem {...replyProps(overrides)} />);
+  return render(<ReplyItem {...replyProps(overrides)} />, { wrapper: AuthenticatedMedia });
 }
 
 describe('Topic real child components', () => {
-  it.each(['card', 'list'] as const)('copies two excerpts in source order from the %s', async (mode) => {
+  it.each([
+    { count: 2, expected: 'First paragraph\nFirst excerpt\nSecond paragraph\nFull original' },
+    { count: 1, expected: 'First paragraph\nFirst excerpt\nFull original\nSecond paragraph' }
+  ])('orders repeated excerpts consistently for display and copy with $count slots', async ({ count, expected }) => {
+    const two = count === 2;
     const aside = (text: string) =>
       `<aside class="quote" data-topic="42" data-post="1"><blockquote>${text}</blockquote></aside>`;
     const body = prepareLinuxDoContent(
-      `<p>First paragraph</p>${aside('First excerpt')}<p>Second paragraph</p>${aside('Last excerpt')}`,
+      `<p>First paragraph</p>${aside('First excerpt')}<p>Second paragraph</p>${two ? aside('Last excerpt') : ''}`,
       [],
       { role: 'reply', topicId: '42' }
     );
     const reply = replyWith({
       contentHtml: body.preparedContent.contentHtml,
       preparedContent: body.preparedContent,
-      quotedPosts: body.quotedPosts
+      quotedPosts: two ? body.quotedPosts : [...body.quotedPosts, { ...body.quotedPosts[0], preview: 'Last excerpt' }]
     });
     const original = prepareReplyContent(
       createTestReply(1, 'owner', '<p>Full original</p>'),
@@ -479,10 +385,12 @@ describe('Topic real child components', () => {
         repliesByFloor: new Map([[1, original]])
       }
     });
-    const view = await render(mode === 'card' ? <ReplyItem {...props} /> : <VirtualizedReplyRows props={props} />);
+    const view = await render(<VirtualizedReplyRows props={props} />);
+    const rendered = view.getAllByText(/^(First paragraph|First excerpt|Second paragraph|Full original)$/);
+    expect(rendered.map((node) => node.props.children)).toEqual(expected.split('\n'));
     const copy = resetClipboardMock();
     await longPressReplyNode(view.getByText('First paragraph'));
-    expect(copy).toHaveBeenCalledWith('First paragraph\nFirst excerpt\nSecond paragraph\nFull original');
+    expect(copy).toHaveBeenCalledWith(expected);
   });
 
   it('copies only while the reply owns a recognized long press', async () => {
@@ -591,22 +499,20 @@ describe('Topic real child components', () => {
   it('renders the deterministic avatar and reloads only for real inputs', async () => {
     const receive = stardustReceive({ description: '测试收款' });
     const firstLoader = jest.fn(async () => stardustStatus());
-    const secondLoader = jest.fn(async () => stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3 }));
-    const view = await render(<NodeSeekStardustCard actions={stardustActions(firstLoader)} receive={receive} />);
+    const secondLoader = jest.fn(async () => singlePayment());
+    const view = await render(stardustCard(stardustActions(firstLoader), receive));
 
     await waitFor(() => expect(firstLoader).toHaveBeenCalledTimes(1));
     expect(view.getByLabelText('avatar source nodeseek').props.accessibilityHint).toBe(
       'https://www.nodeseek.com/avatar/42.png'
     );
-    await view.rerender(<NodeSeekStardustCard actions={stardustActions(firstLoader)} receive={{ ...receive }} />);
+    await view.rerender(stardustCard(stardustActions(firstLoader), { ...receive }));
     await act(async () => Promise.resolve());
     expect(firstLoader).toHaveBeenCalledTimes(1);
 
-    await view.rerender(<NodeSeekStardustCard actions={stardustActions(secondLoader)} receive={{ ...receive }} />);
+    await view.rerender(stardustCard(stardustActions(secondLoader), { ...receive }));
     expect(secondLoader).not.toHaveBeenCalled();
-    await view.rerender(
-      <NodeSeekStardustCard actions={{ ...stardustActions(secondLoader), stardustPayer: '8' }} receive={receive} />
-    );
+    await view.rerender(stardustCard({ ...stardustActions(secondLoader), stardustPayer: '8' }, receive));
     await waitFor(() => expect(secondLoader).toHaveBeenCalledTimes(1));
   });
 
@@ -619,10 +525,10 @@ describe('Topic real child components', () => {
       return stardustStatus({ participantCount: null, paymentCount: 2, totalAmount: 7, partial: true });
     });
     const actions = stardustActions(load);
-    const view = await render(<NodeSeekStardustCard actions={actions} receive={receive} />);
+    const view = await render(stardustCard(actions, receive));
     expect(await view.findByText('部分记录 · 2 笔付款 · 合计 7 Stardust')).toBeTruthy();
-    await view.rerender(<NodeSeekStardustCard actions={actions} receive={{ ...receive, refId: 101 }} />);
-    await view.rerender(<NodeSeekStardustCard actions={actions} receive={{ ...receive, refId: 102 }} />);
+    await view.rerender(stardustCard(actions, { ...receive, refId: 101 }));
+    await view.rerender(stardustCard(actions, { ...receive, refId: 102 }));
     expect(signals[1]?.aborted).toBe(true);
     expect(signals[2]?.aborted).toBe(false);
     await view.unmount();
@@ -637,7 +543,7 @@ describe('Topic real child components', () => {
     const actions = stardustActions(async () =>
       stardustStatus({ participantCount, paymentCount: 2, paid: true, totalAmount: 8, partial })
     );
-    const view = await render(<NodeSeekStardustCard actions={actions} receive={stardustReceive()} />);
+    const view = await render(stardustCard(actions));
     expect(await view.findByText(summary)).toBeTruthy();
     expect(view.getByText('当前账号已付款')).toBeTruthy();
     expect(view.getByLabelText('支付 3 Stardust')).not.toBeDisabled();
@@ -646,12 +552,7 @@ describe('Topic real child components', () => {
   it('opens payment records on demand without starting a payment', async () => {
     const pay = jest.fn(async () => 'canceled' as const);
     const load = jest.fn(async () => stardustStatus());
-    const view = await render(
-      <NodeSeekStardustCard
-        actions={stardustActions(load, pay)}
-        receive={stardustReceive({ description: '测试收款' })}
-      />
-    );
+    const view = await render(stardustCard(stardustActions(load, pay), stardustReceive({ description: '测试收款' })));
     expect(await view.findByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '付款记录' }));
     expect(await view.findByLabelText('关闭付款记录')).toBeTruthy();
@@ -660,18 +561,15 @@ describe('Topic real child components', () => {
 
   it('requests at most one cursor per drag and allows the failed page to be retried', async () => {
     const receive = stardustReceive();
-    const firstPage = stardustPage([{ id: 91, payerId: 7, amount: 3, createdAt: '' }], 91);
+    const firstPage = stardustPage([paymentRecord(91)], 91);
     const firstContinuation = Promise.withResolvers<StardustPaymentPage>();
     const loadPage = jest
-      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+      .fn<ReadPayments>()
       .mockReturnValueOnce(firstContinuation.promise)
-      .mockResolvedValueOnce(stardustPage([firstPage.records[0], { id: 90, payerId: 7, amount: 6, createdAt: '' }]));
-    const loadStatus = async () =>
-      stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, partial: true, pages: [firstPage] });
+      .mockResolvedValueOnce(stardustPage([firstPage.records[0], paymentRecord(90, 7, 6)]));
+    const loadStatus = async () => singlePayment({ partial: true, pages: [firstPage] });
     const pay = jest.fn(async () => 'canceled' as const);
-    const view = await render(
-      <NodeSeekStardustCard actions={stardustActions(loadStatus, pay, loadPage)} receive={receive} />
-    );
+    const view = await render(stardustCard(stardustActions(loadStatus, pay, loadPage), receive));
     try {
       await view.findByText('部分记录 · 1 人已付 · 1 笔付款 · 合计 3 Stardust');
       await fireEvent.press(view.getByRole('button', { name: '付款记录' }));
@@ -713,26 +611,21 @@ describe('Topic real child components', () => {
 
   it('lets short lists continue by button and cancels the previous card when its account switches', async () => {
     const receive = stardustReceive();
-    const firstPage = stardustPage([{ id: 12, payerId: 7, amount: 3, createdAt: '' }], 12);
+    const firstPage = stardustPage([paymentRecord(12)], 12);
     const pending = Promise.withResolvers<StardustPaymentPage>();
-    const loadPage = jest
-      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
-      .mockReturnValue(pending.promise);
-    const loadStatus = async () =>
-      stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, partial: true, pages: [firstPage] });
+    const loadPage = jest.fn<ReadPayments>().mockReturnValue(pending.promise);
+    const loadStatus = async () => singlePayment({ partial: true, pages: [firstPage] });
     const actions = stardustActions(loadStatus, undefined, loadPage);
-    const view = await render(<NodeSeekStardustCard actions={actions} receive={receive} />);
+    const view = await render(stardustCard(actions, receive));
     try {
       await fireEvent.press(await view.findByRole('button', { name: '付款记录' }));
       await fireEvent.press(await view.findByRole('button', { name: '加载更多' }));
       expect(loadPage.mock.calls[0]?.[1]).toBe(12);
       const signal = loadPage.mock.calls[0]?.[2];
       expect(signal?.aborted).toBe(false);
-      await view.rerender(
-        <NodeSeekStardustCard actions={{ ...actions, stardustReadScope: 'nodeseek:8:topic' }} receive={receive} />
-      );
+      await view.rerender(stardustCard({ ...actions, stardustReadScope: 'nodeseek:8:topic' }, receive));
       expect(signal?.aborted).toBe(true);
-      await act(async () => pending.resolve(stardustPage([{ id: 11, payerId: 600, amount: 2, createdAt: '' }])));
+      await act(async () => pending.resolve(stardustPage([paymentRecord(11, 600, 2)])));
       expect(view.queryByText('付款人 #600')).toBeNull();
       expect(view.queryByLabelText('关闭付款记录')).toBeNull();
     } finally {
@@ -743,16 +636,13 @@ describe('Topic real child components', () => {
 
   it('refreshes from the first cursor and preserves already visible payment records when refreshing fails', async () => {
     const receive = stardustReceive();
-    const firstPage = stardustPage([{ id: 40, payerId: 17, amount: 3, createdAt: '' }], 40);
-    const load = async () =>
-      stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, partial: true, pages: [firstPage] });
+    const firstPage = stardustPage([paymentRecord(40, 17)], 40);
+    const load = async () => singlePayment({ partial: true, pages: [firstPage] });
     const page = jest
-      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+      .fn<ReadPayments>()
       .mockRejectedValueOnce(new Error('temporary first page failure'))
-      .mockResolvedValueOnce(stardustPage([{ id: 41, payerId: 18, amount: 9, createdAt: '' }]));
-    const view = await render(
-      <NodeSeekStardustCard actions={stardustActions(load, undefined, page)} receive={receive} />
-    );
+      .mockResolvedValueOnce(stardustPage([paymentRecord(41, 18, 9)]));
+    const view = await render(stardustCard(stardustActions(load, undefined, page), receive));
     await fireEvent.press(await view.findByRole('button', { name: '付款记录' }));
     expect(await view.findByText('付款人 #17')).toBeTruthy();
     await fireEvent(view.getByTestId('stardust-payment-records'), 'refresh');
@@ -770,8 +660,8 @@ describe('Topic real child components', () => {
     const load = jest.fn(async () => {
       throw new Error('每天最多进行500次星辰记录查询');
     });
-    const pay = jest.fn<TopicActionsController['payNodeSeekStardust']>(async () => 'canceled');
-    const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
+    const pay = jest.fn<Pay>(async () => 'canceled');
+    const view = await render(stardustCard(stardustActions(load, pay), receive));
 
     expect(view.queryByText('正在读取付款状态…')).toBeNull();
     await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
@@ -808,27 +698,19 @@ describe('Topic real child components', () => {
   it('allows repeat payments but keeps one-time and legacy cards closed', async () => {
     const repeatable = stardustReceive({ description: '可重复' });
     const pay = jest.fn(async () => 'canceled' as const);
-    const paidStatus = jest.fn(async () =>
-      stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, paid: true })
-    );
-    const view = await render(<NodeSeekStardustCard actions={stardustActions(paidStatus, pay)} receive={repeatable} />);
+    const paidStatus = jest.fn(async () => singlePayment({ paid: true }));
+    const view = await render(stardustCard(stardustActions(paidStatus, pay), repeatable));
 
     await waitFor(() => expect(view.getByText('当前账号已付款')).toBeTruthy());
     expect(view.getByLabelText('支付 3 Stardust').props.accessibilityState.disabled).toBe(false);
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
     expect(pay).toHaveBeenCalledTimes(1);
 
-    const closedStatus = jest.fn(async () =>
-      stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, paid: true, closed: true })
-    );
-    await view.rerender(
-      <NodeSeekStardustCard actions={stardustActions(closedStatus, pay)} receive={{ ...repeatable, oneTime: true }} />
-    );
+    const closedStatus = jest.fn(async () => singlePayment({ paid: true, closed: true }));
+    await view.rerender(stardustCard(stardustActions(closedStatus, pay), { ...repeatable, oneTime: true }));
     await waitFor(() => expect(view.getByLabelText('已关闭').props.accessibilityState.disabled).toBe(true));
 
-    await view.rerender(
-      <NodeSeekStardustCard actions={stardustActions(paidStatus, pay)} receive={{ ...repeatable, refId: 1 }} />
-    );
+    await view.rerender(stardustCard(stardustActions(paidStatus, pay), { ...repeatable, refId: 1 }));
     await waitFor(() => expect(view.getByText('此卡片的 Ref 无效，不能付款')).toBeTruthy());
     expect(view.getByLabelText('Ref 无效').props.accessibilityState.disabled).toBe(true);
   });
@@ -837,12 +719,12 @@ describe('Topic real child components', () => {
     const receive = stardustReceive({ description: '测试收款', oneTime: true });
     const pending = Promise.withResolvers<StardustStatus>();
     const load = jest
-      .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
+      .fn<ReadStatus>()
       .mockResolvedValueOnce(stardustStatus())
       .mockReturnValueOnce(pending.promise)
       .mockRejectedValue(new Error('查询次数达到上限'));
     const pay = jest.fn(async () => 'unknown' as const);
-    const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
+    const view = await render(stardustCard(stardustActions(load, pay), receive));
 
     await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
@@ -853,9 +735,7 @@ describe('Topic real child components', () => {
     await fireEvent.press(view.getByRole('button', { name: '刷新状态' }));
     expect(load).toHaveBeenCalledTimes(2);
     expect(view.getByLabelText('刷新状态').props.accessibilityState.busy).toBe(true);
-    await act(() =>
-      pending.resolve(stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, closed: true }))
-    );
+    await act(() => pending.resolve(singlePayment({ closed: true })));
     await waitFor(() => expect(view.getByText('该收款已关闭')).toBeTruthy());
     await fireEvent.press(view.getByRole('button', { name: '刷新状态' }));
     expect(load).toHaveBeenCalledTimes(3);
@@ -869,28 +749,22 @@ describe('Topic real child components', () => {
     'keeps a rebound stardust receive isolated from an earlier %s payment',
     async (outcome) => {
       const firstReceive = stardustReceive({ description: 'original receive', oneTime: true });
-      const nextReceive = stardustReceive({
-        receiverMemberId: '84',
-        amount: 7,
-        refId: 200,
-        description: 'rebound receive',
-        oneTime: false
-      });
-      const payment = Promise.withResolvers<Awaited<ReturnType<TopicActionsController['payNodeSeekStardust']>>>();
-      const load = jest.fn<TopicActionsController['loadNodeSeekStardustStatus']>(async (receive) =>
+      const nextReceive = replacementReceive('rebound receive', false);
+      const payment = Promise.withResolvers<Awaited<ReturnType<Pay>>>();
+      const load = jest.fn<ReadStatus>(async (receive) =>
         receive.refId === nextReceive.refId
           ? stardustStatus({ participantCount: 2, paymentCount: 2, totalAmount: 14 })
           : stardustStatus()
       );
-      const pay = jest.fn<TopicActionsController['payNodeSeekStardust']>(() => payment.promise);
+      const pay = jest.fn<Pay>(() => payment.promise);
       const actions = stardustActions(load, pay);
-      const view = await render(<NodeSeekStardustCard actions={actions} receive={firstReceive} />);
+      const view = await render(stardustCard(actions, firstReceive));
       try {
         await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
         await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
         expect(pay).toHaveBeenCalledTimes(1);
         expect(pay).toHaveBeenCalledWith(firstReceive);
-        await view.rerender(<NodeSeekStardustCard actions={actions} receive={nextReceive} />);
+        await view.rerender(stardustCard(actions, nextReceive));
         await waitFor(() => expect(view.getByText('2 人已付 · 2 笔付款 · 累计 14 Stardust')).toBeTruthy());
         expect(load).toHaveBeenNthCalledWith(2, nextReceive, expect.objectContaining({ aborted: false }));
         const availableBeforeOldPaymentSettles =
@@ -949,12 +823,12 @@ describe('Topic real child components', () => {
       const prior = stardustPage([]);
       const pay = jest.fn(async () => 'unknown' as const);
       const loadPage = jest
-        .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+        .fn<ReadPayments>()
         .mockRejectedValueOnce(new Error('status offline'))
-        .mockResolvedValueOnce(stardustPage([{ id: 93, payerId: 7, amount: 3, createdAt: '' }], 93))
+        .mockResolvedValueOnce(stardustPage([paymentRecord(93)], 93))
         .mockResolvedValueOnce(stardustPage([]));
       const actions = stardustActions(async () => stardustStatus({ pages: [prior] }), pay, loadPage);
-      const view = await render(<NodeSeekStardustCard actions={actions} receive={stardustReceive({ oneTime })} />);
+      const view = await render(stardustCard(actions, stardustReceive({ oneTime })));
       await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
       await waitFor(() => expect(view.getByLabelText('结果待确认')).toBeDisabled());
       await fireEvent.press(view.getByLabelText('付款记录'));
@@ -978,22 +852,15 @@ describe('Topic real child components', () => {
       const receive = stardustReceive();
       const old = stardustStatus({ pages: [stardustPage([])] });
       const late = Promise.withResolvers<StardustStatus>();
-      const fresh = stardustPage([{ id: 97, payerId: 7, amount: 3, createdAt: '' }]);
+      const fresh = stardustPage([paymentRecord(97)]);
       const load = jest
-        .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
+        .fn<ReadStatus>()
         .mockReturnValueOnce(initial === 'pending' ? late.promise : Promise.resolve(old))
-        .mockResolvedValueOnce(
-          stardustStatus({ paid: true, paymentCount: 1, participantCount: 1, totalAmount: 3, pages: [fresh] })
-        );
+        .mockResolvedValueOnce(singlePayment({ paid: true, pages: [fresh] }));
       const pay = jest.fn(async () => 'submitted' as const);
       const loadPage = jest.fn(async () => stardustPage([]));
       const actions = stardustActions(load, pay, loadPage);
-      const view = await render(
-        <>
-          <NodeSeekStardustCard actions={actions} receive={receive} />
-          <NodeSeekStardustCard actions={{ ...actions }} receive={receive} />
-        </>
-      );
+      const view = await renderSharedCards(actions, receive);
       await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
       expect(load).toHaveBeenCalledTimes(2);
       if (initial === 'pending') {
@@ -1012,20 +879,11 @@ describe('Topic real child components', () => {
   it.each(['success', 'failure'])(
     'reuses the pending card read before fetching records separately on %s',
     async (outcome) => {
-      const original = Promise.withResolvers<StardustStatus>();
-      const fresh = stardustPage([{ id: 97, payerId: 7, amount: 3, createdAt: '' }]);
+      const fresh = stardustPage([paymentRecord(97)]);
       const loadPage = jest.fn(async () => fresh);
-      const actions = stardustActions(() => original.promise, undefined, loadPage);
-      const view = await render(<NodeSeekStardustCard actions={actions} receive={stardustReceive()} />);
-      await fireEvent.press(view.getByLabelText('付款记录'));
-      expect(loadPage).not.toHaveBeenCalled();
+      const { view, original } = await openPendingRecords(loadPage);
       if (outcome === 'failure') await act(async () => original.reject(new Error('status offline')));
-      else
-        await actResolveAndWait(
-          original,
-          () => original.promise,
-          stardustStatus({ paid: true, participantCount: 1, paymentCount: 1, totalAmount: 3, pages: [fresh] })
-        );
+      else await actResolveAndWait(original, () => original.promise, singlePayment({ paid: true, pages: [fresh] }));
       expect(view.getByText('付款人 #7')).toBeTruthy();
       await fireEvent.press(view.getByLabelText('关闭付款记录'));
       await fireEvent.press(view.getByLabelText('付款记录'));
@@ -1035,21 +893,13 @@ describe('Topic real child components', () => {
   );
 
   it('keeps a pull refresh in progress when the original card read finishes (WRITE-03)', async () => {
-    const original = Promise.withResolvers<StardustStatus>();
     const refreshed = Promise.withResolvers<StardustPaymentPage>();
-    const loadPage = jest.fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>(() => refreshed.promise);
-    const actions = stardustActions(() => original.promise, undefined, loadPage);
-    const view = await render(<NodeSeekStardustCard actions={actions} receive={stardustReceive()} />);
-    await fireEvent.press(view.getByLabelText('付款记录'));
-    expect(loadPage).not.toHaveBeenCalled();
+    const loadPage = jest.fn<ReadPayments>(() => refreshed.promise);
+    const { view, original } = await openPendingRecords(loadPage);
     await fireEvent(view.getByTestId('stardust-payment-records'), 'refresh');
     await actResolveAndWait(original, () => original.promise, stardustStatus({ pages: [stardustPage([])] }));
     expect(loadPage.mock.calls[0]![2].aborted).toBe(false);
-    await actResolveAndWait(
-      refreshed,
-      () => refreshed.promise,
-      stardustPage([{ id: 97, payerId: 7, amount: 3, createdAt: '' }])
-    );
+    await actResolveAndWait(refreshed, () => refreshed.promise, stardustPage([paymentRecord(97)]));
     expect(view.getByText('付款人 #7')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('关闭付款记录'));
     expect(view.getByText('当前账号已付款')).toBeTruthy();
@@ -1059,7 +909,7 @@ describe('Topic real child components', () => {
   it('shares a pulled refresh on reopen only between cards of the same transfer (WRITE-03)', async () => {
     const receive = stardustReceive();
     const load = jest.fn(async () => stardustStatus({ pages: [stardustPage([])] }));
-    const page = jest.fn(async () => stardustPage([{ id: 97, payerId: 7, amount: 3, createdAt: '' }]));
+    const page = jest.fn(async () => stardustPage([paymentRecord(97)]));
     const pay = jest.fn(async () => 'submitted' as const);
     const actions = stardustActions(load, pay, page);
     const view = await render(
@@ -1093,10 +943,10 @@ describe('Topic real child components', () => {
       const old = stardustPage([]);
       const late = Promise.withResolvers<StardustPaymentPage>();
       const afterPayment = Promise.withResolvers<StardustStatus>();
-      const page = jest.fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>(() => late.promise);
-      const fresh = stardustPage([{ id: 97, payerId: 7, amount: 3, createdAt: '' }]);
+      const page = jest.fn<ReadPayments>(() => late.promise);
+      const fresh = stardustPage([paymentRecord(97)]);
       const load = jest
-        .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
+        .fn<ReadStatus>()
         .mockResolvedValueOnce(stardustStatus({ pages: [old] }))
         .mockReturnValueOnce(afterPayment.promise);
       const pay = jest.fn(async () => 'submitted' as const);
@@ -1116,11 +966,7 @@ describe('Topic real child components', () => {
       expect(load).toHaveBeenCalledTimes(2);
       if (first === 'sheet') await actResolveAndWait(late, () => late.promise, old);
       expect(load.mock.calls[1]![1]?.aborted).toBe(false);
-      await actResolveAndWait(
-        afterPayment,
-        () => afterPayment.promise,
-        stardustStatus({ paid: true, paymentCount: 1, participantCount: 1, totalAmount: 3, pages: [fresh] })
-      );
+      await actResolveAndWait(afterPayment, () => afterPayment.promise, singlePayment({ paid: true, pages: [fresh] }));
       expect(page.mock.calls[0]![2].aborted).toBe(true);
       if (first === 'payment') await actResolveAndWait(late, () => late.promise, old);
       expect(view.getByText('付款人 #7')).toBeTruthy();
@@ -1133,22 +979,14 @@ describe('Topic real child components', () => {
     const receive = stardustReceive();
     const old = stardustStatus({ pages: [stardustPage([])] });
     const late = Promise.withResolvers<StardustStatus>();
-    const load = jest
-      .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
-      .mockResolvedValueOnce(old)
-      .mockReturnValueOnce(late.promise);
+    const load = jest.fn<ReadStatus>().mockResolvedValueOnce(old).mockReturnValueOnce(late.promise);
     const pay = jest.fn(async () => 'unknown' as const);
     const loadPage = jest
-      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
-      .mockResolvedValueOnce(stardustPage([{ id: 97, payerId: 8, amount: 3, createdAt: '' }], 97))
-      .mockResolvedValueOnce(stardustPage([{ id: 96, payerId: 7, amount: 3, createdAt: '' }]));
+      .fn<ReadPayments>()
+      .mockResolvedValueOnce(stardustPage([paymentRecord(97, 8)], 97))
+      .mockResolvedValueOnce(stardustPage([paymentRecord(96)]));
     const actions = stardustActions(load, pay, loadPage);
-    const view = await render(
-      <>
-        <NodeSeekStardustCard actions={actions} receive={receive} />
-        <NodeSeekStardustCard actions={{ ...actions }} receive={receive} />
-      </>
-    );
+    const view = await renderSharedCards(actions, receive);
     await fireEvent.press(view.getAllByLabelText('支付 3 Stardust')[0]!);
     await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
     await fireEvent.press(view.getAllByLabelText('付款记录')[1]!);
@@ -1167,13 +1005,13 @@ describe('Topic real child components', () => {
 
   it('does not erase a verified payer when only the overall total can be refreshed', async () => {
     const load = jest
-      .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
-      .mockResolvedValueOnce(stardustStatus({ paid: true, participantCount: 1, paymentCount: 1, totalAmount: 3 }))
+      .fn<ReadStatus>()
+      .mockResolvedValueOnce(singlePayment({ paid: true }))
       .mockResolvedValueOnce(
         stardustStatus({ paid: null, participantCount: 2, paymentCount: 2, totalAmount: 6, partial: true })
       );
     const actions = stardustActions(load, async () => 'unknown');
-    const view = await render(<NodeSeekStardustCard actions={actions} receive={stardustReceive()} />);
+    const view = await render(stardustCard(actions));
     expect(await view.findByText('当前账号已付款')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
     expect(await view.findByText('部分记录 · 2 人已付 · 2 笔付款 · 合计 6 Stardust')).toBeTruthy();
@@ -1200,16 +1038,10 @@ describe('Topic real child components', () => {
     'shows only the new receive on its first committed frame after a %s payment',
     async (outcome) => {
       const firstReceive = stardustReceive({ description: 'original receive', oneTime: true });
-      const nextReceive = stardustReceive({
-        receiverMemberId: '84',
-        amount: 7,
-        refId: 200,
-        description: 'new receive',
-        oneTime: true
-      });
-      const payment = Promise.withResolvers<Awaited<ReturnType<TopicActionsController['payNodeSeekStardust']>>>();
+      const nextReceive = replacementReceive('new receive', true);
+      const payment = Promise.withResolvers<Awaited<ReturnType<Pay>>>();
       const nextStatus = Promise.withResolvers<StardustStatus>();
-      const load = jest.fn<TopicActionsController['loadNodeSeekStardustStatus']>(async (receive) =>
+      const load = jest.fn<ReadStatus>(async (receive) =>
         receive.refId === nextReceive.refId ? nextStatus.promise : stardustStatus()
       );
       const actions = stardustActions(load, () => payment.promise);
@@ -1262,16 +1094,10 @@ describe('Topic real child components', () => {
       unstable_flushUntilNextPaint: () => void;
     }>('scheduler');
     const firstReceive = stardustReceive({ description: 'old receive', oneTime: true });
-    const nextReceive = stardustReceive({
-      receiverMemberId: '84',
-      amount: 7,
-      refId: 200,
-      description: 'new receive',
-      oneTime: true
-    });
+    const nextReceive = replacementReceive('new receive', true);
     const firstStatus = Promise.withResolvers<StardustStatus>();
     const nextStatus = Promise.withResolvers<StardustStatus>();
-    const load = jest.fn<TopicActionsController['loadNodeSeekStardustStatus']>((receive) =>
+    const load = jest.fn<ReadStatus>((receive) =>
       receive.refId === firstReceive.refId ? firstStatus.promise : nextStatus.promise
     );
     const actions = stardustActions(load);
@@ -1309,9 +1135,7 @@ describe('Topic real child components', () => {
       expect(within(root.container).getByText('new receive')).toBeTruthy();
       expect(load).toHaveBeenCalledTimes(1);
 
-      firstStatus.resolve(
-        stardustStatus({ participantCount: 1, paymentCount: 1, totalAmount: 3, paid: true, closed: true })
-      );
+      firstStatus.resolve(singlePayment({ paid: true, closed: true }));
       await firstStatus.promise;
       await Promise.resolve();
       await Promise.resolve();
@@ -1334,11 +1158,11 @@ describe('Topic real child components', () => {
   it('does not downgrade an explicit success when status refresh fails', async () => {
     const receive = stardustReceive({ description: '测试收款' });
     const load = jest
-      .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
+      .fn<ReadStatus>()
       .mockResolvedValueOnce(stardustStatus())
       .mockRejectedValueOnce(new Error('每天最多进行500次星辰记录查询'));
     const pay = jest.fn(async () => 'submitted' as const);
-    const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
+    const view = await render(stardustCard(stardustActions(load, pay), receive));
 
     await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
@@ -1351,9 +1175,7 @@ describe('Topic real child components', () => {
     expect(load).toHaveBeenCalledTimes(2);
 
     const staleLoad = jest.fn(async () => stardustStatus());
-    await view.rerender(
-      <NodeSeekStardustCard actions={stardustActions(staleLoad, pay)} receive={{ ...receive, oneTime: true }} />
-    );
+    await view.rerender(stardustCard(stardustActions(staleLoad, pay), { ...receive, oneTime: true }));
     await waitFor(() => expect(staleLoad).toHaveBeenCalledTimes(1));
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
     await waitFor(() => expect(staleLoad).toHaveBeenCalledTimes(2));
@@ -1549,14 +1371,7 @@ describe('Topic real child components', () => {
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(
-      <VirtualizedReplyRows
-        props={{
-          ...props,
-          quotes: { ...props.quotes, expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true } }
-        }}
-      />
-    );
+    await view.rerender(expandedReply(props, 'reply:comment:22:nodeseek:topic-1:1'));
     expect(view.getByText('被引用内容')).toBeTruthy();
     await fireEvent.press(view.getByText('引用 #1'));
     expect(onLocateReply.mock.calls).toEqual([[{ floor: 1 }]]);
@@ -1628,36 +1443,43 @@ describe('Topic real child components', () => {
     expect(props.actions.onReplyToFloor).not.toHaveBeenCalled();
   });
 
-  it('renders one virtualized reply-content row with row-local search highlighting', async () => {
-    const reply = replyWith({
-      contentHtml: '<p>whole reply must not render here</p>',
-      quotedPosts: [],
-      signatureHtml: '<p>signature must not render here</p>'
-    });
-    const section: Extract<TopicReplyListItem, { type: 'replyContent' }> = {
-      type: 'replyContent',
-      key: 'comment:22:body:chunk-1',
-      reply,
+  it.each([
+    {
+      title: 'renders one virtualized reply-content row with row-local search highlighting',
+      role: 'reply',
+      body: 'whole reply must not render here',
+      signature: 'signature must not render here',
+      html: '<p>needle chunk only</p>',
+      expected: '<mark>needle</mark> chunk only'
+    },
+    {
+      title: 'renders a virtualized signature as its own reply row',
+      role: 'signature',
+      body: 'body must stay in its own row',
+      signature: 'whole signature must not render here',
+      html: '<p>signature chunk only</p>',
+      expected: 'signature chunk only'
+    }
+  ] as const)('$title', async ({ role, body, signature, html, expected }) => {
+    const row = {
+      type: role === 'reply' ? 'replyContent' : 'replySignatureContent',
+      key: `comment:22:${role === 'reply' ? 'body' : 'signature'}:chunk-1`,
+      reply: splitReply(body, signature),
       replyFloor: 2,
-      content: compiledRichText('<p>needle chunk only</p>'),
+      content: compiledRichText(html, role),
       first: true,
       last: false
-    };
-    const view = await renderReply({ query: 'needle', row: section });
-
+    } satisfies TopicReplyListItem;
+    const view = await renderReply(role === 'reply' ? { query: 'needle', row } : { row });
     const htmlSources = view.getAllByTestId('html-source');
     expect(htmlSources).toHaveLength(1);
-    expect(htmlSources[0].props.accessibilityHint).toContain('<mark>needle</mark> chunk only');
-    expectNoTexts(view, 'whole reply must not render here', 'signature must not render here');
+    expect(htmlSources[0].props.accessibilityHint).toContain(expected);
+    expectNoTexts(view, body, signature);
     expect(view.queryByLabelText('回复')).toBeNull();
   });
 
   it('keeps reply target in reply-start and virtualized body out of reply-end', async () => {
-    const reply = replyWith({
-      contentHtml: '<p>virtualized reply body</p>',
-      quotedPosts: [],
-      signatureHtml: '<p>virtualized reply signature</p>'
-    });
+    const reply = splitReply('virtualized reply body', 'virtualized reply signature');
     const view = await renderReply({ row: { type: 'replyEnd', key: 'comment:22:body', reply, replyFloor: 2 } });
 
     expectNoTexts(view, 'virtualized reply body', 'virtualized reply signature', '@bob');
@@ -1747,30 +1569,6 @@ describe('Topic real child components', () => {
     expect(view.getByText('benchmark result')).toBeTruthy();
   });
 
-  it('renders a virtualized signature as its own reply row', async () => {
-    const reply = replyWith({
-      contentHtml: '<p>body must stay in its own row</p>',
-      quotedPosts: [],
-      signatureHtml: '<p>whole signature must not render here</p>'
-    });
-    const section: Extract<TopicReplyListItem, { type: 'replySignatureContent' }> = {
-      type: 'replySignatureContent',
-      key: 'comment:22:signature:chunk-1',
-      reply,
-      replyFloor: 2,
-      content: compiledRichText('<p>signature chunk only</p>', 'signature'),
-      first: true,
-      last: false
-    };
-    const view = await renderReply({ row: section });
-
-    const htmlSources = view.getAllByTestId('html-source');
-    expect(htmlSources).toHaveLength(1);
-    expect(htmlSources[0].props.accessibilityHint).toContain('signature chunk only');
-    expectNoTexts(view, 'body must stay in its own row', 'whole signature must not render here');
-    expect(view.queryByLabelText('回复')).toBeNull();
-  });
-
   it('keeps spacing inside split paragraphs and highlights only reply and quote HTML', async () => {
     const middleParagraph = (role: 'reply' | 'quoted-reply' | 'signature', text: string) => {
       const image = '<img src="https://img.example.com/line.png">';
@@ -1782,11 +1580,7 @@ describe('Topic real child components', () => {
       if (middle.type !== 'richText') throw new Error('Expected a continued paragraph.');
       return middle;
     };
-    const reply = replyWith({
-      contentHtml: '<p>whole reply stays outside this row</p>',
-      quotedPosts: [],
-      signatureHtml: '<p>whole signature stays outside this row</p>'
-    });
+    const reply = splitReply('whole reply stays outside this row', 'whole signature stays outside this row');
     const middleBase = { reply, replyFloor: 2, first: false, last: false };
     const sections = [
       {
@@ -2016,14 +1810,7 @@ describe('Topic real child components', () => {
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(
-      <VirtualizedReplyRows
-        props={{
-          ...props,
-          quotes: { ...props.quotes, expandedQuotes: { 'reply:comment:22:linuxdo:2679944:1': true } }
-        }}
-      />
-    );
+    await view.rerender(expandedReply(props, 'reply:comment:22:linuxdo:2679944:1'));
     expect(view.queryByText('引用简介')).toBeNull();
     expect(view.getByText('完整帖子正文')).toBeTruthy();
     expect(view.queryByText('当前主题同楼层错误内容')).toBeNull();
@@ -2084,18 +1871,7 @@ describe('Topic real child components', () => {
       quotedReply: expect.objectContaining({ ...quotedReply })
     });
 
-    await view.rerender(
-      <VirtualizedReplyRows
-        props={{
-          ...props,
-          quotes: {
-            ...props.quotes,
-            expandedQuotes: { 'reply:comment:22:linuxdo:342888:1': true },
-            loadedQuotedReplies
-          }
-        }}
-      />
-    );
+    await view.rerender(expandedReply(props, 'reply:comment:22:linuxdo:342888:1'));
     expectStableQuoteHeader();
     expect(view.getByText('已缓存的引用正文')).toBeTruthy();
 
@@ -2106,17 +1882,18 @@ describe('Topic real child components', () => {
     expect(view.queryByText('已缓存的引用正文')).toBeNull();
   });
 
-  it('rejects quote metadata whose source does not match the current Topic', async () => {
+  it('shows the local reply body alone when the quote points to a different source', async () => {
     const wrongLocalReply = quotedReplyFixture({
       author: 'wrong-source',
       contentHtml: '<p>异站同主题号楼层错误内容</p>'
     });
     const reply = replyWith({
+      contentHtml: '<p>本站回复正文</p>',
       quotedPosts: [
         { reference: { source: 'linuxdo', topicId: '2685882', postNumber: 1 }, preview: '不应显示的异站引用' }
       ]
     });
-    const view = await renderReply({
+    const props = replyProps({
       reply,
       source: 'nodeseek',
       topicBaseUrl: 'https://www.nodeseek.com/post-2685882-1',
@@ -2127,6 +1904,8 @@ describe('Topic real child components', () => {
       }
     });
 
+    const view = await render(<VirtualizedReplyRows props={props} />);
+    expect(view.getByText('本站回复正文')).toBeVisible();
     expect(view.queryByTestId('reply-quote-2-2685882-1')).toBeNull();
     expectNoTexts(view, '不应显示的异站引用', '异站同主题号楼层错误内容');
   });
@@ -2138,8 +1917,8 @@ describe('Topic real child components', () => {
         { reference: { source: 'linuxdo', topicId: 'topic-1', postNumber: 1 }, author: { label: 'Alice Display' } }
       ]
     });
-    const view = await renderReply({ reply, source: 'linuxdo', actions: { onOpenUser } });
-
+    const props = replyProps({ reply, source: 'linuxdo', actions: { onOpenUser } });
+    const view = await render(<VirtualizedReplyRows props={props} />);
     expect(view.getByText('Alice Display')).toBeTruthy();
     await fireEvent.press(view.getByText('Alice Display'));
     expect(onOpenUser).not.toHaveBeenCalled();
@@ -2397,26 +2176,14 @@ describe('Topic real child components', () => {
   });
 
   it('keeps the existing NodeSeek counts visible on a replyable own reply', async () => {
-    const view = await renderReply({
-      source: 'nodeseek',
-      actions: {
-        decisionFor: ({ action }) =>
-          action === 'reply' ? { allowed: true, reason: 'allowed' } : deniedDecision('unsupported')
-      }
-    });
+    const view = await renderReply({ source: 'nodeseek', actions: { decisionFor: allowOnly('reply') } });
     expect(view.getByLabelText('回复')).toBeEnabled();
     expect(view.getByText('鸡腿')).toBeTruthy();
     expect(view.queryByLabelText('加鸡腿')).toBeNull();
   });
 
   it('offers deletion alone for a Yaohuo reply in an ended topic', async () => {
-    const view = await renderReply({
-      source: 'yaohuo',
-      actions: {
-        decisionFor: ({ action }) =>
-          action === 'delete' ? { allowed: true, reason: 'allowed' } : deniedDecision('unsupported')
-      }
-    });
+    const view = await renderReply({ source: 'yaohuo', actions: { decisionFor: allowOnly('delete-reply') } });
     expect(view.getByLabelText('删除回复')).toBeEnabled();
     expect(view.queryByLabelText('回复')).toBeNull();
   });

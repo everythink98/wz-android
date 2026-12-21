@@ -16,6 +16,7 @@ describe('forum media request identity', () => {
     expect(
       forumMediaIdentityHeaderValue({
         contentSource: 'nodeseek',
+        readLane: 'authenticated' as const,
         sessionIdentity: 'nodeseek:41'
       })
     ).toBe('nodeseek:41');

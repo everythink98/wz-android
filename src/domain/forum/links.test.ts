@@ -3,10 +3,23 @@ import {
   parseForumTopicDestination,
   parseForumTopicLink,
   parseForumUserLink,
-  parseInternalTopicOpenLink
+  parseTopicOpenLink,
+  resolveTopicBodyLink
 } from './links';
 
 describe('forum links', () => {
+  it('does not take a NodeSeek UID from a matching author in another forum (NAV-02, USER-01)', () => {
+    const href = 'https://www.nodeseek.com/member?t=alice';
+    const topic = { ...parseForumTopicLink('https://linux.do/t/42')!, author: 'alice', authorId: '123' };
+    const destination = resolveTopicBodyLink(href, topic, null);
+    expect(destination).toMatchObject({ kind: 'user', user: { source: 'nodeseek', username: 'alice' } });
+    if (destination?.kind !== 'user') throw Error('expected a user');
+    expect(destination.user.id).toBeUndefined();
+    expect(resolveTopicBodyLink(href, { ...topic, source: 'nodeseek' }, null)).toMatchObject({
+      kind: 'user',
+      user: { id: '123' }
+    });
+  });
   it('locates numeric Discourse slugs and case-insensitive Yaohuo reply routes', () => {
     expect(parseForumTopicDestination('https://linux.do/t/2026/987654/12')).toMatchObject({
       topic: { id: '987654' },
@@ -46,35 +59,12 @@ describe('forum links', () => {
         'https://www.yaohuo.me/bbs/book_re.aspx?classid=177&id=1560939&tofloor=90&fromuserid=1000'
       )?.location
     ).toEqual({ kind: 'reply', target: { floor: 90 } });
-    expect(
-      parseForumTopicDestination('https://www.yaohuo.me/bbs/book_re.aspx?id=1&tofloor=0')?.location
-    ).toBeUndefined();
-    expect(
-      parseForumTopicDestination('https://www.yaohuo.me/bbs/book_re.aspx?id=1&tofloor=1.5')?.location
-    ).toBeUndefined();
+    for (const floor of ['0', '1.5']) {
+      const url = 'https://www.yaohuo.me/bbs/book_re.aspx?id=1&tofloor=' + floor;
+      expect(parseForumTopicDestination(url)?.location).toBeUndefined();
+    }
     expect(parseForumTopicDestination('https://www.yaohuo.me/bbs-1.html?tofloor=90')?.location).toBeUndefined();
     expect(parseForumTopicDestination('https://evil.example/bbs/book_re.aspx?id=1&tofloor=90')).toBeNull();
-  });
-
-  it('preserves native topic anchors for all four sources', () => {
-    expect(parseForumTopicDestination('https://www.nodeseek.com/post-123-16#155')).toMatchObject({
-      topic: { source: 'nodeseek', id: '123' },
-      location: { kind: 'reply', target: { floor: 155, pageHint: 16 } }
-    });
-    expect(parseForumTopicDestination('https://linux.do/t/topic/456/90')).toMatchObject({
-      topic: { source: 'linuxdo', id: '456' },
-      location: { kind: 'reply', target: { floor: 90 } }
-    });
-    expect(
-      parseForumTopicDestination('https://www.yaohuo.me/bbs/book_re.aspx?id=321&classid=177&tofloor=90')
-    ).toMatchObject({
-      topic: { source: 'yaohuo', id: '321' },
-      location: { kind: 'reply', target: { floor: 90 } }
-    });
-    expect(parseForumTopicDestination('https://www.v2ex.com/t/789?p=2#r_12345')).toMatchObject({
-      topic: { source: 'v2ex', id: '789' },
-      location: { kind: 'reply', target: { commentId: 12345, pageHint: 2 } }
-    });
   });
 
   it.each([
@@ -85,6 +75,12 @@ describe('forum links', () => {
       { floor: 155, pageHint: 16 }
     ],
     ['linux.do', 'https://linux.do/t/topic/456/90', { source: 'linuxdo', id: '456' }, { floor: 90 }],
+    [
+      'V2EX with page',
+      'https://www.v2ex.com/t/789?p=2#r_12345',
+      { source: 'v2ex', id: '789' },
+      { commentId: 12345, pageHint: 2 }
+    ],
     ['V2EX', 'https://www.v2ex.com/t/789#r_12345', { source: 'v2ex', id: '789' }, { commentId: 12345 }],
     [
       '妖火',
@@ -92,13 +88,12 @@ describe('forum links', () => {
       { source: 'yaohuo', id: '321' },
       { floor: 90 }
     ]
-  ])('preserves the complete %s destination through the internal Topic link', (_, url, topic, targetReply) => {
-    const deepLink = `exp+wz-android://open-topic?url=${encodeURIComponent(url)}`;
-
-    expect(parseInternalTopicOpenLink(deepLink)).toMatchObject({
-      topic,
-      location: { kind: 'reply', target: targetReply }
-    });
+  ] as const)('preserves the %s reply anchor in native and internal links', (_site, url, topic, target) => {
+    const deepLink = 'exp+wz-android://open-topic?url=' + encodeURIComponent(url);
+    const expected = { topic, location: { kind: 'reply', target } };
+    expect(parseForumTopicDestination(url)).toMatchObject(expected);
+    expect(parseTopicOpenLink(deepLink)).toEqual(parseTopicOpenLink(url));
+    expect(parseTopicOpenLink(deepLink)).toMatchObject(expected);
   });
 
   it.each(['#reply12', '#reply0', '#r_0', '#r_1.5', '#r_9007199254740992'])(

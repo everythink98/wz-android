@@ -1,34 +1,24 @@
 import { useCallback, useReducer } from 'react';
+import type { Screen } from '@/ui/navigation/types';
 
-type ForegroundPhase = 'awaiting-both' | 'awaiting-feed' | 'awaiting-catalog' | 'ready-before-feed' | 'ready';
-type ForegroundEvent = 'feed-ready' | 'catalog-settled' | 'destination-ready';
+// Each signal is permanent for this launch. A deep link may be ready before Feed mounts.
+const initial = { feed: false, catalog: false, destination: false };
 
-function advanceForeground(phase: ForegroundPhase, event: ForegroundEvent): ForegroundPhase {
-  if (event === 'destination-ready')
-    return phase === 'awaiting-catalog' || phase === 'ready' ? 'ready' : 'ready-before-feed';
-  switch (phase) {
-    case 'awaiting-both':
-      return event === 'feed-ready' ? 'awaiting-catalog' : 'awaiting-feed';
-    case 'awaiting-feed':
-      return event === 'feed-ready' ? 'ready' : phase;
-    case 'awaiting-catalog':
-      return event === 'catalog-settled' ? 'ready' : phase;
-    case 'ready-before-feed':
-      return event === 'feed-ready' ? 'ready' : phase;
-    case 'ready':
-      return phase;
-  }
+function markReady(current: typeof initial, part: keyof typeof initial) {
+  return current[part] ? current : { ...current, [part]: true };
 }
 
 export function useInitialForegroundRuntime() {
-  const [phase, dispatch] = useReducer(advanceForeground, 'awaiting-both');
+  const [{ feed, catalog, destination }, dispatch] = useReducer(markReady, initial);
   return {
-    feedContentReady: phase === 'awaiting-catalog' || phase === 'ready',
-    initialForegroundReady: phase === 'ready' || phase === 'ready-before-feed',
-    onDestinationReady: useCallback(() => dispatch('destination-ready'), []),
-    onCatalogSettled: useCallback((settled: boolean) => {
-      if (settled) dispatch('catalog-settled');
+    feedContentReady: feed,
+    initialForegroundReady: destination || (feed && catalog),
+    onDestinationReady: useCallback((screen: Screen) => {
+      if (screen !== 'feed' && screen !== 'search') dispatch('destination');
     }, []),
-    onFeedInitialContentReady: useCallback(() => dispatch('feed-ready'), [])
+    onCatalogSettled: useCallback((settled: boolean) => {
+      if (settled) dispatch('catalog');
+    }, []),
+    onFeedInitialContentReady: useCallback(() => dispatch('feed'), [])
   };
 }

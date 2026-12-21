@@ -8,12 +8,10 @@ import android.net.Uri
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyMap
-import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
 import java.io.File
-import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -153,15 +151,14 @@ class ApkInstallerSignerTest {
     private val calls = AtomicInteger()
     lateinit var method: String
     lateinit var arguments: List<Any?>
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, called, args ->
-      if (called.name == "resolve" || called.name == "reject") {
-        method = called.name
-        arguments = args.orEmpty().toList()
+    val promise = observePromise { method, args ->
+      if (method == "resolve" || method == "reject") {
+        this.method = method
+        arguments = args
         calls.incrementAndGet()
         done.countDown()
       }
-      null
-    } as Promise
+    }
 
     fun assertPending() {
       assertEquals(0, calls.get())

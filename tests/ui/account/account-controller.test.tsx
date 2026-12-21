@@ -5,12 +5,12 @@ import type { ReadGateway } from '@/sources/readGateway';
 import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
-import { useAccountController } from '@/features/account/useAccountController';
+import { useLinuxDoLevel } from '@/features/account/useLinuxDoLevel';
+import { useLoginClearCommands } from '@/features/account/useLoginClearCommands';
+import { useNodeSeekLoginPanel } from '@/features/account/useNodeSeekLoginPanel';
 import { currentAppRoute, isAccountCenterFocused, navigationRef } from '@/app/appNavigation';
-import type { Screen } from '@/ui/navigation/types';
 import type { SiteSessionState } from '@/domain/session/siteSessionState';
 import { appQueryClient } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -19,6 +19,7 @@ import { webViewMessage } from '../../helpers/nativeEvents';
 import { expectCalledOnce, expectNoCalls } from '../checks';
 
 const ref = <T,>(current: T) => ({ current });
+const currentCheck = () => true;
 const loggedInSession: SiteSessionState = createLoggedInSession('nodeseek', {
   cookieSummary: ['session'],
   currentUser: {
@@ -43,52 +44,55 @@ const confirmedLevelPlan = resolveForumReadPlan('linuxdo', 'level', true, {
   authenticated: true,
   identityKey: 'linuxdo:alice',
   identityTrust: 'confirmed',
-  authSurfaceOpen: false,
+  sourceEnabled: true,
+  sessionTransitionPending: false,
   sessionEpoch: 0
 });
 const pendingLevelPlan = resolveForumReadPlan('linuxdo', 'level', true);
 
-type ControllerProps = Parameters<typeof useAccountController>[0];
+type ControllerProps = Parameters<typeof useLinuxDoLevel>[0] &
+  Parameters<typeof useNodeSeekLoginPanel>[0] &
+  Parameters<typeof useLoginClearCommands>[0];
 type ControllerOverrides = Partial<Omit<ControllerProps, 'readGateway'>> & {
   readGateway?: Partial<ControllerProps['readGateway']>;
 };
 
 async function renderAccountController(overrides: ControllerOverrides = {}) {
   const baseProps: ControllerProps = {
-    checkingRequestIdRef: ref(0),
+    isAccountCenterFocused: () => true,
+    showConnectVerification: () => false,
     clearLoginState: jest.fn(async () => true),
     commitNodeSeekWebViewUserAgent: jest.fn(),
-    sessionEpochs: initialForumSessionEpochs,
     linuxDoLevelPlan: confirmedLevelPlan,
-    nodeSeekLoginPanelRequestRef: ref(7),
+    nodeSeekPanelGeneration: 7,
     notify: jest.fn(),
     onLoginWebViewFailure: jest.fn(),
-    reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(async () => ({
+    reconcileAccountStatus: jest.fn<ControllerProps['reconcileAccountStatus']>(async () => ({
       status: 'same',
       session: loggedInSession
     })),
     resetLinuxDoLevelState: jest.fn(),
     resetLinuxDoWebView: jest.fn(),
-    screen: 'more',
-    setChecking: jest.fn() as never,
+    moreSectionActive: true,
     showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
     readGateway: {
       getLinuxDoLevelProfile: mockManagedLinuxDoLevelProfile,
       getReadPlan: () => overrides.linuxDoLevelPlan ?? confirmedLevelPlan
     },
-    showLoginPanel: true,
     webViewRef: ref({
       reload: jest.fn(),
       stopLoading: jest.fn()
     }) as never
   };
   const hook = await renderNativeHook(
-    () =>
-      useAccountController({
+    () => {
+      const props = {
         ...baseProps,
         ...overrides,
         readGateway: { ...baseProps.readGateway, ...overrides.readGateway }
-      }),
+      };
+      return { ...useLinuxDoLevel(props).level, ...useNodeSeekLoginPanel(props), ...useLoginClearCommands(props) };
+    },
     { wrapper: QueryTestWrapper }
   );
   mountedHooks.push(hook);
@@ -99,6 +103,18 @@ async function renderAccountController(overrides: ControllerOverrides = {}) {
       ...overrides
     }
   };
+}
+
+function levelChallenge() {
+  const getLevelProfile = jest
+    .fn<ReadGateway['getLinuxDoLevelProfile']>()
+    .mockRejectedValueOnce(linuxDoCloudflareError());
+  const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+  const overrides: ControllerOverrides = {
+    showLinuxDoVerification,
+    readGateway: { getLinuxDoLevelProfile: getLevelProfile }
+  };
+  return { getLevelProfile, showLinuxDoVerification, overrides };
 }
 
 describe('account workflows with canonical identity reconciliation', () => {
@@ -204,28 +220,20 @@ describe('account workflows with canonical identity reconciliation', () => {
   it('settles an old level refresh when the account epoch changes during the request', async () => {
     const pending = Promise.withResolvers<LinuxDoLevelProfile>();
     mockManagedLinuxDoLevelProfile.mockReturnValue(pending.promise);
-    const overrides = { sessionEpochs: { ...initialForumSessionEpochs }, linuxDoLevelPlan: confirmedLevelPlan };
+    const overrides = { linuxDoLevelPlan: confirmedLevelPlan };
     const { hook } = await renderAccountController(overrides);
     const settled = jest.fn();
     await act(async () => void hook.result.current.refreshLinuxDoLevel().then(settled));
     await waitFor(() => expect(mockManagedLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
-    overrides.sessionEpochs = { ...overrides.sessionEpochs, linuxdo: overrides.sessionEpochs.linuxdo + 1 };
-    overrides.linuxDoLevelPlan = pendingLevelPlan;
+    overrides.linuxDoLevelPlan = { ...pendingLevelPlan, sessionEpoch: confirmedLevelPlan.sessionEpoch + 1 };
     await actAndWait(() => hook.rerender(undefined));
     expect(settled).toHaveBeenCalledWith(false);
   });
 
   it('resumes the exact active Level Query once after verification', async () => {
     const profile = { username: 'alice' } as LinuxDoLevelProfile;
-    const getLevelProfile = jest
-      .fn<ReadGateway['getLinuxDoLevelProfile']>()
-      .mockRejectedValueOnce(linuxDoCloudflareError())
-      .mockResolvedValueOnce(profile);
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const overrides: ControllerOverrides = {
-      showLinuxDoVerification,
-      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    };
+    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
+    getLevelProfile.mockResolvedValueOnce(profile);
     const { hook } = await renderAccountController(overrides);
 
     const { pending: refresh } = await actStart(() => hook.result.current.refreshLinuxDoLevel());
@@ -254,7 +262,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     try {
       const { hook } = await renderAccountController({
-        screen: currentAppRoute().screen,
+        moreSectionActive: currentAppRoute().screen === 'more',
         isAccountCenterFocused,
         showLinuxDoVerification,
         readGateway: { getLinuxDoLevelProfile: getLevelProfile }
@@ -274,21 +282,14 @@ describe('account workflows with canonical identity reconciliation', () => {
 
   it('aborts Level recovery and makes it stale after leaving More', async () => {
     let recoverySignal: AbortSignal | undefined;
-    const getLevelProfile = jest
-      .fn<ReadGateway['getLinuxDoLevelProfile']>()
-      .mockRejectedValueOnce(linuxDoCloudflareError())
-      .mockImplementationOnce(async ({ signal }) => {
-        recoverySignal = signal;
-        return new Promise<LinuxDoLevelProfile>((_resolve, reject) => {
-          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-        });
+    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
+    getLevelProfile.mockImplementationOnce(async ({ signal }) => {
+      recoverySignal = signal;
+      return new Promise<LinuxDoLevelProfile>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
       });
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const overrides: ControllerOverrides = {
-      screen: 'more' as Screen,
-      showLinuxDoVerification,
-      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    };
+    });
+    overrides.moreSectionActive = true;
     const { hook } = await renderAccountController(overrides);
     await act(async () => {
       void hook.result.current.refreshLinuxDoLevel();
@@ -304,7 +305,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
     await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(2));
 
-    overrides.screen = 'feed';
+    overrides.moreSectionActive = false;
     await hook.rerender({});
 
     await waitFor(() => expect(recoverySignal?.aborted).toBe(true));
@@ -329,17 +330,10 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('retires an exact Level recovery capability when its controller unmounts', async () => {
-    const getLevelProfile = jest
-      .fn<ReadGateway['getLinuxDoLevelProfile']>()
-      .mockRejectedValueOnce(linuxDoCloudflareError())
-      .mockResolvedValueOnce({ username: 'alice' } as LinuxDoLevelProfile);
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
+    getLevelProfile.mockResolvedValueOnce({ username: 'alice' } as LinuxDoLevelProfile);
     const notify = jest.fn();
-    const { hook } = await renderAccountController({
-      notify,
-      showLinuxDoVerification,
-      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    });
+    const { hook } = await renderAccountController({ ...overrides, notify });
     await act(async () => void hook.result.current.refreshLinuxDoLevel());
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
@@ -376,16 +370,9 @@ describe('account workflows with canonical identity reconciliation', () => {
 
   it('retains Level recovery across explicit repeated checks', async () => {
     const profile = { username: 'alice' } as LinuxDoLevelProfile;
-    const getLevelProfile = jest
-      .fn<ReadGateway['getLinuxDoLevelProfile']>()
-      .mockRejectedValueOnce(linuxDoCloudflareError())
-      .mockRejectedValueOnce(linuxDoCloudflareError('仍需验证'))
-      .mockResolvedValueOnce(profile);
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const { hook } = await renderAccountController({
-      showLinuxDoVerification,
-      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    });
+    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
+    getLevelProfile.mockRejectedValueOnce(linuxDoCloudflareError('仍需验证')).mockResolvedValueOnce(profile);
+    const { hook } = await renderAccountController(overrides);
     await act(async () => {
       void hook.result.current.refreshLinuxDoLevel();
       await Promise.resolve();
@@ -404,17 +391,12 @@ describe('account workflows with canonical identity reconciliation', () => {
 
   it('releases Level state when verification preparation is rejected', async () => {
     const profile = { username: 'alice' } as LinuxDoLevelProfile;
-    const getLevelProfile = jest
-      .fn<ReadGateway['getLinuxDoLevelProfile']>()
-      .mockRejectedValueOnce(linuxDoCloudflareError())
-      .mockResolvedValueOnce(profile);
+    const { getLevelProfile, overrides } = levelChallenge();
+    getLevelProfile.mockResolvedValueOnce(profile);
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => Promise<boolean>>(
       async () => false
     );
-    const { hook } = await renderAccountController({
-      showLinuxDoVerification,
-      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    });
+    const { hook } = await renderAccountController({ ...overrides, showLinuxDoVerification });
 
     let first!: Promise<boolean>;
     await act(async () => {
@@ -517,8 +499,8 @@ describe('account workflows with canonical identity reconciliation', () => {
     const { hook } = await renderAccountController({ reconcileAccountStatus });
 
     await act(async () => {
-      await expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'same' });
-      await expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'same' });
+      await expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: 'same' });
+      await expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: 'same' });
     });
 
     expect(reconcileAccountStatus).toHaveBeenNthCalledWith(1, 'nodeseek');
@@ -533,79 +515,75 @@ describe('account workflows with canonical identity reconciliation', () => {
     const reconcileAccountStatus = jest.fn(async () => changed);
     const { hook } = await renderAccountController({ reconcileAccountStatus });
 
-    await actAndWait(() => expect(hook.result.current.checkNodeSeekAccount()).resolves.toBe(changed));
+    await actAndWait(() => expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toBe(changed));
   });
 
-  it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
+  async function checkWithoutLogout(
+    reconcile: ControllerProps['reconcileAccountStatus'],
+    expectedStatus: 'unknown' | 'anonymous',
+    notice: string
+  ) {
     const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
     const notify = jest.fn();
     const { hook } = await renderAccountController({
       clearLoginState,
       notify,
-      reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(
-        async () => ({
-          status: 'unknown',
-          error: 'network unavailable',
-          errorInfo: { kind: 'ordinary', message: 'network unavailable' }
-        })
-      )
+      reconcileAccountStatus: jest.fn(reconcile)
     });
-
     await actAndWait(() =>
-      expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'unknown' })
+      expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: expectedStatus })
     );
-
-    expect(notify).toHaveBeenCalledWith('network unavailable');
+    expect(notify).toHaveBeenCalledWith(notice);
     expect(clearLoginState).not.toHaveBeenCalled();
+  }
+
+  it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
+    await checkWithoutLogout(
+      async () => ({
+        status: 'unknown',
+        error: 'network unavailable',
+        errorInfo: { kind: 'ordinary', message: 'network unavailable' }
+      }),
+      'unknown',
+      'network unavailable'
+    );
   });
 
   it('reports confirmed anonymous without invoking a logout command during validation', async () => {
-    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
-    const notify = jest.fn();
-    const { hook } = await renderAccountController({
-      clearLoginState,
-      notify,
-      reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(
-        async () => ({
-          status: 'anonymous',
-          session: createTestSiteSession('nodeseek')
-        })
-      )
-    });
-
-    await actAndWait(() =>
-      expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'anonymous' })
+    await checkWithoutLogout(
+      async () => ({ status: 'anonymous', session: createTestSiteSession('nodeseek') }),
+      'anonymous',
+      'NodeSeek当前未登录。'
     );
-
-    expect(notify).toHaveBeenCalledWith('NodeSeek当前未登录。');
-    expect(clearLoginState).not.toHaveBeenCalled();
   });
 
-  it('ignores a stale result after a newer manual check owns the request', async () => {
-    const first = Promise.withResolvers<AccountReconcileResult>();
-    const reconcileAccountStatus = jest
-      .fn<(source: 'nodeseek' | 'yaohuo') => Promise<AccountReconcileResult>>()
-      .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce({ status: 'same', session: loggedInSession });
-    const notify = jest.fn();
-    const { hook } = await renderAccountController({
-      notify,
-      reconcileAccountStatus
-    });
+  it.each(['response', 'error'] as const)(
+    'ignores a late %s after the NodeSeek check has been retired',
+    async (outcome) => {
+      const first = Promise.withResolvers<AccountReconcileResult>();
+      const reconcileAccountStatus = jest
+        .fn<(source: 'nodeseek' | 'yaohuo') => Promise<AccountReconcileResult>>()
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce({ status: 'same', session: loggedInSession });
+      const notify = jest.fn();
+      const { hook } = await renderAccountController({
+        notify,
+        reconcileAccountStatus
+      });
 
-    let oldCheck!: ReturnType<typeof hook.result.current.checkNodeSeekAccount>;
-    await act(async () => {
-      oldCheck = hook.result.current.checkNodeSeekAccount();
-      await Promise.resolve();
-    });
-    await actAndWait(() =>
-      expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'same' })
-    );
-    first.resolve({ status: 'changed', session: loggedInSession });
-    await actAndWait(() => expect(oldCheck).resolves.toMatchObject({ status: 'stale' }));
+      let retired = false;
+      const oldCheck = hook.result.current.checkNodeSeekAccount(() => !retired);
+      retired = true;
+      await actAndWait(() =>
+        expect(hook.result.current.checkNodeSeekAccount(currentCheck)).resolves.toMatchObject({ status: 'same' })
+      );
+      if (outcome === 'response') first.resolve({ status: 'changed', session: loggedInSession });
+      else first.reject(new Error('old failure'));
+      await actAndWait(() => expect(oldCheck).resolves.toMatchObject({ status: 'stale' }));
 
-    expect(notify.mock.calls.filter(([message]) => message === '已确认 NodeSeek当前账号。')).toHaveLength(1);
-  });
+      expect(notify.mock.calls).toEqual([['已确认 NodeSeek当前账号。']]);
+    }
+  );
 
   it('invokes Cookie clearing only from the explicit NodeSeek clear command', async () => {
     const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
@@ -665,7 +643,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     expect(onLoginWebViewFailure).toHaveBeenCalledWith('nodeseek', 3, 'renderer_gone');
 
     await act(async () => {
-      await hook.result.current.checkNodeSeekAccount();
+      await hook.result.current.checkNodeSeekAccount(currentCheck);
       hook.result.current.recordNodeSeekLoginWebViewState('ready', 3);
       hook.result.current.recordNodeSeekLoginWebViewState('error', 3);
     });

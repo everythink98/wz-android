@@ -1,4 +1,9 @@
-import { reconcileNodeSeekStardustStatus, type NodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
+import {
+  nodeSeekStardustStatus,
+  reconcileNodeSeekStardustStatus,
+  type NodeSeekStardustPaymentPage,
+  type NodeSeekStardustStatus
+} from '@/domain/forum/nodeSeekStardust';
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 
 export const UNKNOWN_STARDUST_PAYMENT = '付款结果未知，请打开「付款记录」核对，切勿直接重复付款。';
@@ -29,12 +34,13 @@ type OpenCards = {
 const emptyRecords: PaymentRecords = { status: null };
 const closedPayment: Payment = { phase: 'closed', closed: true };
 
-export function stardustPaymentKey(payer: string | undefined, { receiverMemberId, refId }: NodeSeekStardustReceive) {
-  return JSON.stringify([payer, receiverMemberId.replace(/^0+(?=\d)/, ''), refId]);
-}
-
-export function stardustRecordsKey(scope: string | null, paymentKey: string) {
-  return scope && JSON.stringify([scope, paymentKey]);
+export function stardustTransfer(
+  payer: string | undefined,
+  scope: string | null,
+  { receiverMemberId, refId, oneTime }: NodeSeekStardustReceive
+) {
+  const paymentKey = JSON.stringify([payer, receiverMemberId.replace(/^0+(?=\d)/, ''), refId]);
+  return { paymentKey, recordsKey: scope && JSON.stringify([scope, paymentKey]), payer, oneTime };
 }
 
 export function createStardustPayments() {
@@ -136,50 +142,60 @@ export function createStardustPayments() {
       group.page?.abort();
       group.page = operation;
     },
-    sharePages(key: string, status: NodeSeekStardustStatus) {
-      const group = openCards.get(key);
-      if (!group) return;
-      group.page = undefined;
-      // Keep a successful continuation visible if the newer first page fails. Its read retains ownership.
-      updateRecords(group, { ...group.records, status: reconcileNodeSeekStardustStatus(group.records.status, status) });
-    },
     observePayment(key: string | null) {
       const group = key && openCards.get(key);
       if (group) observe(group, 'payment');
     },
-    reviewed(key: string, review: PaymentReview, status: NodeSeekStardustStatus, recordsKey?: string) {
-      const payment = receipts.get(key);
-      if (
-        payment?.phase !== 'unknown' ||
-        payment.review !== review ||
-        status.pages?.at(-1)?.continuation.kind !== 'end'
-      )
-        return;
+    acceptPages(
+      { paymentKey, recordsKey, payer, oneTime }: ReturnType<typeof stardustTransfer>,
+      pages: readonly NodeSeekStardustPaymentPage[],
+      review?: PaymentReview
+    ) {
       const group = recordsKey && openCards.get(recordsKey);
-      if (group) {
-        group.records.pending?.operation.abort();
-        replaceFirstPage(group, status);
+      if (!group || group.paymentKey !== paymentKey) return;
+      const status = nodeSeekStardustStatus({ pages, currentMemberId: payer, oneTime: review?.oneTime ?? oneTime });
+      if (!review) {
+        group.page = undefined;
+        // Keep a successful continuation visible if the newer first page fails. Its read retains ownership.
+        updateRecords(group, {
+          ...group.records,
+          status: reconcileNodeSeekStardustStatus(group.records.status, status)
+        });
+        return;
       }
-      const closed = receipts.get(key)?.closed || (review.oneTime && status.closed);
-      publish(key, closed ? closedPayment : undefined);
+      const payment = receipts.get(paymentKey);
+      if (payment?.phase !== 'unknown' || payment.review !== review || pages.at(-1)?.continuation.kind !== 'end')
+        return;
+      group.records.pending?.operation.abort();
+      replaceFirstPage(group, status);
+      const closed = receipts.get(paymentKey)?.closed || (review.oneTime && status.closed);
+      publish(paymentKey, closed ? closedPayment : undefined);
     },
-    async pay(key: string, oneTime: boolean, send: () => Promise<PaymentOutcome>, recordsKey?: string | null) {
-      if (receipts.has(key)) return undefined;
-      const origin = recordsKey ? openCards.get(recordsKey) : undefined;
-      const singleUse = oneTime || origin?.evidence === 'one-time';
-      publish(key, { phase: 'paying', closed: false });
-      let outcome: PaymentOutcome | undefined;
-      try {
-        outcome = await send();
-        return outcome;
-      } finally {
-        const group = recordsKey && openCards.get(recordsKey);
-        if (group && outcome === 'submitted') observe(group, 'payment');
-        const closed = Boolean(receipts.get(key)?.closed) || (outcome === 'submitted' && singleUse);
-        if (outcome === 'unknown') publish(key, { phase: 'unknown', closed, review: { oneTime: singleUse } });
-        else publish(key, closed ? closedPayment : undefined);
-        if (recordsKey && outcome && outcome !== 'canceled') void refreshAfterPayment(recordsKey, origin);
-      }
+    paymentCommand(
+      payer: string | undefined,
+      scope: string | null,
+      send: (receive: NodeSeekStardustReceive) => Promise<PaymentOutcome>
+    ) {
+      return async (input: NodeSeekStardustReceive): Promise<PaymentOutcome> => {
+        const receive = { ...input };
+        const { paymentKey: key, recordsKey, oneTime } = stardustTransfer(payer, scope, receive);
+        if (!scope || receipts.has(key)) return 'canceled';
+        const origin = recordsKey ? openCards.get(recordsKey) : undefined;
+        const singleUse = oneTime || origin?.evidence === 'one-time';
+        publish(key, { phase: 'paying', closed: false });
+        let outcome: PaymentOutcome | undefined;
+        try {
+          outcome = await send(receive);
+          return outcome;
+        } finally {
+          const group = recordsKey && openCards.get(recordsKey);
+          if (group && outcome === 'submitted') observe(group, 'payment');
+          const closed = Boolean(receipts.get(key)?.closed) || (outcome === 'submitted' && singleUse);
+          if (outcome === 'unknown') publish(key, { phase: 'unknown', closed, review: { oneTime: singleUse } });
+          else publish(key, closed ? closedPayment : undefined);
+          if (recordsKey && outcome && outcome !== 'canceled') void refreshAfterPayment(recordsKey, origin);
+        }
+      };
     }
   };
 }

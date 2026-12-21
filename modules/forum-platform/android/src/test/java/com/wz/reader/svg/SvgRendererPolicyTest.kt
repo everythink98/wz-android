@@ -5,9 +5,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class SvgRendererPolicyTest {
+  @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
+
   @Test
   fun failedDeletionRetainsOnlyTheUnacceptedFileForRetry() {
     val publication = SvgPosterPublication()
@@ -33,31 +37,23 @@ class SvgRendererPolicyTest {
 
   @Test
   fun lookupPreservesTheRequestedPosterWhenTheDirectoryIsOverBudget() {
-    val directory = java.nio.file.Files.createTempDirectory("svg-cache-test").toFile()
-    try {
-      val requested = directory.resolve("old.png").apply { writeText("fixture"); setLastModified(1L) }
-      repeat(MAX_POSTER_CACHE_FILES) { directory.resolve("new-$it.png").writeText("fixture") }
-      assertTrue(findCachedSvgPoster(requested) { it.isFile })
-      assertEquals(MAX_POSTER_CACHE_FILES, directory.listFiles()!!.size)
-    } finally {
-      directory.deleteRecursively()
-    }
+    val directory = temporary.newFolder("svg-cache-test")
+    val requested = directory.resolve("old.png").apply { writeText("fixture"); setLastModified(1L) }
+    repeat(MAX_POSTER_CACHE_FILES) { directory.resolve("new-$it.png").writeText("fixture") }
+    assertTrue(findCachedSvgPoster(requested) { it.isFile })
+    assertEquals(MAX_POSTER_CACHE_FILES, directory.listFiles()!!.size)
   }
 
   @Test
   fun cacheMissCleansTemporaryFilesWhileLeavingUnrelatedEntriesAlone() {
-    val directory = java.nio.file.Files.createTempDirectory("svg-cache-test").toFile()
-    try {
-      val partial = directory.resolve(".partial.tmp").apply { writeText("incomplete") }
-      val existing = directory.resolve("ready.png").apply { writeText("fixture") }
-      val nested = directory.resolve("nested.tmp").apply { mkdir() }
-      assertFalse(findCachedSvgPoster(directory.resolve("missing.png")) { it.isFile })
-      assertFalse(partial.exists())
-      assertTrue(existing.isFile)
-      assertTrue(nested.isDirectory)
-    } finally {
-      directory.deleteRecursively()
-    }
+    val directory = temporary.newFolder("svg-cache-test")
+    val partial = directory.resolve(".partial.tmp").apply { writeText("incomplete") }
+    val existing = directory.resolve("ready.png").apply { writeText("fixture") }
+    val nested = directory.resolve("nested.tmp").apply { mkdir() }
+    assertFalse(findCachedSvgPoster(directory.resolve("missing.png")) { it.isFile })
+    assertFalse(partial.exists())
+    assertTrue(existing.isFile)
+    assertTrue(nested.isDirectory)
   }
 
   @Test
@@ -66,14 +62,8 @@ class SvgRendererPolicyTest {
     assertThrows(Exception::class.java) {
       validateDecodedSvgSize(ByteArray(MAX_SVG_BYTES + 1))
     }
-    assertThrows(Exception::class.java) {
-      validateSvgCacheKey("")
-    }
-    assertThrows(Exception::class.java) {
-      validateSvgCacheKey("x".repeat(MAX_SVG_CACHE_KEY_CHARS + 1))
-    }
-    assertThrows(Exception::class.java) {
-      validateSvgCacheKey("svg-invalid\u0000key")
+    for (key in listOf("", "x".repeat(MAX_SVG_CACHE_KEY_CHARS + 1), "svg-invalid\u0000key")) {
+      assertThrows(Exception::class.java) { validateSvgCacheKey(key) }
     }
   }
 
@@ -158,14 +148,13 @@ class SvgRendererPolicyTest {
   @Test
   fun rejectsMalformedXmlAndNonSvgRootsBeforeChromiumCanCacheABrokenImage() {
     validateSvgDocument("""<svg xmlns="http://www.w3.org/2000/svg"><g /></svg>""")
-    assertThrows(Exception::class.java) {
-      validateSvgDocument("""<svg><g></svg>""")
-    }
-    assertThrows(Exception::class.java) {
-      validateSvgDocument("""<html><svg /></html>""")
-    }
-    assertThrows(Exception::class.java) {
-      validateSvgDocument("""<!DOCTYPE svg SYSTEM "https://example.com/evil.dtd"><svg />""")
+    val invalidDocuments = listOf(
+      """<svg><g></svg>""",
+      """<html><svg /></html>""",
+      """<!DOCTYPE svg SYSTEM "https://example.com/evil.dtd"><svg />"""
+    )
+    for (document in invalidDocuments) {
+      assertThrows(Exception::class.java) { validateSvgDocument(document) }
     }
   }
 

@@ -1,10 +1,7 @@
 import { verticalPopupPosition } from '@/ui/controls/popupPlacement';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { ViewInstance, ViewStyle } from 'react-native';
-import type { FlashListRef } from '@shopify/flash-list';
-import type { ReplyOrder, SourceErrorInfo } from '@/domain/forum/models';
-import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
-import type { TopicListItem } from './model/topicListModel';
+import type { ReplyOrder } from '@/domain/forum/models';
 
 type MenuState = { phase: 'closed' | 'measuring' | 'open'; placement: ViewStyle };
 const DEFAULT_PLACEMENT: ViewStyle = { position: 'absolute', right: 12, top: 12, minWidth: 104 };
@@ -15,13 +12,7 @@ export function useTopicReplyOrder({
   windowWidth,
   trigger,
   order,
-  changeOrder,
-  listReady,
-  repliesLoading,
-  repliesError,
-  items,
-  list,
-  recordScroll
+  changeOrder
 }: {
   active: boolean;
   windowHeight: number;
@@ -29,22 +20,9 @@ export function useTopicReplyOrder({
   trigger: RefObject<ViewInstance | null>;
   order: ReplyOrder;
   changeOrder: (order: ReplyOrder) => void;
-  listReady: boolean;
-  repliesLoading: boolean;
-  repliesError: SourceErrorInfo | null;
-  items: readonly TopicListItem[];
-  list: RefObject<FlashListRef<TopicListItem> | null>;
-  recordScroll: (
-    reason: NonNullable<DiagnosticFields['scrollReason']>,
-    target: Pick<DiagnosticFields, 'targetIndex' | 'offset'>
-  ) => void;
 }) {
   const current = useRef<MenuState>({ phase: 'closed', placement: DEFAULT_PLACEMENT });
   const [menu, publish] = useState(current.current);
-  const pendingOrderScroll = useRef<ReplyOrder | null>(null);
-  const cancelPendingScroll = useCallback(() => {
-    pendingOrderScroll.current = null;
-  }, []);
   const close = useCallback(() => {
     const next: MenuState = { phase: 'closed', placement: current.current.placement };
     current.current = next;
@@ -82,18 +60,9 @@ export function useTopicReplyOrder({
     (next: ReplyOrder) => {
       close();
       if (next === order) return;
-      pendingOrderScroll.current = next;
       changeOrder(next);
     },
     [changeOrder, close, order]
   );
-  useEffect(() => {
-    if (!active || !listReady || pendingOrderScroll.current !== order || repliesLoading || repliesError) return;
-    pendingOrderScroll.current = null;
-    const index = items.findIndex((item) => item.type === 'reply' || item.type === 'replyStart');
-    if (index < 0) return;
-    recordScroll('reply-order', { targetIndex: index });
-    void list.current?.scrollToIndex({ animated: true, index, viewPosition: 0 });
-  }, [active, items, list, listReady, order, recordScroll, repliesError, repliesLoading]);
-  return { open, close, select, cancelPendingScroll, visible: menu.phase === 'open', placement: menu.placement };
+  return { open, close, select, visible: menu.phase === 'open', placement: menu.placement };
 }

@@ -298,7 +298,7 @@ export async function getNodeSeekFeed(
     category?: string;
     feedFilter?: NodeSeekFeedFilter;
   } = {}
-): Promise<FeedResponse> {
+): Promise<FeedResponse<string>> {
   const requestOptions = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page = options.page || 1;
   const feedFilter = options.feedFilter || (options.category ? 'replyTime' : 'postTime');

@@ -1,7 +1,6 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { temporaryDirectory } from './temporaryDirectory';
 import { XMLParser } from 'fast-xml-parser';
 import { describe, expect, it } from 'vitest';
 
@@ -41,7 +40,6 @@ describe('forum platform Android packaging', () => {
     async (value) => {
       const app = nodeRequire('../../app.json').expo;
       expect(app.plugins).toContain('./plugins/withForumPlatform');
-      expect(app.plugins).not.toContain('./plugins/withAndroidGradleJvmMemory');
       const withForumPlatform = nodeRequire('../../plugins/withForumPlatform');
       const preserved = { type: 'property', key: 'android.useAndroidX', value: 'true' };
       const properties = [preserved, ...(value ? [{ type: 'property', key: 'org.gradle.jvmargs', value }] : [])];
@@ -64,18 +62,14 @@ describe('forum platform Android packaging', () => {
     const withDiagnostics = nodeRequire('../../plugins/withDiagnosticJournal');
     const withPlatform = nodeRequire('../../plugins/withForumPlatform');
     const config = withDiagnostics(withPlatform({ name: 'test', slug: 'test' }));
-    const root = mkdtempSync(join(tmpdir(), 'wz-forum-platform-'));
-    try {
-      const modRequest = { projectRoot: root, platformProjectRoot: root };
-      const modResults = { language: 'groovy', contents: 'android { defaultConfig {} }\ndependencies {}' };
-      const gradle = await config.mods.android.appBuildGradle({ ...config, modRequest, modResults });
-      expect(gradle.modResults.contents).not.toMatch(/^\s*(?:androidTestImplementation|testImplementation)\b/m);
-      await config.mods.android.dangerous({ ...config, modRequest, modResults: {} });
-      const files = readdirSync(root, { recursive: true, encoding: 'utf8' });
-      expect(files.filter((file) => file.endsWith('.kt'))).toEqual([]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const root = temporaryDirectory('wz-forum-platform-');
+    const modRequest = { projectRoot: root, platformProjectRoot: root };
+    const modResults = { language: 'groovy', contents: 'android { defaultConfig {} }\ndependencies {}' };
+    const gradle = await config.mods.android.appBuildGradle({ ...config, modRequest, modResults });
+    expect(gradle.modResults.contents).not.toMatch(/^\s*(?:androidTestImplementation|testImplementation)\b/m);
+    await config.mods.android.dangerous({ ...config, modRequest, modResults: {} });
+    const files = readdirSync(root, { recursive: true, encoding: 'utf8' });
+    expect(files.filter((file) => file.endsWith('.kt'))).toEqual([]);
   });
 
   it('limits consumer warning exclusions to the optional Android APIs', () => {

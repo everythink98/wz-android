@@ -5,20 +5,19 @@ import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import type { ReadGateway } from '@/sources/readGateway';
+import type { SearchReadGateway } from '@/sources/readGateway';
 
 export type SearchRouteRuntimeValue = {
   enabledSources: Source[];
   account: {
     linuxDoVerificationVisible: boolean;
-    readGateway: ReadGateway;
+    readGateway: SearchReadGateway;
     reconcileAccountStatus: (source: SessionSource) => Promise<AccountReconcileResult>;
     requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
-    sessionEpochs: ForumSessionEpochs;
     sessionViewModels: SiteSessionViewModels;
     showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
+    showYaohuoLogin: (message?: string) => void;
+    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;

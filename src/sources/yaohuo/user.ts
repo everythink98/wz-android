@@ -62,10 +62,7 @@ export async function getYaohuoUserDetails(id: string, username: string | undefi
     emptyReplies: parsed.replyCount === 0
   };
   if (!topicsUrl && (topics.length || parsed.topicCount === 0))
-    yaohuoActivity.inlineTopics = copySourceDiagnosticSummary(
-      { topics, hasMoreTopics: false, nextTopicsCursor: null },
-      parsed
-    );
+    yaohuoActivity.inlineTopics = copySourceDiagnosticSummary({ items: topics, nextCursor: null }, parsed);
   return copySourceDiagnosticSummary({ ...details, yaohuoActivity }, parsed);
 }
 
@@ -123,9 +120,8 @@ export async function getYaohuoUserTopics(
   }
   return mergeSourceDiagnosticSummaries(
     {
-      topics: sortTopicsByCreatedAt(topics),
-      hasMoreTopics: scan.kind === 'ready' && Boolean(scan.nextUrl),
-      nextTopicsCursor: scan.kind === 'ready' ? scan.nextUrl || null : null
+      items: sortTopicsByCreatedAt(topics),
+      nextCursor: scan.kind === 'ready' ? scan.nextUrl || null : null
     },
     'html-user',
     evidence,
@@ -144,25 +140,19 @@ export async function getYaohuoUserReplies(
     url = activity.repliesUrl;
     if (!url) {
       if (!activity.emptyReplies) throw new Error('妖火资料页未提供可确认的回复入口');
-      return { replies: [], hasMoreReplies: false, nextRepliesCursor: null };
+      return { items: [], nextCursor: null };
     }
   }
   const page = await readHtml(url, options, matchesActivity);
   if ((yaohuoUserActivityPage(new URL(url))?.page ?? 1) !== (yaohuoUserActivityPage(new URL(page.url))?.page ?? 1)) {
-    return mergeSourceDiagnosticSummaries(
-      { replies: [], hasMoreReplies: false, nextRepliesCursor: null },
-      'html-user',
-      [],
-      { hasRepeatedCursor: true }
-    );
+    return mergeSourceDiagnosticSummaries({ items: [], nextCursor: null }, 'html-user', [], {
+      hasRepeatedCursor: true
+    });
   }
   const replies = parseYaohuoUserRepliesDocument(page.root, {
     id: profile.id,
     username: profile.displayName || profile.username
   });
   const nextUrl = yaohuoUserReplyNextPageUrlFromRoot(page.root, page.url, profile.id, replies.length);
-  return copySourceDiagnosticSummary(
-    { replies, hasMoreReplies: Boolean(nextUrl), nextRepliesCursor: nextUrl || null },
-    replies
-  );
+  return copySourceDiagnosticSummary({ items: replies, nextCursor: nextUrl || null }, replies);
 }

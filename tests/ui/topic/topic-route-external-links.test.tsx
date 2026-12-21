@@ -1,3 +1,5 @@
+import { authenticatedMediaLanes } from '../../helpers/media';
+import { queryPlan, aggregateQueryPlan } from '../../helpers/readPlans';
 import { casePairs } from '../../helpers/casePairs';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { ComponentProps, ReactNode } from 'react';
@@ -17,7 +19,6 @@ import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { useImagePreviewController } from '@/features/topic/media/useImagePreviewController';
-import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { useTopicController } from '@/features/topic/useTopicController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import type { TopicScreen } from '@/features/topic/TopicScreen';
@@ -38,6 +39,7 @@ import { saveImageUriToLibrary } from '@/platform/media/imageSave';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
+import { pressTogether } from './composerEvents';
 import { actRejectAndWait } from '../../helpers/actAndWait';
 import { expectNoCalls } from '../checks';
 import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
@@ -96,6 +98,33 @@ function latestScreen() {
   return props;
 }
 
+// Capture the callback at the same point as the rendered link. A later render can change its owner.
+function captureTopicLink(screen = latestScreen()) {
+  const press = screen.html.htmlRenderersProps.a?.onPress;
+  if (!press) throw new Error('Expected a topic link renderer');
+  type Args = Parameters<typeof press>;
+  return (url: string) => press({ stopPropagation: () => undefined } as Args[0], url, {}, {} as Args[3]);
+}
+
+function renderPacketPage(overrides: Partial<ComponentProps<typeof LinuxDoPacketPage>> = {}) {
+  return render(
+    <LinuxDoPacketPage url="https://hb.lafi.sh/" username="reader" blockMessage="" onClose={jest.fn()} {...overrides} />
+  );
+}
+
+function packetSession(view: Awaited<ReturnType<typeof render>>) {
+  return view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
+}
+
+function replyToPacketProbe(
+  view: Awaited<ReturnType<typeof render>>,
+  data: 'matching' | 'mismatch' | 'http:403',
+  url?: string
+) {
+  const session = packetSession(view);
+  return fireEvent(session, 'message', { nativeEvent: { url: url ?? session.props.source.baseUrl, data } });
+}
+
 function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
   const data = createEmptyReaderData();
   jest.mocked(useTopicSessionController).mockReturnValue({
@@ -116,12 +145,7 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     topicDetail,
     topicError: null,
     topicFavorite: false,
-    topicQueryKey: forumQueryKeys.topic({
-      source: routeTopic.source,
-      topicId: routeTopic.id,
-      scope: initialForumSessionEpochs,
-      readPlanScope: 'authenticated:0'
-    }),
+    topicQueryKey: forumQueryKeys.topic(queryPlan(routeTopic.source, 'topic', 'authenticated:0'), routeTopic.id),
     topicReplies: [],
     wholeTopicRevision: 0
   };
@@ -147,6 +171,7 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
       sessionEpochs: initialForumSessionEpochs,
       sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
       showLinuxDoVerification: jest.fn(),
+      requestYaohuoVerification: jest.fn(() => true),
       showYaohuoLogin: jest.fn()
     },
     appActive: true,
@@ -174,9 +199,25 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     sessionEpochs = initialForumSessionEpochs,
     transportIdentity = 'applied'
   ) => (
-    <ForumSessionEpochProvider sessionEpochs={sessionEpochs} transportIdentity={transportIdentity}>
+    <ForumSessionEpochProvider
+      readLanes={authenticatedMediaLanes}
+      sessionEpochs={sessionEpochs}
+      transportIdentity={transportIdentity}
+    >
       <QueryTestWrapper>
-        <TopicRouteRuntimeProvider value={value}>
+        <TopicRouteRuntimeProvider
+          value={{
+            ...value,
+            account: {
+              ...value.account,
+              readGateway: {
+                ...value.account.readGateway,
+                getReadPlan: (site, operation) =>
+                  queryPlan(site, operation, '', site === 'v2ex' ? 0 : sessionEpochs[site])
+              }
+            }
+          }}
+        >
           <TopicRoute
             navigation={navigation}
             route={{ key: 'topic', name: 'Topic', params: { topic: currentTopic } }}
@@ -206,9 +247,16 @@ async function renderWarmTopic(
   const linking = { addEventListener, getInitialURL: async () => null };
   const Stack = createNativeStackNavigator<RootStackParamList>();
   function WarmTopicNavigator() {
-    const onReady = useAppDeepLinkNavigation(linking);
+    const onReady = useAppDeepLinkNavigation(linking, undefined, {
+      onDiscourseAuthRedirect: () => undefined,
+      onInitialUrlRead: () => undefined
+    });
     return (
-      <ForumSessionEpochProvider sessionEpochs={initialForumSessionEpochs} transportIdentity="default">
+      <ForumSessionEpochProvider
+        readLanes={authenticatedMediaLanes}
+        sessionEpochs={initialForumSessionEpochs}
+        transportIdentity="default"
+      >
         <TopicRouteRuntimeProvider value={runtime}>
           <NavigationContainer ref={navigationRef} onReady={onReady}>
             <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
@@ -244,13 +292,16 @@ it('drops the cached opening, replies and list entry only after a confirmed Yaoh
   const scope = initialForumSessionEpochs;
   const key = controller.topicQueryKey;
   const replies = forumQueryKeys.replies(key, 'oldest', 'authenticated:0', 'visit');
-  const feed = forumQueryKeys.feed({ scope, source: 'all' });
-  const user = forumQueryKeys.userLane(forumQueryKeys.user({ scope, source: 'yaohuo', userId: owner.id }), 'topics');
+  const feed = forumQueryKeys.feed(aggregateQueryPlan('feed'));
+  const user = forumQueryKeys.userLane(
+    forumQueryKeys.user(queryPlan('yaohuo', 'user-profile', '', scope.yaohuo), owner.id),
+    'topics'
+  );
   const other = createTestTopic('nodeseek', opening.id, {});
   appQueryClient.setQueryData(key, opening);
   appQueryClient.setQueryData(replies, { pages: [{ items: [] }], pageParams: [null] });
   appQueryClient.setQueryData(feed, { pages: [{ items: [other, opening] }], pageParams: [1] });
-  appQueryClient.setQueryData(user, { pages: [{ topics: [opening] }], pageParams: [null] });
+  appQueryClient.setQueryData(user, { pages: [{ items: [opening], nextCursor: null }], pageParams: [null] });
   const view = await render(element());
   const [label, kind, query] = topicActions[5];
   const action = parseYaohuoManagementAction('/bbs/book_view_' + kind + '.aspx?' + query, label, managementPage)!;
@@ -262,20 +313,16 @@ it('drops the cached opening, replies and list entry only after a confirmed Yaoh
   expect(appQueryClient.getQueryData(key)).toBeUndefined();
   expect(appQueryClient.getQueryData(replies)).toBeUndefined();
   expect(appQueryClient.getQueryData(feed)).toMatchObject({ pages: [{ items: [other] }] });
-  expect(appQueryClient.getQueryData(user)).toMatchObject({ pages: [{ topics: [] }] });
+  expect(appQueryClient.getQueryData(user)).toMatchObject({ pages: [{ items: [], nextCursor: null }] });
 });
 
 it('keeps a topic image through a proxy change and closes it when the source session changes', async () => {
   const { controller, element, runtime } = setup(detail);
   jest.mocked(useTopicController).mockImplementation(
-    ({ sessionEpochs }) =>
+    ({ readGateway }) =>
       ({
         ...controller,
-        topicQueryKey: forumQueryKeys.topic({
-          source: topic.source,
-          topicId: topic.id,
-          scope: sessionEpochs ?? initialForumSessionEpochs
-        })
+        topicQueryKey: forumQueryKeys.topic(readGateway.getReadPlan(topic.source, 'topic'), topic.id)
       }) as never
   );
   jest
@@ -292,16 +339,7 @@ it('keeps a topic image through a proxy change and closes it when the source ses
         .ImagePreviewModal
     );
   const view = await render(element());
-  const openImage = async (url: string) => {
-    await act(() =>
-      latestScreen().html.htmlRenderersProps.a?.onPress?.(
-        { stopPropagation: jest.fn() } as never,
-        url,
-        {} as never,
-        {} as never
-      )
-    );
-  };
+  const openImage = (url: string) => act(() => captureTopicLink()(url));
   const oldUri = 'https://example.invalid/first-account-picture.png';
   await openImage(oldUri);
   expect(view.getByLabelText('保存图片')).toBeTruthy();
@@ -401,9 +439,8 @@ describe('Topic Route external links', () => {
     const browser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test only'));
     try {
       await render(element());
-      const link = latestScreen().html.htmlRenderersProps.a?.onPress;
-      const press = (url: string) =>
-        act(async () => link?.({ stopPropagation: jest.fn() } as never, url, {} as never, {} as never));
+      const link = captureTopicLink();
+      const press = (url: string) => act(async () => link(url));
       await press('https://ldcstore.com/product/8721?from=post');
       expect(navigation.push).toHaveBeenCalledWith('LinuxDoStore', { kind: 'product', productId: '8721' });
       expect(browser).not.toHaveBeenCalled();
@@ -420,27 +457,16 @@ describe('Topic Route external links', () => {
     const routeTopic = { ...topic, source: 'linuxdo' as const, url: 'https://linux.do/t/42' };
     const { element } = setup(null, routeTopic);
     const view = await render(element());
-    const link = latestScreen().html.htmlRenderersProps.a?.onPress;
-    await act(async () =>
-      link?.({ stopPropagation: jest.fn() } as never, 'https://hb.lafi.sh/', {} as never, {} as never)
-    );
+    const link = captureTopicLink();
+    await act(async () => link('https://hb.lafi.sh/'));
     expect(view.getByText('红包站')).toBeTruthy();
-    await fireEvent(view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }), 'message', {
-      nativeEvent: {
-        url: view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }).props.source.baseUrl,
-        data: 'mismatch'
-      }
-    });
+    await replyToPacketProbe(view, 'mismatch');
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByLabelText('关闭'));
     expect(view.queryByText('红包站')).toBeNull();
     expect(latestScreen().active).toBe(true);
-    await act(async () =>
-      link?.({ stopPropagation: jest.fn() } as never, 'https://hb.lafi.sh/', {} as never, {} as never)
-    );
-    await fireEvent(view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }), 'message', {
-      nativeEvent: { url: 'https://hb.lafi.sh', data: 'matching' }
-    });
+    await act(async () => link('https://hb.lafi.sh/'));
+    await replyToPacketProbe(view, 'matching', 'https://hb.lafi.sh');
     expect(view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toHaveProp('source', {
       uri: 'https://hb.lafi.sh/'
     });
@@ -470,12 +496,9 @@ describe('Topic Route external links', () => {
     const browsers = view.getAllByTestId('linuxdo-packet-cover').map((browser) => browser.props.postMessageMock);
     const initialRenders = mockTopicScreen.mock.calls.length;
     for (const [index, page] of pages.entries()) {
-      const link = latestScreen().html.htmlRenderersProps.a?.onPress;
-      await act(async () =>
-        link?.({ stopPropagation: jest.fn() } as never, `${page}/?from=topic`, {} as never, {} as never)
-      );
-      const session = view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
-      await fireEvent(session, 'message', { nativeEvent: { url: session.props.source.baseUrl, data: 'matching' } });
+      const link = captureTopicLink();
+      await act(async () => link(`${page}/?from=topic`));
+      await replyToPacketProbe(view, 'matching');
       await fireEvent.press(view.getByLabelText('关闭'));
       expect(browsers.map((postMessage) => postMessage.mock.calls)).toEqual(
         index === 0 ? [[['refresh']], []] : [[['refresh']], [['refresh']]]
@@ -491,16 +514,13 @@ describe('Topic Route external links', () => {
   });
 
   it('preserves the topic behind account checks and offers a retry when the site refuses the check', async () => {
-    const view = await render(
-      <LinuxDoPacketPage url="https://hb.lafi.sh/" username="reader" blockMessage="" onClose={jest.fn()} />
-    );
-    const session = view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
-    expect(session.props.containerStyle).toMatchObject({ opacity: 0 });
-    await fireEvent(session, 'message', { nativeEvent: { url: session.props.source.baseUrl, data: 'http:403' } });
+    const view = await renderPacketPage();
+    expect(packetSession(view).props.containerStyle).toMatchObject({ opacity: 0 });
+    await replyToPacketProbe(view, 'http:403');
     expect(view.getByText(/账号核对失败（HTTP 403）/)).toBeTruthy();
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '重新加载' }));
-    expect(view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true })).toBeTruthy();
+    expect(packetSession(view)).toBeTruthy();
   });
 
   it('keeps the previous packet account hidden when a user cancels reconnecting', async () => {
@@ -522,28 +542,10 @@ describe('Topic Route external links', () => {
     const beginAuthorization = jest
       .fn<() => typeof authorization | null>(() => null)
       .mockReturnValueOnce(authorization);
-    const view = await render(
-      <LinuxDoPacketPage
-        url="https://hb.lafi.sh/"
-        username="reader"
-        blockMessage=""
-        onClose={jest.fn()}
-        getUserAgent={() => 'Forum browser'}
-        beginAuthorization={beginAuthorization}
-      />
-    );
-    await fireEvent(view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }), 'message', {
-      nativeEvent: {
-        url: view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }).props.source.baseUrl,
-        data: 'mismatch'
-      }
-    });
+    const view = await renderPacketPage({ getUserAgent: () => 'Forum browser', beginAuthorization });
+    await replyToPacketProbe(view, 'mismatch');
     const connect = view.getByLabelText('连接当前账号');
-    await act(async () => {
-      const first = fireEvent.press(connect);
-      const second = fireEvent.press(connect);
-      await Promise.all([first, second]);
-    });
+    await pressTogether(connect, connect);
     expect(beginAuthorization).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
     await act(async () => preparation.resolve());
@@ -572,17 +574,8 @@ describe('Topic Route external links', () => {
         observeMount: jest.fn(),
         close
       }));
-      const view = await render(
-        <LinuxDoPacketPage
-          url="https://hb.lafi.sh/"
-          username="reader"
-          blockMessage=""
-          onClose={jest.fn()}
-          beginAuthorization={beginAuthorization}
-        />
-      );
-      const probe = view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
-      await fireEvent(probe, 'message', { nativeEvent: { url: probe.props.source.baseUrl, data: 'mismatch' } });
+      const view = await renderPacketPage({ beginAuthorization });
+      await replyToPacketProbe(view, 'mismatch');
       await fireEvent.press(view.getByLabelText('连接当前账号'));
       const connection = view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true });
       await act(async () =>
@@ -606,19 +599,11 @@ describe('Topic Route external links', () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
     try {
       const view = await render(element());
-      const screen = mockTopicScreen.mock.calls.at(-1)?.[0] as {
-        chrome: { openOriginal: (url: string) => void };
-        html: ReturnType<typeof useHtmlRenderingController>;
-      };
+      const screen = latestScreen();
       const [nativeFrame] = view.container.queryAll((node) => node.props.accessibilityElementsHidden === false);
       expect(nativeFrame.props.collapsable).toBe(false);
 
-      screen.html.htmlRenderersProps.a?.onPress?.(
-        { stopPropagation: jest.fn() } as never,
-        'https://example.com/help',
-        {} as never,
-        {} as never
-      );
+      captureTopicLink(screen)('https://example.com/help');
       await waitFor(() => expect(notify).toHaveBeenCalledWith('custom tab unavailable'));
 
       screen.chrome.openOriginal(topic.url);
@@ -628,10 +613,7 @@ describe('Topic Route external links', () => {
       expect(openURL).toHaveBeenCalledWith(topic.url);
 
       await view.rerender(element({ ...runtime, appActive: false }));
-      const backgroundedScreen = mockTopicScreen.mock.calls.at(-1)?.[0] as {
-        active: boolean;
-        composerRouteFocused: boolean;
-      };
+      const backgroundedScreen = latestScreen();
       expect(backgroundedScreen.active).toBe(false);
       expect(backgroundedScreen.composerRouteFocused).toBe(true);
       expect(view.container.queryAll((node) => node.props.accessibilityElementsHidden === true)).toEqual([nativeFrame]);

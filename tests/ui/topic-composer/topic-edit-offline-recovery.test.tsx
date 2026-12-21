@@ -1,8 +1,8 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { focusManager } from '@tanstack/react-query';
 import { useLayoutEffect, useState } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import type { DatabaseSync } from 'node:sqlite';
+import { mockDatabases } from './composerSqlite';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
 import { YaohuoEditPasswordRequired } from '@/domain/forum/yaohuoTopicManagement';
@@ -68,7 +68,6 @@ jest.mock('react-native-reanimated', () => {
   };
 });
 
-const mockDatabases = new Map<string, DatabaseSync>();
 const mockExistingFiles = new Set<string>();
 let mockDraftWriteCount = 0;
 let mockDraftWriteGate: Promise<void> | undefined;
@@ -91,27 +90,20 @@ jest.mock('expo-file-system', () => {
   return { Directory, File, Paths: { document: 'file:///private', cache: 'file:///cache' } };
 });
 
-jest.mock('expo-sqlite', () => ({
-  openDatabaseAsync: (name: string) =>
-    require('../../helpers/fileBackedSqlite')
-      .createMemorySqliteMock({
-        sharedByName: mockDatabases,
-        getHooks: () => ({
-          beforeStatement: async (sql: string, operation: string) => {
-            if (operation === 'run' && /INSERT INTO topic_drafts|UPDATE topic_drafts/i.test(sql)) {
-              mockDraftWriteCount += 1;
-              if (mockDraftWriteGate) await mockDraftWriteGate;
-            }
-            if (operation === 'get' && mockSqlReadFailure && sql.includes(mockSqlReadFailure)) {
-              mockSqlReadFailure = '';
-              throw new Error('storage read unavailable');
-            }
-          },
-          onClose: () => undefined
-        })
-      })
-      .openDatabaseAsync(name)
-}));
+jest.mock('expo-sqlite', () =>
+  require('./composerSqlite').composerSqlite({
+    beforeStatement: async (sql: string, operation: string) => {
+      if (operation === 'run' && /INSERT INTO topic_drafts|UPDATE topic_drafts/i.test(sql)) {
+        mockDraftWriteCount += 1;
+        if (mockDraftWriteGate) await mockDraftWriteGate;
+      }
+      if (operation === 'get' && mockSqlReadFailure && sql.includes(mockSqlReadFailure)) {
+        mockSqlReadFailure = '';
+        throw new Error('storage read unavailable');
+      }
+    }
+  })
+);
 
 let sequence = 0;
 const nextAccountId = (base = 70000) => String(base + ++sequence);
@@ -123,19 +115,25 @@ function ComposerTestHost({
   intent,
   active = true,
   onPosted = jest.fn(),
-  onAccepted = jest.fn(),
-  onEdited = jest.fn(),
+  closeEditor = jest.fn(),
   onController
 }: {
   runtime: TopicComposerRouteRuntimeValue;
   intent: TopicComposerIntent;
   active?: boolean;
   onPosted?: () => void;
-  onAccepted?: () => void;
-  onEdited?: (source: TopicCreationSource, topicId: string) => void;
+  closeEditor?: () => void;
   onController: (controller: Controller) => void;
 }) {
-  const controller = useTopicComposerController({ runtime, intent, active, onPosted, onAccepted, onEdited });
+  const controller = useTopicComposerController({
+    runtime,
+    intent,
+    active,
+    isRouteFocused: () => active,
+    onPosted,
+    refreshSavedTopic: jest.fn(),
+    closeEditor
+  });
   useLayoutEffect(() => {
     onController(controller);
   });
@@ -165,10 +163,18 @@ function ComposerTestHost({
   );
 }
 
+function mountEdit(
+  runtime: TopicComposerRouteRuntimeValue,
+  source: TopicCreationSource = 'nodeseek',
+  closeEditor?: Parameters<typeof mountPage>[2]
+) {
+  return mountPage({ kind: 'edit', source, topicId: '123' }, runtime, closeEditor);
+}
+
 async function mountPage(
   intent: TopicComposerIntent,
   runtime: TopicComposerRouteRuntimeValue,
-  onEdited?: (source: TopicCreationSource, topicId: string) => void
+  closeEditor?: () => void
 ) {
   let controller!: Controller;
   const renderElement = (nextRuntime: TopicComposerRouteRuntimeValue, active = true) => (
@@ -176,7 +182,7 @@ async function mountPage(
       runtime={nextRuntime}
       intent={{ ...intent }}
       active={active}
-      onEdited={onEdited}
+      closeEditor={closeEditor}
       onController={(value) => {
         controller = value;
       }}
@@ -188,6 +194,7 @@ async function mountPage(
     get controller() {
       return controller;
     },
+    retryRules: () => fireEvent.press(view.getByRole('button', { name: '重试加载规则' })),
     rerender: (nextRuntime = runtime, active = true) => view.rerender(renderElement(nextRuntime, active)),
     attachBridge: async (options?: { deferReady?: boolean }) =>
       attachWebViewBridge(await view.findByTestId('structured-composer-webview'), options),
@@ -346,30 +353,23 @@ function flushAfterAutosave(controller: Controller) {
   });
 }
 
-async function seedOlderUntouchedEditDraft({
-  source = 'nodeseek',
-  accountId,
-  topicId = '123',
-  title = '旧标题',
-  body = '旧草稿正文'
-}: {
-  source?: TopicCreationSource;
-  accountId: string;
-  topicId?: string;
-  title?: string;
-  body?: string;
-}) {
+function readEditContext(source: TopicCreationSource, identityKey: string, fetcher: Fetcher) {
+  return loadTopicEditContextForSource({ source, identityKey, topicId: '123', userAgent: 'fixture', fetcher });
+}
+
+async function seedOlderUntouchedEditDraft(
+  accountId: string,
+  {
+    source = 'nodeseek',
+    title = '旧标题',
+    body = '旧草稿正文'
+  }: { source?: TopicCreationSource; title?: string; body?: string } = {}
+) {
   const transport = createTopicEditTransport(source, accountId);
   transport.state.title = title;
   transport.state.body = body;
   const identity = `${source}:${accountId}`;
-  const editContext = await loadTopicEditContextForSource({
-    source,
-    identityKey: identity,
-    topicId,
-    userAgent: 'fixture',
-    fetcher: transport.fetcher
-  });
+  const editContext = await readEditContext(source, identity, transport.fetcher);
   const olderDraft = draftFromTopicEdit(editContext);
   expect(olderDraft.revision).toBe(0);
   expect(await saveTopicDraft(olderDraft)).toBe(true);
@@ -383,13 +383,7 @@ async function seedEditedLocalDraft(
   overrides: { title?: string; body?: string },
   attachmentId?: string
 ) {
-  const ctx = await loadTopicEditContextForSource({
-    source,
-    identityKey: identity,
-    topicId: '123',
-    userAgent: 'fixture',
-    fetcher: transport.fetcher
-  });
+  const ctx = await readEditContext(source, identity, transport.fetcher);
   const base = draftFromTopicEdit(ctx);
   const file = attachmentId ? draftAttachment(base, attachmentId) : undefined;
   const draft: TopicDraft = {
@@ -407,7 +401,7 @@ async function openChallengedEditPage(source: TopicCreationSource, accountId = n
   const transport = createTopicEditTransport(source, accountId);
   const fetcher = jest.fn<Fetcher>(transport.fetcher).mockResolvedValueOnce(challengeResponse());
   const runtime = createComposerRuntime({ accountId, fetcher });
-  const page = await mountPage({ kind: 'edit', source, topicId: '123' }, runtime);
+  const page = await mountEdit(runtime, source);
   return { accountId, transport, fetcher, runtime, page };
 }
 
@@ -420,7 +414,7 @@ async function openOfflineEdit({
   offlineError = '网络连接失败',
   beforeMount,
   fetcher: wrapFetcher,
-  getTopicEditContext,
+  pauseRetry,
   waitForError = true
 }: {
   source?: TopicCreationSource;
@@ -431,15 +425,11 @@ async function openOfflineEdit({
   offlineError?: string;
   beforeMount?: (seeded: Awaited<ReturnType<typeof seedOlderUntouchedEditDraft>>) => Promise<void> | void;
   fetcher?: (base: Fetcher, isOffline: () => boolean) => Fetcher;
-  getTopicEditContext?: (
-    options: Parameters<TopicComposerRouteRuntimeValue['getTopicEditContext']>[0],
-    fetcher: Fetcher,
-    isOffline: () => boolean
-  ) => ReturnType<TopicComposerRouteRuntimeValue['getTopicEditContext']>;
+  pauseRetry?: () => Promise<TopicEditContext | void>;
   waitForError?: boolean;
 } = {}) {
   const accountId = nextAccountId();
-  const seeded = await seedOlderUntouchedEditDraft({ source, accountId, title, body });
+  const seeded = await seedOlderUntouchedEditDraft(accountId, { source, title, body });
   if (beforeMount) await beforeMount(seeded);
   if (remoteTitle !== undefined) seeded.transport.state.title = remoteTitle;
   seeded.transport.state.body = remoteBody;
@@ -449,14 +439,16 @@ async function openOfflineEdit({
     return seeded.transport.fetcher(url, init);
   };
   const fetcher = wrapFetcher ? wrapFetcher(baseFetcher, () => offline) : baseFetcher;
-  const runtime = createComposerRuntime({
-    accountId,
-    fetcher,
-    ...(getTopicEditContext
-      ? { getTopicEditContext: (options) => getTopicEditContext(options, fetcher, () => offline) }
-      : {})
-  });
-  const page = await mountPage({ kind: 'edit', source, topicId: '123' }, runtime);
+  const runtime = createComposerRuntime({ accountId, fetcher });
+  if (pauseRetry) {
+    const read = runtime.getTopicEditContext;
+    const online = jest.fn(read).mockImplementationOnce(async (options) => (await pauseRetry()) ?? read(options));
+    runtime.getTopicEditContext = async (options) => {
+      if (offline) throw new Error(offlineError);
+      return online(options);
+    };
+  }
+  const page = await mountEdit(runtime, source);
   if (waitForError) {
     await waitFor(() => expect(page.controller.loading).toBe(false));
     await waitFor(() => expect(page.controller.contextError).toContain(offlineError));
@@ -472,23 +464,17 @@ async function openOfflineEdit({
   };
 }
 
-async function renderPendingEditRetry(updatedTitle?: string) {
+async function renderPendingEditRetry(options: Parameters<typeof openOfflineEdit>[0]) {
   const retryStarted = Promise.withResolvers<void>();
-  const releaseRetry = Promise.withResolvers<void>();
-  let holdRetry = false;
-  const { page, transport, identity, olderDraft, setOffline } = await openOfflineEdit({
-    title: '旧草稿标题',
-    remoteTitle: updatedTitle,
-    getTopicEditContext: async (options, fetcher, isOffline) => {
-      if (isOffline()) throw new Error('网络连接失败');
-      if (holdRetry) {
-        holdRetry = false;
-        retryStarted.resolve();
-        await releaseRetry.promise;
-      }
-      return loadTopicEditContextForSource({ ...options, fetcher });
+  const releaseRetry = Promise.withResolvers<TopicEditContext | void>();
+  const session = await openOfflineEdit({
+    ...options,
+    pauseRetry: () => {
+      retryStarted.resolve();
+      return releaseRetry.promise;
     }
   });
+  const { page } = session;
   const dispose = async () => {
     releaseRetry.resolve();
     await page.unmount();
@@ -496,24 +482,21 @@ async function renderPendingEditRetry(updatedTitle?: string) {
   try {
     const bridge = await page.attachBridge();
     bridge.clearMessages();
-    setOffline(false);
-    holdRetry = true;
+    session.setOffline(false);
     await act(() => {
       page.controller.reloadContext();
     });
     await retryStarted.promise;
-    return {
-      view: page.view,
-      transport,
-      identity,
-      olderDraft,
-      bridge,
-      releaseRetry,
-      dispose,
-      get controller() {
-        return page.controller;
-      }
-    };
+    async function expectConflict(body: string, message = '原站内容已更新') {
+      await act(async () => releaseRetry.resolve());
+      await waitFor(() => expect(page.controller.editContext?.original.body).toBe('原站更新后的正文'));
+      expect(page.controller.draft?.body).toBe(body);
+      expect(page.controller.saveStatus).not.toBe('已载入原站最新内容');
+      expect(page.controller.error).toContain(message);
+      expect(bridge.state.markdown).toBe(body);
+      expect(hasInitMarkdown(bridge, '原站更新后的正文')).toBe(false);
+    }
+    return { ...session, bridge, releaseRetry, expectConflict, dispose };
   } catch (error) {
     await dispose();
     throw error;
@@ -524,12 +507,38 @@ async function withPendingEditRetry(
   run: (retry: Awaited<ReturnType<typeof renderPendingEditRetry>>) => Promise<void>,
   updatedTitle?: string
 ) {
-  const retry = await renderPendingEditRetry(updatedTitle);
+  const retry = await renderPendingEditRetry({ title: '旧草稿标题', remoteTitle: updatedTitle });
   try {
     await run(retry);
   } finally {
     await retry.dispose();
   }
+}
+const timeoutReceipts = [
+  { status: 200, receipt: { error: 'upstream timeout' } },
+  { status: 200, receipt: { errors: ['upstream timeout'] } },
+  { status: 499, receipt: { error: 'upstream timeout' } }
+];
+
+async function openLinuxDoEdit() {
+  const { transport, identity, runtime } = createEditSession('linuxdo');
+  const closeEditor = jest.fn();
+  const page = await mountEdit(runtime, 'linuxdo', closeEditor);
+  await waitFor(() => expect(page.controller.editContext).not.toBeNull());
+  const bridge = await page.attachBridge();
+  const submit = () => actAndWait(() => page.controller.submit());
+  async function checkResubmission(expectedDraft: object, paths: string[], status: 'unknown' | 'rejected' = 'unknown') {
+    const draftId = page.controller.draft!.id;
+    await submit();
+    expect(await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123')).toMatchObject({ draftId, status });
+    expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({ id: draftId, ...expectedDraft });
+    expect(closeEditor).not.toHaveBeenCalled();
+    if (status === 'unknown') expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    await submit();
+    expect(closeEditor).not.toHaveBeenCalled();
+    expect(transport.writes().map(({ path }) => path)).toEqual(paths);
+  }
+  return { transport, identity, runtime, closeEditor, page, bridge, submit, checkResubmission };
 }
 
 beforeEach(async () => {
@@ -546,11 +555,47 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-afterAll(() => {
-  mockDatabases.forEach((db) => db.close());
-});
-
 describe('H12 offline untouched edit recovery & refocus receipt settlement', () => {
+  it.each(['switch', 'discard', 'account'] as const)(
+    'keeps a queued title edit out of the replacement draft after %s (WRITE-07)',
+    async (action) => {
+      const fetcher = createTopicProofTransport('success').fetcher;
+      const runtime = createComposerRuntime({ accountId: nextAccountId(), fetcher });
+      const page = await mountPage({ kind: 'create', initialSource: 'nodeseek' }, runtime);
+      try {
+        await page.attachBridge();
+        const original = page.controller.draft!;
+        const title = () => page.view.getByLabelText('帖子标题');
+        const previousInput = title().props.onChangeText;
+        if (action === 'switch') await actAndWait(() => page.controller.switchSource('linuxdo'));
+        if (action === 'discard') {
+          mockAlertPress((buttons) => buttons.at(-1));
+          await actAndWait(() => page.controller.discard());
+        }
+        if (action === 'account') {
+          await page.rerender(
+            createComposerRuntime({
+              accountId: nextAccountId(),
+              fetcher,
+              sessionEpochs: { ...runtime.sessionEpochs, nodeseek: runtime.sessionEpochs.nodeseek + 1 }
+            })
+          );
+        }
+        await waitFor(() => expect(page.controller.loading).toBe(false));
+        const next = page.controller.draft!;
+        expect(next.id).not.toBe(original.id);
+        if (action === 'account') expect(next.identityKey).not.toBe(original.identityKey);
+        await page.attachBridge();
+        await fireEvent.changeText(title(), '新草稿标题');
+        await act(() => previousInput('旧草稿的末次输入'));
+        await actAndWait(() => page.controller.flush());
+        expect((await loadTopicDraft(next.source, next.identityKey))?.title).toBe('新草稿标题');
+      } finally {
+        await page.unmount();
+      }
+    }
+  );
+
   it.each(['leave', 'switch', 'discard', 'retry'] as const)(
     'offers confirmed draft recovery for %s when the topic WebView never becomes ready',
     async (action) => {
@@ -562,42 +607,30 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       await page.view.findByTestId('structured-composer-webview');
       const original = page.controller.draft!.id;
       await act(() => page.controller.change((draft) => ({ ...draft, title: '已经确认的标题' })));
-      if (action !== 'discard') jest.useFakeTimers();
+      if (action === 'discard') {
+        await actAndWait(() => page.controller.discard());
+        expect(page.controller.draft?.id).not.toBe(original);
+        return;
+      }
+
+      jest.useFakeTimers();
       try {
-        if (action === 'leave') {
-          let left = false;
-          await act(async () => {
-            const leaving = page.controller.leave();
-            await jest.advanceTimersByTimeAsync(1500);
-            left = await leaving;
-          });
-          expect(left).toBe(true);
-        } else if (action === 'switch') {
-          await act(async () => {
-            const switching = page.controller.switchSource('linuxdo');
-            await jest.advanceTimersByTimeAsync(1500);
-            await switching;
-          });
-          expect(page.controller.source).toBe('linuxdo');
-        } else if (action === 'discard') {
-          await actAndWait(() => page.controller.discard());
-          expect(page.controller.draft?.id).not.toBe(original);
-        } else {
-          await act(async () => {
-            const retrying = page.controller.retryDraft();
-            await jest.advanceTimersByTimeAsync(1500);
-            await retrying;
-          });
-          await actAndWait(() => jest.advanceTimersByTimeAsync(2000));
-        }
+        const result = await act(async () => {
+          const { leave, switchSource, retryDraft } = page.controller;
+          const pending = { leave, switch: () => switchSource('linuxdo'), retry: retryDraft }[action]();
+          await jest.advanceTimersByTimeAsync(1500);
+          return pending;
+        });
+        if (action === 'leave') expect(result).toBe(true);
+        if (action === 'switch') expect(page.controller.source).toBe('linuxdo');
+        if (action === 'retry') await actAndWait(() => jest.advanceTimersByTimeAsync(2000));
       } finally {
-        if (action !== 'discard') jest.useRealTimers();
+        jest.useRealTimers();
       }
       if (action === 'retry') {
         await waitFor(() => expect(page.controller.saveStatus).toBe('已恢复本机草稿'));
       }
-      if (action !== 'discard')
-        expect((await loadTopicDraft('nodeseek', `nodeseek:${accountId}`))?.title).toBe('已经确认的标题');
+      expect((await loadTopicDraft('nodeseek', `nodeseek:${accountId}`))?.title).toBe('已经确认的标题');
     }
   );
 
@@ -652,7 +685,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         new YaohuoEditPasswordRequired({ mode: 'edit', categoryId: '213', topicId: '123', page: '1' })
       )
       .mockImplementation(read);
-    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    const page = await mountEdit(runtime, 'yaohuo');
     await waitFor(() => expect(page.controller.editPasswordPage?.topicId).toBe('123'));
     expect(page.controller.draft?.body).toBe(draft.body);
     await act(() => page.controller.dismissEditPassword?.());
@@ -668,7 +701,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const { runtime, transport, identity } = createEditSession('yaohuo');
     const { draft } = await seedEditedLocalDraft('yaohuo', transport, identity, { body: '保留我的编辑内容' });
     writeAttemptRow({ ...unknownEditAttempt('yh-unknown-edit', identity, draft.id), source: 'yaohuo' });
-    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    const page = await mountEdit(runtime, 'yaohuo');
     await waitFor(() => expect(page.controller.editContext).not.toBeNull());
     await page.attachBridge();
     expect(page.view.queryByRole('button', { name: '到原站核对' })).toBeNull();
@@ -693,7 +726,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       return transport.fetcher(url, init);
     });
     const runtime = createComposerRuntime({ accountId, fetcher });
-    const page = await mountPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, runtime);
+    const page = await mountEdit(runtime, 'yaohuo');
     await waitFor(() =>
       expect(page.controller.editPasswordPage).toMatchObject({ mode: 'edit', topicId: '123', categoryId: '213' })
     );
@@ -819,7 +852,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const oldEpoch = bridge.state.documentEpoch;
     mockDraftWriteCount = 0;
     setOffline(false);
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
+    await page.retryRules();
     await waitFor(() => expect(page.controller.replacementDocument?.draft.body).toBe('原站更新后的正文'));
 
     await bridge.emitReady(oldEpoch);
@@ -841,18 +874,30 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     expect(transport.writes()).toHaveLength(0);
   });
 
-  it('loads remote body and new document epoch into the mounted WebView editor before lifting readOnly, with 0 extra SQLite writes', async () => {
-    const { page, transport, identity, olderDraft, setOffline } = await openOfflineEdit({
+  it.each([
+    {
       title: '旧草稿标题',
-      remoteTitle: '原站更新标题'
-    });
-
-    expect(page.controller.draft).toMatchObject({
-      id: olderDraft.id,
-      revision: 0,
-      title: '旧草稿标题',
-      body: '旧草稿正文'
-    });
+      body: '旧草稿正文',
+      remoteTitle: '原站更新标题',
+      remoteBody: '原站更新后的正文',
+      source: 'nodeseek',
+      description:
+        'loads remote body and new document epoch into the mounted WebView editor before lifting readOnly, with 0 extra SQLite writes'
+    },
+    {
+      source: 'yaohuo',
+      title: '妖火旧标题',
+      body: '妖火旧草稿正文',
+      remoteTitle: '妖火原站新标题',
+      remoteBody: '妖火原站新正文',
+      description: 'loads remote body into the Yaohuo UBB editor after offline retry with 0 extra SQLite writes'
+    }
+  ] as const)('$description', async (scenario) => {
+    const { source, title, body, remoteTitle, remoteBody } = scenario;
+    const { page, transport, identity, olderDraft, setOffline } = await openOfflineEdit(scenario);
+    const original = { title: remoteTitle, body: remoteBody };
+    const local = { id: olderDraft.id, revision: 0, title, body };
+    expect(page.controller.draft).toMatchObject(local);
     expect(page.controller.saveStatus).toBe('已恢复本机草稿');
     expect(page.view.getByLabelText('帖子标题').props.editable).toBe(false);
     expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
@@ -862,27 +907,26 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       type: 'INIT',
       payload: expect.objectContaining({
         documentEpoch: 0,
-        markdown: '旧草稿正文',
+        markdown: body,
         readOnly: true
       })
     });
     const bridge = await attachWebViewBridge(webView);
+    expect(bridge.state).toMatchObject({ markdown: body, readOnly: true });
     bridge.clearMessages();
     mockDraftWriteCount = 0;
 
     setOffline(false);
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
+    await page.retryRules();
 
-    await waitFor(() => expect(page.controller.editContext?.original.body).toBe('原站更新后的正文'));
+    await waitFor(() => expect(page.controller.editContext?.original.body).toBe(remoteBody));
     await waitFor(() => expect(page.controller.saveStatus).toBe('已载入原站最新内容'));
 
     // Mounted WebView instance is reused (no remount) and receives INIT with new remote body & incremented documentEpoch BEFORE readOnly lifts.
     expect(page.view.getByTestId('structured-composer-webview')).toBe(webView);
     const initIndex = bridge.state.messages.findIndex(
       (message) =>
-        message.type === 'INIT' &&
-        message.payload?.documentEpoch === 1 &&
-        message.payload?.markdown === '原站更新后的正文'
+        message.type === 'INIT' && message.payload?.documentEpoch === 1 && message.payload?.markdown === remoteBody
     );
     const unlockIndex = bridge.state.messages.findIndex(
       (message) => message.type === 'SET_READ_ONLY' && message.payload?.readOnly === false
@@ -891,30 +935,25 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     expect(unlockIndex).toBeGreaterThan(initIndex);
     expect(bridge.state).toMatchObject({
       documentEpoch: 1,
-      markdown: '原站更新后的正文',
+      markdown: remoteBody,
       readOnly: false
     });
 
     expect(page.controller.draft).toMatchObject({
       id: olderDraft.id,
       revision: 0,
-      title: '原站更新标题',
-      body: '原站更新后的正文',
+      ...original,
       attachments: [],
-      edit: { original: { title: '原站更新标题', body: '原站更新后的正文' } }
+      edit: { original }
     });
-    expect(page.view.getByLabelText('帖子标题').props.value).toBe('原站更新标题');
+    expect(page.view.getByLabelText('帖子标题').props.value).toBe(remoteTitle);
     expect(page.view.getByLabelText('帖子标题').props.editable).toBe(true);
 
     // Remote-initialized content must NOT trigger any SQLite write through autosave or flush.
     await flushAfterAutosave(page.controller);
     expect(mockDraftWriteCount).toBe(0);
     expect(page.controller.saveStatus).toBe('已载入原站最新内容');
-    expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
-      id: olderDraft.id,
-      revision: 0,
-      body: '旧草稿正文'
-    });
+    expect(await loadTopicDraft(source, identity, 'edit:123')).toMatchObject(local);
     expect(transport.writes()).toHaveLength(0);
   });
 
@@ -968,7 +1007,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
   it('restores the newer SQLite draft when another page saves during the initial online read', async () => {
     const accountId = nextAccountId();
-    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({ accountId });
+    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft(accountId);
     transport.state.body = '原站的新正文';
     const readerStarted = Promise.withResolvers<void>();
     const releaseReader = Promise.withResolvers<void>();
@@ -982,7 +1021,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         return editing;
       }
     });
-    const page = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime);
+    const page = await mountEdit(runtime);
     try {
       await readerStarted.promise;
       const newerDraft: TopicDraft = {
@@ -1012,88 +1051,30 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   });
 
   it('retains user input and routes through conflict flow when user edits while offline retry is in flight', async () =>
-    withPendingEditRetry(async (retry) => {
-      const { transport, identity, olderDraft, bridge, releaseRetry, view } = retry;
+    withPendingEditRetry(async ({ page, transport, identity, olderDraft, expectConflict }) => {
+      const input = { title: '重试期间输入的标题', body: '重试期间输入的正文' };
       await act(() => {
-        retry.controller.change((draft) => ({ ...draft, title: '重试期间输入的标题', body: '重试期间输入的正文' }));
+        page.controller.change((draft) => ({ ...draft, ...input }));
       });
-      await act(async () => releaseRetry.resolve());
-
-      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(retry.controller.draft).toMatchObject({
-        id: olderDraft.id,
-        title: '重试期间输入的标题',
-        body: '重试期间输入的正文'
-      });
-      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(retry.controller.error).toContain('原站内容已更新');
-      expect(view.getByRole('button', { name: '核对原站最新内容' })).toBeTruthy();
-      expect(bridge.state.markdown).toBe('重试期间输入的正文');
-      expect(hasInitMarkdown(bridge, '原站更新后的正文')).toBe(false);
-
-      await actAndWait(() => retry.controller.submit());
-      expect(retry.controller.attempt?.status).toBe('conflict');
+      await expectConflict(input.body);
+      expect(page.controller.draft).toMatchObject({ id: olderDraft.id, ...input });
+      expect(page.view.getByRole('button', { name: '核对原站最新内容' })).toBeTruthy();
+      await actAndWait(() => page.controller.submit());
+      expect(page.controller.attempt?.status).toBe('conflict');
       expect(transport.writes()).toHaveLength(0);
-      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
-        title: '重试期间输入的标题',
-        body: '重试期间输入的正文'
-      });
+      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject(input);
     }, '原站更新标题'));
 
   it('retains WebView editor snapshot input delivered while offline retry is in flight', async () =>
-    withPendingEditRetry(async (retry) => {
-      const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
-      await bridge.emitUserEdit('WebView 重试期间输入的正文');
-      await act(async () => releaseRetry.resolve());
-
-      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(retry.controller.draft).toMatchObject({ id: olderDraft.id, body: 'WebView 重试期间输入的正文' });
-      expect(bridge.state.markdown).toBe('WebView 重试期间输入的正文');
-      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(retry.controller.error).toContain('原站内容已更新');
-      expect(hasInitMarkdown(bridge, '原站更新后的正文')).toBe(false);
-      await actAndWait(() => retry.controller.flush());
-      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
-        body: 'WebView 重试期间输入的正文'
-      });
+    withPendingEditRetry(async ({ page, transport, identity, olderDraft, bridge, expectConflict }) => {
+      const body = 'WebView 重试期间输入的正文';
+      await bridge.emitUserEdit(body);
+      await expectConflict(body);
+      expect(page.controller.draft).toMatchObject({ id: olderDraft.id, body });
+      await actAndWait(() => page.controller.flush());
+      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({ body });
       expect(transport.writes()).toHaveLength(0);
     }));
-
-  it('loads remote body into the Yaohuo UBB editor after offline retry with 0 extra SQLite writes', async () => {
-    const { page, transport, identity, olderDraft, setOffline } = await openOfflineEdit({
-      source: 'yaohuo',
-      title: '妖火旧标题',
-      body: '妖火旧草稿正文',
-      remoteTitle: '妖火原站新标题',
-      remoteBody: '妖火原站新正文'
-    });
-    const bridge = await page.attachBridge();
-    expect(bridge.state.markdown).toBe('妖火旧草稿正文');
-    expect(bridge.state.readOnly).toBe(true);
-    expect(page.controller.saveStatus).toBe('已恢复本机草稿');
-
-    mockDraftWriteCount = 0;
-    setOffline(false);
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
-
-    await waitFor(() => expect(page.controller.saveStatus).toBe('已载入原站最新内容'));
-    expect(page.controller.draft).toMatchObject({
-      id: olderDraft.id,
-      revision: 0,
-      title: '妖火原站新标题',
-      body: '妖火原站新正文'
-    });
-    expect(bridge.state.markdown).toBe('妖火原站新正文');
-    expect(bridge.state.readOnly).toBe(false);
-    await flushAfterAutosave(page.controller);
-    expect(mockDraftWriteCount).toBe(0);
-    expect(await loadTopicDraft('yaohuo', identity, 'edit:123')).toMatchObject({
-      id: olderDraft.id,
-      revision: 0,
-      body: '妖火旧草稿正文'
-    });
-    expect(transport.writes()).toHaveLength(0);
-  });
 
   it.each(['blur', 'local input'] as const)('cancels a hydrated replacement on %s before READY', async (change) => {
     const { page, transport, olderDraft, setOffline } = await openOfflineEdit({
@@ -1156,22 +1137,14 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   });
 
   it('retains attachment changes and routes through conflict flow when attachments change during offline retry', async () =>
-    withPendingEditRetry(async (retry) => {
-      const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
+    withPendingEditRetry(async ({ page, transport, identity, olderDraft, expectConflict }) => {
       const added = draftAttachment(olderDraft, 'mid-retry-img');
       await act(() => {
-        retry.controller.change((draft) => ({ ...draft, attachments: [added] }));
+        page.controller.change((draft) => ({ ...draft, attachments: [added] }));
       });
-      await act(async () => releaseRetry.resolve());
-
-      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(retry.controller.draft?.body).toBe('旧草稿正文');
-      expect(retry.controller.draft?.attachments).toEqual([added]);
-      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(retry.controller.error).toContain('原站内容已更新');
-      expect(bridge.state.markdown).toBe('旧草稿正文');
-      expect(hasInitMarkdown(bridge, '原站更新后的正文')).toBe(false);
-      await actAndWait(() => retry.controller.flush());
+      await expectConflict('旧草稿正文');
+      expect(page.controller.draft?.attachments).toEqual([added]);
+      await actAndWait(() => page.controller.flush());
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         body: '旧草稿正文',
         attachments: [added]
@@ -1180,8 +1153,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     }));
 
   it('preserves local content and routes through SQLite conflict flow when another page saves to SQLite during retry', async () =>
-    withPendingEditRetry(async (retry) => {
-      const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
+    withPendingEditRetry(async ({ page, transport, identity, olderDraft, expectConflict }) => {
       // Another page saves revision 1 to SQLite while retry is in flight.
       const peerDraft: TopicDraft = {
         ...olderDraft,
@@ -1193,23 +1165,16 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       expect(await saveTopicDraft(peerDraft, 0)).toBe(true);
       mockDraftWriteCount = 0;
 
-      await act(async () => releaseRetry.resolve());
-
-      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(retry.controller.draft?.body).toBe('旧草稿正文');
-      expect(bridge.state.markdown).toBe('旧草稿正文');
-      expect(retry.controller.saveStatus).toContain('其他页面更新');
-      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(retry.controller.error).toContain('其他页面更新');
+      await expectConflict('旧草稿正文', '其他页面更新');
+      expect(page.controller.saveStatus).toContain('其他页面更新');
       expect(mockDraftWriteCount).toBe(0);
-      expect(hasInitMarkdown(bridge, '原站更新后的正文')).toBe(false);
 
       // Existing conflict flow on leave protects the peer SQLite row.
       await act(() => {
-        retry.controller.change((draft) => ({ ...draft, title: '本页后续编辑标题' }));
+        page.controller.change((draft) => ({ ...draft, title: '本页后续编辑标题' }));
       });
       const confirmExit = mockAlertPress({ style: 'cancel' });
-      await act(async () => expect(await retry.controller.leave()).toBe(false));
+      await act(async () => expect(await page.controller.leave()).toBe(false));
       expect(confirmExit).toHaveBeenCalledTimes(1);
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         id: olderDraft.id,
@@ -1222,8 +1187,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
   it('discards a stale remote retry result cleanly when the account switches while retry is in flight', async () => {
     const accountB = nextAccountId();
-    const seededB = await seedOlderUntouchedEditDraft({
-      accountId: accountB,
+    const seededB = await seedOlderUntouchedEditDraft(accountB, {
       title: '账号B标题',
       body: '账号B独立草稿正文'
     });
@@ -1236,34 +1200,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     };
     expect(await saveTopicDraft(modifiedB, 0)).toBe(true);
 
-    const retryStarted = Promise.withResolvers<void>();
-    const releaseRetryA = Promise.withResolvers<TopicEditContext>();
-    let holdRetryA = false;
-    const seededA = await openOfflineEdit({
+    const seededA = await renderPendingEditRetry({
       title: '账号A旧标题',
       body: '账号A旧草稿正文',
-      remoteBody: '账号A原站新正文',
-      getTopicEditContext: async (options, fetcher, isOffline) => {
-        if (isOffline()) throw new Error('网络连接失败');
-        if (holdRetryA) {
-          holdRetryA = false;
-          retryStarted.resolve();
-          return releaseRetryA.promise;
-        }
-        return loadTopicEditContextForSource({ ...options, fetcher });
-      }
+      remoteBody: '账号A原站新正文'
     });
     const runtimeB = createComposerRuntime({ accountId: accountB, fetcher: seededB.transport.fetcher });
     try {
-      await seededA.page.attachBridge();
-
-      seededA.setOffline(false);
-      holdRetryA = true;
-      await act(() => {
-        seededA.page.controller.reloadContext();
-      });
-      await retryStarted.promise;
-
       await seededA.page.rerender(runtimeB);
       await waitFor(() => expect(seededA.page.controller.draft?.identityKey).toBe(`nodeseek:${accountB}`));
       await waitFor(() => expect(seededA.page.controller.editContext?.identityKey).toBe(`nodeseek:${accountB}`));
@@ -1271,14 +1214,8 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       bridgeB.clearMessages();
       mockDraftWriteCount = 0;
 
-      const staleRemoteA = await loadTopicEditContextForSource({
-        source: 'nodeseek',
-        identityKey: seededA.identity,
-        topicId: '123',
-        userAgent: 'fixture',
-        fetcher: seededA.transport.fetcher
-      });
-      await actResolveAndWait(releaseRetryA, () => Promise.resolve(), staleRemoteA);
+      const staleRemoteA = await readEditContext('nodeseek', seededA.identity, seededA.transport.fetcher);
+      await actResolveAndWait(seededA.releaseRetry, () => Promise.resolve(), staleRemoteA);
 
       expect(seededA.page.controller.draft).toMatchObject({
         id: modifiedB.id,
@@ -1301,7 +1238,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       expect(seededA.transport.writes()).toHaveLength(0);
       expect(seededB.transport.writes()).toHaveLength(0);
     } finally {
-      releaseRetryA.resolve(seededA.editContext);
+      seededA.releaseRetry.resolve(seededA.editContext);
     }
   });
 
@@ -1314,7 +1251,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     // Retry while online but SQLite read fails during verification -> must keep read-only protection and NOT apply remote body.
     setOffline(false);
     mockSqlReadFailure = 'SELECT payload FROM topic_drafts';
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
+    await page.retryRules();
     await waitFor(() => expect(page.controller.contextError).toContain('storage read unavailable'));
     expect(page.controller.editContext).toBeNull();
     expect(page.controller.draft?.body).toBe('旧草稿正文');
@@ -1325,7 +1262,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     expect(bridge.state.messages.some((message) => message.type === 'INIT')).toBe(false);
 
     // READY presents the candidate, but a failed final SQLite read still leaves the local draft intact.
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
+    await page.retryRules();
     await waitFor(() => expect(bridge.state.markdown).toBe('原站更新后的正文'));
     mockSqlReadFailure = 'SELECT payload FROM topic_drafts';
     await bridge.emitReady();
@@ -1336,7 +1273,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
     await bridge.emitReady();
 
-    await fireEvent.press(page.view.getByRole('button', { name: '重试加载规则' }));
+    await page.retryRules();
     await waitFor(() => expect(bridge.state.markdown).toBe('原站更新后的正文'));
     await bridge.emitReady();
     await waitFor(() => expect(page.controller.saveStatus).toBe('已载入原站最新内容'));
@@ -1349,10 +1286,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   it.each(['saved', 'rejected', 'conflict', 'partial', 'acknowledged'] as const)(
     'lifts only the stale wait lock on refocus when another edit page settles another draft receipt (%s) without corrupting this draft or resending',
     async (settlement) => {
-      const { transport, identity, runtime } = createEditSession('nodeseek');
+      const { transport, identity, runtime } = createEditSession();
 
-      // Step 1: First edit page sends 1 request whose response is lost -> durable unknown receipt.
-      const firstPage = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime);
+      // Keep the lost response in the journal after discarding its draft.
+      const firstPage = await mountEdit(runtime);
       let discardedDraftId!: string;
       let pendingAttempt!: TopicSubmissionAttempt;
       try {
@@ -1384,18 +1321,12 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
       transport.respond(undefined);
 
-      // Step 2: Save a different local edit draft with local body & attachment.
-      const { draft: localDraft, file } = await seedEditedLocalDraft(
-        'nodeseek',
-        transport,
-        identity,
-        { title: '本页保留的标题', body: '本页保留的正文内容' },
-        'keep-on-refocus'
-      );
+      const fields = { title: '本页保留的标题', body: '本页保留的正文内容' };
+      const { draft, file } = await seedEditedLocalDraft('nodeseek', transport, identity, fields, 'keep-on-refocus');
+      const expected = { id: draft.id, ...fields, attachments: [file] };
 
-      // Step 3: Open Page A -> sees localDraft + stale unknown lock from discardedDraftId.
-      const onEdited = jest.fn();
-      const page = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime, onEdited);
+      const closeEditor = jest.fn();
+      const page = await mountEdit(runtime, 'nodeseek', closeEditor);
       await waitFor(() => expect(page.controller.editContext).not.toBeNull());
       const bridge = await page.attachBridge();
       expect(page.controller.attempt).toMatchObject({
@@ -1406,12 +1337,11 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       expect(page.view.getByText('上次保存结果尚未确认，请先到原站核对。')).toBeTruthy();
       expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
 
-      // Attempting to submit while locked sends 0 additional remote writes.
       await actAndWait(() => page.controller.submit());
       expect(transport.writes()).toHaveLength(1);
       bridge.clearMessages();
 
-      // Step 4: Page A loses focus while another page settles the other draft's pending receipt.
+      // A second page settles the old draft while this editor is blurred.
       await page.rerender(undefined, false);
 
       if (settlement === 'acknowledged') {
@@ -1428,43 +1358,28 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
       mockDraftWriteCount = 0;
 
-      // Step 5: Refocus Page A -> lifts stale wait lock cleanly, preserves draft & attachments, 0 automatic resends!
       await page.rerender();
 
       await waitFor(() => expect(page.controller.attempt).toBeNull());
       expect(page.view.queryByText('上次保存结果尚未确认，请先到原站核对。')).toBeNull();
       expect(page.view.getByRole('button', { name: '保存修改' })).not.toBeDisabled();
-      expect(page.controller.draft).toMatchObject({
-        id: localDraft.id,
-        revision: 1,
-        title: '本页保留的标题',
-        body: '本页保留的正文内容',
-        attachments: [file]
-      });
-      expect(bridge.state.markdown).toBe('本页保留的正文内容');
-      expect(onEdited).not.toHaveBeenCalled();
+      expect(page.controller.draft).toMatchObject({ ...expected, revision: 1 });
+      expect(bridge.state.markdown).toBe(fields.body);
+      expect(closeEditor).not.toHaveBeenCalled();
       expect(mockDraftWriteCount).toBe(0);
-      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
-        id: localDraft.id,
-        title: '本页保留的标题',
-        body: '本页保留的正文内容',
-        attachments: [file]
-      });
-      // Old attempt sent 1 time, automatic resend on page restore/refocus = 0!
+      expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject(expected);
       expect(transport.writes()).toHaveLength(1);
     }
   );
 
   it('also lifts a stale other-draft wait lock when the app returns to foreground (appActive false -> true) with 0 resends', async () => {
-    const { transport, identity, runtime } = createEditSession('nodeseek');
-    const { draft: localDraft } = await seedEditedLocalDraft('nodeseek', transport, identity, {
-      title: '切后台前保留的标题',
-      body: '切后台前保留的正文'
-    });
+    const { transport, identity, runtime } = createEditSession();
+    const fields = { title: '切后台前保留的标题', body: '切后台前保留的正文' };
+    const { draft: localDraft } = await seedEditedLocalDraft('nodeseek', transport, identity, fields);
     const otherAttempt = unknownEditAttempt('att-foreground-other', identity, 'other-bg-draft');
     writeAttemptRow(otherAttempt);
 
-    const page = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime);
+    const page = await mountEdit(runtime);
     await waitFor(() => expect(page.controller.editContext).not.toBeNull());
     expect(page.controller.attempt).toMatchObject({ id: 'att-foreground-other', status: 'unknown' });
 
@@ -1475,18 +1390,12 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     await page.rerender({ ...runtime, appActive: true });
 
     await waitFor(() => expect(page.controller.attempt).toBeNull());
-    expect(page.controller.draft).toMatchObject({
-      id: localDraft.id,
-      title: '切后台前保留的标题',
-      body: '切后台前保留的正文'
-    });
+    expect(page.controller.draft).toMatchObject({ id: localDraft.id, ...fields });
     expect(transport.writes()).toHaveLength(0);
   });
 
-  it.each([
-    { status: 200, receipt: { error: 'upstream timeout' } },
-    { status: 200, receipt: { errors: ['upstream timeout'] } },
-    { status: 499, receipt: { error: 'upstream timeout' } },
+  it.each<{ status: number; receipt: object; echo?: boolean; rejected?: boolean }>([
+    ...timeoutReceipts,
     { status: 401, receipt: { errors: ['写入失败'] }, echo: true },
     { status: 422, receipt: { errors: ['写入失败'] }, echo: true },
     { status: 200, receipt: { errors: ['写入失败'] }, echo: true },
@@ -1495,81 +1404,50 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   ])(
     'retains the linux.do edit and checks resubmission for %j (WRITE-07)',
     async ({ status, receipt, echo, rejected }) => {
-      const { transport, identity, runtime } = createEditSession('linuxdo');
-      const onEdited = jest.fn();
-      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
-      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
-      const bridge = await page.attachBridge();
+      const { transport, runtime, bridge, checkResubmission } = await openLinuxDoEdit();
       const body = '待核对保存结果的完整新正文';
       await bridge.emitUserEdit(body);
-      const draftId = page.controller.draft!.id;
       transport.respond(() =>
         Response.json(
           { ...receipt, ...(echo && { post: { id: 789, topic_id: 123, post_number: 1, raw: body } }) },
           { status }
         )
       );
-      await actAndWait(() => page.controller.submit());
-      const attempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
+      await checkResubmission(
+        { body, edit: { original: { body: transport.state.body } } },
+        rejected ? ['/posts/789.json', '/posts/789.json'] : ['/posts/789.json'],
+        rejected ? 'rejected' : 'unknown'
+      );
       if (status === 401) expect(runtime.onSessionExpired).toHaveBeenCalledWith('linuxdo', 0);
-      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
-        id: draftId,
-        body,
-        edit: { original: { body: transport.state.body } }
-      });
-      await actAndWait(() => page.controller.submit());
-      expect(onEdited).not.toHaveBeenCalled();
-      expect({ status: attempt?.status, writes: transport.writes().map(({ path }) => path) }).toEqual({
-        status: rejected ? 'rejected' : 'unknown',
-        writes: rejected ? ['/posts/789.json', '/posts/789.json'] : ['/posts/789.json']
-      });
     }
   );
 
   it.each([4, 5])(
     'holds an HTTP 422 edit with the new title and returned category %i in SQLite (WRITE-07)',
     async (category) => {
-      const { transport, identity, runtime } = createEditSession('linuxdo');
-      const onEdited = jest.fn();
-      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
-      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
-      await page.attachBridge();
+      const { transport, page, checkResubmission } = await openLinuxDoEdit();
       const title = '需要核对的新版标题';
       await fireEvent.changeText(page.view.getByLabelText('帖子标题'), title);
       await actAndWait(() => page.controller.changeCategory('5'));
       transport.respond(() =>
         Response.json({ basic_topic: { id: 123, title, category_id: category }, errors: ['保存失败'] }, { status: 422 })
       );
-      await actAndWait(() => page.controller.submit());
-      const attempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
-      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
-        title,
-        categoryId: '5',
-        edit: { original: { title: transport.state.title, categoryId: '4' } }
-      });
-      await actAndWait(() => page.controller.submit());
-      expect(onEdited).not.toHaveBeenCalled();
-      expect({ status: attempt?.status, writes: transport.writes().map(({ path }) => path) }).toEqual({
-        status: 'unknown',
-        writes: ['/t/-/123.json']
-      });
+      await checkResubmission(
+        { title, categoryId: '5', edit: { original: { title: transport.state.title, categoryId: '4' } } },
+        ['/t/-/123.json']
+      );
     }
   );
 
   it.each(['title', 'body', 'both', 'body-after-title'] as const)(
     'retains a linux.do edit in SQLite when the site echoes the previous %s (WRITE-07)',
     async (field) => {
-      const { transport, identity, runtime } = createEditSession('linuxdo');
-      const onEdited = jest.fn();
-      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
-      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
-      const bridge = await page.attachBridge();
+      const { transport, page, bridge, checkResubmission } = await openLinuxDoEdit();
       const original = { title: transport.state.title, body: transport.state.body };
       const title = field === 'body' ? original.title : '待核对的新标题';
       const body = field === 'title' ? original.body : '应完整保留到本机数据库的新正文';
       if (title !== original.title) await fireEvent.changeText(page.view.getByLabelText('帖子标题'), title);
       if (body !== original.body) await bridge.emitUserEdit(body);
-      const draftId = page.controller.draft!.id;
       transport.respond((path) => {
         if (path === '/t/-/123.json')
           return field === 'body-after-title'
@@ -1577,53 +1455,24 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
             : Response.json({ basic_topic: { id: 123, title: original.title } });
         return Response.json({ post: { id: 789, topic_id: 123, post_number: 1, raw: original.body } });
       });
-      await actAndWait(() => page.controller.submit());
-      expect(await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123')).toMatchObject({
-        draftId,
-        status: 'unknown'
-      });
-      expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
-        id: draftId,
-        title,
-        body,
-        edit: { original: { ...original, ...(field === 'body-after-title' && { title }) } }
-      });
-      expect(onEdited).not.toHaveBeenCalled();
-      expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
-      await actAndWait(() => page.controller.submit());
-      expect(transport.writes().map(({ path }) => path)).toEqual([
-        ...(field === 'body' ? [] : ['/t/-/123.json']),
-        ...(field === 'body' || field === 'body-after-title' ? ['/posts/789.json'] : [])
-      ]);
+      await checkResubmission(
+        { title, body, edit: { original: { ...original, ...(field === 'body-after-title' && { title }) } } },
+        [
+          ...(field === 'body' ? [] : ['/t/-/123.json']),
+          ...(field === 'body' || field === 'body-after-title' ? ['/posts/789.json'] : [])
+        ]
+      );
     }
   );
 
   it('retains a linux.do category move when the topic still belongs to the previous category (WRITE-07)', async () => {
-    const { transport, identity, runtime } = createEditSession('linuxdo');
-    const onEdited = jest.fn();
-    const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
-    await waitFor(() => expect(page.controller.editContext).not.toBeNull());
-    await page.attachBridge();
+    const { transport, page, checkResubmission } = await openLinuxDoEdit();
     await actAndWait(() => page.controller.changeCategory('5'));
     transport.respond(() => Response.json({ basic_topic: { id: 123, title: transport.state.title } }));
-    await actAndWait(() => page.controller.submit());
-    expect(await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123')).toMatchObject({ status: 'unknown' });
-    expect(await loadTopicDraft('linuxdo', identity, 'edit:123')).toMatchObject({
-      categoryId: '5',
-      edit: { original: { categoryId: '4' } }
-    });
-    expect(onEdited).not.toHaveBeenCalled();
-    expect(page.view.getByRole('button', { name: '保存修改' })).toBeDisabled();
-    await actAndWait(() => page.controller.submit());
-    expect(transport.writes().map(({ path }) => path)).toEqual(['/t/-/123.json']);
+    await checkResubmission({ categoryId: '5', edit: { original: { categoryId: '4' } } }, ['/t/-/123.json']);
   });
 
-  it.each([
-    { status: 200, receipt: { error: 'upstream timeout' } },
-    { status: 200, receipt: { errors: ['upstream timeout'] } },
-    { status: 499, receipt: { error: 'upstream timeout' } },
-    { status: 499, receipt: { success: true, errors: ['upstream timeout'] } }
-  ])(
+  it.each([...timeoutReceipts, { status: 499, receipt: { success: true, errors: ['upstream timeout'] } }])(
     'holds a linux.do create draft for reconciliation after HTTP $status with $receipt (WRITE-07)',
     async ({ status, receipt }) => {
       const accountId = nextAccountId();
@@ -1660,11 +1509,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   it.each(['saved', 'rejected', 'conflict', 'partial'] as const)(
     'settles a terminal %s receipt for THIS draft on page refocus via existing settlement without resending',
     async (status) => {
-      const { transport, identity, runtime } = createEditSession('linuxdo');
-      const onEdited = jest.fn();
-      const page = await mountPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, runtime, onEdited);
-      await waitFor(() => expect(page.controller.editContext).not.toBeNull());
-      await page.attachBridge();
+      const { transport, identity, closeEditor, page, submit } = await openLinuxDoEdit();
       await act(() => {
         page.controller.change((draft) => ({ ...draft, title: '本稿新标题', body: '本稿新正文内容' }));
       });
@@ -1672,7 +1517,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       transport.respond(() => {
         throw new Error('connection lost');
       });
-      await actAndWait(() => page.controller.submit());
+      await submit();
       const sentWrites = transport.writes().length;
       expect(sentWrites).toBe(1);
       const currentAttempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
@@ -1694,10 +1539,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       await waitFor(() => expect(page.controller.attempt?.status).toBe(status));
       expect(page.controller.attempt?.id).toBe(currentAttempt!.id);
       if (status === 'saved') {
-        expect(onEdited).toHaveBeenCalledWith('linuxdo', '123');
+        expect(closeEditor).toHaveBeenCalledTimes(1);
         expect(page.controller.error).toBe('');
       } else {
-        expect(onEdited).not.toHaveBeenCalled();
+        expect(closeEditor).not.toHaveBeenCalled();
         expect(page.controller.error).toContain(`本稿结算:${status}`);
         if (status === 'partial') {
           expect(page.controller.draft?.edit?.original.title).toBe('本稿新标题');
@@ -1770,12 +1615,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   it.each(['sending', 'unknown', 'read-failure'] as const)(
     'keeps submit protection active on refocus when persisted receipt check encounters %s',
     async (outcome) => {
-      const { transport, identity, runtime } = createEditSession('nodeseek');
+      const { transport, identity, runtime } = createEditSession();
+      const fields = { title: '受保护的本页标题', body: '受保护的本页正文' };
       const { draft: localDraft, file } = await seedEditedLocalDraft(
         'nodeseek',
         transport,
         identity,
-        { title: '受保护的本页标题', body: '受保护的本页正文' },
+        fields,
         'protected-file'
       );
 
@@ -1790,7 +1636,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           await releaseOtherSending.promise;
           return undefined;
         });
-        const otherPage = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime);
+        const otherPage = await mountEdit(runtime);
         await waitFor(() => expect(otherPage.controller.editContext).not.toBeNull());
         await otherPage.attachBridge();
         otherDraft = otherPage.controller.draft!;
@@ -1803,7 +1649,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         writeAttemptRow(unknownEditAttempt(`att-${outcome}`, identity, 'other-edit-draft'));
       }
 
-      const page = await mountPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, runtime);
+      const page = await mountEdit(runtime);
       try {
         await waitFor(() => expect(page.controller.editContext).not.toBeNull());
         await page.attachBridge();
@@ -1824,8 +1670,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         expect(transport.writes()).toHaveLength(writesBefore);
         expect(page.controller.draft).toMatchObject({
           id: otherDraft ? otherDraft.id : localDraft.id,
-          title: '受保护的本页标题',
-          body: '受保护的本页正文',
+          ...fields,
           attachments: [file]
         });
       } finally {

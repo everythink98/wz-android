@@ -7,19 +7,61 @@ import { loadInitialReaderData } from './useReaderRuntime';
 import { createTestTopic } from '../../tests/helpers/topicFixtures';
 const topic: Topic = createTestTopic('nodeseek', '1', { title: 'Topic', createdAt: '2026-01-01T00:00:00Z' });
 
+const at = topic.createdAt;
+const visit = (id: string) => ({ type: 'visit' as const, topic: { ...topic, id }, at });
+const favorite = () => ({ type: 'favorite' as const, topic, enabled: true, at });
+
 describe('reader runtime state projection', () => {
+  it('withholds source access during recovery and after a late commit reaches frozen storage', () => {
+    const queue = createReaderCommandQueue();
+    const initial = createEmptyReaderState();
+    expect(queue.snapshot.committedContentSources).toBeUndefined();
+    queue.restored(initial, 'recovery');
+    expect(queue.snapshot.committedContentSources).toBeUndefined();
+    queue.restored(initial, 'ready');
+    expect(queue.snapshot.committedContentSources?.enabled).toContain('nodeseek');
+    const operation = queue.enqueue({ type: 'settings', patch: { theme: 'dark' } })!;
+    queue.requireRestart();
+    expect(queue.snapshot.committedContentSources).toBeUndefined();
+    queue.settled(operation, { membership: [], counts: {}, changed: [], settings: queue.snapshot.data.settings });
+    queue.restored(initial, 'ready');
+    expect(queue.snapshot).toMatchObject({ status: 'restart-required', committedContentSources: undefined });
+  });
+
+  it('rebases a source edit over a completed import and keeps the imported preferences on rollback', () => {
+    const queue = createReaderCommandQueue();
+    queue.restored(createEmptyReaderState(), 'ready');
+    const edit = queue.enqueue({
+      type: 'settings',
+      patch: { kind: 'set-source-enabled', source: 'nodeseek', enabled: false }
+    })!;
+    const imported = createEmptyReaderState();
+    imported.settings.contentSources = imported.settings.contentSources.map((entry) =>
+      entry.source === 'linuxdo' ? { ...entry, enabled: false } : entry
+    );
+    queue.restored(imported, 'ready');
+    const visible = () =>
+      queue.snapshot.data.settings.contentSources.filter((entry) => entry.enabled).map((entry) => entry.source);
+    expect(visible()).not.toContain('nodeseek');
+    expect(visible()).not.toContain('linuxdo');
+    expect(queue.snapshot.committedContentSources?.enabled).toContain('nodeseek');
+    queue.settled(edit);
+    expect(visible()).toContain('nodeseek');
+    expect(visible()).not.toContain('linuxdo');
+    expect(queue.snapshot.committedContentSources?.disableCounts).toEqual({ linuxdo: 1 });
+  });
+
   it('keeps snapshots and direct reads immutable across bursts of visits', () => {
     const queue = createReaderCommandQueue();
     const base = createEmptyReaderState();
     queue.restored(base, 'ready');
-    const visit = (id: string) => queue.enqueue({ type: 'visit', topic: { ...topic, id }, at: topic.createdAt });
-    visit('1');
-    visit('2');
+    queue.enqueue(visit('1'));
+    queue.enqueue(visit('2'));
     const first = queue.dataRef.current;
-    visit('3');
+    queue.enqueue(visit('3'));
     const second = queue.snapshot.data;
-    visit('4');
-    visit('5');
+    queue.enqueue(visit('4'));
+    queue.enqueue(visit('5'));
     expect(Object.keys(base.history)).toEqual([]);
     expect(Object.keys(first.history)).toEqual(['nodeseek:1', 'nodeseek:2']);
     expect(Object.keys(second.history)).toEqual(['nodeseek:1', 'nodeseek:2', 'nodeseek:3']);
@@ -29,11 +71,9 @@ describe('reader runtime state projection', () => {
   it('keeps borrowed history snapshots intact when a restored queue rolls back a clear and retries a visit', () => {
     const queue = createReaderCommandQueue();
     const lifetime = queue.attached();
-    const at = topic.createdAt;
-    const visit = (id: string) => ({ type: 'visit' as const, topic: { ...topic, id }, at });
     queue.restored(projectReaderCommand(createEmptyReaderState(), visit('1')), 'ready');
-    const clear = queue.enqueue({ type: 'clear-history', at })!;
-    const favorite = queue.enqueue({ type: 'favorite', topic, enabled: true, at })!;
+    const clear = queue.enqueue({ type: 'clear-history', confirmedHistory: queue.snapshot.data.history, at })!;
+    const addFavorite = queue.enqueue(favorite())!;
     const second = queue.enqueue(visit('2'))!;
     queue.enqueue(visit('3'));
     const published = queue.snapshot.data;
@@ -44,9 +84,10 @@ describe('reader runtime state projection', () => {
     expect(queue.current(clear.owner)).toBe(true);
     const imported = projectReaderCommand(createEmptyReaderState(), visit('9'));
     queue.restored(imported, 'ready');
+    expect(queue.snapshot.data.history['nodeseek:9']).toBe(true);
     queue.settled(clear);
     const rebased = queue.snapshot.data;
-    queue.settled(favorite);
+    queue.settled(addFavorite);
     queue.settled(second);
     queue.enqueue(visit('2'));
 
@@ -82,8 +123,8 @@ describe('reader runtime state projection', () => {
           const check = (projected: boolean) => {
             const { data, committedContentSources } = queue.snapshot;
             expect(data.settings.contentSources.find((p) => p.source === source)?.enabled).toBe(projected);
-            expect(committedContentSources.preferences.find((p) => p.source === source)?.enabled).toBe(committed);
-            expect(committedContentSources.disableCounts[source] ?? 0).toBe(disables);
+            expect(committedContentSources?.enabled.includes(source)).toBe(committed);
+            expect(committedContentSources?.disableCounts[source] ?? 0).toBe(disables);
           };
           const operations = [first, second].map(({ enabled }) =>
             queue.enqueue({ type: 'settings', patch: { kind: 'set-source-enabled', source, enabled } })
@@ -118,18 +159,13 @@ describe('reader runtime state projection', () => {
     expect(next).toBe(current);
   });
   it('absolute favorite intent is idempotent during optimistic rebase', () => {
-    const command = { type: 'favorite' as const, topic, enabled: true, at: topic.createdAt };
+    const command = favorite();
     const once = projectReaderCommand(createEmptyReaderState(), command);
     expect(projectReaderCommand(once, command)).toBe(once);
     expect(once.counts.favorites).toBe(1);
   });
   it('changes only the affected membership and deduplicates batch removal', () => {
-    const current = projectReaderCommand(createEmptyReaderState(), {
-      type: 'favorite',
-      topic,
-      enabled: true,
-      at: topic.createdAt
-    });
+    const current = projectReaderCommand(createEmptyReaderState(), favorite());
     const next = projectReaderCommand(current, {
       type: 'delete',
       collection: 'favorites',
@@ -152,8 +188,8 @@ describe('reader runtime state projection', () => {
     expect(projectReaderCommand(current, { type: 'settings', patch: { theme: current.settings.theme } })).toBe(current);
   });
   it('enters existing recovery mode when local restore fails', async () => {
-    const notify = vi.fn(),
-      onLoaded = vi.fn();
+    const notify = vi.fn();
+    const onLoaded = vi.fn();
     await loadInitialReaderData({
       isActive: () => true,
       load: async () => {
@@ -166,21 +202,15 @@ describe('reader runtime state projection', () => {
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('恢复模式'));
   });
   it('discards late load success and failure after unmount', async () => {
-    const notify = vi.fn(),
-      onLoaded = vi.fn();
+    const onLoaded = vi.fn();
+    const notify = vi.fn();
+    const callbacks = { isActive: () => false, notify, onLoaded };
+    await loadInitialReaderData({ ...callbacks, load: async () => createEmptyReaderState() });
     await loadInitialReaderData({
-      isActive: () => false,
-      load: async () => createEmptyReaderState(),
-      notify,
-      onLoaded
-    });
-    await loadInitialReaderData({
-      isActive: () => false,
+      ...callbacks,
       load: async () => {
         throw new Error('late');
-      },
-      notify,
-      onLoaded
+      }
     });
     expect(onLoaded).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();

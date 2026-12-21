@@ -21,7 +21,7 @@ import { render } from '../render';
 import { act } from '@testing-library/react-native';
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { appQueryClient } from '@/platform/query/serverState';
-import { captureDiscoursePolicyRead, recordDiscoursePolicyReceipt } from '@/platform/query/discoursePolicyCache';
+import { captureDiscoursePolicyRead, submitDiscoursePolicy } from '@/platform/query/discoursePolicyCache';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { TopicDetail } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
@@ -30,7 +30,7 @@ import { prepareRequestToSend } from '@/platform/network/request';
 import { expectCalledOnce } from '../checks';
 
 describe('topic policy', () => {
-  setupTopicActions();
+  setupTopicActions('linuxdo');
 
   const policy: DiscoursePostPolicy = {
     postId: '121',
@@ -171,11 +171,7 @@ describe('topic policy', () => {
     const account = { identityKey: `linuxdo:${testAccountUser('linuxdo').id}`, sessionEpoch: 0 };
     const fetcher = jest.fn<typeof fetch>();
     await act(async () => {
-      recordDiscoursePolicyReceipt(appQueryClient, account, {
-        postId: policy.postId,
-        version: policy.version,
-        accepted: true
-      });
+      await submitDiscoursePolicy(appQueryClient, account, policy, true, async () => ({ confirmed: true }));
     });
     const hook = await renderActions({ topicDetail: opening, fetcher });
     expect(hook.result.current.actions.policySubmissions[policy.postId]).toMatchObject({ accepted: true });

@@ -4,10 +4,10 @@ import { actResolveAndWait } from '../../helpers/actAndWait';
 import { focusManager, onlineManager } from '@tanstack/react-query';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { useAccountOverview, type AccountOverviewGateway } from '@/features/more/useAccountOverview';
 import { authenticatedReadPlan, createTestSiteSessionViewModel } from '../../helpers/accountSessions';
+import { plansFor } from '../../helpers/readPlans';
 import { expectCalledOnce } from '../checks';
 
 const clients: ReturnType<typeof createAppQueryClient>[] = [];
@@ -45,7 +45,7 @@ function setup() {
     total: 0
   }));
   const gateway: AccountOverviewGateway = {
-    getReadPlan: authenticatedReadPlan(),
+    getReadPlans: plansFor(authenticatedReadPlan()),
     getUserDetails,
     getNodeSeekAccountOverview: getOverview,
     getNodeSeekAttendanceBoard: getBoard,
@@ -58,8 +58,7 @@ function setup() {
           active,
           site,
           gateway,
-          session: session(site),
-          sessionEpochs: initialForumSessionEpochs
+          session: session(site)
         }),
       {
         initialProps: { active: true, site: 'nodeseek' },

@@ -59,17 +59,17 @@ import {
   type LinuxDoLoginPage
 } from '@/platform/network/linuxDoLoginInitialization';
 import { shouldOpenLinuxDoLoginWebViewUrl, shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
+import { parseLinuxDoWebViewMessage } from '@/platform/network/loginWebViewScripts';
 import type { Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import type { CredentialSummaries } from '@/platform/storage/credentialVault';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { initializeRef } from '@/ui/hooks/initializeRef';
-import type { AuthSurfacePreparation } from './authSurfacePreparation';
+import type { AuthSurfacePreparation } from '@/domain/session/authSurfacePreparation';
 
 const BROWSER_OTP_FOREGROUND_FALLBACK_MS = 1500;
 const BROWSER_OTP_LIFETIME_MS = 10 * 60 * 1000;
-const LINUXDO_ORIGIN = 'https://linux.do';
 const LINUXDO_CHALLENGE_LOGIN_URL = 'https://cdk.linux.do/login';
 
 export type DiscourseAuthRedirectInput = {
@@ -111,21 +111,23 @@ function browserOtpNetworkIssue(status: CurrentNetworkProxyStatus) {
   return status.applyKind === 'applied' || status.applyKind === 'disabled' ? '' : '网络设置尚未就绪，请稍后重试。';
 }
 
-type LegacyWebViewClear = {
+type SiteLoginWebViewClear = {
   phase: 'clearing' | 'failed';
   sessionId: string;
   attemptId: string;
 };
 
 function currentLoginWebView(state: CustomLoginState | null, attemptId: string) {
-  return state && state.attemptId === attemptId && (state.phase === 'legacy_webview' || state.phase === 'github_oauth')
+  return state &&
+    state.attemptId === attemptId &&
+    (state.phase === 'site_login_webview' || state.phase === 'github_oauth')
     ? state
     : null;
 }
 
-function getLegacyWebViewClear(state: CustomLoginState | null, clear: LegacyWebViewClear | null) {
+function getSiteLoginWebViewClear(state: CustomLoginState | null, clear: SiteLoginWebViewClear | null) {
   return clear &&
-    state?.phase === 'legacy_webview' &&
+    state?.phase === 'site_login_webview' &&
     isCustomLoginAttemptCurrent(state, clear.sessionId, clear.attemptId)
     ? clear
     : null;
@@ -134,7 +136,7 @@ function getLegacyWebViewClear(state: CustomLoginState | null, clear: LegacyWebV
 export type LoginWebViewDocument = {
   site: CustomLoginSite;
   sessionId: string;
-  slot: 'stage1' | 'stage2' | 'sessionInit' | 'legacy';
+  slot: 'stage1' | 'stage2' | 'sessionInit' | 'site-login';
   generation: string;
 };
 
@@ -167,9 +169,9 @@ function loginBackEvent(state: CustomLoginState | null) {
     case 'browser_otp_wait':
       return 'browser-otp-cancel-wait';
     case 'access_challenge':
-      return state.continuation.kind === 'check' ? null : 'legacy-webview-back-to-form';
-    case 'legacy_webview':
-      return state.entryMode === 'cf-recovery' ? null : 'legacy-webview-back-to-form';
+      return state.continuation.kind === 'check' ? null : 'site-login-webview-back-to-form';
+    case 'site_login_webview':
+      return 'site-login-webview-back-to-form';
     default:
       return null;
   }
@@ -191,57 +193,38 @@ async function hasLinuxDoInitializationCookies(): Promise<boolean> {
   return names.includes('_t') && names.includes('_rt');
 }
 
-function defaultLegacyUrlForSite(site: CustomLoginSite, phase: CustomLoginState['phase'], targetUrl?: string): string {
+type LoginPageObservation = LinuxDoLoginPage & { probeId: number; pendingCookieRead?: Promise<boolean> };
+
+function sameLoginPageReport(previous: LoginPageObservation | null, next: LoginPageObservation) {
+  return (
+    previous?.probeId === next.probeId &&
+    previous.documentKey === next.documentKey &&
+    previous.pageStatus === next.pageStatus &&
+    previous.hasSessionInitialization === next.hasSessionInitialization &&
+    previous.hasChallengeMarker === next.hasChallengeMarker &&
+    previous.hasInterstitial === next.hasInterstitial
+  );
+}
+
+// The automatic check and a tap can overlap. Only share the read for this observation, never its settled result.
+function checkLoginPageCookies(page: LoginPageObservation) {
+  return (page.pendingCookieRead ??= hasLinuxDoInitializationCookies().finally(() => {
+    page.pendingCookieRead = undefined;
+  }));
+}
+
+function defaultSiteLoginUrl(site: CustomLoginSite, phase: CustomLoginState['phase'], targetUrl?: string): string {
   if (phase === 'github_oauth') return `${LINUXDO_URL}/auth/github`;
   return targetUrl ?? LOGIN_FORM_ADAPTERS[site].loginUrl;
 }
 
-function parseSessionInitProbeMessage(
-  event: WebViewMessageEvent,
-  expectedProbe: number
-): {
-  documentUrl: string;
-  page: LinuxDoLoginPage;
-  userAgent?: string;
-} | null {
+function parseSessionInitProbeMessage({ nativeEvent }: WebViewMessageEvent, expectedProbe: number) {
   try {
-    const raw = JSON.parse(event.nativeEvent.data) as {
-      type?: unknown;
-      probeId?: unknown;
-      documentKey?: unknown;
-      status?: unknown;
-      hasChallengeMarker?: unknown;
-      hasInterstitial?: unknown;
-      hasSessionInitialization?: unknown;
-      userAgent?: unknown;
-    };
-    if (!raw || typeof raw !== 'object' || raw.type !== 'linuxdo-webview') return null;
-    if (!expectedProbe || raw.probeId !== expectedProbe) return null;
-    if (typeof raw.documentKey !== 'string' || !raw.documentKey) return null;
-    const separator = raw.documentKey.lastIndexOf(':');
-    if (separator <= 0) return null;
-    const documentUrl = raw.documentKey.slice(0, separator);
-    const documentClock = raw.documentKey.slice(separator + 1);
-    const nativeUrl = String(event.nativeEvent.url || '');
-    if (!documentUrl.startsWith(`${LINUXDO_ORIGIN}/`)) return null;
-    if (nativeUrl !== LINUXDO_ORIGIN && nativeUrl !== `${LINUXDO_ORIGIN}/` && nativeUrl !== documentUrl) {
-      return null;
-    }
-    const pageStatus =
-      raw.status === 'logged-in' || raw.status === 'logged-out' || raw.status === 'unknown' ? raw.status : 'unknown';
-    const userAgent = typeof raw.userAgent === 'string' ? sanitizeWebViewUserAgent(raw.userAgent) : undefined;
+    const message = parseLinuxDoWebViewMessage(JSON.parse(nativeEvent.data), nativeEvent.url);
+    if (!expectedProbe || message?.probeId !== expectedProbe || !message.document) return null;
     return {
-      documentUrl,
-      page: {
-        documentKey: raw.documentKey,
-        documentInstance: `${LINUXDO_ORIGIN}:${documentClock}`,
-        pageStatus,
-        hasInterstitial: raw.hasInterstitial === true,
-        hasChallengeMarker: typeof raw.hasChallengeMarker === 'boolean' ? raw.hasChallengeMarker : undefined,
-        hasSessionInitialization:
-          typeof raw.hasSessionInitialization === 'boolean' ? raw.hasSessionInitialization : undefined
-      },
-      ...(userAgent ? { userAgent } : {})
+      page: { ...message.document, ...message.state, probeId: expectedProbe },
+      userAgent: message.userAgent
     };
   } catch {
     return null;
@@ -251,7 +234,7 @@ function parseSessionInitProbeMessage(
 function isGitHubOAuthLandedUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' || parsed.origin !== LINUXDO_ORIGIN) return false;
+    if (parsed.protocol !== 'https:' || parsed.origin !== LINUXDO_URL) return false;
     const pathname = parsed.pathname.toLowerCase();
     return !pathname.startsWith('/auth/github') && !pathname.startsWith('/login') && !pathname.startsWith('/session');
   } catch {
@@ -262,14 +245,9 @@ function isGitHubOAuthLandedUrl(rawUrl: string): boolean {
 type UseCustomLoginControllerOptions = {
   appActive: boolean;
   authSurfaceBlockMessage: (site: SessionSite) => string;
-  beginAuthSurfaceTicket: (
-    surface: AuthSurface,
-    source: SessionSite,
-    checkIdentity?: boolean,
-    visible?: boolean
-  ) => AuthSurfaceTicket;
+  beginAuthSurfaceTicket: (surface: `${SessionSite}-login`) => AuthSurfaceTicket;
   canOpenAuthSurface: (site: SessionSite) => boolean;
-  canPrepareCredentialFill?: (site: CredentialSite) => boolean;
+  canPrepareCredentialFill: (site: CredentialSite) => boolean;
   clearCredentialLoginIntent: (site: CredentialSite, reason?: 'canceled' | 'storage_error') => void;
   clearLoginState: (site: SessionSite, isAttemptCurrent: () => boolean) => Promise<boolean>;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
@@ -299,10 +277,9 @@ type UseCustomLoginControllerOptions = {
   };
   nativeFillPendingSite: CredentialSite | null;
   notify: (message: string) => void;
-  onActiveSiteChange?: (site: SessionSite | null) => void;
   onLinuxDoWebViewMountChange: (mounted: boolean) => void;
   openBrowserUrl?: (url: string) => Promise<unknown>;
-  prepareAuthSurfaceOpen: (surface: AuthSurface) => void;
+  prepareAuthSurfaceOpen: (surface: `${SessionSite}-login`) => void;
   prepareLinuxDoCookieResponseBarrier: () => Promise<void>;
   proxyEnabled: boolean;
   readAccountSessionSnapshot: (site: SessionSite) => AccountSessionSnapshot;
@@ -339,17 +316,17 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const { account: accountValue, secret: secretValue } = credential;
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [stage1Mounted, setStage1Mounted] = useState(false);
-  const [legacyWebViewKey, setLegacyWebViewKey] = useState(0);
-  const [legacyWebViewOverride, setLegacyWebViewOverride] = useState<{
+  const [siteLoginWebViewKey, setSiteLoginWebViewKey] = useState(0);
+  const [siteLoginWebViewOverride, setSiteLoginWebViewOverride] = useState<{
     sessionId: string;
     attemptId: string;
     url: string;
   } | null>(null);
-  const [legacyWebViewClear, setLegacyWebViewClear] = useState<LegacyWebViewClear | null>(null);
-  const legacyWebViewClearRef = useRef<LegacyWebViewClear | null>(null);
-  const commitLegacyWebViewClear = useCallback((clear: LegacyWebViewClear | null) => {
-    legacyWebViewClearRef.current = clear;
-    setLegacyWebViewClear(clear);
+  const [siteLoginWebViewClear, setSiteLoginWebViewClear] = useState<SiteLoginWebViewClear | null>(null);
+  const siteLoginWebViewClearRef = useRef<SiteLoginWebViewClear | null>(null);
+  const commitSiteLoginWebViewClear = useCallback((clear: SiteLoginWebViewClear | null) => {
+    siteLoginWebViewClearRef.current = clear;
+    setSiteLoginWebViewClear(clear);
   }, []);
   const [browserReturnedFromExternal, setBrowserReturnedFromExternal] = useState(false);
 
@@ -357,7 +334,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const attemptSeqRef = useRef(0);
   const inMemoryOtpRef = useRef<InMemoryOtpSecrets | null>(null);
   const [pendingRevokes] = useState(() => new Map<string, PendingRevokeSecret>());
-  const sessionInitPageRef = useRef<LinuxDoLoginPage | null>(null);
+  const sessionInitPageRef = useRef<LoginPageObservation | null>(null);
   const [authRedirects] = useState(() => createKeyedSerialRunner<'linuxdo'>());
   const browserOtpLaunchRef = useRef<CustomLoginState | null>(null);
   const previousAppActiveRef = useRef(appActive);
@@ -408,15 +385,15 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
 
   const resetFormFields = useCallback((includeAccount: boolean) => {
     setBrowserReturnedFromExternal(false);
-    setLegacyWebViewOverride(null);
+    setSiteLoginWebViewOverride(null);
     setCredential(({ account }) => ({ account: includeAccount ? '' : account, secret: '' }));
     setTwoFactorCode('');
   }, []);
 
-  const prepareLegacyWebViewTransition = useCallback(() => {
+  const prepareSiteLoginWebViewTransition = useCallback(() => {
     Keyboard.dismiss();
-    setLegacyWebViewOverride(null);
-    setLegacyWebViewKey((value) => value + 1);
+    setSiteLoginWebViewOverride(null);
+    setSiteLoginWebViewKey((value) => value + 1);
   }, []);
 
   const nextSessionId = useCallback(() => `custom-login-session-${++sessionSeqRef.current}`, []);
@@ -443,9 +420,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       }
       stateRef.current = next;
       setState(next);
-      optionsRef.current.onActiveSiteChange?.(isLoginOpen(next) ? next.site : null);
     },
-    [cancelPendingFill, optionsRef]
+    [cancelPendingFill]
   );
 
   const dispatch = useCallback(
@@ -461,7 +437,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   );
 
   const reportLinuxDoUnmounted = useCallback(() => {
-    optionsRef.current.onActiveSiteChange?.(null);
     optionsRef.current.onLinuxDoWebViewMountChange(false);
   }, [optionsRef]);
 
@@ -504,12 +479,9 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     for (const [attemptId, pending] of pendingRevokes) {
       if (pending.phase !== 'ready') continue;
       pendingRevokes.delete(attemptId);
-      void revokeDiscourseUserApiKey(pending.apiKey, optionsRef.current.fetcher).then((revokeStatus) => {
-        if (!pending.sessionId || lifetimeRef.current.signal.aborted || stateRef.current?.phase !== 'confirmed') return;
-        dispatch({ type: 'otp-revoke-settled', sessionId: pending.sessionId, attemptId, revokeStatus });
-      });
+      void revokeDiscourseUserApiKey(pending.apiKey, optionsRef.current.fetcher);
     }
-  }, [dispatch, optionsRef, pendingRevokes]);
+  }, [optionsRef, pendingRevokes]);
 
   const triggerBestEffortRevokeIfPresent = useCallback(
     (sessionId?: string) => {
@@ -575,7 +547,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (prior) triggerBestEffortRevokeIfPresent(prior.sessionId);
       resetFormFields(true);
 
-      // CRITICAL: Freeze InitialAuthBaseline BEFORE beginAuthSurfaceTicket sets handoffPending=true!
+      // Capture the original identity before reserving the login document.
       const baseline = createInitialAuthBaseline(readAccountSessionSnapshot(site));
       // Restarting an unfinished login keeps the site's WebView cookies.
       const linuxDoInitialization =
@@ -586,7 +558,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           : undefined;
       const surface = `${site}-login` as const;
       prepareAuthSurfaceOpen(surface);
-      beginAuthSurfaceTicket(surface, site);
+      beginAuthSurfaceTicket(surface);
 
       const sessionId = nextSessionId();
       const initialState = createCustomLoginState({
@@ -604,10 +576,9 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         !lifetimeRef.current.signal.aborted && isActiveCustomLoginSession(stateRef.current, sessionId);
 
       const openPreparedLogin = () => {
-        dispatch({ type: 'prepare-ready', sessionId, target: 'custom_form' });
+        dispatch({ type: 'prepare-ready', sessionId });
         if (!fill) return;
-        if (optionsRef.current.canPrepareCredentialFill?.(site) === false)
-          optionsRef.current.clearCredentialLoginIntent(site);
+        if (!optionsRef.current.canPrepareCredentialFill(site)) optionsRef.current.clearCredentialLoginIntent(site);
         else fillCredential(site, sessionId);
       };
 
@@ -772,19 +743,14 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
 
         resetFormFields(true);
         prepareAuthSurfaceOpen('linuxdo-login');
-        beginAuthSurfaceTicket('linuxdo-login', 'linuxdo');
-        const state = createCustomLoginState({
-          sessionId,
-          site: 'linuxdo',
-          entryMode: 'cold-start-otp',
-          baseline: claimed.initialBaseline
-        });
+        beginAuthSurfaceTicket('linuxdo-login');
         commitState(
-          reduceCustomLoginState(state, {
-            type: 'prepare-ready',
+          createCustomLoginState({
             sessionId,
-            target: 'browser_otp_prepare',
-            attemptId: claimed.attemptId
+            site: 'linuxdo',
+            entryMode: 'cold-start-otp',
+            attemptId: claimed.attemptId,
+            baseline: claimed.initialBaseline
           })
         );
       }),
@@ -967,7 +933,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       appActive ||
       current?.phase !== 'verifying' ||
       current.pendingReceipt.kind !== 'uncertain' ||
-      current.pendingReceipt.reason !== 'legacy-webview'
+      current.pendingReceipt.reason !== 'site-login-webview'
     )
       return;
     dispatch({
@@ -1261,36 +1227,31 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (!current || current.phase !== 'browser_otp_wait') return;
     if (awaitsBrowserOtpCallback(current)) cancelBrowserOtpWait(current.attemptId);
     setBrowserReturnedFromExternal(false);
-    prepareLegacyWebViewTransition();
+    prepareSiteLoginWebViewTransition();
     dispatch({ type: 'browser-otp-switch-github', sessionId: current.sessionId, attemptId: nextAttemptId() });
-  }, [cancelBrowserOtpWait, dispatch, nextAttemptId, prepareLegacyWebViewTransition]);
+  }, [cancelBrowserOtpWait, dispatch, nextAttemptId, prepareSiteLoginWebViewTransition]);
 
   const onOpenGitHubPathA = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.site !== 'linuxdo') return;
     if (current.phase === 'browser_otp_wait') return onSwitchBrowserOtpToGitHub();
     if (current.phase !== 'custom_form') return;
-    prepareLegacyWebViewTransition();
+    prepareSiteLoginWebViewTransition();
     dispatch({ type: 'start-github-oauth', sessionId: current.sessionId, attemptId: nextAttemptId() });
-  }, [dispatch, nextAttemptId, onSwitchBrowserOtpToGitHub, prepareLegacyWebViewTransition]);
+  }, [dispatch, nextAttemptId, onSwitchBrowserOtpToGitHub, prepareSiteLoginWebViewTransition]);
 
-  const onOpenLegacyWebView = useCallback(() => {
+  const onOpenSiteLoginWebView = useCallback(() => {
     const current = stateRef.current;
     if (!current || (current.phase !== 'custom_form' && current.phase !== 'two_factor')) return;
-    prepareLegacyWebViewTransition();
-    dispatch({
-      type: 'open-legacy-webview',
-      sessionId: current.sessionId,
-      attemptId: nextAttemptId(),
-      reason: current.phase === 'two_factor' ? 'two-factor-fallback' : 'user-fallback'
-    });
-  }, [dispatch, nextAttemptId, prepareLegacyWebViewTransition]);
+    prepareSiteLoginWebViewTransition();
+    dispatch({ type: 'open-site-login-webview', sessionId: current.sessionId, attemptId: nextAttemptId() });
+  }, [dispatch, nextAttemptId, prepareSiteLoginWebViewTransition]);
 
   const onConfirmAmbiguousAccount = useCallback(async () => {
     const current = stateRef.current;
     if (
       !current ||
-      (current.phase !== 'custom_form' && current.phase !== 'legacy_webview') ||
+      (current.phase !== 'custom_form' && current.phase !== 'site_login_webview') ||
       current.lastOutcome?.kind !== 'ambiguous-baseline-account'
     )
       return;
@@ -1386,7 +1347,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (type === 'captcha-popup-dismissed') return onStage1Close();
     if (type === 'browser-otp-cancel-wait') return onCancelBrowserOtpWait();
     if (type === 'two-factor-back-to-form' || current.phase === 'access_challenge') setTwoFactorCode('');
-    else setLegacyWebViewOverride(null);
+    else setSiteLoginWebViewOverride(null);
     dispatch({ type, sessionId: current.sessionId, notice: null });
   }, [dispatch, onCancelBrowserOtpWait, onStage1Close]);
 
@@ -1432,7 +1393,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           dispatch({ type: 'browser-otp-redirected', ...ids });
           return;
         }
-        if (result.outcome === 'redirect-legacy' && result.reason === 'cf-challenge') {
+        if (result.outcome === 'redirect-site-login' && result.reason === 'cf-challenge') {
           if (!result.writeSent) {
             dispatch({ type: 'browser-otp-preflight-challenge', ...ids });
             return;
@@ -1463,7 +1424,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (current.phase !== 'clean_submit_stage2') return;
       const verifyYaohuoBeforeFallback =
         current.site === 'yaohuo' &&
-        result.outcome === 'redirect-legacy' &&
+        result.outcome === 'redirect-site-login' &&
         result.reason === 'yaohuo-risk' &&
         result.writeSent;
       if (current.site === 'yaohuo') {
@@ -1473,11 +1434,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
             ? 'success'
             : verifyYaohuoBeforeFallback
               ? 'partial'
-              : result.outcome === 'redirect-legacy'
+              : result.outcome === 'redirect-site-login'
                 ? 'blocked'
                 : 'failure';
         const reason =
-          result.outcome === 'redirect-legacy'
+          result.outcome === 'redirect-site-login'
             ? 'verification_required'
             : status !== undefined && status >= 400
               ? 'http_error'
@@ -1553,7 +1514,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         return;
       }
 
-      if (result.outcome === 'redirect-legacy' && !verifyYaohuoBeforeFallback) {
+      if (result.outcome === 'redirect-site-login' && !verifyYaohuoBeforeFallback) {
         if (result.reason === 'cf-challenge') {
           Keyboard.dismiss();
           if (result.writeSent || !result.captchaUnused) setTwoFactorCode('');
@@ -1573,9 +1534,9 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
               isEmailSignIn ? '/emailSignIn.html' : undefined
             ) ?? undefined)
           : undefined;
-        prepareLegacyWebViewTransition();
+        prepareSiteLoginWebViewTransition();
         dispatch({
-          type: 'stage2-redirect-legacy',
+          type: 'stage2-redirect-site-login',
           ...ids,
           reason: result.reason,
           ...(safeTargetUrl ? { targetUrl: safeTargetUrl } : {}),
@@ -1633,13 +1594,13 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           kind: 'uncertain',
           site: current.site,
           reason:
-            result.outcome === 'uncertain' || result.outcome === 'redirect-legacy' ? result.reason : result.outcome,
+            result.outcome === 'uncertain' || result.outcome === 'redirect-site-login' ? result.reason : result.outcome,
           ...('message' in result && result.message ? { message: result.message } : {}),
           enteredAccount: current.enteredAccount
         }
       });
     },
-    [clearInMemoryOtp, dispatch, prepareLegacyWebViewTransition, triggerBestEffortRevokeIfPresent]
+    [clearInMemoryOtp, dispatch, prepareSiteLoginWebViewTransition, triggerBestEffortRevokeIfPresent]
   );
 
   // Session init WebView callbacks (linux.do _rt)
@@ -1699,11 +1660,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     dispatch({ type: 'browser-otp-continue', sessionId: current.sessionId, attemptId: current.attemptId });
   }, [dispatch, onSessionInitError]);
 
-  // Legacy & GitHub Path A WebView callbacks
-  const onLegacyWebViewCheckLogin = useCallback(async () => {
+  // Site login and GitHub OAuth callbacks
+  const onSiteLoginWebViewCheckLogin = useCallback(async () => {
     const current = stateRef.current;
-    if (!current || (current.phase !== 'legacy_webview' && current.phase !== 'github_oauth')) return;
-    if (getLegacyWebViewClear(current, legacyWebViewClearRef.current)?.phase === 'clearing') return;
+    if (!current || (current.phase !== 'site_login_webview' && current.phase !== 'github_oauth')) return;
+    if (getSiteLoginWebViewClear(current, siteLoginWebViewClearRef.current)?.phase === 'clearing') return;
     const page = sessionInitPageRef.current;
     let initialized = false;
     if (
@@ -1712,22 +1673,26 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       page.hasSessionInitialization &&
       page.hasChallengeMarker === false
     ) {
-      initialized = await hasLinuxDoInitializationCookies();
-      if (stateRef.current !== current || sessionInitPageRef.current !== page || lifetimeRef.current.signal.aborted)
+      initialized = await checkLoginPageCookies(page);
+      if (
+        !isSameLoginView(stateRef.current, current) ||
+        sessionInitPageRef.current !== page ||
+        lifetimeRef.current.signal.aborted
+      )
         return;
     }
     const { sessionId, attemptId } = current;
     if (current.phase === 'github_oauth') dispatch({ type: 'github-oauth-landed', sessionId, attemptId, initialized });
     else
       dispatch({
-        type: 'legacy-webview-login-detected',
+        type: 'site-login-webview-login-detected',
         sessionId,
         attemptId,
         needsSessionInit: current.site === 'linuxdo' && !initialized
       });
   }, [dispatch]);
 
-  const onLegacyWebViewMessage = useCallback(
+  const onSiteLoginWebViewMessage = useCallback(
     (event: WebViewMessageEvent, attemptId: string, probeId: number) => {
       const current = currentLoginWebView(stateRef.current, attemptId);
       if (!current) return;
@@ -1735,6 +1700,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         const parsed = parseSessionInitProbeMessage(event, probeId);
         if (!parsed) return;
         if (parsed.userAgent) commitLinuxDoWebViewUserAgent(parsed.userAgent);
+        if (sameLoginPageReport(sessionInitPageRef.current, parsed.page)) return;
         sessionInitPageRef.current = parsed.page;
         if (parsed.page.hasChallengeMarker !== false) return;
         const evidence = { type: 'login-webview-session', sessionId: current.sessionId, attemptId } as const;
@@ -1744,18 +1710,18 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
         if (parsed.page.pageStatus !== 'logged-in') return;
 
-        const githubLanded = current.phase === 'github_oauth' && isGitHubOAuthLandedUrl(parsed.documentUrl);
-        const legacyNeedsCheck =
-          current.phase === 'legacy_webview' &&
+        const githubLanded = current.phase === 'github_oauth' && isGitHubOAuthLandedUrl(parsed.page.documentUrl);
+        const siteLoginNeedsCheck =
+          current.phase === 'site_login_webview' &&
           (current.baseline.status !== 'logged-in' ||
             current.baseline.identityTrust !== 'confirmed' ||
             Boolean(current.linuxDoInitialization));
-        if (!githubLanded && !legacyNeedsCheck) return;
+        if (!githubLanded && !siteLoginNeedsCheck) return;
         dispatch({ ...evidence, status: 'initialization-pending' });
         if (githubLanded) {
-          void onLegacyWebViewCheckLogin();
+          void onSiteLoginWebViewCheckLogin();
         } else if (parsed.page.hasSessionInitialization) {
-          void hasLinuxDoInitializationCookies().then((initialized) => {
+          void checkLoginPageCookies(parsed.page).then((initialized) => {
             if (initialized && sessionInitPageRef.current === parsed.page && !lifetimeRef.current.signal.aborted) {
               dispatch({ ...evidence, status: 'initialization-completed' });
             }
@@ -1775,47 +1741,51 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
       }
     },
-    [commitLinuxDoWebViewUserAgent, commitNodeSeekWebViewUserAgent, dispatch, onLegacyWebViewCheckLogin]
+    [commitLinuxDoWebViewUserAgent, commitNodeSeekWebViewUserAgent, dispatch, onSiteLoginWebViewCheckLogin]
   );
 
-  const onLegacyWebViewClearLogin = useCallback(() => {
+  const onSiteLoginWebViewClearLogin = useCallback(() => {
     const current = stateRef.current;
     const owner = lifetimeRef.current.signal;
     if (
       owner.aborted ||
-      current?.phase !== 'legacy_webview' ||
-      getLegacyWebViewClear(current, legacyWebViewClearRef.current)?.phase === 'clearing'
+      current?.phase !== 'site_login_webview' ||
+      getSiteLoginWebViewClear(current, siteLoginWebViewClearRef.current)?.phase === 'clearing'
     )
       return;
-    const clear: LegacyWebViewClear = { phase: 'clearing', sessionId: current.sessionId, attemptId: current.attemptId };
+    const clear: SiteLoginWebViewClear = {
+      phase: 'clearing',
+      sessionId: current.sessionId,
+      attemptId: current.attemptId
+    };
     const isCurrent = () =>
-      !owner.aborted && getLegacyWebViewClear(stateRef.current, legacyWebViewClearRef.current) === clear;
+      !owner.aborted && getSiteLoginWebViewClear(stateRef.current, siteLoginWebViewClearRef.current) === clear;
     sessionInitPageRef.current = null;
-    // Unmount legacy WebView first so linuxDoCookies.awaitUnmount() resolves before native cookie clear.
-    commitLegacyWebViewClear(clear);
+    // Unmount the site login WebView first so linuxDoCookies.awaitUnmount() resolves before native cookie clear.
+    commitSiteLoginWebViewClear(clear);
     void clearLoginState(current.site, isCurrent)
       .then((cleared) => {
         if (!isCurrent()) return;
         if (cleared) {
           dispatch({
-            type: 'legacy-webview-login-cleared',
+            type: 'site-login-webview-login-cleared',
             sessionId: current.sessionId,
             attemptId: current.attemptId
           });
-          setLegacyWebViewOverride(null);
-          setLegacyWebViewKey((value) => value + 1);
+          setSiteLoginWebViewOverride(null);
+          setSiteLoginWebViewKey((value) => value + 1);
           optionsRef.current.notify('已清除登录状态。');
         }
-        commitLegacyWebViewClear(null);
+        commitSiteLoginWebViewClear(null);
       })
       .catch((error: unknown) => {
         if (!isCurrent()) return;
-        commitLegacyWebViewClear(current.site === 'linuxdo' ? { ...clear, phase: 'failed' } : null);
+        commitSiteLoginWebViewClear(current.site === 'linuxdo' ? { ...clear, phase: 'failed' } : null);
         optionsRef.current.notify(`清除登录失败：${errorMessage(error)}`);
       });
-  }, [clearLoginState, commitLegacyWebViewClear, dispatch, optionsRef]);
+  }, [clearLoginState, commitSiteLoginWebViewClear, dispatch, optionsRef]);
 
-  const onLegacyNavigation = useCallback(
+  const onSiteLoginNavigation = useCallback(
     (attemptId: string, kind: 'initial-load' | 'navigation') => {
       const current = currentLoginWebView(stateRef.current, attemptId);
       if (!current) return;
@@ -1827,25 +1797,25 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     [dispatch]
   );
 
-  const onLegacyWebViewRefresh = useCallback(() => {
+  const onSiteLoginWebViewRefresh = useCallback(() => {
     const current = stateRef.current;
-    if (current?.attemptId) onLegacyNavigation(current.attemptId, 'navigation');
-    if (getLegacyWebViewClear(current, legacyWebViewClearRef.current)?.phase === 'failed') {
-      commitLegacyWebViewClear(null);
+    if (current?.attemptId) onSiteLoginNavigation(current.attemptId, 'navigation');
+    if (getSiteLoginWebViewClear(current, siteLoginWebViewClearRef.current)?.phase === 'failed') {
+      commitSiteLoginWebViewClear(null);
     }
-    setLegacyWebViewKey((value) => value + 1);
-  }, [commitLegacyWebViewClear, onLegacyNavigation]);
+    setSiteLoginWebViewKey((value) => value + 1);
+  }, [commitSiteLoginWebViewClear, onSiteLoginNavigation]);
 
-  const onLegacyWebViewOpenSitePage = useCallback(() => {
+  const onSiteLoginWebViewOpenSitePage = useCallback(() => {
     const current = stateRef.current;
-    if (!current || current.phase !== 'legacy_webview' || current.site === 'nodeseek') return;
-    setLegacyWebViewOverride({
+    if (!current || current.phase !== 'site_login_webview' || current.site === 'nodeseek') return;
+    setSiteLoginWebViewOverride({
       sessionId: current.sessionId,
       attemptId: current.attemptId,
       url: current.site === 'linuxdo' ? LINUXDO_CHALLENGE_LOGIN_URL : `${YAOHUO_URL}/`
     });
-    onLegacyWebViewRefresh();
-  }, [onLegacyWebViewRefresh]);
+    onSiteLoginWebViewRefresh();
+  }, [onSiteLoginWebViewRefresh]);
 
   // Derived view values
   const visible = isLoginOpen(state);
@@ -1858,11 +1828,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   }, [flushDeferredRevokes, otpNetworkIssue]);
   const effectiveProxyEnabled = liveProxyStatus.mode !== 'system' || proxyEnabled;
   const liveProxyBlockMessage = liveProxyStatus.blockMessage;
-  const activeLegacyWebViewClear = getLegacyWebViewClear(state, legacyWebViewClear);
-  const legacyWebViewClearing = activeLegacyWebViewClear?.phase === 'clearing';
-  const effectiveWebViewBlockMessage = legacyWebViewClearing
+  const activeSiteLoginWebViewClear = getSiteLoginWebViewClear(state, siteLoginWebViewClear);
+  const siteLoginWebViewClearing = activeSiteLoginWebViewClear?.phase === 'clearing';
+  const effectiveWebViewBlockMessage = siteLoginWebViewClearing
     ? '正在清除登录状态…'
-    : activeLegacyWebViewClear?.phase === 'failed'
+    : activeSiteLoginWebViewClear?.phase === 'failed'
       ? '登录清理未完成，请点击刷新重试或重新打开登录页。'
       : site
         ? (state?.phase === 'preparing' ? state.preparationError : '') ||
@@ -1997,26 +1967,26 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const sessionInitActive =
     state?.phase === 'session_init' && state.site === 'linuxdo' && !effectiveWebViewBlockMessage;
 
-  const activeLegacyOverrideUrl =
-    state?.phase === 'legacy_webview' &&
-    legacyWebViewOverride &&
-    legacyWebViewOverride.sessionId === state.sessionId &&
-    legacyWebViewOverride.attemptId === state.attemptId
-      ? legacyWebViewOverride.url
+  const activeSiteLoginOverrideUrl =
+    state?.phase === 'site_login_webview' &&
+    siteLoginWebViewOverride &&
+    siteLoginWebViewOverride.sessionId === state.sessionId &&
+    siteLoginWebViewOverride.attemptId === state.attemptId
+      ? siteLoginWebViewOverride.url
       : undefined;
-  const legacyWebViewUrl = state
-    ? defaultLegacyUrlForSite(
+  const siteLoginWebViewUrl = state
+    ? defaultSiteLoginUrl(
         state.site,
         state.phase,
-        activeLegacyOverrideUrl ?? (state.phase === 'legacy_webview' ? state.targetUrl : undefined)
+        activeSiteLoginOverrideUrl ?? (state.phase === 'site_login_webview' ? state.targetUrl : undefined)
       )
     : '';
 
-  const legacyWebViewNavigation = useCallback(
+  const siteLoginWebViewNavigation = useCallback(
     (request: LoginNavigationRequest) => {
       const current = stateRef.current;
       if (!current) return false;
-      if (current.site === 'linuxdo' && (current.phase === 'github_oauth' || current.phase === 'legacy_webview')) {
+      if (current.site === 'linuxdo' && (current.phase === 'github_oauth' || current.phase === 'site_login_webview')) {
         return loginNavigation.linuxdoOAuth
           ? loginNavigation.linuxdoOAuth(request)
           : shouldOpenLinuxDoLoginWebViewUrl(request.url, 'github-oauth');
@@ -2030,7 +2000,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const credentialFillBusy = Boolean(site && nativeFillPendingSite === site);
 
   const ambiguousAccountUser: UserIdentity | null =
-    (state?.phase === 'custom_form' || state?.phase === 'legacy_webview') &&
+    (state?.phase === 'custom_form' || state?.phase === 'site_login_webview') &&
     state.lastOutcome?.kind === 'ambiguous-baseline-account' &&
     state.lastOutcome.actualUser
       ? state.lastOutcome.actualUser
@@ -2056,16 +2026,20 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     claimStage2Submission,
     stage2Request,
     sessionInitActive,
-    legacyWebViewUrl,
-    legacyWebViewKey,
-    legacyWebViewNavigation,
-    legacyWebViewChecking: legacyWebViewClearing,
+    siteLoginWebViewUrl,
+    siteLoginWebViewKey,
+    siteLoginWebViewNavigation,
+    siteLoginWebViewChecking: siteLoginWebViewClearing,
 
     canGoBack: loginBackEvent(state) !== null,
     ambiguousAccountUser,
     openCustomLogin,
     handleDiscourseAuthRedirect,
     closeCustomLogin,
+    getActiveLogin: () => {
+      const current = stateRef.current;
+      return !lifetimeRef.current.signal.aborted && isLoginOpen(current) ? current.site : null;
+    },
     isCurrentView: () => isSameLoginView(stateRef.current, state),
     onAccessChallengeContinue: () => {
       if (state?.phase !== 'access_challenge' || !isSameLoginView(stateRef.current, state)) return;
@@ -2094,7 +2068,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     onReopenBrowserOtp,
     onCancelBrowserOtpWait,
     onSwitchBrowserOtpToGitHub,
-    onOpenLegacyWebView,
+    onOpenSiteLoginWebView,
     onConfirmAmbiguousAccount,
     onRetryAmbiguousAccount,
     onInlineCaptchaReset,
@@ -2132,12 +2106,12 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     onSessionInitMessage,
     onContinueBrowserOtp,
     onSessionInitError,
-    onLegacyWebViewMessage,
-    onLegacyNavigation,
-    onLegacyWebViewCheckLogin,
-    onLegacyWebViewClearLogin,
-    onLegacyWebViewOpenSitePage,
-    onLegacyWebViewRefresh,
+    onSiteLoginWebViewMessage,
+    onSiteLoginNavigation,
+    onSiteLoginWebViewCheckLogin,
+    onSiteLoginWebViewClearLogin,
+    onSiteLoginWebViewOpenSitePage,
+    onSiteLoginWebViewRefresh,
     mountWebViewDocument
   };
 }

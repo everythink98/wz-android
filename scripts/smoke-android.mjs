@@ -1,3 +1,5 @@
+import { checkAndroidArtifact, withCandidate } from './android-artifact.mjs';
+import { requireSmokeReplays } from './replay-selection.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +17,8 @@ import { sharedSmokeApkPath } from './release-environment.mjs';
 import { matchingAndroidDevices, parseAgentDeviceList, runDeviceReplay } from './run-device-replay.mjs';
 
 const rootDir = projectRootFromScript(import.meta.url);
-const { appPackage } = readAndroidAppConfig(rootDir);
+const targetVersion = readAndroidAppConfig(rootDir);
+const { appPackage } = targetVersion;
 const smokeSession = 'wz-apk-sanity';
 
 /** @typedef {{ kind: 'none' } | { kind: 'failed', error: unknown }} SmokeFailure */
@@ -56,6 +59,7 @@ function assertNoRuntimeFailure(output, source) {
 
 function waitFor(selector, timeout = 60_000, runAgentDeviceCommand = runAgentDevice) {
   runAgentDeviceCommand(['wait', selector, String(timeout), '--session', smokeSession, '--platform', 'android'], {
+    timeout: timeout + 10000,
     cwd: rootDir
   });
 }
@@ -194,6 +198,7 @@ export function withSmokeSession(
 
 export function runApkSanity({
   apkPath,
+  candidateSha256 = '',
   device,
   marker = `wz-apk-sanity-first-launch-${process.pid}-${Date.now()}`,
   runAdbCommand = runAdb,
@@ -204,7 +209,9 @@ export function runApkSanity({
   installDeviceApk({
     adb: (...args) => runAdbCommand(['-s', device.id, ...args]),
     pkg: appPackage,
+    targetVersion,
     apk: apkPath,
+    candidateSha256,
     inspectApk
   });
 
@@ -275,26 +282,40 @@ export function runApkSanity({
   }
 }
 
-async function main() {
+export function smokeSelection(args = process.argv.slice(2)) {
   const { values, positionals } = parseArgs({
+    args,
     allowPositionals: true,
-    options: { 'replay-directory': { type: 'string' } }
+    options: { 'replay-directory': { type: 'string' }, historical: { type: 'boolean' } }
   });
-  const apkPath = resolveSmokeApkPath(positionals[0]);
+  if (positionals.length > 1) throw new Error('Smoke 仅接受一个 APK');
+  const { replayDirectory, replayFiles } = requireSmokeReplays(rootDir, values['replay-directory']);
+  return { apk: positionals[0], replayDirectory, replayFiles, historical: values.historical };
+}
+
+export async function runSmokeChecks(
+  { apkPath, selectedDevice, build, replayDirectory, historical },
+  { session = withSmokeSession, sanity = runApkSanity, replay = runDeviceReplay } = {}
+) {
+  const smokeDevice = session({ selectedDevice }, (device) => {
+    withCandidate(rootDir, apkPath, build.sha256, (candidate) =>
+      sanity({ apkPath: candidate, device, candidateSha256: build.sha256 })
+    );
+    return device;
+  });
+  console.log('APK_SANITY');
+  await replay({ historical, apkPath, selectedDevice, device: smokeDevice, replayDirectory });
+}
+async function main() {
+  const values = smokeSelection();
+  const apkPath = resolveSmokeApkPath(values.apk);
+  const build = checkAndroidArtifact(rootDir, apkPath, { historical: values.historical });
+  console.log(`[smoke:android] ${build.scope} ${build.purpose} ${build.buildId}`);
   const selectedDevice = selectedDeviceName(process.env.WZ_ANDROID_SMOKE_DEVICE || process.env.WZ_ANDROID_TEST_DEVICE);
   assertAgentDeviceVersion(rootDir);
   runAgentDevice(['doctor', '--platform', 'android'], { cwd: os.tmpdir() });
-  const smokeDevice = withSmokeSession({ selectedDevice }, (smokeDevice) => {
-    runApkSanity({ apkPath, device: smokeDevice });
-    return smokeDevice;
-  });
-  console.log('APK_SANITY');
-  await runDeviceReplay({
-    apkPath,
-    selectedDevice,
-    device: smokeDevice,
-    ...(values['replay-directory'] ? { replayDirectory: path.resolve(rootDir, values['replay-directory']) } : {})
-  });
+  await runSmokeChecks({ ...values, apkPath, selectedDevice, build });
+  console.log(`[smoke:android] PASS scope=${build.scope} install + startup + device replay`);
 }
 
 if (import.meta.main) {

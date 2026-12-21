@@ -1,3 +1,4 @@
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import type { Topic } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -34,6 +35,8 @@ export interface ForumNotification {
   createdAt: string | null;
   displayTime?: string;
   unread: boolean;
+  /** An incomplete conversation row is visible but cannot count as an unread delivery. */
+  readStatusUnknown?: true;
   target: NotificationTarget;
   remoteGroup?: string;
   remoteCursor?: string;
@@ -104,6 +107,8 @@ export interface NotificationDetail {
   historyNotice?: string;
   topic?: Topic;
   unreadMessageIds?: string[];
+  /** Incoming messages that require another read before they can settle a receipt. */
+  unknownReadMessageIds?: string[];
   privateLastReadPostNumber?: number;
 }
 
@@ -116,4 +121,4 @@ export interface NotificationMarkResult {
   privateLastReadPostNumber?: number;
 }
 
-export type NotificationReplyResult = NotificationMarkResult;
+export type NotificationReplyResult = Exclude<ReplyWriteReceipt, { kind: 'rejected' }>;

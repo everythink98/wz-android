@@ -9,7 +9,7 @@ describe('LinuxDo Cookie handoff ownership', () => {
     const marker = Promise.withResolvers<void>();
     const credit = Promise.withResolvers<void>();
     const calls: string[] = [];
-    cookies.observeMount(true);
+    cookies.observeMount('account', true);
     void cookies.prepare({
       owner: owner.signal,
       marker: marker.promise,
@@ -30,7 +30,7 @@ describe('LinuxDo Cookie handoff ownership', () => {
     await Promise.resolve();
     expect(calls).toEqual(['prepared']);
     expect(settled).toBe(false);
-    cookies.observeMount(false);
+    cookies.observeMount('account', false);
     await close;
     expect(calls).toEqual(['prepared', 'closed']);
     expect(settled).toBe(false);
@@ -101,7 +101,7 @@ describe('LinuxDo Cookie handoff ownership', () => {
   it('does not unlock a new handoff when an older unmount wait completes', async () => {
     const cookies = createLinuxDoCookieHandoff();
     const generations: number[] = [];
-    cookies.observeMount(true);
+    cookies.observeMount('account', true);
     cookies.invalidateBarrier();
     const retired = cookies.close(async (generation) => {
       generations.push(generation);
@@ -111,10 +111,35 @@ describe('LinuxDo Cookie handoff ownership', () => {
     const current = cookies.close(async (generation) => {
       generations.push(generation);
     });
-    cookies.observeMount(false);
+    cookies.observeMount('account', false);
     await expect(retiredResult).resolves.toBe('retired');
     await current;
     expect(generations).toEqual([2]);
+  });
+
+  it('waits for every physical document even if a replaced packet detaches twice', async () => {
+    const cookies = createLinuxDoCookieHandoff();
+    const first = {
+      source: 'linuxdo',
+      surface: 'linuxdo-packet',
+      identityKey: 'linuxdo:7',
+      sessionEpoch: 2,
+      generation: 3
+    } as const;
+    const second = { ...first, generation: 4 };
+    const release = vi.fn(async () => undefined);
+    cookies.observeMount(first, true);
+    cookies.observeMount('custom-login', true);
+    cookies.observeMount(second, true);
+    const closed = cookies.close(release);
+    cookies.observeMount(first, false);
+    cookies.observeMount('custom-login', false);
+    cookies.observeMount(first, false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(release).not.toHaveBeenCalled();
+    cookies.observeMount(second, false);
+    await closed;
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it('releases the barrier without waiting for an invalidated marker or re-blocking after it resolves', async () => {

@@ -56,7 +56,7 @@ describe('list intent transitions', () => {
       expect(recovery.current(first)).toBe(false);
       const second = recovery.capture();
       expect(recovery.current(second)).toBe(true);
-      recovery.newIntent();
+      recovery.newIntent('submit', 'yaohuo');
       expect(recovery.current(second)).toBe(false);
     }
   });

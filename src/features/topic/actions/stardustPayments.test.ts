@@ -1,25 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
-import { nodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
-import { createStardustPayments } from './stardustPayments';
+import { createStardustPayments, stardustTransfer } from './stardustPayments';
 
 const outcomes = ['submitted', 'canceled', 'failed', 'unknown', 'throw'] as const;
 type PaymentResult = Exclude<(typeof outcomes)[number], 'throw'>;
 
 describe.each([true, false])('Stardust payment, oneTime=%s', (oneTime) => {
+  const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime };
+  const transfer = stardustTransfer('7', 'session', receive);
+  const key = transfer.paymentKey;
+
   it.each(outcomes)('keeps simultaneous keys independent and settles a %s result', async (outcome) => {
     const payments = createStardustPayments();
     const request = Promise.withResolvers<PaymentResult>();
     const duplicate = vi.fn(async () => 'submitted' as const);
     const other = vi.fn(async () => 'failed' as const);
-    const release = payments.subscribe('A', () => {});
-    expect(payments.snapshot('A')).toBeUndefined();
-    const pending = payments.pay('A', oneTime, () => request.promise);
-    expect(payments.snapshot('A')?.phase).toBe('paying');
-    await expect(payments.pay('A', oneTime, duplicate)).resolves.toBeUndefined();
-    await expect(payments.pay('B', oneTime, other)).resolves.toBe('failed');
+    const release = payments.subscribe(key, () => {});
+    const repeat = payments.paymentCommand('7', 'new session', duplicate);
+    expect(payments.snapshot(key)).toBeUndefined();
+    const pending = payments.paymentCommand('7', 'session', () => request.promise)(receive);
+    expect(payments.snapshot(key)?.phase).toBe('paying');
+    await expect(repeat({ ...receive, receiverMemberId: '042' })).resolves.toBe('canceled');
+    await expect(payments.paymentCommand('8', 'session', other)(receive)).resolves.toBe('failed');
     expect(other).toHaveBeenCalledOnce();
     expect(duplicate).not.toHaveBeenCalled();
-    expect(payments.snapshot('B')).toBeUndefined();
+    expect(payments.snapshot(stardustTransfer('8', 'session', receive).paymentKey)).toBeUndefined();
 
     if (outcome === 'throw') {
       const error = new Error('payment failed');
@@ -31,46 +35,53 @@ describe.each([true, false])('Stardust payment, oneTime=%s', (oneTime) => {
       await expect(pending).resolves.toBe(outcome);
     }
     const final = outcome === 'unknown' ? 'unknown' : outcome === 'submitted' && oneTime ? 'closed' : 'idle';
-    expect(payments.snapshot('A')?.phase ?? 'idle').toBe(final);
+    expect(payments.snapshot(key)?.phase ?? 'idle').toBe(final);
     release();
-    expect(payments.snapshot('A')?.phase ?? 'idle').toBe(final);
-    await payments.pay('A', oneTime, duplicate);
+    expect(payments.snapshot(key)?.phase ?? 'idle').toBe(final);
+    await repeat(receive);
     expect(duplicate).toHaveBeenCalledTimes(final === 'idle' ? 1 : 0);
   });
 
   it('keeps a single-use receipt even when the last card disappeared before confirmation', async () => {
     const payments = createStardustPayments();
     const request = Promise.withResolvers<'submitted'>();
-    const release = payments.subscribe('A', () => {});
-    const pending = payments.pay('A', oneTime, () => request.promise);
+    const release = payments.subscribe(key, () => {});
+    const pending = payments.paymentCommand('7', 'session', () => request.promise)(receive);
     release();
     request.resolve('submitted');
     await pending;
     const duplicate = vi.fn(async () => 'canceled' as const);
-    await payments.pay('A', oneTime, duplicate);
+    await payments.paymentCommand('7', 'session', duplicate)(receive);
     expect(duplicate).toHaveBeenCalledTimes(oneTime ? 0 : 1);
   });
 
   it('keeps the new attempt locked after an earlier review completes late', async () => {
     const payments = createStardustPayments();
     const send = vi.fn(async () => 'unknown' as const);
-    await payments.pay('A', oneTime, send);
-    const first = payments.snapshot('A');
+    const pay = payments.paymentCommand('7', 'session', send);
+    await pay(receive);
+    const first = payments.snapshot(key);
     if (first?.phase !== 'unknown') throw new Error('missing pending payment');
-    payments.reviewed(
-      'A',
-      first.review,
-      nodeSeekStardustStatus({ pages: [{ records: [], continuation: { kind: 'unavailable' } }], oneTime })
-    );
-    expect(payments.snapshot('A')).toBe(first);
-    const empty = nodeSeekStardustStatus({ pages: [{ records: [], continuation: { kind: 'end' } }], oneTime });
-    payments.reviewed('A', first.review, empty);
+    const empty = [{ records: [], continuation: { kind: 'end' as const } }];
+    payments.acceptPages(transfer, empty, first.review);
+    expect(payments.snapshot(key)).toBe(first);
+    const release = payments.subscribeRecords(transfer.recordsKey, key, {
+      current: () => true,
+      notify: vi.fn(),
+      read: async () => {
+        throw new Error('offline');
+      }
+    });
+    payments.acceptPages(transfer, [{ records: [], continuation: { kind: 'unavailable' } }], first.review);
+    expect(payments.snapshot(key)).toBe(first);
+    payments.acceptPages(transfer, empty, first.review);
     expect(send).toHaveBeenCalledOnce();
-    expect(payments.snapshot('A')).toBeUndefined();
-    await payments.pay('A', oneTime, send);
-    payments.reviewed('A', first.review, empty);
-    expect(payments.snapshot('A')?.phase).toBe('unknown');
-    await payments.pay('A', oneTime, send);
+    expect(payments.snapshot(key)).toBeUndefined();
+    await pay(receive);
+    payments.acceptPages(transfer, empty, first.review);
+    expect(payments.snapshot(key)?.phase).toBe('unknown');
+    await pay(receive);
     expect(send).toHaveBeenCalledTimes(2);
+    release();
   });
 });

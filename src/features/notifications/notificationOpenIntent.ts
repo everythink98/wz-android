@@ -9,6 +9,12 @@ export function createNotificationOpenIntent() {
   let lastResponse = '';
   let coldResponse: { key: string; awaitingEvents: boolean } | undefined;
   const owns = (request: NotificationOpenRequest) => state.kind !== 'none' && state.request === request;
+  function cancel(request?: NotificationOpenRequest) {
+    if (state.kind === 'none' || (request && state.request !== request)) return undefined;
+    const previous = state.request;
+    state = { kind: 'none' };
+    return previous;
+  }
   return {
     observedSnapshot(key: string) {
       coldResponse = { key, awaitingEvents: true };
@@ -47,17 +53,10 @@ export function createNotificationOpenIntent() {
       state = { kind: 'none' };
       return true;
     },
-    cancel(request?: NotificationOpenRequest) {
-      if (state.kind === 'none' || (request && state.request !== request)) return undefined;
-      const previous = state.request;
-      state = { kind: 'none' };
-      return previous;
-    },
-    removedSources(sources: readonly NotificationSource[]) {
-      if (state.kind === 'none' || !sources.includes(state.request.source)) return undefined;
-      const previous = state.request;
-      state = { kind: 'none' };
-      return previous;
+    cancel,
+    cancelUnavailable(available: (source: NotificationSource) => boolean) {
+      if (state.kind === 'none' || available(state.request.source)) return undefined;
+      return cancel();
     }
   };
 }

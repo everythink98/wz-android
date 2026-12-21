@@ -31,6 +31,13 @@ const stardustRecord = {
   comment_id: 4
 };
 
+function readStardustRecords(records: readonly object[], cursor: number) {
+  return getNodeSeekStardustCredits({
+    userId: '7',
+    fetcher: async () => Response.json({ success: true, records, exist_more: false, cursor })
+  });
+}
+
 describe('NodeSeek private account data', () => {
   it('uses same-user homepage balances from the identity check after an incomplete profile', async () => {
     const incompleteProfile = () => Response.json({ success: true, detail: { member_id: 7, member_name: 'alice' } });
@@ -336,19 +343,13 @@ describe('NodeSeek private account data', () => {
     ['unknown-event', 'unknown-event'],
     ['constructor', 'constructor']
   ])('uses the official Stardust reason label for %s', async (type, reason) => {
-    const page = await getNodeSeekStardustCredits({
-      userId: '7',
-      fetcher: async () =>
-        Response.json({
-          success: true,
-          records: [
-            { ...stardustRecord, type, diff: -2, result: -2 },
-            { ...stardustRecord, id: 90, diff: 0, result: 0 }
-          ],
-          exist_more: false,
-          cursor: 90
-        })
-    });
+    const page = await readStardustRecords(
+      [
+        { ...stardustRecord, type, diff: -2, result: -2 },
+        { ...stardustRecord, id: 90, diff: 0, result: 0 }
+      ],
+      90
+    );
     expect(page.entries).toMatchObject([
       { change: -2, balance: -2, reason },
       { change: 0, balance: 0 }
@@ -412,72 +413,40 @@ describe('NodeSeek private account data', () => {
   it.each(['id', 'member_id', 'type', 'diff', 'result', 'created_at'] as const)(
     'rejects Stardust records missing required %s evidence',
     async (field) => {
-      await expect(
-        getNodeSeekStardustCredits({
-          userId: '7',
-          fetcher: async () =>
-            Response.json({
-              success: true,
-              records: [{ ...stardustRecord, [field]: undefined }],
-              exist_more: false,
-              cursor: 91
-            })
-        })
-      ).rejects.toThrow();
+      await expect(readStardustRecords([{ ...stardustRecord, [field]: undefined }], 91)).rejects.toThrow();
     }
   );
 
   it('accepts nullable or omitted optional relational ids on system/admin/buyCode Stardust records while rejecting malformed values (P3-NS-4)', async () => {
     for (const type of ['system', 'admin', 'buyCode'] as const) {
-      const page = await getNodeSeekStardustCredits({
-        userId: '7',
-        fetcher: async () =>
-          Response.json({
-            success: true,
-            records: [
-              { ...stardustRecord, type, peer_id: null, ref_id: null, comment_id: null },
-              {
-                id: 90,
-                member_id: 7,
-                type,
-                diff: 5,
-                result: 10,
-                created_at: stardustRecord.created_at
-              }
-            ],
-            exist_more: false,
-            cursor: 90
-          })
-      });
+      const page = await readStardustRecords(
+        [
+          { ...stardustRecord, type, peer_id: null, ref_id: null, comment_id: null },
+          {
+            id: 90,
+            member_id: 7,
+            type,
+            diff: 5,
+            result: 10,
+            created_at: stardustRecord.created_at
+          }
+        ],
+        90
+      );
       expect(page.entries).toHaveLength(2);
     }
     for (const field of ['peer_id', 'ref_id', 'comment_id'] as const) {
       for (const invalid of ['bad', 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-        await expect(
-          getNodeSeekStardustCredits({
-            userId: '7',
-            fetcher: async () =>
-              Response.json({
-                success: true,
-                records: [{ ...stardustRecord, [field]: invalid }],
-                exist_more: false,
-                cursor: 91
-              })
-          })
-        ).rejects.toThrow('记录格式不正确');
+        await expect(readStardustRecords([{ ...stardustRecord, [field]: invalid }], 91)).rejects.toThrow(
+          '记录格式不正确'
+        );
       }
     }
   });
 
   it('rejects mismatched Stardust owners, malformed money and non-ISO dates without inventing values', async () => {
     for (const fields of [{ member_id: 8 }, { diff: Infinity }, { result: Infinity }, { created_at: '3' }]) {
-      await expect(
-        getNodeSeekStardustCredits({
-          userId: '7',
-          fetcher: async () =>
-            Response.json({ success: true, records: [{ ...stardustRecord, ...fields }], exist_more: false, cursor: 91 })
-        })
-      ).rejects.toThrow();
+      await expect(readStardustRecords([{ ...stardustRecord, ...fields }], 91)).rejects.toThrow();
     }
     await expect(
       getNodeSeekStardustCredits({

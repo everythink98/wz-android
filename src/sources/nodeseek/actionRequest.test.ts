@@ -112,48 +112,22 @@ describe('NodeSeek action request builders', () => {
     });
   });
 
-  it('builds upvote and like interaction requests for a comment', () => {
-    expect(
-      buildNodeSeekInteractionRequest({
-        type: 'upvote',
-        commentId: 812345
-      })
-    ).toEqual({
-      path: '/api/statistics/upvote',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        commentId: 812345,
-        action: 'add'
-      })
-    });
+  const jsonPost = { method: 'POST', headers: { 'content-type': 'application/json' } };
+  const signedPost = { method: 'POST', headers: { ...jsonPost.headers, 'x-dynamic-sign': 'a'.repeat(40) } };
+  const addReaction = { ...jsonPost, body: JSON.stringify({ commentId: 812345, action: 'add' }) };
 
-    expect(
-      buildNodeSeekInteractionRequest({
-        type: 'like',
-        commentId: 812345
-      }).path
-    ).toBe('/api/statistics/like');
+  it('builds upvote and like interaction requests for a comment', () => {
+    expect(buildNodeSeekInteractionRequest({ type: 'upvote', commentId: 812345 })).toEqual({
+      ...addReaction,
+      path: '/api/statistics/upvote'
+    });
+    expect(buildNodeSeekInteractionRequest({ type: 'like', commentId: 812345 }).path).toBe('/api/statistics/like');
   });
 
   it('builds dislike interaction requests for a comment', () => {
-    expect(
-      buildNodeSeekInteractionRequest({
-        type: 'dislike',
-        commentId: '812345'
-      })
-    ).toEqual({
-      path: '/api/statistics/dislike',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        commentId: 812345,
-        action: 'add'
-      })
+    expect(buildNodeSeekInteractionRequest({ type: 'dislike', commentId: '812345' })).toEqual({
+      ...addReaction,
+      path: '/api/statistics/dislike'
     });
   });
 
@@ -180,47 +154,18 @@ describe('NodeSeek action request builders', () => {
   });
 
   it('rejects unsupported NodeSeek reaction removal requests', () => {
-    expect(() =>
-      buildNodeSeekInteractionRequest({
-        type: 'dislike',
-        commentId: '812345',
-        active: true
-      })
-    ).toThrow('NodeSeek 原站不支持取消反对');
-
-    expect(() =>
-      buildNodeSeekInteractionRequest({
-        type: 'like',
-        commentId: '812345',
-        active: true
-      })
-    ).toThrow('NodeSeek 原站不支持取消鸡腿');
-
-    expect(() =>
-      buildNodeSeekInteractionRequest({
-        type: 'upvote',
-        commentId: '812345',
-        active: true
-      })
-    ).toThrow('NodeSeek 原站不支持取消点赞');
+    const remove = (type: 'dislike' | 'like' | 'upvote') =>
+      buildNodeSeekInteractionRequest({ type, commentId: '812345', active: true });
+    expect(() => remove('dislike')).toThrow('NodeSeek 原站不支持取消反对');
+    expect(() => remove('like')).toThrow('NodeSeek 原站不支持取消鸡腿');
+    expect(() => remove('upvote')).toThrow('NodeSeek 原站不支持取消点赞');
   });
 
   it('builds NodeSeek original collection toggle requests', () => {
-    expect(
-      buildNodeSeekCollectionRequest({
-        postId: '723704',
-        collected: true
-      })
-    ).toEqual({
+    expect(buildNodeSeekCollectionRequest({ postId: '723704', collected: true })).toEqual({
+      ...jsonPost,
       path: '/api/statistics/collection',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        postId: 723704,
-        action: 'remove'
-      })
+      body: JSON.stringify({ postId: 723704, action: 'remove' })
     });
   });
 
@@ -236,11 +181,7 @@ describe('NodeSeek action request builders', () => {
   it('builds a vote request with selected NodeSeek vote item ids', () => {
     expect(buildNodeSeekVoteRequest({ optionIds: ['71', 72] })).toEqual({
       path: '/api/vote/voteforitem',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-dynamic-sign': 'a'.repeat(40)
-      },
+      ...signedPost,
       body: JSON.stringify({
         ids: [71, 72]
       })
@@ -262,11 +203,7 @@ describe('NodeSeek action request builders', () => {
   it('builds the owner-only NodeSeek poll lock request', () => {
     expect(buildNodeSeekPollLockRequest({ pollId: '3037' })).toEqual({
       path: '/api/vote/lock/3037',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-dynamic-sign': 'a'.repeat(40)
-      },
+      ...signedPost,
       body: JSON.stringify({ locked: true }),
       fallbackErrorMessage: '投票锁定失败'
     });
@@ -275,11 +212,7 @@ describe('NodeSeek action request builders', () => {
   it('uses the real Stardust origin, x-dynamic-sign, onetime field, and error fallback (#4)', () => {
     expect(buildNodeSeekStardustPrepareRequest({ receiverId: '42' })).toEqual({
       path: '/api/stardust/payment-prepare',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-dynamic-sign': 'a'.repeat(40)
-      },
+      ...signedPost,
       body: JSON.stringify({ receiver_id: 42, origin: 'https://www.nodeseek.com' }),
       fallbackErrorMessage: '获取支付基础信息失败'
     });
@@ -289,11 +222,7 @@ describe('NodeSeek action request builders', () => {
       })
     ).toEqual({
       path: '/api/stardust/send',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-dynamic-sign': 'a'.repeat(40)
-      },
+      ...signedPost,
       body: JSON.stringify({ member_id: 42, diff: 5, ref_id: 100, onetime: true }),
       fallbackErrorMessage: '转账失败'
     });

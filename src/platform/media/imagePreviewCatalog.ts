@@ -55,8 +55,7 @@ export interface ImagePreviewList {
   contentSource: ForumMediaRequestContext['contentSource'];
   items: ImagePreviewItem[];
   index: number;
-  itemOverride?: ImagePreviewItem;
-  itemOverrideIndex?: number;
+  displayOverride?: { index: number; item: ImagePreviewItem };
   referrer?: MediaReferrerContext;
 }
 
@@ -236,22 +235,23 @@ export function projectImagePreviewCatalog(
 
 export function imagePreviewListFromCatalog(
   catalog: ImagePreviewCatalog,
-  tappedUrl: string,
   contentSource: ForumMediaRequestContext['contentSource'],
-  tappedDisplaySize?: ImageDisplaySize,
-  tappedReferrerPolicy?: MediaReferrerPolicy,
-  knownOriginalUri?: string
+  ...[
+    tappedUrl,
+    tappedDisplaySize,
+    renderedPosterUri,
+    tappedReferrerPolicy,
+    knownOriginalUri
+  ]: Parameters<OpenImagePreview>
 ): ImagePreviewList {
   const tapped = normalizeImagePreviewUrl(tappedUrl);
   const referrerPolicy = normalizeMediaReferrerPolicy(tappedReferrerPolicy);
   const original = knownOriginalUri && normalizeImagePreviewUrl(knownOriginalUri);
   const tappedUri = activePreviewUrl(tapped);
   const originalUri = original === tapped ? tappedUri : activePreviewUrl(original);
-  const index = catalog.indexForUrl(tapped, referrerPolicy, originalUri);
-
+  const found = catalog.indexForUrl(tapped, referrerPolicy, originalUri);
   const scope = { contentSource, ...(catalog.referrer ? { referrer: catalog.referrer } : {}) };
-  const items = catalog.items;
-  if (!tappedUri) return { ...scope, items: index === undefined ? [] : items, index: index ?? 0 };
+  if (!tappedUri) return { ...scope, items: found === undefined ? [] : catalog.items, index: found ?? 0 };
 
   const displaySize =
     tappedDisplaySize &&
@@ -263,27 +263,33 @@ export function imagePreviewListFromCatalog(
       : undefined;
   const attributes = {
     ...(displaySize ? { displaySize } : {}),
-    ...(referrerPolicy ? { referrerPolicy } : {})
+    // Two policies can agree on the original but differ on its thumbnail.
+    // An omitted policy explicitly selects the document default for this tap.
+    referrerPolicy
   };
-  if (index === undefined) {
-    const added = { displayUri: tappedUri, originalUri: originalUri || tappedUri, ...attributes };
-    return { ...scope, index: items.length, items: [...items, added] };
-  }
+  const index = found ?? catalog.items.length;
+  const items =
+    found === undefined
+      ? [...catalog.items, { displayUri: tappedUri, originalUri: originalUri || tappedUri, ...attributes }]
+      : catalog.items;
+  // A local SVG poster belongs to this tap. Keep the original URI and reading origin.
+  const poster = normalizeImagePreviewUrl(renderedPosterUri || '');
+  const displayUri = poster.startsWith('file://') ? poster : tappedUri;
   const item = items[index];
   if (
-    item.displayUri === tappedUri &&
+    item.displayUri === displayUri &&
     (!displaySize ||
       (displaySize.width === item.displaySize?.width && displaySize.height === item.displaySize?.height)) &&
-    (!referrerPolicy || referrerPolicy === item.referrerPolicy)
+    referrerPolicy === item.referrerPolicy
   ) {
     return { ...scope, items, index };
   }
-  const itemOverride = { ...item, displayUri: tappedUri, ...attributes };
-  return { ...scope, items, index, itemOverride, itemOverrideIndex: index };
+  const displayOverride = { index, item: { ...item, displayUri, ...attributes } };
+  return { ...scope, items, index, displayOverride };
 }
 
 export function imagePreviewItemAt(preview: ImagePreviewList, index: number) {
-  return preview.itemOverrideIndex === index && preview.itemOverride ? preview.itemOverride : preview.items[index];
+  return preview.displayOverride?.index === index ? preview.displayOverride.item : preview.items[index];
 }
 
 // A plain src is reused for classification, display and preview. Responsive images typically use distinct URLs.

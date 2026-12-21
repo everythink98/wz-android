@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { forumTopicIdentity } from '../src/domain/forum/topicLinkIdentity.cjs';
-import { androidGestureCommands } from './agent-device-runtime.mjs';
+import { withAndroidGestures } from './agent-device-runtime.mjs';
 import { probeSelectorVisibility } from './sensitive-replay.mjs';
 
 const component = 'com.wz.reader/.MainActivity';
@@ -86,15 +86,15 @@ export function openOriginalWebView(site, run) {
     if (result.kind === 'unknown') throw new Error('无法核对当前页面：' + result.code);
     return result.kind === 'visible';
   }
-  if (visible('id="unified-login-legacy-webview"')) return;
+  if (visible('id="unified-login-site-webview"')) return;
   run('press', 'id="main-tab-more"');
   run('press', 'id="account-site-' + site + '"');
   const login = 'role=button label="登录" || role=button label="继续登录" || role=button label="重新登录"';
   if (!visible(login) && !visible('id="account-site-settings"')) run('press', 'role=button label="站点设置"');
   run('press', login);
-  if (!visible('id="login-method-legacy-webview"')) run('scroll', 'bottom');
-  run('press', 'id="login-method-legacy-webview"');
-  run('wait', 'id="unified-login-legacy-webview"', '20000');
+  if (!visible('id="login-method-site-webview"')) run('scroll', 'bottom');
+  run('press', 'id="login-method-site-webview"');
+  run('wait', 'id="unified-login-site-webview"', '20000');
 }
 
 async function openLivePage() {
@@ -110,29 +110,33 @@ async function openLivePage() {
   const serial = values.serial || (devices.length === 1 && devices[0]);
   if (!serial || !devices.includes(serial)) throw new Error('请选择一台已连接的设备（--serial）');
   const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { encoding: 'utf8' }).trim();
-  const { run } = androidGestureCommands(serial);
-  if (values.cold) {
-    adb(
-      'shell',
-      'am',
-      'start',
-      '-S',
-      '-W',
-      '-a',
-      'android.intent.action.MAIN',
-      '-c',
-      'android.intent.category.LAUNCHER',
-      '-n',
-      component
-    );
-    run('wait', 'id="main-tab-feed"', '25000');
+  if (values.cold || values.view === 'original') {
+    await withAndroidGestures(serial, async ({ run }) => {
+      if (values.cold) {
+        adb(
+          'shell',
+          'am',
+          'start',
+          '-S',
+          '-W',
+          '-a',
+          'android.intent.action.MAIN',
+          '-c',
+          'android.intent.category.LAUNCHER',
+          '-n',
+          component
+        );
+        run('wait', 'id="main-tab-feed"', '25000');
+      }
+      if (values.view === 'original') {
+        openOriginalWebView(target.site, run);
+        await navigateVisibleWebView(adb, target.url);
+      }
+    });
   }
   if (values.view === 'native') {
     const link = 'exp+wz-android://open-topic?url=' + encodeURIComponent(target.url.href).replaceAll("'", '%27');
     adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-n', component, '-d', "'" + link + "'");
-  } else {
-    openOriginalWebView(target.site, run);
-    await navigateVisibleWebView(adb, target.url);
   }
   console.log(values.view === 'original' ? '已在阅坛现有 WebView 打开原网页。' : '已打开原生帖子。');
 }

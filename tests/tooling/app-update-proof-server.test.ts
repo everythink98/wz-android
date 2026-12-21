@@ -1,10 +1,34 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { connect } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { createUpdateProofServer } from '../../scripts/app-update-proof-server.mjs';
+import { createUpdateProofServer, updateProofManifest } from '../../scripts/app-update-proof-server.mjs';
 
 describe('local Android update fixture service', () => {
+  it('binds the update metadata to the exact APK inspected for installation', () => {
+    const apk = Buffer.from('local fixture');
+    const inspected = {
+      package: 'com.wz.reader',
+      versionCode: 42,
+      versionName: '1.2.3',
+      certificate: 'b'.repeat(64),
+      apkSha256: createHash('sha256').update(apk).digest('hex')
+    };
+    expect(updateProofManifest(apk, inspected)).toMatchObject({
+      packageName: inspected.package,
+      version: '1.2.3',
+      versionName: '1.2.3',
+      versionCode: 42,
+      signerSha256: inspected.certificate,
+      sha256: inspected.apkSha256,
+      size: apk.length
+    });
+    expect(() => updateProofManifest(Buffer.from('replacement'), inspected)).toThrow('changed');
+    expect(() => updateProofManifest(apk, { ...inspected, versionName: undefined })).toThrow('versioned');
+    expect(() => updateProofManifest(apk, { ...inspected, certificate: null })).toThrow('signer');
+  });
+
   it('drains a delayed binary response before closing the HTTP connection', async () => {
     const apk = Buffer.alloc(131072, 7);
     const server = createUpdateProofServer(apk, {}, 1);

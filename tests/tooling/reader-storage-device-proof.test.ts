@@ -1,11 +1,13 @@
+vi.mock('../../scripts/android-artifact.mjs', () => ({ checkAndroidArtifact: () => ({ buildId: 'a'.repeat(32) }) }));
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildDeviceProof } from '../../scripts/device-proof-build.mjs';
+import { temporaryDirectory } from './temporaryDirectory';
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
 vi.mock('../../scripts/device-proof-build.mjs', () => ({ buildDeviceProof: vi.fn() }));
@@ -14,19 +16,22 @@ vi.mock('node:util', async (importOriginal) => ({
   parseArgs: vi.fn()
 }));
 
-const directories: string[] = [];
 afterEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
   vi.unstubAllEnvs();
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
+
+const runProof = () => import('../../scripts/run-reader-storage-device-proof.mjs');
+
+function proofCommand(output: string, options: Record<string, string | boolean>) {
+  vi.mocked(parseArgs).mockReturnValue({ values: { serial: 'emulator-fixture', output, ...options }, positionals: [] });
+}
 
 function fixture(receiptOverrides: (launch: number) => Record<string, unknown> = () => ({})) {
   const parent = path.resolve('.codex-tmp');
   mkdirSync(parent, { recursive: true });
-  const directory = mkdtempSync(path.join(parent, 'storage-device-tooling-'));
-  directories.push(directory);
+  const directory = temporaryDirectory('storage-device-tooling-', parent);
   const sdk = path.join(directory, 'sdk');
   const signer = path.join(sdk, 'build-tools/36.0.0/lib/apksigner.jar');
   mkdirSync(path.dirname(signer), { recursive: true });
@@ -40,10 +45,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
   vi.mocked(buildDeviceProof).mockReturnValue({ apk, buildId: 'a'.repeat(32) });
   const digest = createHash('sha256').update(bytes).digest('hex');
   const output = path.join(directory, 'receipt.json');
-  vi.mocked(parseArgs).mockReturnValue({
-    values: { serial: 'emulator-fixture', output, apk, 'seed-only': 'ordinary' },
-    positionals: []
-  });
+  proofCommand(output, { apk, 'seed-only': 'ordinary' });
   const state = {
     avd: 'WZ_ReaderStorage_API30_20260910',
     sdk: '30',
@@ -139,10 +141,7 @@ function journalFixture(receiptOverrides: (launch: number) => Record<string, unk
       : { actionTransport: reopenedTransport, ownFixtureRemoved: true }),
     ...receiptOverrides(launch)
   }));
-  vi.mocked(parseArgs).mockReturnValue({
-    values: { serial: 'emulator-fixture', output: proof.output, 'journal-only': true },
-    positionals: []
-  });
+  proofCommand(proof.output, { 'journal-only': true });
   return proof;
 }
 
@@ -154,7 +153,7 @@ describe('reader storage proof installation boundary', () => {
     state.avd = 'WZ_ReaderRecovery_API29_20261119';
     state.sdk = '29';
     state.pidResults.push(noProcess, '812', '812');
-    await import('../../scripts/run-reader-storage-device-proof.mjs');
+    await runProof();
     expect(state.launches).toBe(1);
     expect(JSON.parse(readFileSync(output, 'utf8')).results).toMatchObject([{ pid: '812', checkpoint: 'passed' }]);
   });
@@ -172,7 +171,7 @@ describe('reader storage proof installation boundary', () => {
   ])('rejects $name instead of accepting a stale storage receipt', async ({ readings }) => {
     const { state, output } = fixture();
     state.pidResults.push(...readings);
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow();
+    await expect(runProof()).rejects.toThrow();
     expect(state.launches).toBe(1);
     expect(existsSync(output)).toBe(false);
   });
@@ -186,7 +185,7 @@ describe('reader storage proof installation boundary', () => {
     ['reused process', { processSessionId: `process-${'1'.padStart(32, '0')}` }]
   ] as const)('rejects a journal reopen with %s', async (_description, override) => {
     journalFixture((launch) => (launch === 2 ? override : {}));
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow(/receipt|process|build/i);
+    await expect(runProof()).rejects.toThrow(/receipt|process|build/i);
   });
 
   it.each([
@@ -209,7 +208,7 @@ describe('reader storage proof installation boundary', () => {
   ] as const)('rejects journal phase %i with %s before saving it', async (phase, _description, override) => {
     const { state, output } = journalFixture((launch) => (launch === phase ? override : {}));
     const mode = phase === 1 ? 'poll-journal-exercise' : 'poll-journal-reopen';
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow(mode);
+    await expect(runProof()).rejects.toThrow(mode);
     expect(state.launches).toBe(phase);
     if (phase === 1) expect(existsSync(output)).toBe(false);
     else expect(JSON.parse(readFileSync(output, 'utf8')).results).toMatchObject([{ mode: 'poll-journal-exercise' }]);
@@ -217,7 +216,7 @@ describe('reader storage proof installation boundary', () => {
 
   it('records an in-flight journal request and its recovery without a duplicate transport in the next process', async () => {
     const { output } = journalFixture();
-    await import('../../scripts/run-reader-storage-device-proof.mjs');
+    await runProof();
     const { results } = JSON.parse(readFileSync(output, 'utf8'));
     expect(results).toMatchObject([
       { mode: 'poll-journal-exercise', actionTransport: { pendingAtCheckpoint: true } },
@@ -246,7 +245,7 @@ describe('reader storage proof installation boundary', () => {
   ])('refuses $name before installing or launching a fixture', async ({ change }) => {
     const { state } = fixture();
     Object.assign(state, change);
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow();
+    await expect(runProof()).rejects.toThrow();
     expect(state.installs).toBe(0);
     expect(state.launches).toBe(0);
     if (state.scratch) expect(existsSync(state.scratch)).toBe(false);
@@ -255,28 +254,20 @@ describe('reader storage proof installation boundary', () => {
   it('applies the same package boundary to an artifact returned by the builder', async () => {
     const { state, output } = fixture();
     state.candidatePackage = 'com.other.reader';
-    vi.mocked(parseArgs).mockReturnValue({
-      values: { serial: 'emulator-fixture', output, build: true, 'seed-only': 'ordinary' },
-      positionals: []
-    });
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow();
+    proofCommand(output, { build: true, 'seed-only': 'ordinary' });
+    await expect(runProof()).rejects.toThrow();
     expect(buildDeviceProof).toHaveBeenCalledTimes(1);
     expect(state.installs).toBe(0);
     expect(state.launches).toBe(0);
   });
 
-  it('freezes fixture launches if a replacement changes the installation UID', async () => {
+  it.each([
+    ['a replacement changes the installation UID', { uidAfterInstall: '10168' }, 'identity'],
+    ['PackageManager reports success with different APK bytes', { hashAfterInstall: 'b'.repeat(64) }, 'SHA-256']
+  ] as const)('freezes fixture launches if %s', async (_reason, change, error) => {
     const { state } = fixture();
-    state.uidAfterInstall = '10168';
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow('identity');
-    expect(state.installs).toBe(1);
-    expect(state.launches).toBe(0);
-  });
-
-  it('freezes fixture launches if PackageManager reports success with different APK bytes', async () => {
-    const { state } = fixture();
-    state.hashAfterInstall = 'b'.repeat(64);
-    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow('SHA-256');
+    Object.assign(state, change);
+    await expect(runProof()).rejects.toThrow(error);
     expect(state.installs).toBe(1);
     expect(state.launches).toBe(0);
   });
@@ -287,7 +278,7 @@ describe('reader storage proof installation boundary', () => {
       const { state, output } = fixture();
       state.avd = `WZ_ReaderStorage_API${api}_20260910`;
       state.sdk = String(api);
-      await import('../../scripts/run-reader-storage-device-proof.mjs');
+      await runProof();
       expect(state.installs).toBe(1);
       expect(state.launches).toBe(1);
       expect(existsSync(output)).toBe(true);

@@ -102,7 +102,7 @@ function TopicShareCaptureProof() {
             contentHtml: `<h2>正文标题</h2><p style="text-align:right;color:#bb2222"><span class="bbcode-s">右对齐删除线</span></p><img src="${bluePng}" data-original="${detailPng}" alt="高清条纹"><p>正文结尾</p>`,
             replies: []
           }}
-          mediaContext={{ contentSource: 'v2ex', sessionIdentity: 'public:share-proof' }}
+          mediaContext={{ contentSource: 'v2ex', readLane: 'public' as const, sessionIdentity: 'public:share-proof' }}
           onClose={() => setShowSheet(false)}
         />
       ) : null}

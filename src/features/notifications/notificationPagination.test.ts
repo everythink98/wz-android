@@ -13,6 +13,22 @@ import {
 } from './notificationPagination';
 import { informationNotification } from '../../../tests/helpers/notificationFixtures';
 
+function page(
+  allCursors: NonNullable<NotificationPageParam['allCursors']>,
+  items: ForumNotification[] = [],
+  errors: NotificationListPage['errors'] = {}
+): NotificationListPage {
+  return {
+    items,
+    errors,
+    hasMore: Object.values(allCursors).some((cursor) => cursor != null),
+    nextPage: { allCursors }
+  };
+}
+
+const item = (source: ForumNotification['source'], id: string, title = id) =>
+  informationNotification({ source, id, actor: { name: 'author' }, title, unread: true });
+
 describe('notification pagination', () => {
   it.each(['all', 'linuxdo'] as const)('locates a late cursor cycle in %s without rescanning earlier pages', (list) => {
     const count = 256;
@@ -48,18 +64,12 @@ describe('notification pagination', () => {
 
   it('shows the latest site error but retries a retained refresh before an earlier cursor cycle', () => {
     const error = { kind: 'login-expired' as const, message: '请登录' };
-    const page = (cursor: string): NotificationListPage => ({
-      items: [],
-      errors: {},
-      nextPage: { allCursors: { linuxdo: cursor } },
-      hasMore: true
-    });
     const data = {
       pages: [
-        { ...page('A'), historyNotices: { linuxdo: '旧提示', yaohuo: '另一站提示' } },
-        page('A'),
+        { ...page({ linuxdo: 'A' }), historyNotices: { linuxdo: '旧提示', yaohuo: '另一站提示' } },
+        page({ linuxdo: 'A' }),
         {
-          ...page('B'),
+          ...page({ linuxdo: 'B' }),
           errors: { linuxdo: error },
           historyNotices: { linuxdo: '新提示' },
           retryTargets: { linuxdo: { cursor: 'retry', seq: 9 } }
@@ -158,13 +168,7 @@ describe('notification pagination', () => {
   it.each(['refresh', 'partial retry', 'complete retry'] as const)(
     'keeps a newer row when %s overlaps a retained page',
     (read) => {
-      const old: ForumNotification = informationNotification({
-        source: 'linuxdo',
-        id: 'moved',
-        actor: { name: 'author' },
-        title: 'old',
-        unread: true
-      });
+      const old = item('linuxdo', 'moved', 'old');
       const updated = { ...old, title: 'new', unread: false };
       const other = { ...old, source: 'nodeseek' as const };
       const retained = { ...old, id: 'retained' };
@@ -172,19 +176,8 @@ describe('notification pagination', () => {
       const failure = { pageIndex: 0, error, seq: 1 };
       const cached = {
         pages: [
-          {
-            items: [other],
-            errors: { linuxdo: error },
-            hasMore: true,
-            nextPage: { allCursors: { linuxdo: '20' } },
-            retryTargets: { linuxdo: { seq: 1 } }
-          },
-          {
-            items: [old, retained],
-            errors: {},
-            hasMore: true,
-            nextPage: { allCursors: { linuxdo: '40' } }
-          }
+          { ...page({ linuxdo: '20' }, [other], { linuxdo: error }), retryTargets: { linuxdo: { seq: 1 } } },
+          page({ linuxdo: '40' }, [old, retained])
         ],
         pageParams: [{}, { allCursors: { linuxdo: '20' } }]
       };
@@ -215,21 +208,12 @@ describe('notification pagination', () => {
   );
 
   it('merges another partial source page without losing valid messages or advancing that source', () => {
-    const item = (source: ForumNotification['source'], id: string): ForumNotification =>
-      informationNotification({ source, id, actor: { name: 'author' }, title: id, unread: true });
     const known = item('linuxdo', 'known');
     const next = item('linuxdo', 'new');
     const other = item('nodeseek', 'other');
     const error = { kind: 'ordinary' as const, message: '部分消息内容无法解析', retryable: true };
     const cached = {
-      pages: [
-        {
-          items: [known, other],
-          errors: { linuxdo: error },
-          hasMore: true,
-          nextPage: { allCursors: { linuxdo: null, nodeseek: '30' } }
-        }
-      ],
+      pages: [page({ linuxdo: null, nodeseek: '30' }, [known, other], { linuxdo: error })],
       pageParams: [{}]
     };
     const target = findNotificationSourceRetryTarget(cached, 'all', 'linuxdo');
@@ -245,12 +229,6 @@ describe('notification pagination', () => {
   });
 
   it('preserves the actual failed refreshed cursor independently of retained rows', () => {
-    const page = (allCursors: NotificationPageParam['allCursors']): NotificationListPage => ({
-      items: [],
-      errors: {},
-      hasMore: Object.values(allCursors ?? {}).some((cursor) => cursor != null),
-      nextPage: { allCursors }
-    });
     const error = { kind: 'ordinary' as const, message: 'linux.do unreadable page' };
     const result = retainNotificationSourceChains(
       {
@@ -283,34 +261,30 @@ describe('notification pagination', () => {
     ).toEqual({ nextPage: undefined, repeatedSources: ['yaohuo'] });
   });
 
+  function aggregateNext(nextPage: NotificationPageParam, consumedPages: NotificationPageParam[]) {
+    return resolveNotificationNextPage({ source: 'all', hasMore: true, nextPage, consumedPages });
+  }
+
   it('continues unfinished aggregate sources while stopping a source whose cursor repeats', () => {
-    const nextPage: NotificationPageParam = { allCursors: { nodeseek: 'A', linuxdo: '90', yaohuo: null } };
+    const offered: NotificationPageParam = { allCursors: { nodeseek: 'A', linuxdo: '90', yaohuo: null } };
     expect(
-      resolveNotificationNextPage({
-        source: 'all',
-        hasMore: true,
-        nextPage,
-        consumedPages: [
-          {},
-          { allCursors: { nodeseek: 'A', linuxdo: '30', yaohuo: null } },
-          { allCursors: { nodeseek: 'B', linuxdo: '60', yaohuo: null } }
-        ]
-      })
+      aggregateNext(offered, [
+        {},
+        { allCursors: { nodeseek: 'A', linuxdo: '30', yaohuo: null } },
+        { allCursors: { nodeseek: 'B', linuxdo: '60', yaohuo: null } }
+      ])
     ).toEqual({
       nextPage: { allCursors: { nodeseek: null, linuxdo: '90', yaohuo: null } },
       repeatedSources: ['nodeseek']
     });
-    expect(nextPage.allCursors?.nodeseek).toBe('A');
+    expect(offered.allCursors?.nodeseek).toBe('A');
   });
 
   it('finishes aggregate pagination when every remaining source repeats or has ended', () => {
     expect(
-      resolveNotificationNextPage({
-        source: 'all',
-        hasMore: true,
-        nextPage: { allCursors: { nodeseek: 'A', linuxdo: 'B', yaohuo: null } },
-        consumedPages: [{ allCursors: { nodeseek: 'A', linuxdo: 'B' } }]
-      })
+      aggregateNext({ allCursors: { nodeseek: 'A', linuxdo: 'B', yaohuo: null } }, [
+        { allCursors: { nodeseek: 'A', linuxdo: 'B' } }
+      ])
     ).toEqual({ nextPage: undefined, repeatedSources: ['nodeseek', 'linuxdo'] });
   });
 
@@ -329,12 +303,9 @@ describe('notification pagination', () => {
 
   it('does not confuse equal cursor values belonging to different sources', () => {
     expect(
-      resolveNotificationNextPage({
-        source: 'all',
-        hasMore: true,
-        nextPage: { allCursors: { nodeseek: null, linuxdo: 'shared' } },
-        consumedPages: [{ allCursors: { nodeseek: 'shared', linuxdo: 'previous' } }]
-      })
+      aggregateNext({ allCursors: { nodeseek: null, linuxdo: 'shared' } }, [
+        { allCursors: { nodeseek: 'shared', linuxdo: 'previous' } }
+      ])
     ).toEqual({ nextPage: { allCursors: { nodeseek: null, linuxdo: 'shared' } }, repeatedSources: [] });
   });
 

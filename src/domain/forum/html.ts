@@ -89,7 +89,7 @@ export function decodeHtmlAttribute(value: unknown) {
   return decodeHTMLAttribute(text);
 }
 
-export type HtmlTextSegmentKind = 'text' | 'decoded-reference' | 'literal-reference';
+type HtmlTextSegmentKind = 'text' | 'decoded-reference' | 'literal-reference';
 
 export function visitDecodedHtmlText(
   source: string,

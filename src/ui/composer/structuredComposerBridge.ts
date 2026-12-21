@@ -366,11 +366,9 @@ export const composerEditorMessageSchema = z.discriminatedUnion('type', [
   })
 ]);
 
+export type ComposerEditorMessage = z.infer<typeof composerEditorMessageSchema>;
 export type ComposerHostMessage = z.infer<typeof composerHostMessageSchema>;
 export type ComposerInitPayload = Extract<ComposerHostMessage, { type: 'INIT' }>['payload'];
-export type ComposerHostActionRequest = Extract<
-  z.infer<typeof composerEditorMessageSchema>,
-  { type: 'REQUEST_HOST_ACTION' }
->['payload'];
+export type ComposerHostActionRequest = Extract<ComposerEditorMessage, { type: 'REQUEST_HOST_ACTION' }>['payload'];
 export type ComposerToolbarAction = z.infer<typeof composerToolbarActionSchema>;
 export type ComposerToolbarState = z.infer<typeof composerToolbarStateSchema>;

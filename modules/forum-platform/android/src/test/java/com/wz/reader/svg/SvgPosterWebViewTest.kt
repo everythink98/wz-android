@@ -16,7 +16,6 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import java.io.File
-import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
@@ -50,14 +49,14 @@ class SvgPosterWebViewTest {
     "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='8'><rect width='16' height='8'/></svg>".toByteArray()
   )
 
-  private fun outcome(result: CompletableFuture<String?>): Promise =
-    Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      when (method.name) {
-        "reject" -> result.complete(args?.firstOrNull() as? String)
-        "resolve" -> result.complete("resolved")
-      }
-      null
-    } as Promise
+  private val context: Context get() = RuntimeEnvironment.getApplication()
+
+  private fun outcome(result: CompletableFuture<String?>): Promise = observePromise { method, args ->
+    when (method) {
+      "reject" -> result.complete(args.firstOrNull() as? String)
+      "resolve" -> result.complete("resolved")
+    }
+  }
 
   private fun submit(context: Context): CompletableFuture<String?> {
     val result = CompletableFuture<String?>()
@@ -76,7 +75,7 @@ class SvgPosterWebViewTest {
   }
 
   @Test fun preparationMemoryFailureRejectsThisRequestAndRunsTheNextOne() {
-    val ordinary = RuntimeEnvironment.getApplication() as Context
+    val ordinary = context
     val failure = object : ContextWrapper(ordinary) {
       override fun getApplicationContext(): Context = this
       override fun getResources(): Resources = throw OutOfMemoryError("synthetic SVG metadata allocation failure")
@@ -87,14 +86,17 @@ class SvgPosterWebViewTest {
     assertEquals("svg_render_failed", waitFor(next))
   }
 
-  @Test fun missingBlankNavigationDiscardsTheOldRendererBeforeTheNextRequestDeadline() {
-    val context = RuntimeEnvironment.getApplication() as Context
+  private fun assertQueuedPosterGetsNewRenderer() {
     val before = svgPosterWebViewCreationCount()
     val first = submit(context)
     val next = submit(context)
     assertEquals("svg_render_failed", waitFor(first))
     assertEquals("svg_render_failed", waitFor(next))
     assertEquals(before + 2, svgPosterWebViewCreationCount())
+  }
+
+  @Test fun missingBlankNavigationDiscardsTheOldRendererBeforeTheNextRequestDeadline() {
+    assertQueuedPosterGetsNewRenderer()
   }
 
   @Implements(Arguments::class)
@@ -107,7 +109,6 @@ class SvgPosterWebViewTest {
   @Test @Config(shadows = [PosterArguments::class])
   fun configurationFailureDestroysThePartialViewAndRendersTheQueuedPoster() {
     val events = mutableListOf<String>()
-    val context = RuntimeEnvironment.getApplication() as Context
     var created = 0
     val renderer = SvgPosterRenderer(Executor { it.run() }, { app ->
       val ordinal = ++created
@@ -133,19 +134,16 @@ class SvgPosterWebViewTest {
         }
       }
     })
-    fun promise(label: String) = Proxy.newProxyInstance(
-      Promise::class.java.classLoader, arrayOf(Promise::class.java)
-    ) { _, method, args ->
-      when (method.name) {
-        "reject" -> events.add("$label rejected " + args?.firstOrNull())
+    fun promise(label: String) = observePromise { method, args ->
+      when (method) {
+        "reject" -> events.add("$label rejected " + args.firstOrNull())
         "resolve" -> {
-          val uri = (args?.firstOrNull() as ReadableMap).getString("uri")
+          val uri = (args.firstOrNull() as ReadableMap).getString("uri")
           assertTrue(checkNotNull(uri).startsWith("data:image/png;base64,"))
           events.add("$label resolved")
         }
       }
-      null
-    } as Promise
+    }
     renderer.enqueue(context, encodedSvg, null, 10_000L, promise("first"))
     renderer.enqueue(context, encodedSvg, null, 10_000L, promise("next"))
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
@@ -173,7 +171,7 @@ class SvgPosterWebViewTest {
   @Test @Config(shadows = [LostRendererWebView::class])
   fun duplicateRendererLossDestroysTheOwnedViewOnlyOnce() {
     val before = svgPosterWebViewDestructionCount()
-    val result = submit(RuntimeEnvironment.getApplication())
+    val result = submit(context)
     assertEquals("svg_renderer_gone", waitFor(result))
     assertEquals(before + 1, svgPosterWebViewDestructionCount())
   }
@@ -197,13 +195,7 @@ class SvgPosterWebViewTest {
 
   @Test @Config(shadows = [LossAfterBlankWebView::class])
   fun oldRendererExitingAfterBlankDoesNotCancelTheNextPreparation() {
-    val context = RuntimeEnvironment.getApplication() as Context
-    val before = svgPosterWebViewCreationCount()
-    val first = submit(context)
-    val next = submit(context)
-    assertEquals("svg_render_failed", waitFor(first))
-    assertEquals("svg_render_failed", waitFor(next))
-    assertEquals(before + 2, svgPosterWebViewCreationCount())
+    assertQueuedPosterGetsNewRenderer()
   }
 
   @Implements(Os::class)
@@ -241,11 +233,9 @@ class SvgPosterWebViewTest {
     val encoded = CountDownLatch(1)
     val resume = CountDownLatch(1)
     val events = mutableListOf<String?>()
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      events.add(if (method.name == "reject") args?.firstOrNull() as? String else method.name)
-      null
-    } as Promise
-    val context = RuntimeEnvironment.getApplication() as Context
+    val promise = observePromise { method, args ->
+      events.add(if (method == "reject") args.firstOrNull() as? String else method)
+    }
     val cache = context.cacheDir.resolve("svg-posters")
     lateinit var view: WebView
     lateinit var captured: Bitmap
@@ -331,7 +321,6 @@ class SvgPosterWebViewTest {
 
   @Test @Config(shadows = [PosterWebView::class, EncodingBitmap::class])
   fun encodingMemoryFailureRejectsThisRequestBeforeTheNextOneStarts() {
-    val context = RuntimeEnvironment.getApplication() as Context
     PosterWebView.finishPage = true
     try {
       val first = submit(context)
@@ -368,21 +357,31 @@ class SvgPosterWebViewTest {
     @Implementation fun postVisualStateCallback(id: Long, callback: WebView.VisualStateCallback) = callback.onComplete(id)
   }
 
-  @Test
-  fun anUnansweredSvgCallReportsItsOwnDeadline() {
+  private fun withSvgClient(client: OkHttpClient, exercise: (SvgRendererModule) -> Unit) {
+    val module = SvgRendererModule(BridgeReactContext(context), calls = client)
+    try {
+      exercise(module)
+    } finally {
+      module.invalidate()
+      client.dispatcher.executorService.shutdownNow()
+      client.connectionPool.evictAll()
+    }
+  }
+
+  private fun withUnansweredRequest(exercise: (MockWebServer, OkHttpClient, SvgRendererModule) -> Unit) {
     MockWebServer().use { server ->
       server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
       val client = OkHttpClient()
-      val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()), calls = client)
+      withSvgClient(client) { module -> exercise(server, client, module) }
+    }
+  }
+
+  @Test
+  fun anUnansweredSvgCallReportsItsOwnDeadline() {
+    withUnansweredRequest { server, _, module ->
       val result = CompletableFuture<String?>()
-      try {
-        module.fetchSvgDocument(server.url("/slow").toString(), JavaOnlyMap(), 200.0, "slow", outcome(result))
-        assertEquals("svg_fetch_timeout", waitFor(result))
-      } finally {
-        module.invalidate()
-        client.dispatcher.executorService.shutdownNow()
-        client.connectionPool.evictAll()
-      }
+      module.fetchSvgDocument(server.url("/slow").toString(), JavaOnlyMap(), 200.0, "slow", outcome(result))
+      assertEquals("svg_fetch_timeout", waitFor(result))
     }
   }
 
@@ -393,62 +392,46 @@ class SvgPosterWebViewTest {
       .addInterceptor(ForumMediaRequestInterceptor({ "linuxdo" }, { "test" }, store))
       .addInterceptor { throw java.net.SocketTimeoutException() }
       .build()
-    val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()), calls = client)
-    fun fetch(id: String): String? {
-      val result = CompletableFuture<String?>()
-      val headers = JavaOnlyMap().apply { putString(FORUM_MEDIA_SOURCE_HEADER, "linuxdo") }
-      module.fetchSvgDocument("https://example.invalid/secure-uploads/image.svg", headers, 10_000.0, id, outcome(result))
-      return waitFor(result)
-    }
-    try {
+    withSvgClient(client) { module ->
+      fun fetch(id: String): String? {
+        val result = CompletableFuture<String?>()
+        val headers = JavaOnlyMap().apply { putString(FORUM_MEDIA_SOURCE_HEADER, "linuxdo") }
+        module.fetchSvgDocument("https://example.invalid/secure-uploads/image.svg", headers, 10_000.0, id, outcome(result))
+        return waitFor(result)
+      }
       store.setMediaRecheck("account", true)
       assertEquals("svg_fetch_failed", fetch("paused"))
       store.setMediaRecheck("account", false)
       assertEquals("svg_fetch_timeout", fetch("read-timeout"))
-    } finally {
-      module.invalidate()
-      client.dispatcher.executorService.shutdownNow()
     }
   }
 
   @Test @Config(shadows = [PosterArguments::class])
   fun cancellingAnUnansweredDocumentReleasesTheOnlyNetworkSlotForANewRead() {
-    MockWebServer().use { server ->
-      server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+    withUnansweredRequest { server, client, module ->
       server.enqueue(MockResponse().setHeader("Content-Type", "image/svg+xml").setBody("<svg/>"))
-      val client = OkHttpClient()
       client.dispatcher.maxRequestsPerHost = 1
-      val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()), calls = client)
       val results = mutableListOf<String>()
-      fun promise(id: String) = Proxy.newProxyInstance(
-        Promise::class.java.classLoader, arrayOf(Promise::class.java)
-      ) { _, method, args ->
-        when (method.name) {
-          "reject" -> results.add("$id " + args?.firstOrNull())
-          "resolve" -> results.add("$id " + (args?.firstOrNull() as ReadableMap).getString("base64"))
+      fun promise(id: String) = observePromise { method, args ->
+        when (method) {
+          "reject" -> results.add("$id " + args.firstOrNull())
+          "resolve" -> results.add("$id " + (args.firstOrNull() as ReadableMap).getString("base64"))
         }
-        null
-      } as Promise
-      try {
-        module.fetchSvgDocument(server.url("/old").toString(), JavaOnlyMap(), 10_000.0, "old", promise("old"))
-        assertEquals("/old", server.takeRequest(3, TimeUnit.SECONDS)?.path)
-        module.cancelSvgRequest("old")
-        module.fetchAvatarSvgDocument(server.url("/new").toString(), JavaOnlyMap(), 10_000.0, "new", promise("new"))
-        assertEquals("/new", server.takeRequest(3, TimeUnit.SECONDS)?.path)
-        val main = shadowOf(Looper.getMainLooper())
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (results.size < 2 && System.nanoTime() < deadline) {
-          main.idle()
-          Thread.sleep(1)
-        }
-        module.invalidate()
-        main.idle()
-        assertEquals(listOf("old svg_cancelled", "new " + Base64.getEncoder().encodeToString("<svg/>".toByteArray())), results)
-      } finally {
-        module.invalidate()
-        client.dispatcher.executorService.shutdownNow()
-        client.connectionPool.evictAll()
       }
+      module.fetchSvgDocument(server.url("/old").toString(), JavaOnlyMap(), 10_000.0, "old", promise("old"))
+      assertEquals("/old", server.takeRequest(3, TimeUnit.SECONDS)?.path)
+      module.cancelSvgRequest("old")
+      module.fetchAvatarSvgDocument(server.url("/new").toString(), JavaOnlyMap(), 10_000.0, "new", promise("new"))
+      assertEquals("/new", server.takeRequest(3, TimeUnit.SECONDS)?.path)
+      val main = shadowOf(Looper.getMainLooper())
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+      while (results.size < 2 && System.nanoTime() < deadline) {
+        main.idle()
+        Thread.sleep(1)
+      }
+      module.invalidate()
+      main.idle()
+      assertEquals(listOf("old svg_cancelled", "new " + Base64.getEncoder().encodeToString("<svg/>".toByteArray())), results)
     }
   }
 
@@ -463,13 +446,12 @@ class SvgPosterWebViewTest {
         }
       }
     })
-    val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()), renderer = renderer)
+    val module = SvgRendererModule(BridgeReactContext(context), renderer = renderer)
     val results = mutableListOf<String>()
     fun load(id: String) {
-      val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-        if (method.name == "reject") results.add("$id " + args?.firstOrNull())
-        null
-      } as Promise
+      val promise = observePromise { method, args ->
+        if (method == "reject") results.add("$id " + args.firstOrNull())
+      }
       module.renderPoster(encodedSvg, null, 10_000.0, id, promise)
     }
     load("active")
@@ -492,15 +474,14 @@ class SvgPosterWebViewTest {
 
   @Test
   fun invalidatingTheBridgeReleasesTheActivePageAndQueuedPosterBeforeTheirDeadlines() {
-    val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()))
+    val module = SvgRendererModule(BridgeReactContext(context))
     val results = mutableListOf<String>()
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      when (method.name) {
-        "reject" -> results.add(args?.firstOrNull() as String)
+    val promise = observePromise { method, args ->
+      when (method) {
+        "reject" -> results.add(args.firstOrNull() as String)
         "resolve" -> results.add("resolved")
       }
-      null
-    } as Promise
+    }
     val main = shadowOf(Looper.getMainLooper())
     PosterWebView.permissions = null
     PosterWebView.finishPage = true
@@ -528,16 +509,8 @@ class SvgPosterWebViewTest {
   fun loadingThePosterUsesAWebViewWithNetworkScriptsAndLocalAccessDisabled() {
     PosterWebView.permissions = null
     val result = CompletableFuture<String?>()
-    val promise = Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) { _, method, args ->
-      when (method.name) {
-        "reject" -> result.complete(args?.firstOrNull() as? String)
-        "resolve" -> result.complete("resolved")
-      }
-      null
-    } as Promise
-    val module = SvgRendererModule(BridgeReactContext(RuntimeEnvironment.getApplication()))
-    val svg = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='8'><rect width='16' height='8'/></svg>"
-    module.renderPoster(Base64.getEncoder().encodeToString(svg.toByteArray()), null, 10_000.0, "sandbox", promise)
+    val module = SvgRendererModule(BridgeReactContext(context))
+    module.renderPoster(encodedSvg, null, 10_000.0, "sandbox", outcome(result))
     val main = shadowOf(Looper.getMainLooper())
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
     while (!result.isDone && System.nanoTime() < deadline) {

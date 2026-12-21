@@ -1,18 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import { createEditedReplyUpdater } from '@/sources/replyContent';
+import { matchesReplyRefreshTarget, removeRepliesForRefresh } from '../model/replyPagination';
 import {
-  matchesReplyRefreshTarget,
   markCurrentNodeSeekOwnRepliesUnlikable,
-  removeRepliesForRefresh,
   shouldApplyEditedReplyFallback,
   topicEditReplyActionKey,
   topicPollVoteActionKey,
   topicReplyActionKey,
   siteBookmarkActionKey
 } from './actionHelpers';
-import type { Reply, UserProfile } from '@/domain/forum/models';
+import type { Reply } from '@/domain/forum/models';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
-import { testForumUser } from '../../../../tests/helpers/topicFixtures';
+
+function ownReply(fields: Partial<Reply> = {}): Reply {
+  return {
+    author: '凡想世界',
+    authorId: '48872',
+    commentId: 9,
+    contentMarkdown: 'reply',
+    contentHtml: '<p>reply</p>',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...fields
+  };
+}
 
 describe('topic action controller helpers', () => {
   it('uses different request keys for different non-optimistic actions on the same topic', () => {
@@ -42,24 +52,14 @@ describe('topic action controller helpers', () => {
   });
 
   it('matches write refreshes only by their explicit identity kind', () => {
-    const replies: Reply[] = [
-      {
-        author: 'first',
-        commentId: 101,
-        deletePath: '/bbs/delete?reid=1',
-        floor: 8,
-        contentHtml: '<p>first</p>',
-        createdAt: ''
-      },
-      {
-        author: 'second',
-        commentId: 202,
-        deletePath: '/bbs/delete?reid=2',
-        floor: 8,
-        contentHtml: '<p>second</p>',
-        createdAt: ''
-      }
-    ];
+    const replies: Reply[] = ['first', 'second'].map((author, index) => ({
+      author,
+      commentId: index === 0 ? 101 : 202,
+      deletePath: `/bbs/delete?reid=${index + 1}`,
+      floor: 8,
+      contentHtml: `<p>${author}</p>`,
+      createdAt: ''
+    }));
 
     expect(matchesReplyRefreshTarget(replies[0], { kind: 'comment-id', commentId: 101 })).toBe(true);
     expect(matchesReplyRefreshTarget(replies[1], { kind: 'comment-id', commentId: 101 })).toBe(false);
@@ -70,16 +70,9 @@ describe('topic action controller helpers', () => {
   });
 
   it('hides NodeSeek interactions on current user replies without inferring delete permission', () => {
-    const currentUser: UserProfile = { ...testForumUser('nodeseek', '48872', '凡想世界'), topics: [] };
+    const currentUser = 48872;
     const replies: Reply[] = [
-      {
-        author: '凡想世界',
-        authorId: '48872',
-        commentId: 9,
-        contentMarkdown: 'reply',
-        contentHtml: '<p>reply</p>',
-        createdAt: '2026-01-01T00:00:00.000Z'
-      },
+      ownReply(),
       {
         author: 'someone',
         authorId: '1',
@@ -111,7 +104,7 @@ describe('topic action controller helpers', () => {
       }
     ];
 
-    const marked = markCurrentNodeSeekOwnRepliesUnlikable(replies, testForumUser('nodeseek', '48872', '凡想世界'))[0];
+    const marked = markCurrentNodeSeekOwnRepliesUnlikable(replies, 48872)[0];
 
     expect(marked).toMatchObject({ canLike: false });
     expect(marked).not.toHaveProperty('canEdit');
@@ -127,26 +120,12 @@ describe('topic action controller helpers', () => {
       }
     ];
 
-    expect(
-      markCurrentNodeSeekOwnRepliesUnlikable(replies, {
-        source: 'nodeseek',
-        id: '48872',
-        username: '凡想世界',
-        url: 'https://www.nodeseek.com/space/48872'
-      })
-    ).toBe(replies);
+    expect(markCurrentNodeSeekOwnRepliesUnlikable(replies, 48872)).toBe(replies);
   });
 
   it('updates only the edited reply content locally', () => {
     const replies: Reply[] = [
-      {
-        author: '凡想世界',
-        authorId: '48872',
-        commentId: 9,
-        contentMarkdown: '旧回复',
-        contentHtml: '<p>旧回复</p>',
-        createdAt: '2026-01-01T00:00:00.000Z'
-      },
+      ownReply({ contentMarkdown: '旧回复', contentHtml: '<p>旧回复</p>' }),
       {
         author: 'someone',
         commentId: 10,
@@ -247,64 +226,16 @@ describe('topic action controller helpers', () => {
         createdAt: '2026-01-01T00:00:00.000Z'
       }
     ];
-
-    expect(
-      shouldApplyEditedReplyFallback(
-        refreshed,
-        {
-          commentId: 9,
-          contentMarkdown: '本地提交 https://example.com'
-        },
-        'nodeseek'
-      )
-    ).toBe(false);
-    expect(
-      shouldApplyEditedReplyFallback(
-        [],
-        {
-          commentId: 9,
-          contentMarkdown: '本地提交 https://example.com'
-        },
-        'nodeseek'
-      )
-    ).toBe(true);
+    const submitted = { commentId: 9, contentMarkdown: '本地提交 https://example.com' };
+    expect(shouldApplyEditedReplyFallback(refreshed, submitted, 'nodeseek')).toBe(false);
+    expect(shouldApplyEditedReplyFallback([], submitted, 'nodeseek')).toBe(true);
   });
 
-  it('uses the saved NodeSeek login user id when the current user profile is not loaded', () => {
-    const replies: Reply[] = [
-      {
-        author: '凡想世界',
-        authorId: '48872',
-        commentId: 9,
-        contentMarkdown: 'reply',
-        contentHtml: '<p>reply</p>',
-        createdAt: '2026-01-01T00:00:00.000Z'
-      }
-    ];
-
-    expect(markCurrentNodeSeekOwnRepliesUnlikable(replies, undefined, 48872)[0]).toMatchObject({
-      canEdit: true,
-      canLike: false
-    });
-  });
-
-  it('disables NodeSeek interactions for current user replies that are already deletable', () => {
-    const replies: Reply[] = [
-      {
-        author: '凡想世界',
-        authorId: '48872',
-        canDelete: true,
-        commentId: 9,
-        contentMarkdown: 'reply',
-        contentHtml: '<p>reply</p>',
-        createdAt: '2026-01-01T00:00:00.000Z'
-      }
-    ];
-
-    expect(markCurrentNodeSeekOwnRepliesUnlikable(replies, undefined, 48872)[0]).toMatchObject({
-      canDelete: true,
-      canEdit: true,
-      canLike: false
-    });
+  it.each([
+    ['uses the saved NodeSeek login user id when the current user profile is not loaded', {}],
+    ['disables NodeSeek interactions for current user replies that are already deletable', { canDelete: true }]
+  ] as const)('%s', (_name, permissions) => {
+    const [marked] = markCurrentNodeSeekOwnRepliesUnlikable([ownReply(permissions)], 48872);
+    expect(marked).toMatchObject({ ...permissions, canEdit: true, canLike: false });
   });
 });

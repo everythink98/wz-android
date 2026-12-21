@@ -28,6 +28,22 @@ function mockDisplayFrames() {
   return callbacks;
 }
 
+function viewport(data: string[], onLoad?: () => void, renderedItems?: Set<string>) {
+  return (
+    <FlashList
+      data={data}
+      drawDistance={0}
+      maintainVisibleContentPosition={{ disabled: true }}
+      staggerInitialLayout
+      onLoad={onLoad}
+      renderItem={({ item }) => {
+        renderedItems?.add(item);
+        return <Text>{item}</Text>;
+      }}
+    />
+  );
+}
+
 afterEach(() => {
   jest.restoreAllMocks();
 });
@@ -37,21 +53,8 @@ describe('Android history opening layout', () => {
     const callbacks = mockDisplayFrames();
     const renderedItems = new Set<string>();
     const onLoad = jest.fn();
-    const viewport = (records: string[]) => (
-      <FlashList
-        data={records}
-        drawDistance={0}
-        maintainVisibleContentPosition={{ disabled: true }}
-        staggerInitialLayout
-        onLoad={onLoad}
-        renderItem={({ item }) => {
-          renderedItems.add(item);
-          return <Text>{item}</Text>;
-        }}
-      />
-    );
-    const view = await render(viewport([]));
-    await view.rerender(viewport(history));
+    const view = await render(viewport([], onLoad, renderedItems));
+    await view.rerender(viewport(history, onLoad, renderedItems));
     expect(renderedItems.size).toBeGreaterThan(0);
     expect(renderedItems.size).toBeLessThan(6);
     expect(onLoad).not.toHaveBeenCalled();
@@ -67,15 +70,7 @@ describe('Android history opening layout', () => {
 
   it('cancels a pending initial layout when history immediately closes', async () => {
     const callbacks = mockDisplayFrames();
-    const view = await render(
-      <FlashList
-        data={history}
-        drawDistance={0}
-        maintainVisibleContentPosition={{ disabled: true }}
-        staggerInitialLayout
-        renderItem={({ item }) => <Text>{item}</Text>}
-      />
-    );
+    const view = await render(viewport(history));
     const frameIds = [...callbacks.keys()];
     expect(view.queryByText('记录 3')).toBeNull();
     expect(frameIds).toHaveLength(1);

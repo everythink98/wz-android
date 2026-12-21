@@ -7,7 +7,6 @@ import kotlinx.coroutines.withTimeout
 
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -17,103 +16,96 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class ImageDownloadTest {
+  @get:Rule val temporary = TemporaryFolder.builder().assureDeletion().build()
+
   private val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
 
   @Test fun oldOwnedFilesAreRemovedWhenTheDirectoryIsUsedAgain() {
-    val cache = Files.createTempDirectory("old-image-test").toFile()
-    try {
-      val captureDirectory = File(cache, "topic-share-captures").apply { mkdir() }
-      val shareDirectory = File(cache, "topic-share").apply { mkdir() }
-      val stale = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2)
-      fun orphan(directory: File, name: String) = File(directory, name).apply {
-        writeText("previous process")
-        assertTrue(setLastModified(stale))
-      }
-      val part = orphan(captureDirectory, "capture-12.part")
-      val completed = orphan(captureDirectory, "capture-13.png")
-      val foreign = orphan(captureDirectory, "user.png")
-      val shared = orphan(shareDirectory, "capture-13.png")
-      val fresh = File(captureDirectory, "capture-14.png").apply { writeText("recent output") }
+    val cache = temporary.newFolder("old-image-test")
+    val captureDirectory = File(cache, "topic-share-captures").apply { mkdir() }
+    val shareDirectory = File(cache, "topic-share").apply { mkdir() }
+    val stale = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2)
+    fun orphan(directory: File, name: String) = File(directory, name).apply {
+      writeText("previous process")
+      assertTrue(setLastModified(stale))
+    }
+    val part = orphan(captureDirectory, "capture-12.part")
+    val completed = orphan(captureDirectory, "capture-13.png")
+    val foreign = orphan(captureDirectory, "user.png")
+    val shared = orphan(shareDirectory, "capture-13.png")
+    val fresh = File(captureDirectory, "capture-14.png").apply { writeText("recent output") }
 
-      val exported = writeTemporaryImage(captureDirectory, "capture-", {}) { outer ->
-        outer.writeText("active output")
-        val concurrent = writeTemporaryImage(captureDirectory, "capture-", {}) { inner ->
-          assertTrue(outer.exists())
-          inner.writeText("second writer")
-          "png"
-        }
-        assertEquals("second writer", concurrent.readText())
+    val exported = writeTemporaryImage(captureDirectory, "capture-", {}) { outer ->
+      outer.writeText("active output")
+      val concurrent = writeTemporaryImage(captureDirectory, "capture-", {}) { inner ->
+        assertTrue(outer.exists())
+        inner.writeText("second writer")
         "png"
       }
-      assertFalse(part.exists())
-      assertFalse(completed.exists())
-      assertTrue(foreign.exists())
-      assertTrue(shared.exists())
-      assertTrue(fresh.exists())
-      assertEquals("active output", exported.readText())
-    } finally {
-      cache.deleteRecursively()
+      assertEquals("second writer", concurrent.readText())
+      "png"
     }
+    assertFalse(part.exists())
+    assertFalse(completed.exists())
+    assertTrue(foreign.exists())
+    assertTrue(shared.exists())
+    assertTrue(fresh.exists())
+    assertEquals("active output", exported.readText())
   }
   @Test fun aCompletedFileWithTheSameNameSurvivesANewWriter() {
-    val directory = Files.createTempDirectory("image-name-test").toFile()
-    try {
-      lateinit var previous: File
-      assertThrows(IOException::class.java) {
-        writeTemporaryImage(directory, "image-", {}) { partial ->
-          previous = File(directory, "${partial.nameWithoutExtension}.png").apply { writeText("previous") }
-          partial.writeText("new")
-          "png"
-        }
+    val directory = temporary.newFolder("image-name-test")
+    lateinit var previous: File
+    assertThrows(IOException::class.java) {
+      writeTemporaryImage(directory, "image-", {}) { partial ->
+        previous = File(directory, "${partial.nameWithoutExtension}.png").apply { writeText("previous") }
+        partial.writeText("new")
+        "png"
       }
-      assertEquals("previous", previous.readText())
-      assertEquals(listOf(previous), directory.listFiles()!!.toList())
-    } finally {
-      directory.deleteRecursively()
     }
+    assertEquals("previous", previous.readText())
+    assertEquals(listOf(previous), directory.listFiles()!!.toList())
   }
 
   @Test fun oneHandleOwnsOneFileUntilReleaseAndRejectsLateCompletion() {
-    val directory = Files.createTempDirectory("image-operation-test").toFile()
-    try {
-      var interruptions = 0
-      val operation = TemporaryImageOperation()
-      operation.start { interruptions++ }
-      assertThrows(IllegalStateException::class.java) { operation.start() }
-      val completed = File(directory, "completed.png").apply { writeText("image") }
-      operation.publish(completed)
-      operation.cancel()
-      assertTrue(completed.exists())
-      operation.release()
-      assertFalse(completed.exists())
-      assertEquals(0, interruptions)
+    val directory = temporary.newFolder("image-operation-test")
+    var interruptions = 0
+    val operation = TemporaryImageOperation()
+    operation.start { interruptions++ }
+    assertThrows(IllegalStateException::class.java) { operation.start() }
+    val completed = File(directory, "completed.png").apply { writeText("image") }
+    operation.publish(completed)
+    operation.cancel()
+    assertTrue(completed.exists())
+    operation.release()
+    assertFalse(completed.exists())
+    assertEquals(0, interruptions)
 
-      val early = TemporaryImageOperation()
-      early.start { interruptions++ }
-      early.release()
-      early.release()
-      assertEquals(1, interruptions)
-      val late = File(directory, "late.png").apply { writeText("image") }
-      assertThrows(IOException::class.java) { early.publish(late) }
-      assertFalse(late.exists())
-      assertThrows(IOException::class.java) { early.start() }
-    } finally {
-      directory.deleteRecursively()
-    }
+    val early = TemporaryImageOperation()
+    early.start { interruptions++ }
+    early.release()
+    early.release()
+    assertEquals(1, interruptions)
+    val late = File(directory, "late.png").apply { writeText("image") }
+    assertThrows(IOException::class.java) { early.publish(late) }
+    assertFalse(late.exists())
+    assertThrows(IOException::class.java) { early.start() }
   }
 
   private fun withDownload(path: String, response: MockResponse, test: MockWebServer.(Call, File) -> Unit) {
-    val directory = Files.createTempDirectory("image-download-test").toFile()
+    val directory = temporary.newFolder()
     MockWebServer().use { server ->
       server.enqueue(response)
+      val client = OkHttpClient()
       try {
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url(path)).build())
+        val call = client.newCall(Request.Builder().url(server.url(path)).build())
         server.test(call, directory)
       } finally {
-        directory.deleteRecursively()
+        client.shutdownForTest()
       }
     }
   }
@@ -141,16 +133,12 @@ class ImageDownloadTest {
   }
 
   @Test fun inlineImageRequiresTheSameRecognizedFormatAsItsDeclaredExtension() {
-    val file = Files.createTempFile("inline-image", ".png").toFile()
-    try {
-      file.writeText("<html>not an image</html>")
-      assertThrows(IOException::class.java) { validateInlineImage(file, "png") }
-      file.writeBytes(pngSignature)
-      assertThrows(IOException::class.java) { validateInlineImage(file, "jpg") }
-      validateInlineImage(file, "png")
-    } finally {
-      file.delete()
-    }
+    val file = temporary.newFile("inline-image.png")
+    file.writeText("<html>not an image</html>")
+    assertThrows(IOException::class.java) { validateInlineImage(file, "png") }
+    file.writeBytes(pngSignature)
+    assertThrows(IOException::class.java) { validateInlineImage(file, "jpg") }
+    validateInlineImage(file, "png")
   }
 
   @Test fun rejectsHtmlWithoutLeavingAPartialFileEvenWhenTheImageMimeIsWrong() {
@@ -162,14 +150,18 @@ class ImageDownloadTest {
     }
   }
 
-  @Test fun genericResponsesUseTheSvgRootWithinTheBoundedPrefix() {
-    val svg = """<?xml version="1.0"?><!-- illustration --><svg xmlns="http://www.w3.org/2000/svg"/>"""
-    withDownload("/wrong.gif", MockResponse().setHeader("Content-Type", "application/octet-stream").setBody(svg)) { call, directory ->
+  private fun assertSvgDownload(path: String, type: String, svg: String) {
+    withDownload(path, MockResponse().setHeader("Content-Type", type).setBody(svg)) { call, directory ->
       val result = streamImageDownload(call, directory) {}
       assertEquals("image/svg+xml", result.contentType)
       assertEquals("svg", result.file.extension)
       assertEquals(svg, result.file.readText())
     }
+  }
+
+  @Test fun genericResponsesUseTheSvgRootWithinTheBoundedPrefix() {
+    val svg = """<?xml version="1.0"?><!-- illustration --><svg xmlns="http://www.w3.org/2000/svg"/>"""
+    assertSvgDownload("/wrong.gif", "application/octet-stream", svg)
     for (text in listOf("<html>$svg</html>", " ".repeat(1024) + svg)) {
       assertRejectedDownload("/false.svg", MockResponse().setBody(text))
     }
@@ -178,12 +170,7 @@ class ImageDownloadTest {
   @Test fun declaredSvgCanReadAValidRootAfterALongProlog() {
     val svg = "<?xml version=\"1.0\"?><!--${"x".repeat(1400)}--><svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"
     for (type in listOf("image/svg+xml", "application/svg+xml; charset=UTF-8")) {
-      withDownload("/original.jpg", MockResponse().setHeader("Content-Type", type).setBody(svg)) { call, directory ->
-        val result = streamImageDownload(call, directory) {}
-        assertEquals("image/svg+xml", result.contentType)
-        assertEquals("svg", result.file.extension)
-        assertEquals(svg, result.file.readText())
-      }
+      assertSvgDownload("/original.jpg", type, svg)
     }
   }
 
@@ -201,9 +188,7 @@ class ImageDownloadTest {
     val fragment = """<meta charset="utf-8"><main>Image unavailable</main>"""
     assertRejectedDownload("/original.png", MockResponse().setHeader("Content-Type", "image/png").setBody(fragment))
     val svg = "\uFEFF" + """<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg"/>"""
-    withDownload("/original.svg", MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(svg)) { call, directory ->
-      assertEquals(svg, streamImageDownload(call, directory) {}.file.readText())
-    }
+    assertSvgDownload("/original.svg", "image/svg+xml", svg)
   }
 
   @Test fun cancellationBetweenChunksClosesResponseAndDeletesPartialFile() {

@@ -5,8 +5,8 @@ import { afterEach } from 'vitest';
 
 const directories: string[] = [];
 
-export function temporaryDirectory(prefix: string) {
-  const directory = mkdtempSync(join(tmpdir(), prefix));
+export function temporaryDirectory(prefix: string, parent = tmpdir()) {
+  const directory = mkdtempSync(join(parent, prefix));
   directories.push(directory);
   return directory;
 }

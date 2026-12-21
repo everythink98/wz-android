@@ -40,7 +40,7 @@ export type SiteSessionViewModel = {
   isVerified: boolean;
   isLoggedIn: boolean;
   isVerifying: boolean;
-  canWrite: boolean;
+  hasConfirmedAccount: boolean;
   loggingOut?: true;
   restoreFailed?: true;
   logoutPending?: true;
@@ -51,17 +51,10 @@ export type SiteSessionViewModel = {
 };
 export type SiteSessionViewModels = Record<SessionSite, SiteSessionViewModel>;
 
-type SessionFacts = {
-  cookieSummary?: string[];
-  hasVerification?: boolean;
-  loggedIn?: boolean;
-  currentUser?: UserIdentity | null;
-  at?: string;
-};
+type CookieObservation = { cookieSummary: string[]; hasVerification: boolean; at?: string };
 
 export type SiteSessionEvent =
-  | ({ type: 'cookie-loaded' } & SessionFacts)
-  | ({ type: 'session-updated' } & SessionFacts)
+  | ({ type: 'cookie-loaded' } & CookieObservation)
   | { type: 'verification-required'; message?: string; at?: string }
   | { type: 'verification-started'; at?: string }
   | { type: 'authorization-started'; at?: string }
@@ -70,12 +63,6 @@ export type SiteSessionEvent =
   | { type: 'recovery-failed'; message: string; at?: string }
   | { type: 'cleared'; at?: string };
 export type ScopedSiteSessionEvent = SiteSessionEvent & { site: SessionSite };
-
-export function siteSessionIdentityKey(session: Pick<SiteSessionState, 'currentUser' | 'site' | 'status'>) {
-  return session.status === 'logged-in' && session.currentUser?.id
-    ? `${session.site}:${session.currentUser.id}`
-    : `${session.site}:anonymous`;
-}
 
 function cleanCookieSummary(cookieSummary: string[] = []) {
   return cookieSummary.map((item) => item.trim()).filter(Boolean);
@@ -98,10 +85,20 @@ function hasValidAccountUser(session: Pick<SiteSessionState, 'currentUser' | 'si
   );
 }
 
-export function accountSessionIdentityKey(session: Pick<AccountSessionSnapshot, 'currentUser' | 'site' | 'status'>) {
+export function accountUserIdentityKey(site: SessionSite, userId: string) {
+  return `${site}:${userId.trim()}`;
+}
+
+// A stable owner for drafts and caches. Access still requires a confirmed session.
+export function accountSessionIdentityKey(session: Pick<SiteSessionState, 'currentUser' | 'site' | 'status'>) {
   return hasValidAccountUser(session)
-    ? `${session.site}:${session.currentUser!.id.trim()}`
+    ? accountUserIdentityKey(session.site, session.currentUser!.id)
     : `${session.site}:anonymous`;
+}
+
+export function confirmedAccountIdentityKey(view: SiteSessionViewModel) {
+  if (!view.hasConfirmedAccount || view.identityTrust !== 'confirmed' || !hasValidAccountUser(view)) return undefined;
+  return accountSessionIdentityKey(view);
 }
 
 export function accountSessionAccess(snapshot: AccountSessionSnapshot) {
@@ -119,7 +116,7 @@ export function accountSessionAccess(snapshot: AccountSessionSnapshot) {
     authenticated,
     identityKey,
     identityTrust,
-    canWrite: authenticated && identityTrust === 'confirmed'
+    hasConfirmedAccount: authenticated && identityTrust === 'confirmed'
   };
 }
 
@@ -177,7 +174,7 @@ export function accountSessionSnapshotFromEvent(
       identityTrust: event.type === 'check-failed' ? 'unknown' : previous.identityTrust
     };
   }
-  if ((event.type === 'cookie-loaded' || event.type === 'session-updated') && event.loggedIn === undefined) {
+  if (event.type === 'cookie-loaded') {
     return {
       ...stateWithObservedCredentials(previous, event),
       identityTrust: previous.identityTrust
@@ -188,12 +185,27 @@ export function accountSessionSnapshotFromEvent(
   return accountSessionSnapshotFromObservation(previous, { session });
 }
 
-export function siteSessionStateFromEvents(site: SessionSite, events: SiteSessionEvent[]) {
-  return events.reduce<SiteSessionState>(reduceSiteSessionState, anonymousSession(site));
+export function checkedSiteSession(
+  site: SessionSite,
+  { cookieSummary, hasVerification, currentUser, at }: CookieObservation & { currentUser: UserIdentity | null }
+): SiteSessionState {
+  const status = currentUser !== null ? 'logged-in' : hasVerification ? 'verified' : 'anonymous';
+  return {
+    ...anonymousSession(site),
+    status,
+    cookieSummary: cleanCookieSummary(cookieSummary),
+    currentUser: currentUserForSite(site, currentUser),
+    lastVerifiedAt: status === 'anonymous' ? undefined : (at ?? new Date().toISOString()),
+    lastError: undefined
+  };
 }
 
-function currentUserForSite(site: SessionSite, currentUser: UserIdentity | null | undefined, loggedIn?: boolean) {
-  if (!loggedIn || !currentUser || currentUser.source !== site || !currentUser.id || !currentUser.username) {
+export function expiredSiteSession(site: SessionSite) {
+  return reduceSiteSessionState(anonymousSession(site), { type: 'login-expired', message: '登录状态已失效' });
+}
+
+function currentUserForSite(site: SessionSite, currentUser: UserIdentity | null) {
+  if (!currentUser || currentUser.source !== site || !currentUser.id || !currentUser.username) {
     return undefined;
   }
   return {
@@ -207,50 +219,20 @@ function currentUserForSite(site: SessionSite, currentUser: UserIdentity | null 
   };
 }
 
-function stateWithCookieFacts(state: SiteSessionState, event: SessionFacts) {
-  const { cookieSummary, hasVerification, loggedIn = false, currentUser, at } = event;
-  const nextCookieSummary = cleanCookieSummary(cookieSummary || state.cookieSummary);
-  const status: SiteSessionStatus = loggedIn
-    ? 'logged-in'
-    : state.status === 'expired'
-      ? 'expired'
-      : (hasVerification ?? nextCookieSummary.length > 0)
-        ? 'verified'
-        : 'anonymous';
-  const currentUserProvided = Object.prototype.hasOwnProperty.call(event, 'currentUser');
-  const nextCurrentUser = currentUserProvided
-    ? currentUserForSite(state.site, currentUser, loggedIn)
-    : loggedIn
-      ? state.currentUser
-      : undefined;
+function stateWithObservedCredentials(state: SiteSessionState, observation: CookieObservation) {
+  const cookieSummary = cleanCookieSummary(observation.cookieSummary);
+  if (state.status !== 'anonymous' && state.status !== 'verified') return { ...state, cookieSummary };
+  const verified = observation.hasVerification;
   return {
     ...state,
-    status,
-    cookieSummary: nextCookieSummary,
-    isVerifying: false,
-    currentUser: nextCurrentUser,
-    lastVerifiedAt: status === 'anonymous' || status === 'expired' ? state.lastVerifiedAt : at || state.lastVerifiedAt,
-    lastError: status === 'expired' ? state.lastError : undefined
+    cookieSummary,
+    status: verified ? ('verified' as const) : ('anonymous' as const),
+    lastVerifiedAt: verified ? (observation.at ?? state.lastVerifiedAt) : state.lastVerifiedAt
   };
 }
 
-function stateWithObservedCredentials(state: SiteSessionState, event: SessionFacts) {
-  if (state.status !== 'anonymous' && state.status !== 'verified') {
-    return {
-      ...state,
-      cookieSummary: cleanCookieSummary(event.cookieSummary || state.cookieSummary)
-    };
-  }
-  return stateWithCookieFacts(state, event);
-}
-
 export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessionEvent): SiteSessionState {
-  if (event.type === 'cookie-loaded' && event.loggedIn === undefined) {
-    return stateWithObservedCredentials(state, event);
-  }
-  if (event.type === 'cookie-loaded' || event.type === 'session-updated') {
-    return stateWithCookieFacts(state, event);
-  }
+  if (event.type === 'cookie-loaded') return stateWithObservedCredentials(state, event);
   if (event.type === 'verification-required' || event.type === 'verification-started') {
     const isVerifying = event.type === 'verification-started';
     const next = { ...state, isVerifying };
@@ -330,7 +312,7 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
     isVerified: isSiteVerificationReady(snapshot),
     isLoggedIn,
     isVerifying: snapshot.isVerifying,
-    canWrite: access.canWrite,
+    hasConfirmedAccount: access.hasConfirmedAccount,
     identityTrust: access.identityTrust
   };
   if (snapshot.currentUser) view.currentUser = snapshot.currentUser;
@@ -342,10 +324,8 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
     : view;
 }
 
-export function nodeSeekUserIdForSession(state: SiteSessionViewModel) {
-  if (!state.isLoggedIn) {
-    return null;
-  }
-  const currentUserId = Number(state.currentUser?.id);
-  return Number.isInteger(currentUserId) && currentUserId > 0 ? currentUserId : null;
+export function confirmedNodeSeekUserId(state: SiteSessionViewModel) {
+  if (state.site !== 'nodeseek' || !confirmedAccountIdentityKey(state)) return null;
+  const id = Number(state.currentUser?.id);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }

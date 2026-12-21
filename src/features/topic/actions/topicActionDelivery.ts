@@ -1,12 +1,27 @@
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
 import type { Fetcher, RequestDispatchState } from '@/platform/network/request';
-import { explicitWriteRejection, isRawUnauthorized, isWriteRejected } from '@/platform/network/writeOutcome';
+import {
+  explicitWriteRejection,
+  isRawUnauthorized,
+  writeFailureOutcome,
+  type WriteFailureReceipt
+} from '@/platform/network/writeOutcome';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
-import type { ReplyWriteReceipt } from '@/sources/replyReceipt';
+import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 
 export type TopicWriteDelivery = { dispatchState: RequestDispatchState; status?: number };
+
+// Keep the receipt even when the UI must handle a cancellation, an expired account or a challenge.
+export class TopicWriteFailure extends Error {
+  constructor(
+    readonly receipt: WriteFailureReceipt,
+    readonly original: unknown
+  ) {
+    super(errorMessage(original));
+  }
+}
 
 export class HandledMutationError extends Error {
   constructor(
@@ -49,12 +64,13 @@ export function observeWriteDelivery(fetcher: Fetcher, delivery?: TopicWriteDeli
   };
 }
 
-export function writeDeliveryOutcome(delivery: TopicWriteDelivery, error: unknown) {
+export function writeFailureEvidence(error: unknown) {
   if (error instanceof HandledMutationError && error.serverConfirmed) return 'confirmed';
-  if (!delivery.dispatchState.mayHaveSent) return 'failed';
-  // A challenge page says nothing about the outcome of a dispatched forum action.
-  if (isLinuxDoCloudflareError(error)) return 'uncertain';
-  return isWriteRejected(error, delivery.status) ? 'failed' : 'uncertain';
+  if (isLinuxDoCloudflareError(error)) return 'verification-required';
+}
+
+export function writeDeliveryOutcome(delivery: TopicWriteDelivery, error: unknown) {
+  return writeFailureOutcome(delivery, error, writeFailureEvidence(error));
 }
 
 export function unconfirmedWriteFailure(error: unknown, message: string) {

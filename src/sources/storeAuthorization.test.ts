@@ -34,7 +34,7 @@ const token = (overrides = {}) =>
 const envelope = (data: unknown) => Response.json({ success: true, data });
 const credentials = (SecureStore as typeof SecureStore & { __store: Map<string, string> }).__store;
 
-function setup(pendingHandoff?: StoreAuthorizationOptions['pendingHandoff']) {
+function setup(pendingHandoff?: StoreAuthorizationOptions['pendingHandoff'], userId = 'alice') {
   const owner = confirmedSessionSnapshot('linuxdo', 'linuxdo:alice', 4);
   const controller = new AbortController();
   const fetcher = vi.fn<Fetcher>(async (url) => {
@@ -51,9 +51,9 @@ function setup(pendingHandoff?: StoreAuthorizationOptions['pendingHandoff']) {
   const credit = vi.fn(async () => ({ userId: '7', username: 'alice', availableBalance: '0', pendingBalance: '0' }));
   const { access, retire } = createStoreAuthorization(() => ({
     gateway: { getLinuxDoForumIdentity: forum, getLinuxDoCreditAccount: credit },
-    currentUser: () => ({ id: 'alice', username: 'alice' }),
+    currentUser: () => ({ source: 'linuxdo', id: userId, username: 'alice' }),
     runtime: () => owner,
-    pendingHandoff,
+    pendingHandoff: pendingHandoff ?? (() => undefined),
     fetcher,
     dismiss: vi.fn(),
     present
@@ -67,17 +67,22 @@ beforeEach(() => {
 });
 
 describe('LD store authorization', () => {
+  it('restores the confirmed owner using the normalized forum user ID', async () => {
+    const { access, signal, forum } = setup(undefined, ' alice ');
+    await access.restore(signal);
+    expect(forum).toHaveBeenCalledWith(expect.objectContaining({ userId: 'alice' }));
+  });
   it.each(['cancel', 'new session'] as const)(
     'does not restore after %s while awaiting a forum handoff',
     async (change) => {
       const handoff = Promise.withResolvers<void>();
       const { owner, access, signal, controller, forum, fetcher } = setup(() => handoff.promise);
-      owner.authSurfaceOpen = true;
+      owner.sessionTransitionPending = true;
       const pending = access.restore(signal);
       if (change === 'cancel') controller.abort();
       else {
         owner.sessionEpoch++;
-        owner.authSurfaceOpen = false;
+        owner.sessionTransitionPending = false;
         handoff.resolve();
       }
       await expect(pending).rejects.toBeInstanceOf(RequestCanceledError);

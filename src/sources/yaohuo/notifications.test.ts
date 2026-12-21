@@ -1,8 +1,24 @@
+import { unexpectedFetch } from '../../../tests/helpers/unexpectedFetch';
 import { describe, expect, it, vi } from 'vitest';
 
+import type { NotificationAdapterAccess } from '@/sources/notificationAdapter';
 import { parseHtml } from '@/domain/forum/html';
 import { yaohuoNotificationAdapter } from './notifications';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+
+const viewer = { identityKey: 'yaohuo:7', userId: '7' };
+
+async function openFirstMessage(fetcher: NotificationAdapterAccess['fetcher']) {
+  const access = { ...viewer, fetcher };
+  const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
+  const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+  return { item, access, detail };
+}
+
+async function markFirstMessageRead(access: NotificationAdapterAccess, cursor: string) {
+  const item = (await yaohuoNotificationAdapter.listPage({ ...access, cursor })).items[0]!;
+  return yaohuoNotificationAdapter.markRead(item, { notification: item, title: item.title }, access);
+}
 
 function html(value: string) {
   return new Response(value, {
@@ -62,8 +78,7 @@ describe('Yaohuo notifications', () => {
     'reads the current inbox fields, unread state and pagination with unreadOnly=%s',
     async (unreadOnly) => {
       const page = await yaohuoNotificationAdapter.listPage({
-        identityKey: 'yaohuo:7',
-        userId: '7',
+        ...viewer,
         unreadOnly,
         fetcher: async () =>
           html(`
@@ -125,7 +140,7 @@ describe('Yaohuo notifications', () => {
           ).join('') + `<div class="showpage">${secondPage ? 2 : 1}/2 页</div>`
         );
       });
-      const result = yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' });
+      const result = yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer });
       if (lastPageSize === 10) await expect(result).resolves.toMatchObject({ total: 60 });
       else await expect(result).rejects.toThrow('妖火未读数量尚未完整读取');
       expect(fetcher).toHaveBeenCalledTimes(2);
@@ -142,8 +157,7 @@ describe('Yaohuo notifications', () => {
     await expect(
       yaohuoNotificationAdapter.readUnreadSnapshot({
         fetcher: async () => result,
-        userId: '7',
-        identityKey: 'yaohuo:7',
+        ...viewer,
         includeDeliveryRows: true
       })
     ).rejects.toThrow(error);
@@ -151,8 +165,7 @@ describe('Yaohuo notifications', () => {
 
   it('retains malformed-row evidence when valid rows are filtered as read', async () => {
     const page = await yaohuoNotificationAdapter.listPage({
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       unreadOnly: true,
       fetcher: async () =>
         html(messageListRow() + '<ul class="msglist-rows"><li><a class="msglist-row">损坏行</a></li></ul>')
@@ -168,7 +181,7 @@ describe('Yaohuo notifications', () => {
     });
   });
   it('exposes the original message categories and category query', async () => {
-    await expect(yaohuoNotificationAdapter.getCategories({ identityKey: 'yaohuo:7', userId: '7' })).resolves.toEqual([
+    await expect(yaohuoNotificationAdapter.getCategories({ ...viewer, fetcher: unexpectedFetch })).resolves.toEqual([
       { id: 'all', label: '收件箱' },
       { id: 'system', label: '系统' },
       { id: 'chat', label: '聊天' }
@@ -180,8 +193,7 @@ describe('Yaohuo notifications', () => {
     await yaohuoNotificationAdapter.listPage({
       categoryId: 'system',
       fetcher,
-      identityKey: 'yaohuo:7',
-      userId: '7'
+      ...viewer
     });
 
     const url = new URL(fetcher.mock.calls[0]?.[0] || '');
@@ -192,25 +204,23 @@ describe('Yaohuo notifications', () => {
   it('preserves an expired login response from the message list', async () => {
     const fetcher = vi.fn(async () => html('<p>身份失效了，请重新登录网站</p>'));
 
-    await expect(
-      yaohuoNotificationAdapter.listPage({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).rejects.toMatchObject({ source: 'yaohuo', loginRequired: true, reason: 'expired' });
+    await expect(yaohuoNotificationAdapter.listPage({ fetcher, ...viewer })).rejects.toMatchObject({
+      source: 'yaohuo',
+      loginRequired: true,
+      reason: 'expired'
+    });
   });
 
   it('rejects a message row without a valid detail target', async () => {
     const fetcher = vi.fn(async () => html(messageListRow({ id: 'bad' })));
 
-    await expect(yaohuoNotificationAdapter.listPage({ fetcher, identityKey: 'yaohuo:7', userId: '7' })).rejects.toThrow(
-      '妖火消息列表格式不正确'
-    );
+    await expect(yaohuoNotificationAdapter.listPage({ fetcher, ...viewer })).rejects.toThrow('妖火消息列表格式不正确');
   });
 
   it('rejects an unrelated HTML page instead of treating it as an empty message list', async () => {
     const fetcher = vi.fn(async () => html('<html><body><div>普通页面</div></body></html>'));
 
-    await expect(yaohuoNotificationAdapter.listPage({ fetcher, identityKey: 'yaohuo:7', userId: '7' })).rejects.toThrow(
-      '妖火消息列表格式不正确'
-    );
+    await expect(yaohuoNotificationAdapter.listPage({ fetcher, ...viewer })).rejects.toThrow('妖火消息列表格式不正确');
   });
 
   it('accepts an explicit empty message-list state', async () => {
@@ -218,15 +228,17 @@ describe('Yaohuo notifications', () => {
       html('<div class="msglist-page"><div class="msglist-empty">暂无消息</div></div>')
     );
 
-    await expect(
-      yaohuoNotificationAdapter.listPage({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).resolves.toEqual({ quality: 'complete' as const, items: [], cursor: null, hasMore: false });
+    await expect(yaohuoNotificationAdapter.listPage({ fetcher, ...viewer })).resolves.toEqual({
+      quality: 'complete' as const,
+      items: [],
+      cursor: null,
+      hasMore: false
+    });
   });
 
   it('preserves relative display time when the original absolute timestamp is absent', async () => {
     const page = await yaohuoNotificationAdapter.listPage({
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async () => html(messageListRow({ time: '', displayTime: '昨天', actor: '张三' }))
     });
     expect(page.items[0]).toMatchObject({ actor: { name: '张三' }, createdAt: null, displayTime: '昨天' });
@@ -239,8 +251,7 @@ describe('Yaohuo notifications', () => {
     ['bad', undefined]
   ])('reads the sender identity from its original UID field %s', async (actorId, id) => {
     const page = await yaohuoNotificationAdapter.listPage({
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async () => html(messageListRow({ actorId }))
     });
     expect(page.items[0]?.actor).toEqual({ name: '张三', ...(id ? { id } : {}) });
@@ -277,10 +288,7 @@ describe('Yaohuo notifications', () => {
           `)
         : html(listHtml);
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-    const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
-
-    const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+    const { item, access, detail } = await openFirstMessage(fetcher);
     const result = await yaohuoNotificationAdapter.markRead(item, detail, access);
 
     expect(calls).toEqual(['/bbs/messagelist.aspx', '/bbs/messagelist_view.aspx', '/bbs/messagelist.aspx']);
@@ -327,9 +335,7 @@ describe('Yaohuo notifications', () => {
             </div>`)
           : html(messageListRow({ actor, title: '目标消息' }))
       );
-      const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-      const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
-      const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+      const { detail } = await openFirstMessage(fetcher);
       const selectedBody = detail.messages?.find((message) => message.id === 'chat:41')?.contentHtml;
       expect(selectedBody).toContain('目标正文');
       expect(selectedBody).toContain('https://www.yaohuo.me/face.gif');
@@ -388,9 +394,7 @@ describe('Yaohuo notifications', () => {
           : messageListRow({ actor: '系统' })
       );
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-    const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
-    const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+    const { item, access, detail } = await openFirstMessage(fetcher);
     expect(detail.notification.actor).toEqual({ name: '系统' });
     expect(detail).not.toHaveProperty('reply');
     expect(detail.messageAnchorId).toBe('chat:41');
@@ -420,7 +424,7 @@ describe('Yaohuo notifications', () => {
              </div></div>`
           : messageListRow({ actorId: '9' })
       );
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
     const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
     await expect(yaohuoNotificationAdapter.loadDetail(item, access)).resolves.toMatchObject({
       messageAnchorId: 'chat:41',
@@ -447,7 +451,7 @@ describe('Yaohuo notifications', () => {
       if (init?.method === 'POST') return rejected();
       return html(messageListRow({ actorId: '9' }));
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
     const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
     await expect(yaohuoNotificationAdapter.loadEarlierMessages(item, '41:9:40', access)).rejects.toMatchObject({
       reason
@@ -495,9 +499,7 @@ describe('Yaohuo notifications', () => {
           : messageListRow({ actorId: '9' })
       );
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-    const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
-    const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+    const { item, access, detail } = await openFirstMessage(fetcher);
     expect(detail.messageHistory).toEqual({ olderCursor: '41:9:40', newerCursor: '41:9:42' });
     await expect(yaohuoNotificationAdapter.loadEarlierMessages(item, '41:9:40', access)).resolves.toMatchObject({
       messages: [
@@ -545,8 +547,7 @@ describe('Yaohuo notifications', () => {
     ['empty body', '41', '41', 'is-anchor', '<script>bad()</script>']
   ])('rejects a current message page with %s', async (_case, pageId, anchorId, anchorClass, body) => {
     const access = {
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async (url: string) =>
         html(
           new URL(url).pathname.endsWith('/messagelist_view.aspx')
@@ -563,8 +564,7 @@ describe('Yaohuo notifications', () => {
   it('does not use a profile link in message content as the sender identity', async () => {
     const item = inboxItem('41', '回复内容', { name: '张三' });
     const detail = await yaohuoNotificationAdapter.loadDetail(item, {
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async () =>
         html(`
         <div class="content">
@@ -603,7 +603,7 @@ describe('Yaohuo notifications', () => {
             : '<div class="msglist-page"><div class="msglist-empty">暂无消息</div></div>'
       );
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
     const item = (await yaohuoNotificationAdapter.listPage({ ...access, categoryId: 'system', cursor: '2' })).items[0]!;
 
     expect(item).toMatchObject({ remoteGroup: 'system', remoteCursor: '2' });
@@ -658,9 +658,7 @@ describe('Yaohuo notifications', () => {
         : html(listHtml)
     );
     try {
-      const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-      const item = (await yaohuoNotificationAdapter.listPage(access)).items[0]!;
-      const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+      const { detail } = await openFirstMessage(fetcher);
 
       expect(detail.messages).toHaveLength(2);
       expect(detail.messages?.map((message) => message.contentHtml)).toEqual([
@@ -700,11 +698,7 @@ describe('Yaohuo notifications', () => {
     );
     const item = inboxItem('42', '维护公告', { name: '系统通知' }, { kind: 'system' });
 
-    const detail = await yaohuoNotificationAdapter.loadDetail(item, {
-      fetcher,
-      identityKey: 'yaohuo:7',
-      userId: '7'
-    });
+    const detail = await yaohuoNotificationAdapter.loadDetail(item, { fetcher, ...viewer });
     expect(detail.contentHtml).toContain('今晚维护');
     expect(detail).not.toHaveProperty('messages');
     expect(detail).not.toHaveProperty('reply');
@@ -712,11 +706,7 @@ describe('Yaohuo notifications', () => {
 
     const replyFetcher = vi.fn();
     await expect(
-      yaohuoNotificationAdapter.replyToConversation(item, '收到', {
-        fetcher: replyFetcher,
-        identityKey: 'yaohuo:7',
-        userId: '7'
-      })
+      yaohuoNotificationAdapter.replyToConversation(item, '收到', { fetcher: replyFetcher, ...viewer })
     ).rejects.toThrow('妖火私信会话标识不正确');
     expect(replyFetcher).not.toHaveBeenCalled();
   });
@@ -742,12 +732,8 @@ describe('Yaohuo notifications', () => {
     const item = inboxItem('41', '回复内容', { name: '张三', id: '9' });
 
     await expect(
-      yaohuoNotificationAdapter.replyToConversation(item, '  收到\n谢谢  ', {
-        fetcher,
-        identityKey: 'yaohuo:7',
-        userId: '7'
-      })
-    ).resolves.toEqual({ confirmed: true, message: '发送信息成功！' });
+      yaohuoNotificationAdapter.replyToConversation(item, '  收到\n谢谢  ', { fetcher, ...viewer })
+    ).resolves.toEqual({ kind: 'confirmed' as const, message: '发送信息成功！' });
 
     const [url, init] = fetcher.mock.calls[1] || [];
     expect(new URL(url || '').pathname).toBe('/bbs/messagelist_add.aspx');
@@ -782,8 +768,8 @@ describe('Yaohuo notifications', () => {
       );
     });
     await expect(
-      yaohuoNotificationAdapter.replyToConversation(item, '收到', { fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).resolves.toMatchObject({ confirmed: true });
+      yaohuoNotificationAdapter.replyToConversation(item, '收到', { fetcher, ...viewer })
+    ).resolves.toMatchObject({ kind: 'confirmed' as const });
     expect(fetcher.mock.calls).toHaveLength(3);
     expect(new URL(fetcher.mock.calls[1]![0]).searchParams.get('touserid')).toBe('9');
     for (const [, init] of fetcher.mock.calls.slice(0, 2)) {
@@ -799,13 +785,9 @@ describe('Yaohuo notifications', () => {
     );
     const item = inboxItem('41', '回复内容', { name: '张三' }, { unread: true });
 
-    await expect(
-      yaohuoNotificationAdapter.loadDetail(item, {
-        fetcher,
-        identityKey: 'yaohuo:7',
-        userId: '7'
-      })
-    ).rejects.toThrow('妖火消息对应的正文未找到');
+    await expect(yaohuoNotificationAdapter.loadDetail(item, { fetcher, ...viewer })).rejects.toThrow(
+      '妖火消息对应的正文未找到'
+    );
   });
 });
 
@@ -813,26 +795,21 @@ describe('Yaohuo unread snapshot scan', () => {
   it('checks the new last page when the original inbox page no longer exists', async () => {
     const pages: number[] = [];
     const access = {
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async (input: string) => {
         pages.push(Number(new URL(input).searchParams.get('page')));
         const first = pages.length === 1;
         return html(messageListRow({ unread: first }) + `<div class="showpage">${first ? '3/3' : '2/2'} 页</div>`);
       }
     };
-    const [item] = (await yaohuoNotificationAdapter.listPage({ ...access, cursor: '3' })).items;
-    await expect(
-      yaohuoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
-    ).resolves.toEqual({ confirmed: true });
+    await expect(markFirstMessageRead(access, '3')).resolves.toEqual({ confirmed: true });
     expect(pages).toEqual([3, 3, 2]);
   });
 
   it.each([1, 3])('finds a previously opened row after it moves from page two to page %i', async (movedPage) => {
     const pages: number[] = [];
     const access = {
-      identityKey: 'yaohuo:7',
-      userId: '7',
+      ...viewer,
       fetcher: async (input: string) => {
         const page = Number(new URL(input).searchParams.get('page'));
         pages.push(page);
@@ -841,10 +818,7 @@ describe('Yaohuo unread snapshot scan', () => {
         return html(messageListRow({ id, unread: initiallyUnread }) + `<div class="showpage">${page}/3 页</div>`);
       }
     };
-    const [item] = (await yaohuoNotificationAdapter.listPage({ ...access, cursor: '2' })).items;
-    await expect(
-      yaohuoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
-    ).resolves.toEqual({ confirmed: true });
+    await expect(markFirstMessageRead(access, '2')).resolves.toEqual({ confirmed: true });
     expect(pages.at(-1)).toBe(movedPage);
   });
 
@@ -855,11 +829,8 @@ describe('Yaohuo unread snapshot scan', () => {
       pages.push(page);
       return html(messageListRow({ id: page === '2' ? '42' : '41', unread: pages.length === 1 }));
     };
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-    const [item] = (await yaohuoNotificationAdapter.listPage({ ...access, cursor: '2' })).items;
-    await expect(
-      yaohuoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
-    ).resolves.toEqual({ confirmed: true });
+    const access = { fetcher, ...viewer };
+    await expect(markFirstMessageRead(access, '2')).resolves.toEqual({ confirmed: true });
     expect(pages).toEqual(['2', '2']);
   });
 
@@ -868,9 +839,7 @@ describe('Yaohuo unread snapshot scan', () => {
       const page = Number(new URL(input).searchParams.get('page'));
       return html(messageListRow({ id: String(page) }) + `<div class="showpage">${page}/100 页</div>`);
     });
-    await expect(
-      yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).rejects.toThrow('未完整读取');
+    await expect(yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer })).rejects.toThrow('未完整读取');
     expect(fetcher.mock.calls.length).toBeLessThan(100);
   });
 
@@ -885,9 +854,7 @@ describe('Yaohuo unread snapshot scan', () => {
               legacy('the_me', '我') +
               legacy('the_user', '张三')
           );
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
-    const [item] = (await yaohuoNotificationAdapter.listPage(access)).items;
-    const detail = await yaohuoNotificationAdapter.loadDetail(item!, access);
+    const { detail } = await openFirstMessage(fetcher);
     expect(detail.messages).toMatchObject([{ author: '我', mine: true }]);
   });
 
@@ -895,8 +862,7 @@ describe('Yaohuo unread snapshot scan', () => {
     const row =
       '<div class="listmms the_user"><div class="info"><span class="u_name"><label>张三</label></span></div><div class="bubble"><div class="con">同文</div></div></div>';
     const access = {
-      userId: '7',
-      identityKey: 'yaohuo:7',
+      ...viewer,
       fetcher: async (url: string) =>
         new URL(url).pathname.endsWith('messagelist.aspx')
           ? html(messageListRow({ actorId: '9' }))
@@ -916,7 +882,7 @@ describe('Yaohuo unread snapshot scan', () => {
             '<form method="post" action="/bbs/messagelist_add.aspx"><input type="hidden" name="toid" value="9"><input type="hidden" name="touseridlist" value="10"><textarea name="content"></textarea></form>'
           );
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
     const [item] = (await yaohuoNotificationAdapter.listPage(access)).items;
     await expect(yaohuoNotificationAdapter.replyToConversation(item!, '测试', access)).rejects.toThrow('收件人');
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
@@ -928,9 +894,9 @@ describe('Yaohuo unread snapshot scan', () => {
         messageListRow({ id: String(page), unread: true }) + (page === 1 ? '<div class="showpage">1/2 页</div>' : '')
       );
     });
-    await expect(
-      yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).resolves.toMatchObject({ total: 2 });
+    await expect(yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer })).resolves.toMatchObject({
+      total: 2
+    });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -942,9 +908,9 @@ describe('Yaohuo unread snapshot scan', () => {
         const marker = page === 1 ? '1/3' : `${reportedPage}/${reportedPage}`;
         return html(messageListRow({ id: String(page), unread: true }) + `<div class="showpage">${marker} 页</div>`);
       });
-      await expect(
-        yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-      ).rejects.toThrow('妖火消息分页格式不正确');
+      await expect(yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer })).rejects.toThrow(
+        '妖火消息分页格式不正确'
+      );
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
   );
@@ -956,9 +922,9 @@ describe('Yaohuo unread snapshot scan', () => {
           '<div class="showpage">1/2 页</div>'
       )
     );
-    await expect(
-      yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).rejects.toThrow('妖火消息分页格式不正确');
+    await expect(yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer })).rejects.toThrow(
+      '妖火消息分页格式不正确'
+    );
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -977,8 +943,7 @@ describe('Yaohuo unread snapshot scan', () => {
       try {
         const result = await yaohuoNotificationAdapter.readUnreadSnapshot({
           fetcher,
-          identityKey: 'yaohuo:7',
-          userId: '7',
+          ...viewer,
           includeDeliveryRows
         });
         expect(result.total).toBe(1);
@@ -1008,8 +973,7 @@ describe('Yaohuo unread snapshot scan', () => {
     });
     const result = await yaohuoNotificationAdapter.readUnreadSnapshot({
       fetcher,
-      userId: '7',
-      identityKey: 'yaohuo:7',
+      ...viewer,
       includeDeliveryRows: true
     });
     expect(result.total).toBe(2);
@@ -1038,9 +1002,9 @@ describe('Yaohuo unread snapshot scan', () => {
 
   it('rejects repeated unread cursors before reporting an exact total', async () => {
     const fetcher = vi.fn(async () => html(messageListRow({ unread: true }) + '<div class="showpage">1/2 页</div>'));
-    await expect(
-      yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
-    ).rejects.toThrow('妖火消息分页格式不正确');
+    await expect(yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, ...viewer })).rejects.toThrow(
+      '妖火消息分页格式不正确'
+    );
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -1056,8 +1020,7 @@ describe('Yaohuo unread snapshot scan', () => {
       await expect(
         yaohuoNotificationAdapter.readUnreadSnapshot({
           fetcher,
-          identityKey: 'yaohuo:7',
-          userId: '7',
+          ...viewer,
           includeDeliveryRows,
           signal: controller.signal
         })
@@ -1090,12 +1053,12 @@ describe('Yaohuo unread snapshot scan', () => {
         '<div class="content"><b>发件人：</b><a href="/bbs/userinfo.aspx?touserid=9">张三</a><br/><b>内容：</b><span>正文</span><br/><a href="/bbs/messagelist_add.aspx?touserid=9">回复/转发</a></div>'
       );
     });
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
     await expect(yaohuoNotificationAdapter.replyToConversation(item, 'a'.repeat(2001), access)).rejects.toThrow('2000');
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
 
     await expect(yaohuoNotificationAdapter.replyToConversation(item, '收到\n谢谢', access)).resolves.toEqual({
-      confirmed: true,
+      kind: 'confirmed' as const,
       message: '发送信息成功！'
     });
     const postInit = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')?.[1];
@@ -1149,7 +1112,7 @@ describe('Yaohuo unread snapshot scan', () => {
     const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
       init?.method === 'POST' ? html('OK') : html(liveViewHtml)
     );
-    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    const access = { fetcher, ...viewer };
 
     await expect(
       yaohuoNotificationAdapter.replyToConversation(
@@ -1157,7 +1120,7 @@ describe('Yaohuo unread snapshot scan', () => {
         '测试站内信\n[img]https://img.meituan.net/pic.jpg[/img]',
         access
       )
-    ).resolves.toEqual({ confirmed: true, message: '发送信息成功！' });
+    ).resolves.toEqual({ kind: 'confirmed' as const, message: '发送信息成功！' });
     const postCall = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')!;
     expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get('cache-control')).toBe('no-cache, no-store');
     const params = new URLSearchParams(String(postCall[1]?.body));

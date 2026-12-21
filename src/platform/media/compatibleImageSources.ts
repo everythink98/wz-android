@@ -1,10 +1,9 @@
 import { fromByteArray } from 'base64-js';
 import { LRUCache } from 'lru-cache';
-import { decodeLooseBase64, decodeResponseUtf8, decodeStandardBase64 } from '@/platform/network/responseBytes';
-import { hasNoStoreDirective, isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
+import { decodeResponseUtf8 } from '@/platform/network/responseBytes';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
-import { fetchWithTimeout, RequestTimeoutError, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
+import { RequestTimeoutError, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
 import { fetchBoundedSvgDocument, renderSvgPoster, type SvgPosterRenderResult } from './svgPosterRenderer';
 import { MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRendererResult';
 import { isImageDiagnosticHeader } from './imageLoadDiagnostics';
@@ -186,29 +185,11 @@ async function loadCompatibleSvgArtifact(
   };
   const fetchTimeoutMs = Math.min(COMPATIBLE_SVG_TIMEOUT_MS, remainingCompatibleSvgTime(deadlineAt));
   if (fetchTimeoutMs <= 0) throw new RequestTimeoutError();
-  const nativeDocument = options.fetcher
-    ? undefined
-    : await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs, signal);
-  if (signal.aborted) {
+  const document = await fetchBoundedSvgDocument(uri, headers, fetchTimeoutMs, signal, 'image', options.fetcher);
+  if (signal.aborted || !document || 'bitmap' in document || document.bytes.length > MAX_SVG_DOCUMENT_BYTES)
     return null;
-  }
-  const encoded = nativeDocument?.base64;
-  const standard = encoded && decodeStandardBase64(encoded);
-  const document =
-    nativeDocument === undefined
-      ? await fetchCompatibleSvgBytes(uri, headers, options.fetcher || fetch, fetchTimeoutMs, signal)
-      : nativeDocument && {
-          bytes: standard || decodeLooseBase64(nativeDocument.base64),
-          noStore: nativeDocument.noStore === true
-        };
-  const bytes = document?.bytes;
-  if (signal.aborted || !bytes || bytes.length > MAX_SVG_DOCUMENT_BYTES) {
-    return null;
-  }
-  // A padded final group may contain non-zero unused bits. Preserve canonical output for loose input.
-  const tail = bytes.length % 3;
-  const svgBase64 =
-    standard && (!tail || encoded.endsWith(fromByteArray(bytes.subarray(-tail)))) ? encoded : fromByteArray(bytes);
+  const { bytes } = document;
+  const svgBase64 = document.base64 ?? fromByteArray(bytes);
   const remainingMs = remainingCompatibleSvgTime(deadlineAt);
   if (remainingMs <= 0) throw new RequestTimeoutError();
   const poster = await (options.renderPoster || renderSvgPoster)(
@@ -228,35 +209,6 @@ async function loadCompatibleSvgArtifact(
     },
     poster
   );
-}
-
-async function fetchCompatibleSvgBytes(
-  uri: string,
-  headers: Record<string, string>,
-  fetcher: Fetcher,
-  timeoutMs: number,
-  signal: AbortSignal
-) {
-  const response = await fetchWithTimeout(
-    uri,
-    { headers: Object.fromEntries(Object.entries(headers).filter(([name]) => !isImageDiagnosticHeader(name))) },
-    {
-      fetcher,
-      signal,
-      timeoutMs
-    }
-  );
-  if (!response.ok || !isSvgContentType(response.headers.get('content-type'))) {
-    return null;
-  }
-  const contentLength = positiveHeaderNumber(response.headers.get('content-length'));
-  if (contentLength > MAX_SVG_DOCUMENT_BYTES) {
-    return null;
-  }
-  return {
-    bytes: await boundedResponseBytes(response),
-    noStore: hasNoStoreDirective(response.headers)
-  };
 }
 
 function artifactWithPoster(
@@ -293,38 +245,6 @@ function drainCompatibleSvgWorkQueue() {
 
 function remainingCompatibleSvgTime(deadlineAt: number) {
   return Math.max(0, deadlineAt - Date.now());
-}
-
-async function boundedResponseBytes(response: Response) {
-  const blob = await response.blob();
-  try {
-    if (blob.size > MAX_SVG_DOCUMENT_BYTES) {
-      return null;
-    }
-    return new Uint8Array(await readBlobArrayBuffer(blob));
-  } finally {
-    (blob as Blob & { close?: () => void }).close?.();
-  }
-}
-
-function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
-  const directReader = (blob as Blob & { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer;
-  if (typeof directReader === 'function') {
-    return directReader.call(blob);
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result instanceof ArrayBuffer) {
-        resolve(reader.result);
-      } else {
-        reject(new Error('SVG 响应读取失败'));
-      }
-    };
-    reader.onerror = () => reject(reader.error || new Error('SVG 响应读取失败'));
-    reader.onabort = () => reject(new Error('SVG 响应读取已取消'));
-    reader.readAsArrayBuffer(blob);
-  });
 }
 
 function svgBase64FromDocumentDataUri(value: string) {

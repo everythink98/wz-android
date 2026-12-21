@@ -31,26 +31,26 @@ describe('account credential diagnostics', () => {
     expect(JSON.stringify(events)).not.toMatch(/account|password|cookie|key/i);
   });
 
-  it('returns a handled failure and identifies the failing site without logging its error', async () => {
+  const failedSummary = (error: Error) => async (site: CredentialSite) => {
+    if (site === 'linuxdo') throw error;
+    return summaries[site];
+  };
+
+  it.each([
+    [
+      'returns a handled failure and identifies the failing site without logging its error',
+      'PRIVATE_STORAGE_ERROR_WITH_ACCOUNT'
+    ],
+    ['returns successful credential summaries when one site fails', 'one site unavailable']
+  ] as const)('%s', async (_, message) => {
     const events = captureDiagnosticEvents();
-    const privateError = new Error('PRIVATE_STORAGE_ERROR_WITH_ACCOUNT');
-
-    const result = await loadCredentialSummariesWithTrace(async (site) => {
-      if (site === 'linuxdo') {
-        throw privateError;
-      }
-      return summaries[site];
-    });
-
+    const privateError = new Error(message);
+    const result = await loadCredentialSummariesWithTrace(failedSummary(privateError));
     expect(result).toEqual({
       ok: false,
       error: privateError,
-      summaries: {
-        nodeseek: summaries.nodeseek,
-        yaohuo: summaries.yaohuo
-      }
+      summaries: { nodeseek: summaries.nodeseek, yaohuo: summaries.yaohuo }
     });
-
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -67,44 +67,16 @@ describe('account credential diagnostics', () => {
         })
       ])
     );
-    expect(JSON.stringify(events)).not.toContain('PRIVATE_STORAGE_ERROR_WITH_ACCOUNT');
-  });
-
-  it('returns successful credential summaries when one site fails', async () => {
-    const privateError = new Error('one site unavailable');
-
-    const result = await loadCredentialSummariesWithTrace(async (site) => {
-      if (site === 'linuxdo') {
-        throw privateError;
-      }
-      return summaries[site];
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      error: privateError,
-      summaries: {
-        nodeseek: summaries.nodeseek,
-        yaohuo: summaries.yaohuo
-      }
-    });
+    expect(JSON.stringify(events)).not.toContain(message);
   });
 
   it('finishes only the matching automatic-fill trace on WebView failure', () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('credential', 'load', { site: 'nodeseek' });
 
-    expect(
-      finishCredentialFillTraceForWebViewFailure({ site: 'nodeseek', attempt: 1, trace }, 'yaohuo', 1, 'network_error')
-    ).toBe(false);
-    expect(
-      finishCredentialFillTraceForWebViewFailure(
-        { site: 'nodeseek', attempt: 1, trace },
-        'nodeseek',
-        1,
-        'renderer_gone'
-      )
-    ).toBe(true);
+    const current = { site: 'nodeseek', attempt: 1, trace } as const;
+    expect(finishCredentialFillTraceForWebViewFailure(current, 'yaohuo', 1, 'network_error')).toBe(false);
+    expect(finishCredentialFillTraceForWebViewFailure(current, 'nodeseek', 1, 'renderer_gone')).toBe(true);
 
     expect(events).toEqual(
       expect.arrayContaining([
@@ -116,35 +88,15 @@ describe('account credential diagnostics', () => {
 
   it('does not let an older same-site attempt finish the current trace', () => {
     const trace = beginDiagnosticTrace('credential', 'load', { site: 'nodeseek' });
-    const finishForAttempt = finishCredentialFillTraceForWebViewFailure as unknown as (
-      current: { site: CredentialSite; attempt: number; trace: typeof trace } | null,
-      site: CredentialSite,
-      attempt: number,
-      reason: 'timeout'
-    ) => boolean;
-
-    expect(finishForAttempt({ site: 'nodeseek', attempt: 2, trace }, 'nodeseek', 1, 'timeout')).toBe(false);
+    const current = { site: 'nodeseek', attempt: 2, trace } as const;
+    expect(finishCredentialFillTraceForWebViewFailure(current, 'nodeseek', 1, 'timeout')).toBe(false);
   });
 
   it('marks a superseded summary read stale instead of returning data to apply', async () => {
-    const loadWithGeneration = loadCredentialSummariesWithTrace as unknown as (
-      loadSummary: (site: CredentialSite) => Promise<CredentialSummary>,
-      options: { generation: number; isCurrent: () => boolean }
-    ) => ReturnType<typeof loadCredentialSummariesWithTrace>;
-
-    const result = await loadWithGeneration(
-      async (site) => {
-        if (site === 'linuxdo') {
-          throw new Error('superseded failure');
-        }
-        return summaries[site];
-      },
-      {
-        generation: 1,
-        isCurrent: () => false
-      }
-    );
-
+    const result = await loadCredentialSummariesWithTrace(failedSummary(new Error('superseded failure')), {
+      generation: 1,
+      isCurrent: () => false
+    });
     expect(result).toEqual({ ok: false, stale: true });
   });
 });

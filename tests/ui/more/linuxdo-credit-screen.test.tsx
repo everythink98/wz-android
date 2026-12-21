@@ -48,6 +48,7 @@ function screenProps(): ComponentProps<typeof LinuxDoCreditScreen> {
     refreshing: false,
     loaded: true,
     hasMore: false,
+    nextPageFailed: false,
     error: undefined,
     onLoadMore: jest.fn(),
     onRefresh: jest.fn(),
@@ -125,7 +126,9 @@ describe('LDC balance summary', () => {
     expect(summary.onRefresh).not.toHaveBeenCalled();
 
     const screen = screenProps();
-    await view.rerender(<LinuxDoCreditScreen {...screen} error={error} forumVerificationRequired hasMore />);
+    await view.rerender(
+      <LinuxDoCreditScreen {...screen} error={error} forumVerificationRequired hasMore nextPageFailed />
+    );
     expect(view.queryByRole('button', { name: '验证 LDC' })).toBeNull();
     expect(view.getByRole('button', { name: '重试加载更多' })).toBeDisabled();
     await fireEvent.press(view.getByRole('button', { name: '验证 L 站' }));
@@ -180,9 +183,10 @@ describe('LDC read-only records', () => {
     expect(view.getByRole('button', { name: '读取中' })).toBeDisabled();
     await fireEvent.press(view.getByRole('button', { name: '读取中' }));
     expect(props.onLoadMore).toHaveBeenCalledTimes(1);
-    await view.rerender(<LinuxDoCreditScreen {...props} hasMore error={new Error('下一页读取失败')} />);
+    await view.rerender(<LinuxDoCreditScreen {...props} hasMore nextPageFailed error="unexpected rejection" />);
     expect(view.getByText('社区分数划转')).toBeTruthy();
-    expect(view.queryByText('没有更多了')).toBeNull();
+    expect(view.getByText('操作失败')).toBeVisible();
+    expectNoTexts(view, 'unexpected rejection', '没有更多了');
     await fireEvent.press(view.getByRole('button', { name: '重试加载更多' }));
     expect(props.onLoadMore).toHaveBeenCalledTimes(2);
   });

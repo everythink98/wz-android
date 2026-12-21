@@ -1,44 +1,42 @@
 import type { Topic, TopicDetail } from '@/domain/forum/models';
 import { isTopicAccessNotice } from './topicOpeningPresentation';
 
-export function readerTopicForEntry(topic: Topic, detail: TopicDetail | null) {
-  if (topic.isPrivateMessage === true || detail?.isPrivateMessage === true || detail?.postType === 4) return undefined;
-  if (topic.source !== 'linuxdo' || !topic.isSummaryPlaceholder) return topic;
-  return detail?.isPrivateMessage === false && !detail.isSummaryPlaceholder && !isTopicAccessNotice(detail)
-    ? detail
-    : undefined;
+export function topicEntryVisibility(topic: Topic, detail?: TopicDetail | null) {
+  if (topic.isPrivateMessage || detail?.isPrivateMessage || detail?.postType === 4) return { kind: 'private' } as const;
+  if (topic.source !== 'linuxdo' || !topic.isSummaryPlaceholder) return { kind: 'public', topic } as const;
+  if (detail?.isPrivateMessage === false && !detail.isSummaryPlaceholder && !isTopicAccessNotice(detail))
+    return { kind: 'public', topic: detail } as const;
+  return { kind: 'unresolved' } as const;
 }
 
+type Registration =
+  | { phase: 'open' }
+  | { phase: 'reading'; signal: AbortSignal; cached: boolean }
+  | { phase: 'settled'; cached: boolean };
+
 export function createTopicEntryVisit(key: string, initiallyCached: boolean) {
-  let request: AbortSignal | undefined;
-  let settled = false;
-  let cached = initiallyCached;
-  function claimVisit(signal: AbortSignal) {
-    if (settled || (request && !request.aborted)) return false;
-    request = signal;
-    return true;
-  }
+  let registration: Registration = { phase: 'open' };
   return {
-    get key() {
-      return key;
-    },
-    get started() {
-      return Boolean(request);
-    },
+    key,
     get settled() {
-      return settled;
+      return registration.phase === 'settled';
     },
     get cached() {
-      return cached;
+      return initiallyCached || (registration.phase !== 'open' && registration.cached);
     },
-    claimVisit,
-    claimCachedRegistration(signal: AbortSignal) {
-      if (!claimVisit(signal)) return false;
-      cached = true;
+    claimVisit(signal: AbortSignal, via: 'detail' | 'cached') {
+      if (
+        signal.aborted ||
+        registration.phase === 'settled' ||
+        (registration.phase === 'reading' && !registration.signal.aborted)
+      )
+        return false;
+      registration = { phase: 'reading', signal, cached: via === 'cached' };
       return true;
     },
     settleRequest(signal: AbortSignal) {
-      if (signal === request && !signal.aborted) settled = true;
+      if (registration.phase === 'reading' && signal === registration.signal && !signal.aborted)
+        registration = { phase: 'settled', cached: registration.cached };
     }
   };
 }

@@ -19,6 +19,7 @@ jest.mock('@/features/notifications/MessageReplyComposerSheet', () => {
     onLoadLinuxDoPollCapabilities,
     onLoadLinuxDoTemplates,
     onSubmitReply: onSubmit = () => undefined,
+    onReplyImageInserted,
     onUploadReplyImage: onUploadImage,
     onUseLinuxDoTemplate
   }: React.ComponentProps<
@@ -102,7 +103,10 @@ jest.mock('@/features/notifications/MessageReplyComposerSheet', () => {
                   ? undefined
                   : async () => {
                       const markup = await onUploadImage();
-                      if (typeof markup === 'string') onChangeContent(`${content}${markup}`);
+                      if (typeof markup === 'string') {
+                        onChangeContent(`${content}${markup}`);
+                        onReplyImageInserted?.();
+                      }
                     }
             },
             '上传图片'

@@ -2,7 +2,6 @@ package com.wz.reader
 
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyMap
-import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.common.annotations.UnstableReactNativeAPI
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
@@ -167,10 +166,9 @@ class NetworkProxyProfileTest {
   @Test fun invalidatedBridgeRejectsNewWorkerOperationsThroughTheirPromises() {
     module.invalidate()
     val rejected = mutableListOf<String>()
-    val promise = java.lang.reflect.Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) {
-      _, method, args -> if (method.name == "reject") rejected.add(args!![0] as String)
-      null
-    } as Promise
+    val promise = observePromise { method, args ->
+      if (method == "reject") rejected.add(args.first() as String)
+    }
     module.applyProxy(null, promise)
     module.recoverForumReadChannel("linuxdo", 0.0, "fixture", promise)
     module.setLinuxDoCookieResponseBarrier(true, "startup", JavaOnlyMap(), promise)
@@ -183,9 +181,9 @@ class NetworkProxyProfileTest {
   @Test fun invalidatingTheBridgeSettlesAnAlreadyQueuedOperation() {
     val started = java.util.concurrent.CountDownLatch(1)
     val release = java.util.concurrent.CountDownLatch(1)
-    fun rejection(action: (String) -> Unit): Promise = java.lang.reflect.Proxy.newProxyInstance(
-      Promise::class.java.classLoader, arrayOf(Promise::class.java)
-    ) { _, method, args -> if (method.name == "reject") action(args!![0] as String); null } as Promise
+    fun rejection(action: (String) -> Unit) = observePromise { method, args ->
+      if (method == "reject") action(args.first() as String)
+    }
     module.recoverForumReadChannel("linuxdo", -1.0, "fixture", rejection {
       started.countDown()
       try { release.await(5, TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
@@ -229,10 +227,9 @@ class NetworkProxyProfileTest {
     val caps = ShadowNetworkCapabilities.newInstance()
     shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
     val observed = mutableListOf<Any?>()
-    val promise = java.lang.reflect.Proxy.newProxyInstance(Promise::class.java.classLoader, arrayOf(Promise::class.java)) {
-      _, method, args -> if (method.name == "resolve") observed.add(args?.firstOrNull())
-      null
-    } as Promise
+    val promise = observePromise { method, args ->
+      if (method == "resolve") observed.add(args.firstOrNull())
+    }
     shadowOf(manager).setNetworkCapabilities(manager.activeNetwork, caps)
     module.getSystemNetworkType(promise)
     shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)

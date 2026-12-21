@@ -1,5 +1,9 @@
+import { unexpectedFetch } from '../../helpers/unexpectedFetch';
 import './mockMessageReplySheet';
 import {
+  renderWithQuery,
+  renderNotificationDetail,
+  authorizedNotificationGateway,
   notificationGateway,
   mockDetailNavigationProps,
   mockGetDocumentAsync,
@@ -7,34 +11,26 @@ import {
   notificationDetailTree,
   detailNavigation,
   type FocusTestStackParamList,
-  FocusTestStack,
+  focusedDetailTree,
   linuxDoDetailTree,
   routeRuntime
 } from './notificationRouteFixture';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
+import { createNavigationContainerRef } from '@react-navigation/native';
 import { focusManager } from '@tanstack/react-query';
 import { AppDialog } from '@/ui/controls/appDialog';
 import type { ForumNotification } from '@/domain/notifications/models';
-import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
-import {
-  NotificationRouteRuntimeProvider,
-  type NotificationRouteRuntimeValue
-} from '@/features/notifications/NotificationRouteRuntime';
-import {
-  appQueryClient,
-  createUploadReceiptAttempt,
-  forumQueryKeys,
-  forumWriteReceiptKeys,
-  linuxDoPrivateConversationTarget
-} from '@/platform/query/serverState';
+import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
+import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { linuxDoPrivateConversationTarget } from '@/platform/query/forumReplySubmission';
+import { createUploadReceiptAttempt } from '@/platform/query/forumReplyUpload';
+import { forumWrites } from '@/platform/query/forumWrites';
 import { prepareRequestToSend, RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import * as uploadImagePreparation from '@/platform/media/prepareUploadImage';
 import { MessageSubmissionFixture } from '../composerMessageFixture';
 import { COMPOSER_DRAFT, createComposerTransport } from '../composerSubmissionFixture';
-import { QueryTestWrapper } from '../QueryTestWrapper';
 import { pressLabels, act, fireEvent, render, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
 import { expectCalledOnce, expectNoCalls } from '../checks';
@@ -96,6 +92,10 @@ function conversationGateway(
   });
 }
 
+function privateDetail(notification: ForumNotification, title = '私信详情') {
+  return jest.fn(async () => ({ notification, title, messages: [], reply: { format: 'markdown' as const } }));
+}
+
 function createLinuxDoTestGateway(
   item: ForumNotification,
   fetcher: Fetcher,
@@ -114,14 +114,13 @@ function createLinuxDoTestGateway(
     title = '私信详情',
     userAgent,
     userId = '7',
-    loadDetail = jest.fn(async () => ({
-      notification: item,
-      title,
-      messages: [],
-      reply: { format: 'markdown' as const }
-    }))
+    loadDetail = privateDetail(item, title)
   } = options;
   const gateway = createNotificationGateway({
+    privateWriteAllowed: () => true,
+    requestSessionEpoch: () => 0,
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
     adapters: { ...notificationAdapters, linuxdo: { ...notificationAdapters.linuxdo, loadDetail } },
     privateAccessAllowed: () => true,
     sourceAllowed,
@@ -144,7 +143,7 @@ function sourceRouteRuntime(
   return {
     ...base,
     activeSources: [source],
-    ...(source === 'yaohuo' ? { enabledNotificationSources: ['yaohuo'] } : {}),
+    ...(source === 'yaohuo' ? { visibleNotificationSources: ['yaohuo'] } : {}),
     identityKeys: { [source]: identityKey },
     identitySignature: identityKey,
     ...rest,
@@ -164,20 +163,12 @@ async function renderFocusDetailRoute(
   identityKey: string
 ) {
   const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-  const view = await render(
-    <NotificationRouteRuntimeProvider value={runtime}>
-      <NavigationContainer ref={navigation}>
-        <FocusTestStack.Navigator initialRouteName="NotificationDetail">
-          <FocusTestStack.Screen name="NotificationDetail" initialParams={{ notification: item, identityKey }}>
-            {(props) => <NotificationDetailRoute navigation={props.navigation as never} route={props.route as never} />}
-          </FocusTestStack.Screen>
-          <FocusTestStack.Screen name="Other">{() => null}</FocusTestStack.Screen>
-        </FocusTestStack.Navigator>
-      </NavigationContainer>
-    </NotificationRouteRuntimeProvider>,
-    { wrapper: QueryTestWrapper }
-  );
+  const view = await renderWithQuery(focusedDetailTree(runtime, item, navigation, identityKey));
   return { navigation, view };
+}
+
+function replyDraft(view: Awaited<ReturnType<typeof render>>) {
+  return view.getByLabelText('私信回复内容').props.value;
 }
 
 async function openReplyEditor(
@@ -193,6 +184,60 @@ async function openReplyEditor(
 
 function lastAlertButton(alert: jest.SpiedFunction<typeof AppDialog.show>, text: string) {
   return alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === text);
+}
+
+function renderLinuxDoPrivateReply(
+  post: (signal: AbortSignal | null | undefined) => Response | Promise<Response>,
+  notify = jest.fn()
+) {
+  focusManager.setFocused(true);
+  const item = replyConversation('linuxdo', 'pm:9');
+  const fetcher: Fetcher = async (url, init) => {
+    const request = prepareRequestToSend(init);
+    if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
+    if (url === 'https://linux.do/t/9.json')
+      return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
+    expect(url).toBe('https://linux.do/posts.json');
+    expect(request?.method).toBe('POST');
+    return post(request?.signal);
+  };
+  const { gateway } = createLinuxDoTestGateway(item, fetcher, {
+    sourceAllowed: (source) => source === 'linuxdo',
+    userAgent: 'fixture'
+  });
+  const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
+  runtime.notify = notify;
+  const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+  return renderWithQuery(linuxDoDetailTree(runtime, item, navigation));
+}
+
+async function renderYaohuoReply(
+  uploadReplyImage: NotificationGateway['uploadReplyImage'],
+  options?: {
+    replyToConversation: NotificationGateway['replyToConversation'];
+    maxLength: number;
+    navigation: ReturnType<typeof detailNavigation>;
+    key: string;
+  }
+) {
+  const item = yaohuoPrivateMessage('14030449');
+  const gateway = conversationGateway(item, {
+    title: '私信',
+    replyFormat: 'plain-text',
+    replyToConversation: options?.replyToConversation ?? jest.fn<NotificationGateway['replyToConversation']>(),
+    uploadReplyImage,
+    maxLength: options?.maxLength
+  });
+  const runtime = sourceRouteRuntime(gateway, 'yaohuo', 'yaohuo:7', { writableSession: true });
+
+  const tree = (notification: ForumNotification) =>
+    notificationDetailTree(runtime, {
+      notification,
+      identityKey: 'yaohuo:7',
+      key: options?.key ?? 'notification-detail-yaohuo',
+      navigation: options?.navigation ?? detailNavigation()
+    });
+  return { item, tree, view: await renderWithQuery(tree(item)) };
 }
 
 describe('notification reply route', () => {
@@ -220,10 +265,10 @@ describe('notification reply route', () => {
       const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:alice', {
         composer: { getDiscourseEmojiUrls }
       });
-      const first = await render(
-        notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'linuxdo:alice' }),
-        { wrapper: QueryTestWrapper }
-      );
+      const first = await renderNotificationDetail(runtime, {
+        notification: privateNotification,
+        identityKey: 'linuxdo:alice'
+      });
 
       await openReplyEditor(first, '回复私信', '表情等待期间保留的草稿');
       expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1);
@@ -241,14 +286,11 @@ describe('notification reply route', () => {
       await first.unmount();
       await act(async () => jest.advanceTimersByTimeAsync(31_001));
 
-      const second = await render(
-        notificationDetailTree(runtime, {
-          notification: privateNotification,
-          identityKey: 'linuxdo:alice',
-          key: 'notification-detail-remount'
-        }),
-        { wrapper: QueryTestWrapper }
-      );
+      const second = await renderNotificationDetail(runtime, {
+        notification: privateNotification,
+        identityKey: 'linuxdo:alice',
+        key: 'notification-detail-remount'
+      });
 
       await openReplyEditor(second, '回复私信');
       expect(second.getByTestId('message-composer-emoji-heart').props.children).toBe(
@@ -275,7 +317,7 @@ describe('notification reply route', () => {
         .mockReturnValueOnce(oldRead.promise)
         .mockReturnValueOnce(currentRead.promise);
       const privateNotification = replyConversation('linuxdo', 'message:emoji-recovery');
-      const gateway = createNotificationGateway({
+      const gateway = authorizedNotificationGateway({
         adapters: {
           ...notificationAdapters,
           linuxdo: {
@@ -289,9 +331,12 @@ describe('notification reply route', () => {
             markRead: async () => ({ confirmed: true })
           }
         },
-        readAccess: () => ({ identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' }),
-        sourceAllowed: () => true,
-        privateAccessAllowed: () => true
+        readAccess: () => ({
+          fetcher: unexpectedFetch,
+          identityKey: 'linuxdo:alice',
+          userId: 'alice',
+          username: 'alice'
+        })
       });
       const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:alice', {
         composer: { getDiscourseEmojiUrls }
@@ -337,7 +382,7 @@ describe('notification reply route', () => {
     const pending = () => new Promise<never>(() => undefined);
     const loadLinuxDoPollCapabilities = jest.fn((_identityKey: string, _signal: AbortSignal) => pending());
     const loadLinuxDoTemplates = jest.fn((_identityKey: string, _signal: AbortSignal) => pending());
-    const recordLinuxDoTemplateUse = jest.fn((_id: string, _identityKey: string, _signal: AbortSignal) => pending());
+    const recordLinuxDoTemplateUse = jest.fn<NotificationGateway['recordLinuxDoTemplateUse']>(() => pending());
     const gateway = conversationGateway(privateNotification, {
       title: 'linux.do 私信',
       loadLinuxDoPollCapabilities,
@@ -346,22 +391,25 @@ describe('notification reply route', () => {
       recordLinuxDoTemplateUse
     });
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:alice');
-    const view = await render(
-      notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'linuxdo:alice' }),
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotificationDetail(runtime, {
+      notification: privateNotification,
+      identityKey: 'linuxdo:alice'
+    });
 
     await openReplyEditor(view, '回复私信');
     await pressLabels(view, '测试加载投票能力', '测试加载模板', '测试记录模板使用');
     await waitFor(() => {
       expect(loadLinuxDoPollCapabilities).toHaveBeenCalledWith('linuxdo:alice', expect.any(AbortSignal));
       expect(loadLinuxDoTemplates).toHaveBeenCalledWith('linuxdo:alice', expect.any(AbortSignal));
-      expect(recordLinuxDoTemplateUse).toHaveBeenCalledWith('7', 'linuxdo:alice', expect.any(AbortSignal));
+      expect(recordLinuxDoTemplateUse).toHaveBeenCalledWith(
+        '7',
+        expect.objectContaining({ expectedIdentityKey: 'linuxdo:alice', signal: expect.any(AbortSignal) })
+      );
     });
     const signals = [
       loadLinuxDoPollCapabilities.mock.calls[0]![1],
       loadLinuxDoTemplates.mock.calls[0]![1],
-      recordLinuxDoTemplateUse.mock.calls[0]![2]
+      recordLinuxDoTemplateUse.mock.calls[0]![1].signal
     ];
 
     await view.unmount();
@@ -381,7 +429,7 @@ describe('notification reply route', () => {
     const openAccountSurface = jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(async () => {});
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7', { openAccountSurface });
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(linuxDoDetailTree(runtime, item, navigation));
 
     await openReplyEditor(view, '回复私信', '保留这段草稿');
     await fireEvent.press(view.getByLabelText('测试发送私信'));
@@ -392,7 +440,7 @@ describe('notification reply route', () => {
       expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
     );
     expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(['https://linux.do/t/9.json']);
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('保留这段草稿');
+    expect(replyDraft(view)).toBe('保留这段草稿');
     const request = openAccountSurface.mock.calls[0][2];
     if (!request || !('kind' in request) || request.kind !== 'website') throw new Error('Missing website request');
     await act(async () => navigation.navigate('Other'));
@@ -415,38 +463,35 @@ describe('notification reply route', () => {
         post_stream: { stream: [101], posts: [{ id: 101, post_number: 1, username: 'bob', cooked: '<p>收到</p>' }] }
       });
     });
-    const gateway = createNotificationGateway({
-      sourceAllowed: () => true,
-      privateAccessAllowed: () => true,
+    const gateway = authorizedNotificationGateway({
       readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher })
     });
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
-    const view = await render(
-      linuxDoDetailTree(runtime, item, createNavigationContainerRef<FocusTestStackParamList>()),
-      { wrapper: QueryTestWrapper }
+    const view = await renderWithQuery(
+      linuxDoDetailTree(runtime, item, createNavigationContainerRef<FocusTestStackParamList>())
     );
     await openReplyEditor(view, '回复私信', '保留这条私信草稿');
     archetype = 'regular';
     await fireEvent.press(view.getByLabelText('测试发送私信'));
     await waitFor(() => expect(view.getByText('查看公开主题')).toBeTruthy());
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('保留这条私信草稿');
+    expect(replyDraft(view)).toBe('保留这条私信草稿');
     expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
   });
 
   it('opens a first conversation without writing and preserves failed or unconfirmed drafts until confirmation', async () => {
     const privateNotification = replyConversation('nodeseek', 'conversation:9');
     const replyToConversation = jest
-      .fn<() => Promise<{ confirmed: boolean; message?: string }>>()
+      .fn<NotificationGateway['replyToConversation']>()
       .mockRejectedValueOnce(new Error('发送失败'))
-      .mockResolvedValueOnce({ confirmed: false, message: '原站未确认' })
-      .mockResolvedValueOnce({ confirmed: true });
+      .mockResolvedValueOnce({ kind: 'unconfirmed', message: '原站未确认' })
+      .mockResolvedValueOnce({ kind: 'confirmed' });
     const gateway = conversationGateway(privateNotification, { replyToConversation });
     const runtime = routeRuntime(gateway);
     const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-    const view = await render(
-      notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' }),
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotificationDetail(runtime, {
+      notification: privateNotification,
+      identityKey: 'nodeseek:new-account'
+    });
 
     await waitFor(() => expect(view.getByLabelText('发私信')).toBeTruthy());
     expect(view.getByText('暂无私信')).toBeTruthy();
@@ -462,12 +507,12 @@ describe('notification reply route', () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(view.getByText('发送失败')).toBeTruthy());
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('PRIVATE_DRAFT');
+    expect(replyDraft(view)).toBe('PRIVATE_DRAFT');
     expect(replyToConversation).toHaveBeenCalledTimes(1);
 
     await fireEvent.press(view.getByLabelText('测试发送私信'));
     await waitFor(() => expect(view.getByText('原站未确认')).toBeTruthy());
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('PRIVATE_DRAFT');
+    expect(replyDraft(view)).toBe('PRIVATE_DRAFT');
     expect(replyToConversation).toHaveBeenCalledTimes(2);
     await fireEvent.press(view.getByLabelText('从最新编辑器快照发送'));
     const cancel = lastAlertButton(alert, '取消');
@@ -479,10 +524,12 @@ describe('notification reply route', () => {
     expect(replyToConversation.mock.calls[0]).toEqual([
       privateNotification,
       'PRIVATE_DRAFT',
-      'nodeseek:new-account',
-      expect.any(AbortSignal),
-      { mayHaveSent: false },
-      0
+      {
+        expectedIdentityKey: 'nodeseek:new-account',
+        signal: expect.any(AbortSignal),
+        dispatchState: { mayHaveSent: false },
+        expectedSessionEpoch: 0
+      }
     ]);
     const confirmation = lastAlertButton(alert, '仍要重发');
     expect(confirmation).toBeDefined();
@@ -492,7 +539,7 @@ describe('notification reply route', () => {
       await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('回复已发送'));
       expect(view.queryByLabelText('私信回复内容')).toBeNull();
       await fireEvent.press(view.getByLabelText('发私信'));
-      expect(view.getByLabelText('私信回复内容').props.value).toBe('');
+      expect(replyDraft(view)).toBe('');
       expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1);
       const scope = { source: 'nodeseek' as const, identityKey: 'nodeseek:new-account', sessionEpoch: 0 };
       const listKey = [...forumQueryKeys.notifications(scope.source), 'list'];
@@ -539,13 +586,12 @@ describe('notification reply route', () => {
         }
         return new Response(JSON.stringify(outcome === 'rejected' ? { success: false, message: '发送失败' } : {}));
       };
-      const loadDetail = jest.fn(async () => ({
-        notification: privateNotification,
-        title: '私信详情',
-        messages: [],
-        reply: { format: 'markdown' as const }
-      }));
+      const loadDetail = privateDetail(privateNotification);
       const gateway = createNotificationGateway({
+        privateWriteAllowed: () => privateAccessAllowed,
+        requestSessionEpoch: () => 0,
+        onSessionExpired: () => undefined,
+        requestAccountRecheck: () => undefined,
         adapters: { ...notificationAdapters, nodeseek: { ...notificationAdapters.nodeseek, loadDetail } },
         privateAccessAllowed: () => privateAccessAllowed,
         sourceAllowed: () => true,
@@ -629,7 +675,7 @@ describe('notification reply route', () => {
     const activeRuntime = routeRuntime(gateway);
     const renderRoute = (runtime: NotificationRouteRuntimeValue) =>
       notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' });
-    const view = await render(renderRoute(activeRuntime), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(renderRoute(activeRuntime));
 
     await openReplyEditor(view, '发私信', 'PENDING_DRAFT');
 
@@ -639,7 +685,7 @@ describe('notification reply route', () => {
 
     await act(async () => view.rerender(renderRoute(activeRuntime)));
     await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('PENDING_DRAFT');
+    expect(replyDraft(view)).toBe('PENDING_DRAFT');
 
     const switchedRuntime = {
       ...activeRuntime,
@@ -649,13 +695,13 @@ describe('notification reply route', () => {
     await act(async () => view.rerender(renderRoute(switchedRuntime)));
     await act(async () => view.rerender(renderRoute(activeRuntime)));
     await fireEvent.press(view.getByLabelText('发私信'));
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('');
+    expect(replyDraft(view)).toBe('');
   });
 
   it('aborts an in-flight private reply when the detail route loses focus', async () => {
     const privateNotification = replyConversation('nodeseek', 'message:blur');
-    const replyToConversation = jest.fn(
-      (_item: ForumNotification, _content: string, _identityKey: string, signal: AbortSignal) =>
+    const replyToConversation = jest.fn<NotificationGateway['replyToConversation']>(
+      (_item, _content, { signal }) =>
         new Promise<never>((_resolve, reject) =>
           signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
         )
@@ -670,7 +716,7 @@ describe('notification reply route', () => {
     await openReplyEditor(view, '发私信', '仍在发送的草稿');
     await fireEvent.press(view.getByLabelText('测试发送私信'));
     await waitFor(() => expect(replyToConversation).toHaveBeenCalledTimes(1));
-    const signal = replyToConversation.mock.calls[0]?.[3] as AbortSignal;
+    const signal = replyToConversation.mock.calls[0]![2].signal;
 
     await act(async () => navigationRef.navigate('Other'));
     await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Other'));
@@ -684,7 +730,7 @@ describe('notification reply route', () => {
       mockGetDocumentAsync.mockReset().mockResolvedValue(pickedImage('reply.png'));
       const item = replyConversation('nodeseek', 'conversation:renew');
       const identityKey = 'nodeseek:new-account';
-      const send = Promise.withResolvers<{ confirmed: boolean }>();
+      const send = Promise.withResolvers<{ kind: 'confirmed' }>();
       const upload = Promise.withResolvers<{ markup: string }>();
       const ticket = { source: 'nodeseek' as const, identityKey, sessionEpoch: 0 };
       const session = Promise.withResolvers<typeof ticket>();
@@ -697,7 +743,7 @@ describe('notification reply route', () => {
           { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: epoch } },
           { notification: item, identityKey }
         );
-      const view = await render(tree(0), { wrapper: QueryTestWrapper });
+      const view = await renderWithQuery(tree(0));
       try {
         await openReplyEditor(view, '发私信', '保留当前草稿');
         if (phase !== 'preparing') session.resolve({ ...ticket, sessionEpoch: phase === 'new-ticket' ? 1 : 0 });
@@ -710,13 +756,13 @@ describe('notification reply route', () => {
         if (phase === 'upload') expect(uploadReplyImage).toHaveBeenCalledTimes(1);
         if (phase !== 'new-ticket') await view.rerender(tree(1));
         await act(async () => session.resolve(ticket));
-        if (phase === 'send') expect(replyToConversation.mock.calls[0]![3]?.aborted).toBe(true);
+        if (phase === 'send') expect(replyToConversation.mock.calls[0]![2].signal.aborted).toBe(true);
         else if (phase === 'upload') expect(uploadReplyImage.mock.calls[0]![1].signal?.aborted).toBe(true);
         else {
           expectNoCalls({ mockGetDocumentAsync, uploadReplyImage });
         }
         await act(async () => {
-          send.resolve({ confirmed: true });
+          send.resolve({ kind: 'confirmed' });
           upload.resolve({ markup: 'stale' });
         });
         expect(mockDetailNavigationProps.replyBusy).toBe(false);
@@ -725,7 +771,7 @@ describe('notification reply route', () => {
         expect(runtime.notify).not.toHaveBeenCalled();
       } finally {
         session.resolve(ticket);
-        send.resolve({ confirmed: true });
+        send.resolve({ kind: 'confirmed' });
         upload.resolve({ markup: 'stale' });
         await view.unmount();
         mockGetDocumentAsync.mockReset();
@@ -746,7 +792,7 @@ describe('notification reply route', () => {
           { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: epoch } },
           { notification: item, identityKey }
         );
-      const view = await render(tree(0), { wrapper: QueryTestWrapper });
+      const view = await renderWithQuery(tree(0));
       try {
         await openReplyEditor(view, '发私信');
         const previous = mockDetailNavigationProps;
@@ -780,12 +826,12 @@ describe('notification reply route', () => {
     mockGetDocumentAsync.mockReset().mockResolvedValue({ canceled: true, assets: null });
     const original = replyConversation('nodeseek', 'conversation:9');
     const gateway = conversationGateway(original, {
-      replyToConversation: jest.fn(async () => ({ confirmed: true }))
+      replyToConversation: jest.fn(async () => ({ kind: 'confirmed' as const }))
     });
     const runtime = routeRuntime(gateway);
     const tree = (item: ForumNotification) =>
       notificationDetailTree(runtime, { notification: item, identityKey: 'nodeseek:new-account' });
-    const view = await render(tree(original), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(tree(original));
     try {
       await openReplyEditor(view, '发私信', '旧消息');
       const previous = mockDetailNavigationProps;
@@ -808,9 +854,7 @@ describe('notification reply route', () => {
 
   it('sends the latest Yaohuo text when the last input and Send arrive in one render', async () => {
     const transport = createComposerTransport();
-    const view = await render(<MessageSubmissionFixture source="yaohuo" transport={transport} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderWithQuery(<MessageSubmissionFixture source="yaohuo" transport={transport} />);
     try {
       await openReplyEditor(view, '回复私信', COMPOSER_DRAFT);
       const input = view.getByLabelText('私信回复内容').props.onChangeText;
@@ -829,9 +873,7 @@ describe('notification reply route', () => {
 
   it.each([false, true])('settles a Yaohuo message after a late input event (text changed: %s)', async (changed) => {
     const transport = createComposerTransport('success', true);
-    const view = await render(<MessageSubmissionFixture source="yaohuo" transport={transport} />, {
-      wrapper: QueryTestWrapper
-    });
+    const view = await renderWithQuery(<MessageSubmissionFixture source="yaohuo" transport={transport} />);
     try {
       await openReplyEditor(view, '回复私信', COMPOSER_DRAFT);
       await fireEvent.press(view.getByLabelText('测试发送私信'));
@@ -840,7 +882,7 @@ describe('notification reply route', () => {
       await fireEvent.changeText(view.getByLabelText('私信回复内容'), latest);
       await act(async () => transport.release());
       await waitFor(() => expect(view.getByTestId('composer-proof-notice').props.children).toBe('回复已发送'));
-      if (changed) expect(view.getByLabelText('私信回复内容').props.value).toBe(latest);
+      if (changed) expect(replyDraft(view)).toBe(latest);
       else expect(view.queryByLabelText('私信回复内容')).toBeNull();
     } finally {
       await view.unmount();
@@ -863,20 +905,20 @@ describe('notification reply route', () => {
     const realNetwork = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       throw new Error('The composer fixture must not use the real network');
     });
-    const view = await render(<MessageSubmissionFixture transport={transport} />, { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(<MessageSubmissionFixture transport={transport} />);
     try {
       await openReplyEditor(view, '发私信', COMPOSER_DRAFT);
       await fireEvent.press(view.getByLabelText('测试上传图片'));
       await waitFor(() => expect(mockGetDocumentAsync).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(transport.uploads).toBe(1));
       const uploadedDraft = `${COMPOSER_DRAFT}![reply.png](https://example.invalid/composer-proof.png)`;
-      expect(view.getByLabelText('私信回复内容').props.value).toBe(uploadedDraft);
+      expect(replyDraft(view)).toBe(uploadedDraft);
       expect(view.getByText('图片已插入草稿')).toBeTruthy();
 
       mockGetDocumentAsync.mockResolvedValueOnce({ canceled: true, assets: null });
       await fireEvent.press(view.getByLabelText('测试上传图片'));
       await waitFor(() => expect(mockGetDocumentAsync).toHaveBeenCalledTimes(2));
-      expect(view.getByLabelText('私信回复内容').props.value).toBe(uploadedDraft);
+      expect(replyDraft(view)).toBe(uploadedDraft);
       expect(transport.uploads).toBe(1);
       expect(transport.requests).toHaveLength(0);
       expect(transport.confirmations).toBe(0);
@@ -935,7 +977,7 @@ describe('notification reply route', () => {
         identityKey: 'nodeseek:new-account',
         navigation: detailNavigation(() => focused)
       });
-    const view = await render(tree(privateNotification), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(tree(privateNotification));
 
     await openReplyEditor(view, '发私信');
     if (phase === 'cancel-before-session' || phase === 'cancel-before-picker') {
@@ -963,16 +1005,17 @@ describe('notification reply route', () => {
         dispatchState!.mayHaveSent = true;
         return receipt.promise;
       });
-      const key = forumWriteReceiptKeys.uploadUncertain('nodeseek', {
+      const writes = forumWrites(appQueryClient, {
+        source: 'nodeseek',
         identityKey: 'nodeseek:new-account',
-        sessionEpoch: 0,
-        targetKey: 'pm:member:9'
+        sessionEpoch: 0
       });
+      const attempt = () => createUploadReceiptAttempt(writes, 'pm:member:9');
       const upload = mockDetailNavigationProps.onUploadReplyImage!;
       const { pending } = await act(() => ({ pending: upload() }));
       await waitFor(() => expect(uploadReplyImage).toHaveBeenCalledTimes(1));
       await act(() => mockDetailNavigationProps.onCancelReplyUpload!());
-      expect(createUploadReceiptAttempt(appQueryClient, key).needsReview).toBe(true);
+      expect(attempt().needsReview).toBe(true);
       expect(mockDetailNavigationProps.replyUploading).toBe(true);
       await actAndWait(() => upload());
       expect(mockGetDocumentAsync).toHaveBeenCalledTimes(1);
@@ -981,7 +1024,7 @@ describe('notification reply route', () => {
         expect(await pending).toBeUndefined();
       });
       expect(mockDetailNavigationProps.replyUploading).toBe(false);
-      expect(createUploadReceiptAttempt(appQueryClient, key).needsReview).toBe(true);
+      expect(attempt().needsReview).toBe(true);
       const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.style === 'cancel')?.onPress?.();
       });
@@ -1046,7 +1089,7 @@ describe('notification reply route', () => {
         signal: expect.any(AbortSignal)
       })
     );
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('![reply.png](https://img.example/reply.png)');
+    expect(replyDraft(view)).toBe('![reply.png](https://img.example/reply.png)');
     expect(replyToConversation).not.toHaveBeenCalled();
 
     mockGetDocumentAsync.mockResolvedValueOnce({ canceled: true, assets: null });
@@ -1062,8 +1105,27 @@ describe('notification reply route', () => {
     );
     await fireEvent.press(view.getByLabelText('测试上传图片'));
     await waitFor(() => expect(view.getByText('图床拒绝了这把密钥')).toBeTruthy());
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('![reply.png](https://img.example/reply.png)');
+    expect(replyDraft(view)).toBe('![reply.png](https://img.example/reply.png)');
     expect(replyToConversation).not.toHaveBeenCalled();
+  });
+
+  it('settles a queued linux.do PM without claiming publication or leaving a retry draft (NOTIFY-02, WRITE-01)', async () => {
+    const notify = jest.fn();
+    const post = jest.fn(() => Response.json({ action: 'enqueued', success: true }));
+    const view = await renderLinuxDoPrivateReply(post, notify);
+    try {
+      await openReplyEditor(view, '回复私信', '待审核私信');
+      await fireEvent.press(view.getByLabelText('测试发送私信'));
+      await waitFor(() => expect(notify).toHaveBeenCalledWith('回复已提交，正在等待审核'));
+      expect(notify).not.toHaveBeenCalledWith('回复已发送');
+      expect(post).toHaveBeenCalledTimes(1);
+      if (!view.queryByLabelText('私信回复内容')) await fireEvent.press(view.getByLabelText('回复私信'));
+      expect(replyDraft(view)).toBe('');
+    } finally {
+      await view.unmount();
+      focusManager.setFocused(undefined);
+      appQueryClient.clear();
+    }
   });
 
   it.each([
@@ -1080,16 +1142,9 @@ describe('notification reply route', () => {
   ])(
     'retries a LinuxDo private reply according to the HTTP $status receipt (unconfirmed=$unconfirmed, NOTIFY-02)',
     async ({ status, unconfirmed, echo }) => {
-      focusManager.setFocused(true);
-      const item = replyConversation('linuxdo', 'pm:9');
       let posts = 0;
-      const fetcher: Fetcher = async (url, init) => {
-        const request = prepareRequestToSend(init);
-        if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
-        if (url === 'https://linux.do/t/9.json')
-          return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
-        expect(url).toBe('https://linux.do/posts.json');
-        expect(request?.method).toBe('POST');
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
+      const view = await renderLinuxDoPrivateReply(() => {
         posts++;
         return posts === 1
           ? Response.json(
@@ -1097,15 +1152,7 @@ describe('notification reply route', () => {
               { status }
             )
           : Response.json({ id: 20 });
-      };
-      const { gateway } = createLinuxDoTestGateway(item, fetcher, {
-        sourceAllowed: (source) => source === 'linuxdo',
-        userAgent: 'fixture'
       });
-      const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
-      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
-      const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
       try {
         await openReplyEditor(view, '回复私信', '待发送私信');
         await fireEvent.press(view.getByLabelText('测试发送私信'));
@@ -1113,7 +1160,7 @@ describe('notification reply route', () => {
           expect(view.getByText(/发送请求返回异常|登录状态暂时无法确认|未确认发送成功/)).toBeTruthy()
         );
         expect(posts).toBe(1);
-        expect(view.getByLabelText('私信回复内容').props.value).toBe('待发送私信');
+        expect(replyDraft(view)).toBe('待发送私信');
         expect(Boolean(view.queryByText(/发送结果未确认|未确认发送成功/))).toBe(unconfirmed);
         await fireEvent.press(view.getByLabelText('测试发送私信'));
         if (unconfirmed) {
@@ -1143,7 +1190,6 @@ describe('notification reply route', () => {
       .mockResolvedValueOnce(pickedImage('pm.jpg', 'image/jpeg'))
       .mockResolvedValueOnce({ canceled: true, assets: null })
       .mockResolvedValue(pickedImage('pm2.jpg', 'image/jpeg'));
-    const yaohuoPm = yaohuoPrivateMessage('14030449');
     const uploadReplyImage = jest
       .fn<NotificationGateway['uploadReplyImage']>()
       .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm.jpg[/img]' })
@@ -1152,21 +1198,7 @@ describe('notification reply route', () => {
         dispatchState!.mayHaveSent = true;
         throw new Error('图床上传失败：HTTP 502');
       });
-    const gateway = conversationGateway(yaohuoPm, {
-      title: '私信',
-      replyFormat: 'plain-text',
-      replyToConversation: jest.fn<NotificationGateway['replyToConversation']>(),
-      uploadReplyImage
-    });
-    const runtime = sourceRouteRuntime(gateway, 'yaohuo', 'yaohuo:7', { writableSession: true });
-    const tree = (item: ForumNotification) =>
-      notificationDetailTree(runtime, {
-        notification: item,
-        identityKey: 'yaohuo:7',
-        key: 'notification-detail-yaohuo',
-        navigation: detailNavigation()
-      });
-    const view = await render(tree(yaohuoPm), { wrapper: QueryTestWrapper });
+    const { item: yaohuoPm, view, tree } = await renderYaohuoReply(uploadReplyImage);
     await openReplyEditor(view, '回复私信', '看图：');
     await fireEvent.press(view.getByLabelText('测试上传图片'));
     await waitFor(() => expect(view.getByText('图片已插入草稿')).toBeTruthy());
@@ -1179,13 +1211,13 @@ describe('notification reply route', () => {
         signal: expect.any(AbortSignal)
       })
     );
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
+    expect(replyDraft(view)).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
 
     // Cancel picker leaves draft untouched.
     await fireEvent.press(view.getByLabelText('测试上传图片'));
     await waitFor(() => expect(mockGetDocumentAsync).toHaveBeenCalledTimes(2));
     expect(uploadReplyImage).toHaveBeenCalledTimes(1);
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
+    expect(replyDraft(view)).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
 
     // Upload error shows message and preserves draft untouched.
     await actAndWait(() => mockDetailNavigationProps.onUploadReplyImage!());
@@ -1194,7 +1226,7 @@ describe('notification reply route', () => {
     await fireEvent.press(view.getByLabelText('测试上传图片'));
     await waitFor(() => expect(mockDetailNavigationProps.replyError).toContain('图床上传失败：HTTP 502'));
     expect(mockDetailNavigationProps.replyError).toContain('上传结果未知，请先核对');
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
+    expect(replyDraft(view)).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
     const nextRow = { ...yaohuoPm, id: '14030450' };
     await view.rerender(tree(nextRow));
     await view.findByLabelText('回复私信');
@@ -1205,51 +1237,37 @@ describe('notification reply route', () => {
   });
 
   it('retains Yaohuo PM uploaded image markup near the 2000-char limit without false success toast and inserts with zero re-upload after trimming', async () => {
-    const mockReplyToConversation = jest.fn(async () => ({ confirmed: true, message: '发送信息成功！' }));
-    mockGetDocumentAsync
-      .mockReset()
-      .mockResolvedValueOnce(pickedImage('pm-long.jpg', 'image/jpeg'))
-      .mockResolvedValueOnce(pickedImage('pm-dismiss.jpg', 'image/jpeg'))
-      .mockResolvedValueOnce(pickedImage('pm-submit.jpg', 'image/jpeg'))
-      .mockResolvedValueOnce(pickedImage('pm-switch.jpg', 'image/jpeg'));
-    const yaohuoPm = yaohuoPrivateMessage('14030449');
+    const mockReplyToConversation = jest.fn(async () => ({ kind: 'confirmed' as const, message: '发送信息成功！' }));
     const otherYaohuoPm = yaohuoPrivateMessage('14030450', { name: '另一位火友', id: '33127' });
-    const uploadReplyImage = jest
-      .fn<NotificationGateway['uploadReplyImage']>()
-      .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-long.jpg[/img]' })
-      .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-dismiss.jpg[/img]' })
-      .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-submit.jpg[/img]' })
-      .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-switch.jpg[/img]' });
-    const gateway = conversationGateway(yaohuoPm, {
-      title: '私信',
-      replyFormat: 'plain-text',
-      maxLength: 2000,
+    mockGetDocumentAsync.mockReset();
+    const uploadReplyImage = jest.fn<NotificationGateway['uploadReplyImage']>();
+    for (const name of ['pm-long.jpg', 'pm-dismiss.jpg', 'pm-submit.jpg', 'pm-switch.jpg']) {
+      mockGetDocumentAsync.mockResolvedValueOnce(pickedImage(name, 'image/jpeg'));
+      uploadReplyImage.mockResolvedValueOnce({ markup: `[img]https://img.meituan.net/${name}[/img]` });
+    }
+    const { view, tree: renderRoute } = await renderYaohuoReply(uploadReplyImage, {
       replyToConversation: mockReplyToConversation,
-      uploadReplyImage
+      maxLength: 2000,
+      navigation: detailNavigation(),
+      key: 'notification-detail-yaohuo-limit'
     });
-    const runtime = sourceRouteRuntime(gateway, 'yaohuo', 'yaohuo:7', { writableSession: true });
-    const navigation = detailNavigation();
-    const renderRoute = (target: ForumNotification) =>
-      notificationDetailTree(runtime, {
-        notification: target,
-        identityKey: 'yaohuo:7',
-        key: 'notification-detail-yaohuo-limit',
-        navigation
-      });
-    const view = await render(renderRoute(yaohuoPm), { wrapper: QueryTestWrapper });
+    const uploadPendingImage = async () => {
+      await fireEvent.press(view.getByLabelText('测试上传图片'));
+      await waitFor(() => expect(view.getByTestId('stub-pending-image')).toBeTruthy());
+    };
     const nearLimit = 'a'.repeat(1980);
     await openReplyEditor(view, '回复私信', nearLimit);
     await fireEvent.press(view.getByLabelText('测试上传图片'));
     await waitFor(() => expect(view.getByText(/图片已上传.*2000 字/)).toBeTruthy());
     expect(view.queryByText('图片已插入草稿')).toBeNull();
-    expect(view.getByLabelText('私信回复内容').props.value).toBe(nearLimit);
+    expect(replyDraft(view)).toBe(nearLimit);
     expect(view.getByTestId('stub-pending-image')).toBeTruthy();
     expect(uploadReplyImage).toHaveBeenCalledTimes(1);
 
     // Closing/collapsing and reopening the reply sheet retains pendingUploadedImage with the same conversation draft.
     await pressLabels(view, '测试关闭私信编辑', '继续编辑私信草稿');
     expect(view.getByTestId('stub-pending-image')).toBeTruthy();
-    expect(view.getByLabelText('私信回复内容').props.value).toBe(nearLimit);
+    expect(replyDraft(view)).toBe(nearLimit);
 
     // Trim draft and insert retained markup with zero extra upload calls.
     const trimmed = 'a'.repeat(1900);
@@ -1259,22 +1277,18 @@ describe('notification reply route', () => {
     expect(view.getByTestId('stub-pending-image')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('插入已上传图片'));
     expect(uploadReplyImage).toHaveBeenCalledTimes(1);
-    expect(view.getByLabelText('私信回复内容').props.value).toBe(
-      `${trimmed}[img]https://img.meituan.net/pm-long.jpg[/img]`
-    );
+    expect(replyDraft(view)).toBe(`${trimmed}[img]https://img.meituan.net/pm-long.jpg[/img]`);
     expect(view.queryByTestId('stub-pending-image')).toBeNull();
     expect(view.getByText('图片已插入草稿')).toBeTruthy();
 
     // Explicit dismiss clears retained pending image markup.
     await fireEvent.changeText(view.getByLabelText('私信回复内容'), nearLimit);
-    await fireEvent.press(view.getByLabelText('测试上传图片'));
-    await waitFor(() => expect(view.getByTestId('stub-pending-image')).toBeTruthy());
+    await uploadPendingImage();
     await fireEvent.press(view.getByLabelText('放弃图片'));
     expect(view.queryByTestId('stub-pending-image')).toBeNull();
 
     // Submitting a reply clears retained pending image markup.
-    await fireEvent.press(view.getByLabelText('测试上传图片'));
-    await waitFor(() => expect(view.getByTestId('stub-pending-image')).toBeTruthy());
+    await uploadPendingImage();
     await fireEvent.press(view.getByLabelText('测试发送私信'));
     await waitFor(() => expect(mockReplyToConversation).toHaveBeenCalledTimes(1));
     await fireEvent.press(view.getByLabelText('回复私信'));
@@ -1282,34 +1296,18 @@ describe('notification reply route', () => {
 
     // Switching to another conversation clears retained pending image markup.
     await fireEvent.changeText(view.getByLabelText('私信回复内容'), nearLimit);
-    await fireEvent.press(view.getByLabelText('测试上传图片'));
-    await waitFor(() => expect(view.getByTestId('stub-pending-image')).toBeTruthy());
+    await uploadPendingImage();
     await view.rerender(renderRoute(otherYaohuoPm));
     await waitFor(() => expect(view.queryByTestId('stub-pending-image')).toBeNull());
   });
 
   it('ignores onCancelReplyUpload while a private reply send is in flight', async () => {
-    focusManager.setFocused(true);
-    const item = replyConversation('linuxdo', 'pm:9');
     const sendDeferred = Promise.withResolvers<Response>();
     let postSignal: AbortSignal | null | undefined;
-    const fetcher: Fetcher = async (url, init) => {
-      const request = prepareRequestToSend(init);
-      if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
-      if (url === 'https://linux.do/t/9.json')
-        return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
-      expect(url).toBe('https://linux.do/posts.json');
-      expect(request?.method).toBe('POST');
-      postSignal = request?.signal;
+    const view = await renderLinuxDoPrivateReply((signal) => {
+      postSignal = signal;
       return sendDeferred.promise;
-    };
-    const { gateway } = createLinuxDoTestGateway(item, fetcher, {
-      sourceAllowed: (source) => source === 'linuxdo',
-      userAgent: 'fixture'
     });
-    const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
-    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
     try {
       await openReplyEditor(view, '回复私信', '正在发送的私信');
       await fireEvent.press(view.getByLabelText('测试发送私信'));
@@ -1356,19 +1354,18 @@ describe('notification reply route', () => {
       uploadReplyImage
     });
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7', { writableSession: true });
-    const alert = jest
-      .spyOn(AppDialog, 'show')
-      .mockImplementationOnce((_title, _message, buttons) => {
-        buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
-      })
-      .mockImplementationOnce((_title, _message, buttons) => {
-        buttons?.find((button) => button.style === 'cancel')?.onPress?.();
-      })
-      .mockImplementationOnce((_title, _message, buttons) => {
-        buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+    const alert = jest.spyOn(AppDialog, 'show');
+    for (const choice of ['retry', 'cancel', 'retry']) {
+      alert.mockImplementationOnce((_title, _message, buttons) => {
+        const button = buttons?.find((button) =>
+          choice === 'cancel' ? button.style === 'cancel' : button.text === '已核对，重新上传'
+        );
+        if (!button?.onPress) throw new Error(`Missing upload choice: ${choice}`);
+        button.onPress();
       });
+    }
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+    const view = await renderWithQuery(linuxDoDetailTree(runtime, item, navigation));
     try {
       await openReplyEditor(view, '回复私信');
 
@@ -1382,19 +1379,16 @@ describe('notification reply route', () => {
       expect(mockDetailNavigationProps.replyError).toContain('上传结果未知，请先核对');
       expect(alert).toHaveBeenCalledTimes(1);
       expect(uploadReplyImage).toHaveBeenCalledTimes(2);
-      const receiptKey = forumWriteReceiptKeys.uploadUncertain('linuxdo', {
-        identityKey: 'linuxdo:7',
-        sessionEpoch: 0,
-        targetKey: linuxDoPrivateConversationTarget('9')
-      });
-      expect(createUploadReceiptAttempt(appQueryClient, receiptKey).needsReview).toBe(true);
+      const writes = forumWrites(appQueryClient, { source: 'linuxdo', identityKey: 'linuxdo:7', sessionEpoch: 0 });
+      const attempt = () => createUploadReceiptAttempt(writes, linuxDoPrivateConversationTarget('9'));
+      expect(attempt().needsReview).toBe(true);
 
       await fireEvent.press(view.getByLabelText('测试上传图片'));
       await waitFor(() => expect(alert).toHaveBeenCalledTimes(2));
       expect(uploadReplyImage).toHaveBeenCalledTimes(2);
       await fireEvent.press(view.getByLabelText('测试上传图片'));
       await waitFor(() => expect(uploadReplyImage).toHaveBeenCalledTimes(3));
-      expect(appQueryClient.getQueryState(receiptKey)).toBeUndefined();
+      expect(attempt().needsReview).toBe(false);
     } finally {
       await view.unmount();
       alert.mockRestore();

@@ -1,3 +1,4 @@
+import { checkAndroidArtifact } from './android-artifact.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
@@ -34,11 +35,13 @@ if ([values['journal-only'], values['sidecar-only'], values['seed-only']].filter
   throw new Error('Choose --journal-only, --sidecar-only or --seed-only');
 if (values['seed-only'] && !['ordinary', 'supported', 'large', 'overbytes'].includes(values['seed-only']))
   throw new Error('Unsupported fixture profile');
+let expectedBuildId =
+  values.apk &&
+  checkAndroidArtifact(root, path.resolve(values.apk), { entry: 'dev/reader-storage-proof/index.tsx' }).buildId;
 const api = readAndroidSdkVersion(serial, { timeout: 60000 });
 const device = proofDeviceForSerial(serial, api);
 const { adb, package: pkg } = device;
 const before = device.identity();
-let expectedBuildId;
 if (values.build) {
   const build = buildDeviceProof(root, {
     name: 'reader-storage-proof',

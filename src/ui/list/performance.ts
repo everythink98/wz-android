@@ -18,5 +18,6 @@ export const TOPIC_DETAIL_LIST_PERFORMANCE_PROPS = {
   disableScrollViewPanResponder: true,
   // Keep a few short replies ready without mounting most of the next page in a single commit.
   drawDistance: 360,
-  maxItemsInRecyclePool: 40
+  // Idle FlashList cells keep their Android image views attached even after the row leaves the draw window.
+  maxItemsInRecyclePool: 0
 };

@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { Text, View } from 'react-native';
 import { Carousel, type CarouselRef } from 'react-native-reanimated-carousel';
 import { RenderHTMLSource } from 'react-native-render-html';
@@ -25,6 +25,10 @@ export function TopicImageGallery({
   const { index, select } = useTopicImageGallery(row.semanticId);
   const scopeKey = useTopicSplitDisclosureScopeKey();
   const current = Math.min(index, row.slides.length - 1);
+  // A data change can remove the selected slide without emitting a snap.
+  useLayoutEffect(() => {
+    if (index !== current) select(current);
+  }, [current, index, select]);
   const height = Math.min(400, contentWidth * 1.25);
   const sources = useMemo(() => row.slides.map((html) => ({ html })), [row.slides]);
   const carousel = useRef<CarouselRef>(null);
@@ -35,7 +39,7 @@ export function TopicImageGallery({
     <View style={styles.gallery} testID="topic-image-gallery">
       <View style={[styles.viewport, { height, width: contentWidth }]}>
         <Carousel
-          key={`${scopeKey}\u0000${row.semanticId}`}
+          key={`${scopeKey}\u0000${row.semanticId}\u0000${row.slides.length}`}
           defaultIndex={current}
           ref={carousel}
           data={sources}
@@ -50,7 +54,9 @@ export function TopicImageGallery({
             gesture.activeOffsetX([-10, 10]).failOffsetY([-10, 10]).maxPointers(1);
           }}
           onScrollStart={cancelSelection ?? undefined}
-          onSnapToItem={select}
+          onSnapToItem={(slide) => {
+            if (carousel.current?.getCurrentIndex() === slide) select(slide);
+          }}
           renderItem={({ item, index: slide }) => (
             <View style={[styles.slide, { height }]}>
               <OriginalImageUpgradeBoundary enabled={slide === current}>

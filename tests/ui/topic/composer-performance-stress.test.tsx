@@ -1,4 +1,6 @@
 import { postedMessages } from '../composerHostMessages';
+import { nonEmptyRichSnapshot } from './replySnapshot';
+import { webViewMessage } from '../../helpers/nativeEvents';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
@@ -67,25 +69,19 @@ describe('large composer documents under repeated interaction', () => {
         });
         acknowledgedEpochs.set(webView, documentEpoch);
         const send = (type: string, payload: object, onMessage = webView.props.onMessage) =>
-          onMessage({ nativeEvent: { data: JSON.stringify({ type, payload: { documentEpoch, ...payload } }) } });
+          onMessage(webViewMessage({ type, payload: { documentEpoch, ...payload } }));
         await act(async () => send('READY', { revision: 0 }));
         const start = messages().length;
         for (let press = 0; press < 100; press++) await fireEvent.press(view.getByLabelText('发送回复'));
-        const requests = messages()
-          .slice(start)
-          .filter((message) => message.type === 'REQUEST_SNAPSHOT');
-        snapshotRequests += requests.length;
+        const snapshotMessages = () =>
+          messages()
+            .slice(start)
+            .filter((message) => message.type === 'REQUEST_SNAPSHOT');
+        const requests = snapshotMessages();
         expect(requests).toHaveLength(1);
         expect(requests[0]!.payload.submission).toEqual({ documentEpoch });
         const markdown = `round-${round}\n${'Pressure test document\n'.repeat(6500)}`.slice(0, 128 * 1024);
-        const snapshot = {
-          revision: 1,
-          markdown,
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        };
+        const snapshot = nonEmptyRichSnapshot(1, markdown);
         await act(async () => {
           for (const request of requests) send('SNAPSHOT', { requestId: request.payload.requestId, snapshot });
         });
@@ -96,11 +92,7 @@ describe('large composer documents under repeated interaction', () => {
         const submittedDocumentHandler = webView.props.onMessage;
         await act(async () => transport.release());
         await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
-        expect(
-          messages()
-            .slice(start)
-            .filter((message) => message.type === 'REQUEST_SNAPSHOT')
-        ).toHaveLength(1);
+        expect(snapshotMessages()).toHaveLength(1);
         await act(async () => {
           for (let late = 0; late < 100; late++)
             send('SNAPSHOT', { snapshot: { ...snapshot, revision: late + 2 } }, submittedDocumentHandler);

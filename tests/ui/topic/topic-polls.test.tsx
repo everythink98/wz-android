@@ -1,6 +1,6 @@
+import { mockLoadProxy } from './topicProxyFixture';
+import { mockPollSql } from './topicPollJournalFixture';
 import {
-  mockPollSql,
-  mockLoadProxy,
   mockRunNodeSeekAction,
   runNodeSeekActionActual,
   mockFetchNodeSeekVoteInfo,
@@ -24,7 +24,9 @@ import {
   cachedFirstReply,
   fetchPathnames,
   detailFor,
+  renderReplyActions,
   renderActions,
+  seedAndRenderReply,
   seedAndRender,
   rerenderActive,
   changeReplyDraft,
@@ -42,7 +44,8 @@ import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/r
 import { waitForState, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
-import { appQueryClient, forumWriteReceiptKeys } from '@/platform/query/serverState';
+import { appQueryClient } from '@/platform/query/serverState';
+import { forumWrites } from '@/platform/query/forumWrites';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { Reply, TopicPoll } from '@/domain/forum/models';
 import {
@@ -51,6 +54,7 @@ import {
   type ComposerSnapshot
 } from '@/domain/forum/structuredComposer';
 import { readNodeSeekPollJournalEntry, saveNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
+import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import { prepareRequestToSend } from '@/platform/network/request';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { NetworkProxyState } from '@/platform/network/networkProxy';
@@ -80,34 +84,50 @@ function mockAlertDoublePress(text: string) {
   });
 }
 
+function pollOwnerOptions() {
+  return {
+    siteSessionViewModels: nodeSeekLoggedInViewModels(),
+    topicDetail: detailFor('nodeseek', { polls: [ownedNodeSeekPoll] })
+  };
+}
+
+function seedPollJournal(current: ComposerSnapshot['pendingNodeSeekPolls'][number], remoteId: string | null) {
+  const { localId, fingerprint } =
+    remoteId === null ? current : normalizePendingNodeSeekPoll({ ...current, title: '旧投票' });
+  return saveNodeSeekPollJournalEntry('nodeseek:123', { localId, fingerprint, remoteId });
+}
+
+function canceledConfirmation() {
+  const alert = captureAlert();
+  const ensureWritableSession = jest.fn(async () => {
+    throw new Error('Canceled confirmation must not request a writable session');
+  });
+  async function cancelThenSubmit(cancel: { text: string } | { style: string }) {
+    const submit = alert.button({ style: 'destructive' }, 0);
+    expect(submit).toBeDefined();
+    await act(async () => {
+      alert.button(cancel, 0)?.();
+      submit?.();
+    });
+    expectNoCalls({ ensureWritableSession, mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
+  }
+  return { ensureWritableSession, cancelThenSubmit };
+}
 describe('topic polls', () => {
-  setupTopicActions();
+  setupTopicActions('nodeseek', 'yaohuo', 'linuxdo');
 
   it('sends no NodeSeek request when vote confirmation is canceled', async () => {
-    const alert = captureAlert();
-    const ensureWritableSession = jest.fn(async () => {
-      throw new Error('Canceled confirmation must not request a writable session');
-    });
+    const { ensureWritableSession, cancelThenSubmit } = canceledConfirmation();
     const { hook, detailKey } = await seedAndRender({ ensureWritableSession });
     expect(hook.result.current.actions.decisionFor({ action: 'vote', poll }).allowed).toBe(true);
 
     await actAndWait(() => hook.result.current.actions.votePoll(poll, ['1']));
-    const submit = alert.button({ style: 'destructive' }, 0);
-    expect(submit).toBeDefined();
-    await act(async () => {
-      alert.button({ text: '取消' }, 0)?.();
-      submit?.();
-    });
-
-    expectNoCalls({ ensureWritableSession, mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
+    await cancelThenSubmit({ text: '取消' });
     expect(cachedTopic(detailKey)?.polls?.[0]?.voted).not.toBe(true);
   });
 
   it('grants NodeSeek poll management only to the matching owner before lock', async () => {
-    const hook = await renderActions({
-      siteSessionViewModels: nodeSeekLoggedInViewModels(),
-      topicDetail: detailFor('nodeseek', { polls: [ownedNodeSeekPoll] })
-    });
+    const hook = await renderActions(pollOwnerOptions());
 
     expect(hook.result.current.actions.decisionFor({ action: 'manage-poll', poll: ownedNodeSeekPoll })).toEqual({
       allowed: true,
@@ -122,25 +142,11 @@ describe('topic polls', () => {
   });
 
   it('sends no request when the poll owner cancels locking', async () => {
-    const alert = captureAlert();
-    const ensureWritableSession = jest.fn(async () => {
-      throw new Error('Canceled confirmation must not request a writable session');
-    });
-    const { hook, detailKey } = await seedAndRender({
-      ensureWritableSession,
-      siteSessionViewModels: nodeSeekLoggedInViewModels(),
-      topicDetail: detailFor('nodeseek', { polls: [ownedNodeSeekPoll] })
-    });
+    const { ensureWritableSession, cancelThenSubmit } = canceledConfirmation();
+    const { hook, detailKey } = await seedAndRender({ ...pollOwnerOptions(), ensureWritableSession });
 
     await actAndWait(() => hook.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
-    const submit = alert.button({ style: 'destructive' }, 0);
-    expect(submit).toBeDefined();
-    await act(async () => {
-      alert.button({ style: 'cancel' }, 0)?.();
-      submit?.();
-    });
-
-    expectNoCalls({ ensureWritableSession, mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
+    await cancelThenSubmit({ style: 'cancel' });
     expect(cachedTopic(detailKey)?.polls?.[0]?.closed).not.toBe(true);
   });
 
@@ -188,19 +194,25 @@ describe('topic polls', () => {
     expect(mockFetchNodeSeekVoteInfo).toHaveBeenCalledTimes(closed ? 0 : 1);
   });
 
-  it('locks once, refreshes once, and projects the authoritative poll to topic and replies', async () => {
+  it('locks once and keeps the authoritative poll through an overlapping topic refresh (WRITE-03)', async () => {
     const pollReply: Reply = { ...editableReply, polls: [ownedNodeSeekPoll] };
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
-    mockFetchNodeSeekVoteInfo.mockResolvedValueOnce({ ...ownedNodeSeekPoll, closed: true });
+    const gate = Promise.withResolvers<TopicPoll>();
+    mockFetchNodeSeekVoteInfo.mockReturnValueOnce(gate.promise);
     mockAlertDoublePress('锁定');
     const { hook, detailKey, repliesKey } = await seedAndRender({
-      siteSessionViewModels: nodeSeekLoggedInViewModels(),
-      topicDetail: detailFor('nodeseek', { polls: [ownedNodeSeekPoll] }),
+      ...pollOwnerOptions(),
       topicReplies: [pollReply]
     });
 
-    await actAndWait(() => hook.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
+    const previous = cachedTopic(detailKey)!;
+    const { pending } = await actStart(() => hook.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
     await waitFor(() => expect(mockFetchNodeSeekVoteInfo).toHaveBeenCalledTimes(1));
+    const read = Promise.withResolvers<typeof previous>();
+    const refresh = appQueryClient.fetchQuery({ queryKey: detailKey, staleTime: 0, queryFn: () => read.promise });
+    await actResolveAndWait(gate, () => pending, { ...ownedNodeSeekPoll, closed: true });
+    await waitFor(() => expect(cachedTopic(detailKey)?.polls?.[0]?.closed).toBe(true));
+    await actResolveAndWait(read, () => refresh, previous);
 
     expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
     expect(mockRunNodeSeekAction.mock.calls[0]?.[0].request).toMatchObject({
@@ -214,16 +226,81 @@ describe('topic polls', () => {
     expect(cachedFirstReply(repliesKey)?.polls?.[0]?.closed).toBe(true);
   });
 
+  it('reads the original NodeSeek vote after a successful submission and failed refresh', async () => {
+    const notify = jest.fn();
+    mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
+    mockFetchNodeSeekVoteInfo.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+      ...poll,
+      voted: true,
+      participantCount: 10
+    });
+    mockAlertPress('提交');
+    const { hook, detailKey } = await seedAndRender({ notify, topicDetail: detailFor('nodeseek', { polls: [poll] }) });
+    await actAndWait(() => hook.result.current.actions.votePoll(poll, ['1']));
+    await waitFor(() => expect(cachedTopic(detailKey)?.polls?.[0]?.voted).toBe(true));
+    const topicDetail = cachedTopic(detailKey)!;
+    const current = topicDetail.polls![0]!;
+    await hook.rerender({ sessionEpochs: initialForumSessionEpochs, topicDetail });
+    const decision = () => hook.result.current.actions.decisionFor({ action: 'vote', poll: current }).reason;
+    await waitForState(() => expect(decision()).toBe('verify'));
+    await actAndWait(() => hook.result.current.actions.votePoll(current, []));
+    await waitForState(() => expect(decision()).toBe('already-complete'));
+    expect(mockFetchNodeSeekVoteInfo).toHaveBeenCalledTimes(2);
+    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
+    expect(cachedTopic(detailKey)?.polls?.[0]?.participantCount).toBe(10);
+  });
+
+  it('checks same-named linux.do polls independently by post', async () => {
+    const first = { ...poll, id: 'choice', name: 'choice', postId: '987654' };
+    const second = { ...first, postId: '987655' };
+    const paths: string[] = [];
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/session/csrf') return Response.json({ csrf: 'fixture' });
+      prepareRequestToSend(init);
+      paths.push(path);
+      if (init?.method === 'PUT') return new Response('');
+      return Response.json({
+        id: 987655,
+        topic_id: 42,
+        polls: [
+          {
+            name: 'choice',
+            status: 'open',
+            options: [
+              { id: '1', html: 'A' },
+              { id: '2', html: 'B' }
+            ]
+          }
+        ]
+      });
+    });
+    const { hook } = await seedAndRender({
+      topicDetail: detailFor('linuxdo', { commentId: 987654, polls: [first] }),
+      topicReplies: [{ ...editableReply, commentId: 987655, polls: [second] }],
+      fetcher
+    });
+    const decision = (target: TopicPoll) =>
+      hook.result.current.actions.decisionFor({ action: 'vote', poll: target }).reason;
+    const submit = (target: TopicPoll, choices: string[]) =>
+      actAndWait(() => hook.result.current.actions.votePoll(target, choices));
+    await submit(first, ['1']);
+    expect(decision(first)).toBe('verify');
+    expect(decision(second)).toBe('allowed');
+    await submit(second, ['2']);
+    await submit(second, []);
+    expect(paths).toEqual(['/polls/vote', '/polls/vote', '/posts/987655.json']);
+    expect(decision(second)).toBe('allowed');
+    expect(decision(first)).toBe('verify');
+  });
+
   it('keeps a confirmed lock locally when only the result refresh fails', async () => {
     const notify = jest.fn();
     mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
     mockFetchNodeSeekVoteInfo.mockRejectedValueOnce(new Error('refresh failed'));
     mockAlertPress('锁定');
-    const { hook, detailKey } = await seedAndRender({
-      notify,
-      siteSessionViewModels: nodeSeekLoggedInViewModels(),
-      topicDetail: detailFor('nodeseek', { polls: [ownedNodeSeekPoll] })
-    });
+    const { hook, detailKey } = await seedAndRender({ ...pollOwnerOptions(), notify });
 
     await actAndWait(() => hook.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
     await waitFor(() => expect(notify).toHaveBeenCalledWith('锁定成功但结果刷新失败，请手动刷新。'));
@@ -233,8 +310,8 @@ describe('topic polls', () => {
   });
 
   function toggleNodeSeekSource() {
-    const enabled = { enabledSources: ['nodeseek', 'linuxdo'] as const, enabledSourcesKey: 'nodeseek|linuxdo' };
-    const disabled = { enabledSources: ['linuxdo'] as const, enabledSourcesKey: 'linuxdo' };
+    const enabled = ['nodeseek', 'linuxdo'] as const;
+    const disabled = ['linuxdo'] as const;
     cleanupContentSourceQueries(appQueryClient, enabled, disabled);
     cleanupContentSourceQueries(appQueryClient, disabled, enabled);
   }
@@ -263,6 +340,9 @@ describe('topic polls', () => {
       await hook.unmount();
       toggleNodeSeekSource();
       const { hook: reopened } = await seedAndRender(renderOptions);
+      expect(
+        reopened.result.current.actions.decisionFor({ action: 'manage-poll', poll: ownedNodeSeekPoll }).reason
+      ).toBe('verify');
       await actAndWait(() => reopened.result.current.actions.lockNodeSeekPoll(ownedNodeSeekPoll));
       await waitFor(() => expect(cachedTopic(detailKey)?.polls?.[0]?.closed).toBe(true));
 
@@ -271,7 +351,7 @@ describe('topic polls', () => {
     }
   );
 
-  it('reconciles an unconfirmed NodeSeek vote after re-enabling the source instead of resending different options', async () => {
+  it('reconciles an unconfirmed NodeSeek vote after re-enabling the source without asking for another selection', async () => {
     const topic = detailFor('nodeseek', { polls: [poll] });
     mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const fetcher = jest.fn<typeof fetch>(async (url, init) => {
@@ -291,7 +371,8 @@ describe('topic polls', () => {
     await hook.unmount();
     toggleNodeSeekSource();
     const { hook: reopened } = await seedAndRender({ fetcher, topicDetail: topic });
-    await act(async () => reopened.result.current.actions.votePoll(poll, ['2']));
+    expect(reopened.result.current.actions.decisionFor({ action: 'vote', poll }).reason).toBe('verify');
+    await act(async () => reopened.result.current.actions.votePoll(poll, []));
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(mockFetchNodeSeekVoteInfo).toHaveBeenCalledTimes(2);
     expect(cachedTopic(detailKey)?.polls?.[0]?.options[0]?.selected).toBe(true);
@@ -312,11 +393,15 @@ describe('topic polls', () => {
       isWritableSessionTicketCurrent: (ticket) => ticket.sessionEpoch === epoch,
       topicDetail: detailFor('nodeseek', { polls: [poll] })
     });
-    const receipts = { queryKey: forumWriteReceiptKeys.source('nodeseek') };
+    const writes = forumWrites(appQueryClient, {
+      source: 'nodeseek',
+      identityKey: 'nodeseek:123',
+      sessionEpoch: epoch
+    });
     const { pending } = await actStart(() => hook.result.current.actions.votePoll(poll, ['1']));
     try {
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
-      expect(appQueryClient.getQueriesData(receipts)).toHaveLength(1);
+      expect([...writes.polls.values()].map((poll) => poll.phase)).toEqual(['sending']);
       await act(async () => {
         resetForumSourceQueries('nodeseek', appQueryClient);
         epoch += 1;
@@ -325,7 +410,8 @@ describe('topic polls', () => {
     } finally {
       await actResolveAndWait(response, () => pending, Response.json({ success: true }));
     }
-    expect(appQueryClient.getQueriesData(receipts)).toEqual([]);
+    expect(writes.polls.size).toBe(0);
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(mockFetchNodeSeekVoteInfo).not.toHaveBeenCalled();
   });
 
@@ -351,42 +437,71 @@ describe('topic polls', () => {
     alert.mockRestore();
   });
 
-  it('keeps a submitted NodeSeek selection without inventing unknown counts when result GET fails', async () => {
-    const unknownPoll: TopicPoll = {
-      id: '2443',
-      title: 'NodeSeek poll',
-      options: [
-        { id: '71', label: 'A', count: 2 },
-        { id: '72', label: 'B' }
-      ]
-    };
-    const recordedEvents = captureDiagnosticEvents();
-    mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
-    mockFetchNodeSeekVoteInfo.mockRejectedValueOnce(new Error('result refresh failed'));
-    const notify = jest.fn();
-    const alert = mockAlertPress('提交');
-    const { hook, detailKey } = await seedAndRender({
-      notify,
-      topicDetail: detailFor('nodeseek', { polls: [unknownPoll] })
-    });
+  it.each([401, 503])(
+    'keeps a submitted NodeSeek selection without inventing unknown counts when result GET fails (%s)',
+    async (status) => {
+      const unknownPoll: TopicPoll = {
+        id: '2443',
+        title: 'NodeSeek poll',
+        options: [
+          { id: '71', label: 'A', count: 2 },
+          { id: '72', label: 'B' }
+        ]
+      };
+      const recordedEvents = captureDiagnosticEvents();
+      mockRunNodeSeekAction.mockResolvedValueOnce({ success: true });
+      const onSessionExpired = jest.fn();
+      mockFetchNodeSeekVoteInfo.mockRejectedValueOnce(
+        Object.assign(new Error('result refresh failed'), { reason: 'http-' + status, status })
+      );
+      const notify = jest.fn();
+      const alert = mockAlertPress('提交');
+      const { hook, detailKey } = await seedAndRender({
+        notify,
+        onSessionExpired,
+        topicDetail: detailFor('nodeseek', { polls: [unknownPoll] })
+      });
 
-    await actAndWait(() => hook.result.current.actions.votePoll(unknownPoll, ['72']));
-    await waitFor(() => expect(notify).toHaveBeenCalledWith('提交成功但结果刷新失败，请手动刷新。'));
+      await actAndWait(() => hook.result.current.actions.votePoll(unknownPoll, ['72']));
+      await waitFor(() => expect(notify).toHaveBeenCalledWith('提交成功但结果刷新失败，请手动刷新。'));
 
-    const updatedPoll = cachedTopic(detailKey)?.polls?.[0];
-    expect(updatedPoll).toMatchObject({
-      id: '2443',
-      voted: true,
-      options: [
-        { id: '71', count: 2, selected: false },
-        { id: '72', selected: true }
-      ]
+      const updatedPoll = cachedTopic(detailKey)?.polls?.[0];
+      expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+      expectCalledOnce({ mockRunNodeSeekAction, mockFetchNodeSeekVoteInfo });
+      expect(updatedPoll).toMatchObject({
+        id: '2443',
+        voted: true,
+        options: [
+          { id: '71', count: 2, selected: false },
+          { id: '72', selected: true }
+        ]
+      });
+      expect(updatedPoll?.options[1]).not.toHaveProperty('count');
+      expect(recordedEvents).toContainEqual(
+        expect.objectContaining({ phase: 'finish', outcome: 'partial', reason: 'refresh_failed' })
+      );
+      alert.mockRestore();
+    }
+  );
+
+  it('checks the original Yaohuo poll after losing the vote response without sending a second vote', async () => {
+    const target: TopicPoll = { id: 'yaohuo-42', voted: false, options: [{ id: '1', label: 'A' }] };
+    const topic = detailFor('yaohuo', { categoryId: '177', polls: [target] });
+    const fetcher = preparedFetcher(() => new Response(''));
+    mockRunYaohuoAction.mockImplementationOnce(async ({ request, fetcher: send }) => {
+      await send!(new URL(request.path, 'https://www.yaohuo.me').href, { method: 'POST' });
+      return { status: 'unknown', message: '未收到投票结果' };
     });
-    expect(updatedPoll?.options[1]).not.toHaveProperty('count');
-    expect(recordedEvents).toContainEqual(
-      expect.objectContaining({ phase: 'finish', outcome: 'partial', reason: 'refresh_failed' })
+    const getTopic = jest.fn(async () => prepareTopicContent({ ...topic, polls: [{ ...target, voted: true }] }));
+    const { hook, detailKey } = await seedAndRender({ topicDetail: topic, fetcher, interactionReads: { getTopic } });
+    await actAndWait(() => hook.result.current.actions.votePoll(target, ['1']));
+    await waitForState(() =>
+      expect(hook.result.current.actions.decisionFor({ action: 'vote', poll: target }).reason).toBe('verify')
     );
-    alert.mockRestore();
+    await actAndWait(() => hook.result.current.actions.votePoll(target, []));
+    expectCalledOnce({ mockRunYaohuoAction, getTopic, fetcher });
+    expect(cachedTopic(detailKey)?.polls?.[0]).toMatchObject({ voted: true });
+    expect(cachedTopic(detailKey)?.polls?.[0]?.options[0]?.selected).toBeFalsy();
   });
 
   it('does not add NodeSeek confirmation to LinuxDo or Yaohuo polls', async () => {
@@ -473,7 +588,7 @@ describe('topic polls', () => {
       .mockResolvedValueOnce({ id: 3023 })
       .mockRejectedValueOnce(new Error('reply failed'))
       .mockResolvedValueOnce({ success: true });
-    const hook = await renderActions();
+    const hook = await renderReplyActions();
 
     await act(async () => {
       await hook.result.current.actions.submitReply(snapshot);
@@ -497,9 +612,9 @@ describe('topic polls', () => {
     const fetcher = preparedFetcher(() => {
       throw new Error('timeout');
     });
-    const firstHook = await renderActions({ notify, fetcher });
+    const firstHook = await renderReplyActions({ notify, fetcher });
     await submitReplyDraft(firstHook, snapshot);
-    const secondHook = await renderActions({ notify, fetcher });
+    const secondHook = await renderReplyActions({ notify, fetcher });
     await submitReplyDraft(secondHook, snapshot);
 
     expectCalledOnce({ mockRunNodeSeekAction, fetcher });
@@ -511,7 +626,7 @@ describe('topic polls', () => {
     const notify = jest.fn();
     mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const fetcher = jest.fn(async () => new Response('{"id":3023}'));
-    const hook = await renderActions({ notify, fetcher });
+    const hook = await renderReplyActions({ notify, fetcher });
     await changeReplyDraft(hook, snapshot.markdown);
     mockPollSql.failure = 'INSERT INTO nodeseek_poll_journal';
     await submitReplyDraft(hook, snapshot);
@@ -528,18 +643,12 @@ describe('topic polls', () => {
     async (mode, outcome) => {
       const snapshot = snapshotWithNodeSeekPolls(['poll_preflight_a', 'poll_preflight_b']);
       snapshot.markdown = `正文\n\n${snapshot.markdown}`;
-      const later = snapshot.pendingNodeSeekPolls[1]!;
-      const previous = outcome === 'unknown' ? later : normalizePendingNodeSeekPoll({ ...later, title: '旧投票' });
-      await saveNodeSeekPollJournalEntry('nodeseek:123', {
-        localId: previous.localId,
-        fingerprint: previous.fingerprint,
-        remoteId: outcome === 'unknown' ? null : '600'
-      });
+      await seedPollJournal(snapshot.pendingNodeSeekPolls[1]!, outcome === 'unknown' ? null : '600');
       mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
       const fetcher = preparedFetcher(() => new Response('{"id":701}'));
       const notify = jest.fn();
       const confirmation = mockAlertCancel();
-      const { hook } = await seedAndRender({ fetcher, notify, topicReplies: [editableReply] });
+      const { hook } = await seedAndRenderReply({ fetcher, notify, topicReplies: [editableReply] });
       if (mode === 'edit') await act(async () => hook.result.current.actions.editReply(editableReply));
       await act(async () => hook.result.current.actions.submitReply(snapshot));
 
@@ -555,12 +664,7 @@ describe('topic polls', () => {
   it('confirms a later poll replacement once before creating any poll', async () => {
     const snapshot = snapshotWithNodeSeekPolls(['poll_confirm_a', 'poll_confirm_b']);
     snapshot.markdown = `正文\n\n${snapshot.markdown}`;
-    const previous = normalizePendingNodeSeekPoll({ ...snapshot.pendingNodeSeekPolls[1]!, title: '旧投票' });
-    await saveNodeSeekPollJournalEntry('nodeseek:123', {
-      localId: previous.localId,
-      fingerprint: previous.fingerprint,
-      remoteId: '600'
-    });
+    await seedPollJournal(snapshot.pendingNodeSeekPolls[1]!, '600');
     mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const fetcher = preparedFetcher(
       (input) => new Response(String(input).endsWith('/api/vote/info') ? '{"id":701}' : '{"success":true}')
@@ -569,7 +673,7 @@ describe('topic polls', () => {
       expect(fetcher).not.toHaveBeenCalled();
       buttons?.find((button) => button.text === '创建新投票')?.onPress?.();
     });
-    const hook = await renderActions({ fetcher });
+    const hook = await renderReplyActions({ fetcher });
     await act(async () => hook.result.current.actions.submitReply(snapshot));
 
     expect(confirmation).toHaveBeenCalledTimes(1);
@@ -578,19 +682,14 @@ describe('topic polls', () => {
 
   it('retires a poll replacement confirmation after leaving the Topic', async () => {
     const snapshot = snapshotWithNodeSeekPoll('poll_retired_route');
-    const previous = normalizePendingNodeSeekPoll({ ...snapshot.pendingNodeSeekPolls[0]!, title: '旧投票' });
-    await saveNodeSeekPollJournalEntry('nodeseek:123', {
-      localId: previous.localId,
-      fingerprint: previous.fingerprint,
-      remoteId: '600'
-    });
+    await seedPollJournal(snapshot.pendingNodeSeekPolls[0]!, '600');
     mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
     const fetcher = jest.fn(async () => Response.json({ id: 701 }));
     let focused = true;
-    const hook = await renderActions({ fetcher, isRouteFocused: () => focused });
+    const hook = await renderReplyActions({ fetcher, isRouteFocused: () => focused });
     const dialogs = await render(<AppDialogHost />);
     const alert = jest.spyOn(AppDialog, 'show');
-    const { submitting } = await act(() => ({ submitting: hook.result.current.actions.submitReply(snapshot) }));
+    const { pending: submitting } = await actStart(() => hook.result.current.actions.submitReply(snapshot));
     expect(await dialogs.findByText('创建新投票')).toBeTruthy();
     const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.text === '创建新投票')?.onPress;
     expect(confirm).toBeDefined();
@@ -617,14 +716,12 @@ describe('topic polls', () => {
         responses.push(response);
         return response.promise;
       });
-      const firstHook = await renderActions({ fetcher });
-      const secondHook = await renderActions({ fetcher, topicDetail: { ...detail, id: '43' } });
-      let firstSubmit!: Promise<unknown>;
-      let secondSubmit!: Promise<unknown>;
-      await act(async () => {
-        firstSubmit = firstHook.result.current.actions.submitReply(first);
-        secondSubmit = secondHook.result.current.actions.submitReply(second);
-      });
+      const firstHook = await renderReplyActions({ fetcher });
+      const secondHook = await renderReplyActions({ fetcher, topicDetail: { ...detail, id: '43' } });
+      const { firstSubmit, secondSubmit } = await act(() => ({
+        firstSubmit: firstHook.result.current.actions.submitReply(first),
+        secondSubmit: secondHook.result.current.actions.submitReply(second)
+      }));
       await waitFor(() => expect(responses).toHaveLength(kind === 'shared' ? 1 : 2));
       await act(async () => {
         responses.forEach((response, index) => response.resolve(jsonTextResponse({ id: 700 + index })));
@@ -655,7 +752,7 @@ describe('topic polls', () => {
         new Response(String(input).endsWith('/api/vote/info') ? '{"id":703}' : '{"success":true}')
     );
     const proxy = await renderNativeHook(() => useNetworkProxyRuntime({ notify: jest.fn(), baseFetcher }));
-    const hook = await renderActions({
+    const hook = await renderReplyActions({
       fetcher: (input, init) => proxy.result.current.networkProxyFetcher(String(input), init),
       isWritableSessionTicketCurrent: () => current
     });
@@ -687,7 +784,7 @@ describe('topic polls', () => {
       const fetcher = preparedFetcher((input) =>
         String(input).endsWith('/api/vote/info') ? response.promise : new Response('{"success":true}')
       );
-      const hook = await renderActions({ fetcher, isWritableSessionTicketCurrent: () => current });
+      const hook = await renderReplyActions({ fetcher, isWritableSessionTicketCurrent: () => current });
       const { pending } = await actStart(() => hook.result.current.actions.submitReply(snapshot));
       await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(1));
       current = false;
@@ -735,7 +832,7 @@ describe('topic polls', () => {
     ['duplicate token', snapshotWithNodeSeekPolls(['poll_match_0001', 'poll_match_0001'])]
   ])('rejects %s before creating a remote poll', async (_name, snapshot) => {
     const notify = jest.fn();
-    const hook = await renderActions({ notify });
+    const hook = await renderReplyActions({ notify });
 
     await submitReplyDraft(hook, snapshot);
 
@@ -761,7 +858,7 @@ describe('topic polls', () => {
       .mockResolvedValueOnce({ id: 3026 })
       .mockResolvedValueOnce({ id: 3027 })
       .mockResolvedValueOnce({ success: true });
-    const hook = await renderActions();
+    const hook = await renderReplyActions();
 
     await submitReplyDraft(hook, snapshot);
 
@@ -773,11 +870,11 @@ describe('topic polls', () => {
     const snapshot = snapshotWithNodeSeekPoll('poll_conflict_' + status);
     const onSessionExpired = jest.fn();
     const fetcher = preparedFetcher(() => Response.json({ success: true, errors: ['operation failed'] }, { status }));
-    const first = await renderActions({ fetcher, onSessionExpired });
+    const first = await renderReplyActions({ fetcher, onSessionExpired });
     await submitReplyDraft(first, snapshot);
     expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
     await first.unmount();
-    const reopened = await renderActions({ fetcher, sessionEpochs: epochsWith({ nodeseek: 1 }) });
+    const reopened = await renderReplyActions({ fetcher, sessionEpochs: epochsWith({ nodeseek: 1 }) });
     await submitReplyDraft(reopened, snapshot);
     expect(fetchPathnames(fetcher)).toEqual(['/api/vote/info']);
     const { localId, fingerprint } = snapshot.pendingNodeSeekPolls[0]!;
@@ -793,7 +890,7 @@ describe('topic polls', () => {
       .mockRejectedValueOnce(rejected)
       .mockResolvedValueOnce({ id: 3024 })
       .mockResolvedValueOnce({ success: true });
-    const hook = await renderActions();
+    const hook = await renderReplyActions();
 
     await act(async () => {
       await hook.result.current.actions.submitReply(snapshot);

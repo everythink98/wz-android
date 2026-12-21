@@ -1,3 +1,5 @@
+import { inactiveReadingDependencies } from '../../tests/helpers/reading';
+import { sourceValues } from '@/domain/forum/sourceCatalog';
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { jsonResponse, jsonTextResponse, linuxDoListResponse, withResponseUrl } from '../../tests/helpers/jsonResponse';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,13 +14,18 @@ vi.mock('@/platform/network/networkProxy', () => ({
 
 import { createReadGateway, getTopic } from './readGateway';
 import { readingResumeAnchor, selectDiscourseVisited } from '@/domain/forum/discourseReading';
-import type { Topic } from '@/domain/forum/models';
+import type { FeedCursor, Topic } from '@/domain/forum/models';
 import { QueryClient } from '@tanstack/react-query';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { createLinuxDoWebViewFallbackFetcher } from '@/sources/linuxdo/browserFallback';
 import { createNodeSeekWebViewFallbackFetcher } from '@/sources/nodeseek/browserFallback';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
-import { prepareRequestToSend, RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
+import {
+  prepareRequestToSend,
+  REQUEST_CANCELED_MESSAGE,
+  RequestCanceledError,
+  withAbortableTimeout
+} from '@/platform/network/request';
 import type { Fetcher } from '@/platform/network/request';
 import type { SessionSource, Source } from '@/domain/forum/sourceCatalog';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
@@ -33,7 +40,12 @@ type ReadSessionSnapshot = ReturnType<
 >;
 
 function testReading(scope: () => string | null = () => 'alice') {
-  return createDiscourseReadingRuntime({ queryClient: new QueryClient(), scope, send: async () => undefined });
+  return createDiscourseReadingRuntime({
+    onVerificationRequired: () => undefined,
+    queryClient: new QueryClient(),
+    scope,
+    send: async () => undefined
+  });
 }
 
 function confirmedReadingSession(
@@ -48,7 +60,7 @@ function confirmedReadingSession(
     identityTrust: 'confirmed',
     identityKey,
     sessionEpoch,
-    authSurfaceOpen: false,
+    sessionTransitionPending: false,
     sourceEnabled: true,
     ...overrides
   };
@@ -56,6 +68,12 @@ function confirmedReadingSession(
 
 function gatewayWith(fetcher: Fetcher, overrides: Partial<Parameters<typeof createReadGateway>[0]> = {}) {
   return createReadGateway({
+    ...inactiveReadingDependencies(),
+    onSessionExpired: () => undefined,
+    requestAccountRecheck: () => undefined,
+    pendingLinuxDoReadRecheck: () => undefined,
+    getVisibleContentSources: () => sourceValues,
+    beforeRequest: async () => undefined,
     fetcher,
     anonymousFetcher: fetcher,
     nodeSeekUserAgent: () => 'saved',
@@ -63,6 +81,32 @@ function gatewayWith(fetcher: Fetcher, overrides: Partial<Parameters<typeof crea
     ...overrides
   });
 }
+
+it('resolves related topic and search operations from one session per batch (ACCOUNT-01, TOPIC-01)', () => {
+  let epoch = 3;
+  const snapshot = vi.fn((source: SessionSource) => confirmedReadingSession(source, 'alice', ++epoch));
+  const gateway = gatewayWith(vi.fn<Fetcher>(), { readSessionRuntimeSnapshot: snapshot });
+  const first = gateway.getReadPlans('linuxdo', 'topic', 'replies', 'reply');
+  expect(snapshot).toHaveBeenCalledTimes(1);
+  for (const [operation, plan] of Object.entries(first))
+    expect(plan).toMatchObject({ source: 'linuxdo', operation, sessionEpoch: 4, cacheScope: 'authenticated:4' });
+  const next = gateway.getReadPlans('linuxdo', 'search', 'search-users', 'search-tags');
+  expect(snapshot).toHaveBeenCalledTimes(2);
+  expect(Object.values(next).map((plan) => plan.sessionEpoch)).toEqual([5, 5, 5]);
+  gateway.getReadPlans('v2ex', 'topic', 'replies');
+  expect(snapshot).toHaveBeenCalledTimes(2);
+});
+
+it('rejects an old read epoch even when the cache scope string matches (ACCOUNT-01, TOPIC-01)', async () => {
+  const fetcher = vi.fn<Fetcher>();
+  const gateway = gatewayWith(fetcher);
+  const plan = gateway.getReadPlan('linuxdo', 'topic');
+  if (plan.state !== 'ready' || plan.lane !== 'authenticated') throw new Error('Expected an authenticated plan');
+  await expect(
+    gateway.getTopic({ source: 'linuxdo', id: '42' }, { plan: { ...plan, sessionEpoch: plan.sessionEpoch - 1 } })
+  ).rejects.toThrow(REQUEST_CANCELED_MESSAGE);
+  expect(fetcher).not.toHaveBeenCalled();
+});
 
 it.each([
   { name: 'anonymous page', user: null, actual: '/post-42-1', postId: 42, accepted: false },
@@ -119,7 +163,7 @@ it.each([
       webViewFetcher: async (input) => pageResponse(input)
     });
     const gateway = gatewayWith(fetcher, {
-      getEnabledSources: () => ['nodeseek'],
+      getVisibleContentSources: () => ['nodeseek'],
       linuxDoUserAgent: () => 'saved',
       readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, 'nodeseek:7', 0)
     });
@@ -161,7 +205,7 @@ it.each([
     );
   });
   const gateway = gatewayWith(fetcher, {
-    getEnabledSources: () => ['nodeseek'],
+    getVisibleContentSources: () => ['nodeseek'],
     readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, 'nodeseek:7', 2)
   });
   const read = (sessionEpoch: number) =>
@@ -193,7 +237,7 @@ describe('bounded source preparation', () => {
           ? withAbortableTimeout(() => pending.promise, { signal: init?.signal })
           : new Response(page);
       const gateway = gatewayWith(fetcher, {
-        getEnabledSources: () => enabled,
+        getVisibleContentSources: () => enabled,
         linuxDoUserAgent: () => 'saved',
         readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, `${source}:user-${epoch}`, epoch)
       });
@@ -270,7 +314,7 @@ describe('bounded source preparation', () => {
     };
     const gateway = gatewayWith(fetcher, {
       beforeRequest: () => ready,
-      getEnabledSources: () => ['v2ex'],
+      getVisibleContentSources: () => ['v2ex'],
       readSessionRuntimeSnapshot: anonymousSession
     });
     const request = gateway.getFeed({ source: 'all', signal: abort.signal });
@@ -300,7 +344,7 @@ describe('bounded source preparation', () => {
       };
       const gateway = gatewayWith(fetcher, {
         beforeRequest: () => ready.promise,
-        getEnabledSources: () => ['nodeseek'],
+        getVisibleContentSources: () => ['nodeseek'],
         readSessionRuntimeSnapshot: anonymousSession
       });
       let settled = false;
@@ -353,10 +397,13 @@ describe('bounded source preparation', () => {
     const fetcher = vi.fn(async () => new Response('unexpected transport'));
     const gateway = gatewayWith(fetcher, {
       beforeRequest,
-      getEnabledSources: () => (enabled ? ['nodeseek'] : []),
+      getVisibleContentSources: () => (enabled ? ['nodeseek'] : []),
       nodeSeekUserAgent: () => '',
       readSessionRuntimeSnapshot: (source) =>
-        confirmedReadingSession(source, 'nodeseek:7', epoch, { authSurfaceOpen: surface, sourceEnabled: enabled })
+        confirmedReadingSession(source, 'nodeseek:7', epoch, {
+          sessionTransitionPending: surface,
+          sourceEnabled: enabled
+        })
     });
     const controller = new AbortController();
     let settled = false;
@@ -405,7 +452,7 @@ describe('bounded source preparation', () => {
       const fetcher = vi.fn(async () => new Response('unexpected transport'));
       const gateway = gatewayWith(fetcher, {
         beforeRequest,
-        getEnabledSources: () => (operation === 'buffered-feed' ? ['v2ex'] : ['yaohuo']),
+        getVisibleContentSources: () => (operation === 'buffered-feed' ? ['v2ex'] : ['yaohuo']),
         readSessionRuntimeSnapshot: anonymousSession
       });
       const buffered: Topic = createTestTopic('v2ex', '901', {
@@ -413,13 +460,12 @@ describe('bounded source preparation', () => {
         author: 'neo',
         createdAt: '2026-05-20T00:00:00Z'
       });
-      const cursor = encodeURIComponent(
-        JSON.stringify({
-          bind: JSON.stringify([[['v2ex', '["public:omit",null,null]']], '', '']),
-          buffers: { v2ex: [buffered] },
-          nextPages: { v2ex: 2 }
-        })
-      );
+      const cursor = {
+        kind: 'aggregate' as const,
+        binding: JSON.stringify([[['v2ex', '["public:omit",null,null]']], '', '']),
+        states: [{ source: 'v2ex' as const, buffer: [buffered], continuation: { page: 2 } }],
+        pinnedKeys: []
+      };
       const result =
         operation === 'local-categories'
           ? await gateway.getCategories({ source: 'yaohuo' })
@@ -440,7 +486,7 @@ describe('bounded source preparation', () => {
     const fetcher = vi.fn(async () => new Response(page));
     const gateway = gatewayWith(fetcher, {
       beforeRequest,
-      getEnabledSources: () => ['v2ex'],
+      getVisibleContentSources: () => ['v2ex'],
       readSessionRuntimeSnapshot: anonymousSession
     });
     await expect(gateway.getFeed({ source: 'v2ex', limit: 1 })).resolves.toMatchObject({
@@ -724,7 +770,7 @@ describe('source gateway reads', () => {
   it('ends aggregate pagination after readable sources finish while yaohuo is anonymous', async () => {
     const fetcher = vi.fn(async () => Response.json({ topic_list: { topics: [] }, categories: [] }));
     const gateway = gatewayWith(fetcher, {
-      getEnabledSources: () => ['linuxdo', 'yaohuo'],
+      getVisibleContentSources: () => ['linuxdo', 'yaohuo'],
       nodeSeekUserAgent: () => 'test',
       readSessionRuntimeSnapshot: (source) =>
         confirmedReadingSession(source, `${source}:anonymous`, 1, { authenticated: false, identityTrust: 'none' })
@@ -848,6 +894,7 @@ describe('source gateway reads', () => {
     let account = { id: 'alice', epoch: 1 };
     const queryClient = new QueryClient();
     const reading = createDiscourseReadingRuntime({
+      onVerificationRequired: () => undefined,
       queryClient,
       scope: () => `${account.id}:${account.epoch}`,
       send: async () => undefined
@@ -1049,7 +1096,7 @@ describe('source gateway reads', () => {
     const requestAccountRecheck = vi.fn(async () => true);
     const onSessionExpired = vi.fn();
     const gateway = gatewayWith(fetcher, {
-      getEnabledSources: () => ['linuxdo'],
+      getVisibleContentSources: () => ['linuxdo'],
       linuxDoUserAgent: () => 'saved',
       requestAccountRecheck,
       onSessionExpired,
@@ -1070,7 +1117,7 @@ describe('source gateway reads', () => {
         : jsonTextResponse({ errors: ['您需要登录才能执行此操作。'] }, { status: 403 })
     );
     const gateway = gatewayWith(fetcher, {
-      getEnabledSources: () => ['linuxdo'],
+      getVisibleContentSources: () => ['linuxdo'],
       nodeSeekUserAgent: () => 'test-agent',
       requestAccountRecheck,
       onSessionExpired,
@@ -1130,7 +1177,7 @@ function accountFailureFixture(fetcher: Fetcher, enabledSources: readonly Source
   const requestAccountRecheck = vi.fn();
   const onSessionExpired = vi.fn();
   const gateway = gatewayWith(fetcher, {
-    getEnabledSources: () => enabledSources,
+    getVisibleContentSources: () => enabledSources,
     nodeSeekUserAgent: () => 'audit',
     requestAccountRecheck,
     onSessionExpired,
@@ -1163,7 +1210,7 @@ describe('read authentication failures through the production gateway', () => {
         : readableTopicResponse()
     );
     const gateway = gatewayWith(fetcher, {
-      getEnabledSources: () => ['linuxdo', 'nodeseek'],
+      getVisibleContentSources: () => ['linuxdo', 'nodeseek'],
       nodeSeekUserAgent: () => 'test',
       onSessionExpired,
       requestAccountRecheck,
@@ -1194,12 +1241,15 @@ describe('read authentication failures through the production gateway', () => {
       const onSessionExpired = vi.fn();
       const requestAccountRecheck = vi.fn();
       const gateway = gatewayWith(fetcher, {
-        getEnabledSources: () => (enabled ? ['linuxdo'] : []),
+        getVisibleContentSources: () => (enabled ? ['linuxdo'] : []),
         nodeSeekUserAgent: () => 'test',
         onSessionExpired,
         requestAccountRecheck,
         readSessionRuntimeSnapshot: (source) =>
-          confirmedReadingSession(source, 'linuxdo:7', epoch, { authSurfaceOpen: surface, sourceEnabled: enabled })
+          confirmedReadingSession(source, 'linuxdo:7', epoch, {
+            sessionTransitionPending: surface,
+            sourceEnabled: enabled
+          })
       });
       const abort = new AbortController();
       const result = gateway.getFeed({ source: 'linuxdo', signal: abort.signal }).catch((error: unknown) => error);
@@ -1318,6 +1368,37 @@ describe('read authentication failures through the production gateway', () => {
     expect(requestAccountRecheck).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { confirmed: false, json: false },
+    { confirmed: false, json: true },
+    { confirmed: true, json: false }
+  ])(
+    'inspects each forum HTTP 401 only once and classifies the retry independently ($confirmed, $json, ACCOUNT-01)',
+    async ({ confirmed, json }) => {
+      const first = json
+        ? Response.json(loginNotice, { status: 401 })
+        : new Response('<html>login</html>', { status: 401, headers: { 'Content-Type': 'text/html' } });
+      const second = new Response('<title>Just a moment...</title>', {
+        status: 401,
+        headers: { 'Content-Type': 'text/html' }
+      });
+      const firstReads = vi.spyOn(first, 'clone');
+      const retryReads = vi.spyOn(second, 'clone');
+      const fetcher = vi.fn<Fetcher>().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      const { gateway, requestAccountRecheck, onSessionExpired } = accountFailureFixture(fetcher);
+      requestAccountRecheck.mockResolvedValue(confirmed);
+      await expect(gateway.getTopic({ source: 'linuxdo', id: '1' })).rejects.toMatchObject(
+        confirmed ? { kind: 'verification-required' } : { reason: 'http-401', status: 401 }
+      );
+      expect(firstReads).toHaveBeenCalledTimes(json ? 0 : 1);
+      expect(retryReads).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+      expect(first.bodyUsed || second.bodyUsed).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(confirmed ? 2 : 1);
+      expect(requestAccountRecheck).toHaveBeenCalledOnce();
+      expect(onSessionExpired).not.toHaveBeenCalled();
+    }
+  );
+
   it('does not recheck ordinary missing topic HTTP 404', async () => {
     const { gateway, requestAccountRecheck, onSessionExpired } = accountFailureFixture(async () =>
       Response.json({ errors: ['页面不存在或已被删除'] }, { status: 404 })
@@ -1399,49 +1480,45 @@ describe('read authentication failures through the production gateway', () => {
     expect(onSessionExpired).toHaveBeenCalledTimes(1);
   });
 
-  it.each([401, 403])(
-    'does not request edit-only raw during reading even when that endpoint would return HTTP %s',
-    async (status) => {
-      const fetcher = vi.fn(async (input: string) =>
-        new URL(input).pathname === '/posts/1002.json'
-          ? Response.json(loginNotice, { status })
-          : Response.json({
-              id: 900,
-              title: 'normal topic',
-              slug: 'topic',
-              created_at: '2026-10-12T00:00:00Z',
-              posts_count: 2,
-              post_stream: {
-                stream: [1001, 1002],
-                posts: [
-                  {
-                    id: 1001,
-                    post_number: 1,
-                    username: 'alice',
-                    cooked: '<p>opening</p>',
-                    created_at: '2026-10-12T00:00:00Z'
-                  },
-                  {
-                    id: 1002,
-                    post_number: 2,
-                    username: 'bob',
-                    cooked: '<p>reply</p>',
-                    created_at: '2026-10-12T00:01:00Z',
-                    can_edit: true
-                  }
-                ]
-              }
-            })
-      );
-      const { gateway, onSessionExpired, requestAccountRecheck } = accountFailureFixture(fetcher);
-      const result = await gateway.getTopic({ source: 'linuxdo', id: '900' });
-      expect
-        .soft(result)
-        .toMatchObject({ id: '900', title: 'normal topic', replies: [{ commentId: 1002, canEdit: true }] });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expectNoCalls({ onSessionExpired, requestAccountRecheck });
-    }
-  );
+  it('reads the editable reply and its permissions in one topic request', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      if (new URL(input).pathname !== '/t/900.json') throw new Error('Unexpected read outside the topic');
+      return Response.json({
+        id: 900,
+        title: 'normal topic',
+        slug: 'topic',
+        created_at: '2026-10-12T00:00:00Z',
+        posts_count: 2,
+        post_stream: {
+          stream: [1001, 1002],
+          posts: [
+            {
+              id: 1001,
+              post_number: 1,
+              username: 'alice',
+              cooked: '<p>opening</p>',
+              created_at: '2026-10-12T00:00:00Z'
+            },
+            {
+              id: 1002,
+              post_number: 2,
+              username: 'bob',
+              cooked: '<p>reply</p>',
+              created_at: '2026-10-12T00:01:00Z',
+              can_edit: true
+            }
+          ]
+        }
+      });
+    });
+    const { gateway, onSessionExpired, requestAccountRecheck } = accountFailureFixture(fetcher);
+    const result = await gateway.getTopic({ source: 'linuxdo', id: '900' });
+    expect
+      .soft(result)
+      .toMatchObject({ id: '900', title: 'normal topic', replies: [{ commentId: 1002, canEdit: true }] });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expectNoCalls({ onSessionExpired, requestAccountRecheck });
+  });
 });
 
 describe('linux.do explicit unseen reading backfill optimization', () => {
@@ -1467,7 +1544,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     reading: ReadingRuntime,
     fetcher: Fetcher,
     options: Partial<
-      Pick<Parameters<typeof createReadGateway>[0], 'getEnabledSources' | 'readSessionRuntimeSnapshot'>
+      Pick<Parameters<typeof createReadGateway>[0], 'getVisibleContentSources' | 'readSessionRuntimeSnapshot'>
     > = {}
   ) {
     return gatewayWith(fetcher, {
@@ -1486,13 +1563,21 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     }
   }
 
-  const nextFeedPage = (
+  async function readBackfilledPage(
     gateway: ReturnType<typeof createReadGateway>,
     source: 'linuxdo' | 'all',
     limit: number,
-    prev: { nextPage?: number | null; nextCursor?: string | null },
-    cursor = prev.nextCursor ?? undefined
-  ) => gateway.getFeed({ source, limit, page: prev.nextPage!, cursor });
+    prev?: { nextPage?: number | null; nextCursor?: FeedCursor | null },
+    cursor = prev?.nextCursor ?? undefined
+  ) {
+    const page = await gateway.getFeed({ source, limit, ...(prev ? { page: prev.nextPage!, cursor } : {}) });
+    await flushMicrotasks();
+    return page;
+  }
+
+  function visitedTopic(lastReadPostNumber: number, highestPostNumber: number) {
+    return { visited: true, highestKnown: lastReadPostNumber, server: { lastReadPostNumber, highestPostNumber } };
+  }
 
   function createBackfillFetcher(config: {
     pinned?: Record<string, unknown>[];
@@ -1551,60 +1636,87 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     }
   };
 
-  it('skips reading backfill for explicitly unseen single-site feed topics while keeping identical pages, pins, floors, and cursors', async () => {
-    const run = (markUnseen: boolean) =>
-      withReading(testReading(), async (reading) => {
-        seedLocalProgress(reading, '101');
-        const pin71 = makeTopic(71, 1, {
-          pinned_globally: true,
-          pinned: false,
-          unpinned: true,
-          last_read_post_number: 2,
-          highest_post_number: 2,
-          unseen: false
-        });
-        const page1Topics = [
-          makeTopic(101, 2, { unseen: markUnseen, highest_post_number: 7 }),
-          makeTopic(102, 3, { unseen: markUnseen, highest_post_number: 4 }),
-          makeTopic(103, 4, { unseen: false, last_read_post_number: 6, highest_post_number: 8, unread_posts: 2 })
-        ];
-        const page2Topics = [
-          makeTopic(104, 5, { unseen: markUnseen, highest_post_number: 2 }),
-          makeTopic(105, 6, { unseen: false, last_read_post_number: 1, highest_post_number: 2 })
-        ];
-        const byId = new Map([pin71, ...page1Topics, ...page2Topics].map((entry) => [String(entry.id), entry]));
-        const requests: string[] = [];
-        const { fetcher } = createBackfillFetcher({
-          pinned: [pin71],
-          onRequest: (url) => requests.push(`${url.pathname}${url.search}`),
-          batch: (ids) => ids.map((id) => byId.get(id)).filter(Boolean),
-          feed: (url) => {
-            const page = Number(url.searchParams.get('page') || 0);
-            return {
-              topics: page === 0 ? page1Topics : page2Topics,
-              more_topics_url: page === 0 ? '/latest?order=created&page=1' : null
-            };
-          }
-        });
-        const gateway = backfillGateway(reading, fetcher);
-        const page1 = await gateway.getFeed({ source: 'linuxdo', limit: 3 });
-        await flushMicrotasks();
-        const page1Requests = [...requests];
-        const page2 = await nextFeedPage(gateway, 'linuxdo', 3, page1);
-        await flushMicrotasks();
-        return {
-          page1,
-          page2,
-          page1Requests,
-          allRequests: requests,
-          backfillCalls: requests.filter((entry) => entry.includes('topic_ids')),
-          summary: readingSummary(reading),
-          visited: selectDiscourseVisited(reading.state())
-        };
+  function unseenFeedPages(source: 'all' | 'linuxdo', markUnseen: boolean) {
+    return withReading(testReading(), async (reading) => {
+      seedLocalProgress(reading, '101');
+      const pin71 = makeTopic(71, 1, {
+        pinned_globally: true,
+        pinned: false,
+        unpinned: true,
+        last_read_post_number: 2,
+        highest_post_number: 2,
+        unseen: false
       });
+      const aggregate = source === 'all';
+      const first = aggregate
+        ? [
+            makeTopic(101, 2, { unseen: markUnseen, highest_post_number: 7 }),
+            makeTopic(102, 4, { unseen: markUnseen, highest_post_number: 4 }),
+            makeTopic(103, 6, { unseen: markUnseen, highest_post_number: 3 }),
+            makeTopic(104, 8, { unseen: false, last_read_post_number: 4, highest_post_number: 6 })
+          ]
+        : [
+            makeTopic(101, 2, { unseen: markUnseen, highest_post_number: 7 }),
+            makeTopic(102, 3, { unseen: markUnseen, highest_post_number: 4 }),
+            makeTopic(103, 4, { unseen: false, last_read_post_number: 6, highest_post_number: 8, unread_posts: 2 })
+          ];
+      const second = aggregate
+        ? [
+            makeTopic(71, 20, { unseen: markUnseen, highest_post_number: 2 }),
+            makeTopic(105, 10, { unseen: markUnseen, highest_post_number: 2 })
+          ]
+        : [
+            makeTopic(104, 5, { unseen: markUnseen, highest_post_number: 2 }),
+            makeTopic(105, 6, { unseen: false, last_read_post_number: 1, highest_post_number: 2 })
+          ];
+      const byId = new Map([pin71, ...first, ...second].map((entry) => [String(entry.id), entry]));
+      const allRequests: string[] = [];
+      const { fetcher } = createBackfillFetcher({
+        pinned: [pin71],
+        onRequest: (url) => allRequests.push(`${aggregate ? url.hostname : ''}${url.pathname}${url.search}`),
+        v2ex: aggregate
+          ? (url) =>
+              url.pathname === '/recent'
+                ? v2exCell(203, '2026-10-10 19:53:00 +08:00', 'cell')
+                : v2exCell(201, '2026-10-10 19:57:00 +08:00') +
+                  v2exCell(202, '2026-10-10 19:55:00 +08:00') +
+                  '<a href="/recent">更多新主题</a>'
+          : undefined,
+        batch: (ids) => ids.map((id) => byId.get(id)).filter(Boolean),
+        feed: twoFeedPages(first, second)
+      });
+      const gateway = backfillGateway(
+        reading,
+        fetcher,
+        aggregate ? { getVisibleContentSources: () => ['linuxdo', 'v2ex'] } : {}
+      );
+      const limit = aggregate ? 2 : 3;
+      const pages = [await readBackfilledPage(gateway, source, limit)];
+      const page1Requests = [...allRequests];
+      while (pages.length < (aggregate ? 4 : 2)) {
+        pages.push(await readBackfilledPage(gateway, source, limit, pages.at(-1)));
+      }
+      return {
+        pages,
+        page1Requests,
+        allRequests,
+        backfillCalls: allRequests.filter((entry) => entry.includes('topic_ids')),
+        summary: readingSummary(reading),
+        visited: selectDiscourseVisited(reading.state())
+      };
+    });
+  }
 
-    const baseline = await run(false);
-    const optimized = await run(true);
+  function twoFeedPages(first: readonly unknown[], second: readonly unknown[]) {
+    return (url: URL) =>
+      Number(url.searchParams.get('page') || 0) === 0
+        ? { topics: first, more_topics_url: '/latest?order=created&page=1' }
+        : { topics: second, more_topics_url: null };
+  }
+
+  it('skips reading backfill for explicitly unseen single-site feed topics while keeping identical pages, pins, floors, and cursors', async () => {
+    const baseline = await unseenFeedPages('linuxdo', false);
+    const optimized = await unseenFeedPages('linuxdo', true);
 
     expect(baseline.allRequests).toHaveLength(5);
     expect(baseline.backfillCalls).toHaveLength(2);
@@ -1614,18 +1726,17 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
       '/latest.json?order=created&ascending=false',
       '/filter.json?q=in%3Apinned'
     ]);
-    expect(optimized.page1.items).toEqual(baseline.page1.items);
-    expect(optimized.page2.items).toEqual(baseline.page2.items);
-    expect(optimized.page1.items.map((item) => [item.id, Boolean(item.pinned)])).toEqual([
+    for (const [index, page] of baseline.pages.entries()) {
+      expect(optimized.pages[index]!.items).toEqual(page.items);
+      expect(optimized.pages[index]!.nextCursor).toBe(page.nextCursor);
+      expect(optimized.pages[index]!.hasMore).toBe(page.hasMore);
+    }
+    expect(optimized.pages[0]!.items.map((item) => [item.id, Boolean(item.pinned)])).toEqual([
       ['71', true],
       ['101', false],
       ['102', false],
       ['103', false]
     ]);
-    expect(optimized.page1.nextCursor).toBe(baseline.page1.nextCursor);
-    expect(optimized.page2.nextCursor).toBe(baseline.page2.nextCursor);
-    expect(optimized.page1.hasMore).toBe(baseline.page1.hasMore);
-    expect(optimized.page2.hasMore).toBe(baseline.page2.hasMore);
     expect(optimized.summary).toEqual(baseline.summary);
     expect(optimized.visited).toEqual(baseline.visited);
     expect(optimized.summary['101']).toMatchObject({
@@ -1639,65 +1750,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   });
 
   it('skips reading backfill across aggregate pages including buffered topics while preserving cross-page pin exclusion and exact cursors', async () => {
-    const run = (markUnseen: boolean) =>
-      withReading(testReading(), async (reading) => {
-        seedLocalProgress(reading, '101');
-        const pin71 = makeTopic(71, 1, {
-          pinned_globally: true,
-          pinned: false,
-          unpinned: true,
-          last_read_post_number: 2,
-          highest_post_number: 2,
-          unseen: false
-        });
-        const pin71Unbadged = makeTopic(71, 20, { unseen: markUnseen, highest_post_number: 2 });
-        const page1Topics = [
-          makeTopic(101, 2, { unseen: markUnseen, highest_post_number: 7 }),
-          makeTopic(102, 4, { unseen: markUnseen, highest_post_number: 4 }),
-          makeTopic(103, 6, { unseen: markUnseen, highest_post_number: 3 }),
-          makeTopic(104, 8, { unseen: false, last_read_post_number: 4, highest_post_number: 6 })
-        ];
-        const page2Topics = [pin71Unbadged, makeTopic(105, 10, { unseen: markUnseen, highest_post_number: 2 })];
-        const byId = new Map([pin71, ...page1Topics, ...page2Topics].map((entry) => [String(entry.id), entry]));
-        const requests: string[] = [];
-        const { fetcher } = createBackfillFetcher({
-          pinned: [pin71],
-          onRequest: (url) => requests.push(`${url.hostname}${url.pathname}${url.search}`),
-          v2ex: (url) =>
-            url.pathname === '/recent'
-              ? v2exCell(203, '2026-10-10 19:53:00 +08:00', 'cell')
-              : v2exCell(201, '2026-10-10 19:57:00 +08:00') +
-                v2exCell(202, '2026-10-10 19:55:00 +08:00') +
-                '<a href="/recent">更多新主题</a>',
-          batch: (ids) => ids.map((id) => byId.get(id)).filter(Boolean),
-          feed: (url) => {
-            const page = Number(url.searchParams.get('page') || 0);
-            return {
-              topics: page === 0 ? page1Topics : page2Topics,
-              more_topics_url: page === 0 ? '/latest?order=created&page=1' : null
-            };
-          }
-        });
-        const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo', 'v2ex'] });
-        const pages = [];
-        let current = await gateway.getFeed({ source: 'all', limit: 2 });
-        await flushMicrotasks();
-        pages.push(current);
-        for (let step = 0; step < 3; step++) {
-          current = await nextFeedPage(gateway, 'all', 2, current);
-          await flushMicrotasks();
-          pages.push(current);
-        }
-        return {
-          pages,
-          allRequests: requests,
-          backfillCalls: requests.filter((entry) => entry.includes('topic_ids')),
-          summary: readingSummary(reading)
-        };
-      });
-
-    const baseline = await run(false);
-    const optimized = await run(true);
+    const baseline = await unseenFeedPages('all', false);
+    const optimized = await unseenFeedPages('all', true);
 
     expect(baseline.allRequests).toHaveLength(9);
     expect(baseline.backfillCalls).toHaveLength(4);
@@ -1710,7 +1764,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     ]);
     for (let index = 0; index < baseline.pages.length; index++) {
       expect(optimized.pages[index]!.items).toEqual(baseline.pages[index]!.items);
-      expect(optimized.pages[index]!.nextCursor).toBe(baseline.pages[index]!.nextCursor);
+      expect(optimized.pages[index]!.nextCursor).toEqual(baseline.pages[index]!.nextCursor);
       expect(optimized.pages[index]!.hasMore).toBe(baseline.pages[index]!.hasMore);
       expect(optimized.pages[index]!.nextPage).toBe(baseline.pages[index]!.nextPage);
     }
@@ -1744,27 +1798,23 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           })
         });
         const gateway = backfillGateway(reading, fetcher, {
-          getEnabledSources: () => ['linuxdo', 'v2ex'],
+          getVisibleContentSources: () => ['linuxdo', 'v2ex'],
           readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, identityKey, sessionEpoch)
         });
-        await gateway.getFeed({ source: 'linuxdo', limit: 5 });
-        await flushMicrotasks();
+        await readBackfilledPage(gateway, 'linuxdo', 5);
         expect(batchRequests).toEqual([['202', '203']]);
 
         batchRequests.length = 0;
-        const aliceAggregate = await gateway.getFeed({ source: 'all', limit: 2 });
-        await flushMicrotasks();
+        const aliceAggregate = await readBackfilledPage(gateway, 'all', 2);
         expect(batchRequests).toEqual([]);
 
         identityKey = 'bob';
         sessionEpoch = 2;
         reading.sessionChanged();
-        const bobAggregate = await nextFeedPage(gateway, 'all', 2, aliceAggregate);
-        await flushMicrotasks();
+        const bobAggregate = await readBackfilledPage(gateway, 'all', 2, aliceAggregate);
         expect(bobAggregate.items.map((item) => item.id)).toEqual(['201', '501']);
         expect(batchRequests).toEqual([]);
-        await nextFeedPage(gateway, 'all', 2, bobAggregate);
-        await flushMicrotasks();
+        await readBackfilledPage(gateway, 'all', 2, bobAggregate);
         expect(batchRequests.flat()).toContain('205');
         expect(batchRequests.flat()).toContain('202');
       }
@@ -1799,23 +1849,16 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
             ]
           })
         });
-        const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
-        await gateway.getFeed({ source: feedSource, limit: 10 });
-        await flushMicrotasks();
+        const gateway = backfillGateway(reading, fetcher, { getVisibleContentSources: () => ['linuxdo'] });
+        await readBackfilledPage(gateway, feedSource, 10);
         expect(batchRequests).toEqual([['301', '302', '303']]);
-        expect(reading.state()['301']).toMatchObject({
-          visited: true,
-          highestKnown: 7,
-          server: { lastReadPostNumber: 7, highestPostNumber: 12 }
-        });
-        expect(reading.state()['302']).toMatchObject({
-          visited: false,
-          server: { lastReadPostNumber: null, highestPostNumber: 17 }
-        });
-        expect(reading.state()['303']).toMatchObject({
-          visited: false,
-          server: { lastReadPostNumber: null, highestPostNumber: 17 }
-        });
+        expect(reading.state()['301']).toMatchObject(visitedTopic(7, 12));
+        for (const id of ['302', '303']) {
+          expect(reading.state()[id], id).toMatchObject({
+            visited: false,
+            server: { lastReadPostNumber: null, highestPostNumber: 17 }
+          });
+        }
         expect(reading.state()['304']).toMatchObject({
           visited: false,
           server: { highestPostNumber: 9 }
@@ -1836,49 +1879,33 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
             last_read_post_number: id === '30' ? 7 : 4,
             highest_post_number: id === '30' ? 12 : 8
           })),
-        feed: (url) =>
-          Number(url.searchParams.get('page') || 0) === 0
-            ? {
-                topics: [
-                  makeTopic(28, 1, { unseen: true, highest_post_number: 6 }),
-                  makeTopic(29, 2, { unseen: true, highest_post_number: 6 }),
-                  makeTopic(30, 3, { unseen: true, highest_post_number: 10 }),
-                  makeTopic(31, 4, { unseen: true, highest_post_number: 8 })
-                ],
-                more_topics_url: '/latest?order=created&page=1'
-              }
-            : {
-                topics: [
-                  makeTopic(30, 3, { unseen: false, last_read_post_number: 7, highest_post_number: 12 }),
-                  makeTopic(31, 4, { unseen: false, highest_post_number: 8 }),
-                  makeTopic(32, 5, { unseen: true, highest_post_number: 5 })
-                ],
-                more_topics_url: null
-              }
+        feed: twoFeedPages(
+          [
+            makeTopic(28, 1, { unseen: true, highest_post_number: 6 }),
+            makeTopic(29, 2, { unseen: true, highest_post_number: 6 }),
+            makeTopic(30, 3, { unseen: true, highest_post_number: 10 }),
+            makeTopic(31, 4, { unseen: true, highest_post_number: 8 })
+          ],
+          [
+            makeTopic(30, 3, { unseen: false, last_read_post_number: 7, highest_post_number: 12 }),
+            makeTopic(31, 4, { unseen: false, highest_post_number: 8 }),
+            makeTopic(32, 5, { unseen: true, highest_post_number: 5 })
+          ]
+        )
       });
-      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo', 'v2ex'] });
-      const page1 = await gateway.getFeed({ source: 'all', limit: 4 });
-      await flushMicrotasks();
+      const gateway = backfillGateway(reading, fetcher, { getVisibleContentSources: () => ['linuxdo', 'v2ex'] });
+      const page1 = await readBackfilledPage(gateway, 'all', 4);
       expect(batchRequests).toEqual([]);
       expect(page1.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(['28', '29']);
 
-      const page2 = await nextFeedPage(gateway, 'all', 4, page1);
-      await flushMicrotasks();
+      const page2 = await readBackfilledPage(gateway, 'all', 4, page1);
 
       const topic30 = page2.items.find((item) => item.source === 'linuxdo' && item.id === '30');
       expect(topic30).toBeTruthy();
       expect(topic30?.reading).toMatchObject({ lastReadPostNumber: 7, highestPostNumber: 12 });
-      expect(reading.state()['30']).toMatchObject({
-        visited: true,
-        highestKnown: 7,
-        server: { lastReadPostNumber: 7, highestPostNumber: 12 }
-      });
+      expect(reading.state()['30']).toMatchObject(visitedTopic(7, 12));
       expect(batchRequests).toEqual([['31']]);
-      expect(reading.state()['31']).toMatchObject({
-        visited: true,
-        highestKnown: 4,
-        server: { lastReadPostNumber: 4, highestPostNumber: 8 }
-      });
+      expect(reading.state()['31']).toMatchObject(visitedTopic(4, 8));
       expect(reading.state()['32']).toMatchObject({
         visited: false,
         server: { highestPostNumber: 5 }
@@ -1906,9 +1933,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           ]
         })
       });
-      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
-      const page1 = await gateway.getFeed({ source: 'linuxdo', limit: 10 });
-      await flushMicrotasks();
+      const gateway = backfillGateway(reading, fetcher, { getVisibleContentSources: () => ['linuxdo'] });
+      const page1 = await readBackfilledPage(gateway, 'linuxdo', 10);
 
       expect(page1.items.map((item) => item.id)).toEqual(['40', '41', '42']);
       expect(page1.items[0]).toMatchObject({
@@ -1919,21 +1945,9 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
       });
       expect(page1.items[0]?.reading?.lastReadPostNumber).toBeUndefined();
       expect(batchRequests).toEqual([['40', '41']]);
-      expect(reading.state()['40']).toMatchObject({
-        visited: true,
-        highestKnown: 3,
-        server: { lastReadPostNumber: 3, highestPostNumber: 5 }
-      });
-      expect(reading.state()['41']).toMatchObject({
-        visited: true,
-        highestKnown: 3,
-        server: { lastReadPostNumber: 3, highestPostNumber: 5 }
-      });
-      expect(reading.state()['42']).toMatchObject({
-        visited: true,
-        highestKnown: 7,
-        server: { lastReadPostNumber: 7, highestPostNumber: 11 }
-      });
+      expect(reading.state()['40']).toMatchObject(visitedTopic(3, 5));
+      expect(reading.state()['41']).toMatchObject(visitedTopic(3, 5));
+      expect(reading.state()['42']).toMatchObject(visitedTopic(7, 11));
     }));
 
   it.each(['linuxdo', 'all'] as const)(
@@ -1941,6 +1955,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     async (feedSource) => {
       let nowMs = 1_000_000;
       const customReading = createDiscourseReadingRuntime({
+        onVerificationRequired: () => undefined,
         queryClient: new QueryClient(),
         scope: () => 'alice',
         now: () => nowMs,
@@ -1948,18 +1963,15 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
       });
       await withReading(customReading, async (reading) => {
         const feedPages: (string | null)[] = [];
-        let allowDelayedPage1Update: ((response: Response) => void) | undefined;
+        const lateResponse = Promise.withResolvers<Response>();
+        const delayFirstPage = vi.fn(() => lateResponse.promise);
         let page1ReadCount = 0;
         const { fetcher, batchRequests } = createBackfillFetcher({
           feed: (url) => {
             feedPages.push(url.searchParams.get('page'));
             if (Number(url.searchParams.get('page') || 0) === 0) {
               page1ReadCount += 1;
-              if (page1ReadCount === 2) {
-                return new Promise<Response>((resolve) => {
-                  allowDelayedPage1Update = resolve;
-                });
-              }
+              if (page1ReadCount === 2) return delayFirstPage();
               return {
                 topics: [501, 502, 503, 504, 505].map((id, i) =>
                   makeTopic(id, i + 1, { last_read_post_number: 7, highest_post_number: 12 })
@@ -1980,9 +1992,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
             };
           }
         });
-        const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
-        const page1 = await gateway.getFeed({ source: feedSource, limit: 5 });
-        await flushMicrotasks();
+        const gateway = backfillGateway(reading, fetcher, { getVisibleContentSources: () => ['linuxdo'] });
+        const page1 = await readBackfilledPage(gateway, feedSource, 5);
         expect(batchRequests).toEqual([]);
         for (const id of ['501', '502', '503', '504'])
           expect(readingResumeAnchor(reading.state()[id])).toEqual({ floor: 8 });
@@ -1996,11 +2007,10 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
 
         // Start an older request that will finish AFTER page 2 to verify late-callback protection.
         const stalePage1Promise = gateway.getFeed({ source: feedSource, limit: 5 });
-        await vi.waitFor(() => expect(allowDelayedPage1Update).toBeDefined());
+        await vi.waitFor(() => expect(delayFirstPage).toHaveBeenCalledOnce());
 
         feedPages.length = 0;
-        const page2 = await nextFeedPage(gateway, feedSource, 5, page1);
-        await flushMicrotasks();
+        const page2 = await readBackfilledPage(gateway, feedSource, 5, page1);
 
         expect(feedPages).toEqual(['1']);
         expect(page2.items.map((item) => item.id)).toEqual(['506']);
@@ -2020,7 +2030,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         expect(readingResumeAnchor(reading.state()['505'])).toEqual({ floor: 9 });
 
         // Late-finishing older page-1 response (with stale floor 7) must NOT overwrite page 2's 2/0/null.
-        allowDelayedPage1Update!(
+        lateResponse.resolve(
           linuxDoListResponse(
             [501, 502, 503].map((id, i) => makeTopic(id, i + 1, { last_read_post_number: 7, highest_post_number: 12 }))
           )
@@ -2064,15 +2074,14 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
             })
           });
           const gateway = backfillGateway(reading, fetcher, {
-            getEnabledSources: () => ['linuxdo', 'v2ex'],
+            getVisibleContentSources: () => ['linuxdo', 'v2ex'],
             readSessionRuntimeSnapshot: (source) =>
               confirmedReadingSession(source, authenticated ? 'alice' : `${source}:anonymous`, 1, {
                 authenticated,
                 identityTrust: authenticated ? 'confirmed' : 'none'
               })
           });
-          const page1 = await gateway.getFeed({ source: 'all', limit: 2 });
-          await flushMicrotasks();
+          const page1 = await readBackfilledPage(gateway, 'all', 2);
           const page1Requests = [...requests];
           const page1Batches = [...batchRequests];
           if (staleFloor !== undefined) {
@@ -2082,12 +2091,28 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
 
           let cursor = page1.nextCursor ?? undefined;
           if (carryPriorReading && cursor) {
-            const wire = JSON.parse(decodeURIComponent(cursor));
-            wire.buffers.linuxdo[0].reading = { topicId: '602', lastReadPostNumber: staleFloor, highestPostNumber: 10 };
-            cursor = encodeURIComponent(JSON.stringify(wire));
+            if (typeof cursor === 'string' || cursor.kind !== 'aggregate')
+              throw new Error('Missing aggregate position');
+            cursor = {
+              ...cursor,
+              states: cursor.states.map((state) =>
+                state.source !== 'linuxdo'
+                  ? state
+                  : {
+                      ...state,
+                      buffer: state.buffer.map((topic, index) =>
+                        index
+                          ? topic
+                          : {
+                              ...topic,
+                              reading: { topicId: '602', lastReadPostNumber: staleFloor, highestPostNumber: 10 }
+                            }
+                      )
+                    }
+              )
+            };
           }
-          const page2 = await nextFeedPage(gateway, 'all', 2, page1, cursor);
-          await flushMicrotasks();
+          const page2 = await readBackfilledPage(gateway, 'all', 2, page1, cursor);
           return {
             page1,
             page2,
@@ -2110,11 +2135,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     expect(authed.page2.items.map((item) => `${item.source}:${item.id}`)).toEqual(['linuxdo:602', 'v2ex:802']);
     expect(authed.allBatches).toEqual([['602']]);
     expect(authed.allRequests.filter((url) => url.startsWith('linux.do'))).toHaveLength(3);
-    expect(authed.state['602']).toMatchObject({
-      visited: true,
-      highestKnown: 7,
-      server: { lastReadPostNumber: 7, highestPostNumber: 12 }
-    });
+    expect(authed.state['602']).toMatchObject(visitedTopic(7, 12));
     expect(readingResumeAnchor(authed.state['602'])).toEqual({ floor: 8 });
     expect(authed.visited['602']).toEqual({ visited: true, hasNewReplies: true });
     expect(authed.state['603']).toBeUndefined();
@@ -2123,7 +2144,11 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     expect(confirmed.page2.items.map((item) => item.id)).toEqual(['602', '802']);
     expect(confirmed.state['602']?.server.lastReadPostNumber).toBe(2);
     expect(confirmed.allBatches).toEqual([['602'], ['602']]);
-    expect(JSON.parse(decodeURIComponent(confirmed.page1.nextCursor!)).buffers.linuxdo[0].reading).toBeUndefined();
+    const cursor = confirmed.page1.nextCursor;
+    if (typeof cursor !== 'object' || cursor?.kind !== 'aggregate') throw new Error('Missing buffered topics');
+    const buffered = cursor.states.find((state) => state.source === 'linuxdo')!.buffer[0]!;
+    expect(buffered.id).toBe('602');
+    expect(buffered.reading).toBeUndefined();
 
     const prior = await runScenario(true, 7, true);
     expect(prior.state['602']?.server.lastReadPostNumber).toBe(2);
@@ -2158,18 +2183,16 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
         const gateway = backfillGateway(reading, fetcher, {
-          getEnabledSources: () => ['linuxdo', 'v2ex'],
+          getVisibleContentSources: () => ['linuxdo', 'v2ex'],
           readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, identityKey, sessionEpoch)
         });
-        const alicePage1 = await gateway.getFeed({ source: 'all', limit: 2 });
-        await flushMicrotasks();
+        const alicePage1 = await readBackfilledPage(gateway, 'all', 2);
         expect(batchRequests).toEqual([]);
 
         identityKey = 'bob';
         sessionEpoch = 2;
         reading.sessionChanged();
-        const bobPage2 = await nextFeedPage(gateway, 'all', 2, alicePage1);
-        await flushMicrotasks();
+        const bobPage2 = await readBackfilledPage(gateway, 'all', 2, alicePage1);
 
         expect(bobPage2.items.map((item) => item.id)).toEqual(['801', '901']);
         expect(batchRequests).toEqual([]);
@@ -2200,9 +2223,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           ]
         })
       });
-      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
-      await gateway.getFeed({ source: 'linuxdo', limit: 10 });
-      await flushMicrotasks();
+      const gateway = backfillGateway(reading, fetcher, { getVisibleContentSources: () => ['linuxdo'] });
+      await readBackfilledPage(gateway, 'linuxdo', 10);
 
       expect(batchRequests).toEqual([['802', '803', '804', '805']]);
       expect(reading.state()['801']?.server.lastReadPostNumber).toBe(7);

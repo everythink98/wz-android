@@ -3,6 +3,7 @@ import type { TopicPoll } from '@/domain/forum/models';
 import { rememberYaohuoChoice, restoreYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
 import { getYaohuoTopicDirect } from '@/sources/yaohuo/reader';
 import { buildTopicOpeningContent } from '@/features/topic/model/topicOpeningPresentation';
+import { createTestTopic } from '../helpers/topicFixtures';
 
 const store = vi.hoisted(() => new Map<string, string>());
 vi.mock('expo-secure-store', async () => (await import('../helpers/storageMocks')).memorySecureStore(store));
@@ -17,15 +18,7 @@ it.each(['result', 'choices'] as const)('displays the recorded choice on a reloa
     '<body data-has-voted="true"><script>window.replyDeleteConfig = {myUserId:"12"};</script><div class="content"><div class="bbscontent">正文</div></div>' +
     `<div class="vote-container"><div class="vote-title" data-title="单选投票: 共有5人参与"></div>${options}<div class="vote-message">您已经投过票</div></div></body>`;
   const detail = await getYaohuoTopicDirect({
-    topic: {
-      source: 'yaohuo',
-      id: '42',
-      title: '主题',
-      url: 'https://www.yaohuo.me/bbs-42.html',
-      author: '',
-      createdAt: '',
-      excerpt: ''
-    },
+    topic: createTestTopic('yaohuo', '42', { title: '主题', author: '', excerpt: '' }),
     yaohuoFetcher: async () => new Response(html)
   });
   expect(buildTopicOpeningContent(detail)).toMatchObject({

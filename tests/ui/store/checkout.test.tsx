@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
-import type { StoreQuote, StoreSubmission } from '@/domain/store/commerce';
+import type { StoreQuote } from '@/domain/store/commerce';
 import { StoreError } from '@/domain/store/store';
 import { CheckoutScreen } from '@/features/store/CheckoutScreen';
-import { act, fireEvent, pressLabels, render, waitFor, within } from '../render';
+import type { MissingStoreOrder, StoreSubmission } from '@/sources/storeGateway';
+import { act, fireEvent, pressLabels, waitFor, within } from '../render';
+import { renderStorePage } from './renderStorePage';
 import { orderFixture, orderPage } from './orderFixture';
 
 jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
@@ -24,18 +26,31 @@ function quote(quantity = 1, unit = 20): StoreQuote {
   };
 }
 const intent = { productId: '1', quantity: 2, couponClaimId: '3', expectedAmount: 35 };
+function missingFixture() {
+  const check = jest.fn<MissingStoreOrder['check']>();
+  const missing = {
+    state: 'missing' as const,
+    intent,
+    check,
+    retry: jest.fn<MissingStoreOrder['retry']>().mockResolvedValue({ state: 'created', orderNo: 'O1' }),
+    remove: jest.fn<MissingStoreOrder['remove']>().mockResolvedValue(undefined)
+  };
+  check.mockResolvedValue(missing);
+  return missing;
+}
+let original: ReturnType<typeof missingFixture>;
 const page = () => orderPage(<CheckoutScreen productId="1" />);
 
 beforeEach(() => {
   mockStore = orderFixture();
+  original = missingFixture();
   mockStore.gateway.quoteOrder.mockImplementation(async (_, quantity) => quote(quantity));
 });
 
 describe('store checkout', () => {
   it('shows the amount due without offering unavailable edits when the quote allows just one item and no coupon', async () => {
     mockStore.gateway.quoteOrder.mockResolvedValue({ ...quote(1), remainingQuantity: 1, coupons: [] });
-    const view = await render(page());
-    await view.findByText('暂无优惠券');
+    const view = await renderStorePage(page(), '暂无优惠券');
     expect(view.getByText('应付')).toBeTruthy();
     expect(view.queryByLabelText('修改数量，当前 1 件')).toBeNull();
     expect(view.queryByLabelText('选择优惠券')).toBeNull();
@@ -45,8 +60,7 @@ describe('store checkout', () => {
 
   it('keeps quantity and coupon opt-out across a focus change, reprices and checks for an unresolved order first', async () => {
     const { quoteOrder, recoverOrder, submitOrder } = mockStore.gateway;
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '选择优惠券', '不使用优惠券', '增加数量');
     mockStore.active = false;
     await view.rerender(page());
@@ -61,8 +75,7 @@ describe('store checkout', () => {
 
   it('keeps submit disabled in place during repricing and hides the obsolete total', async () => {
     const { quoteOrder, submitOrder } = mockStore.gateway;
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     const pending = Promise.withResolvers<StoreQuote>();
     quoteOrder.mockReturnValueOnce(pending.promise);
     await pressLabels(view, '增加数量');
@@ -79,8 +92,7 @@ describe('store checkout', () => {
 
   it('uses the selected coupon and the quote limit, and stops on a price change until confirmed again', async () => {
     const { quoteOrder, submitOrder } = mockStore.gateway;
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '增加数量');
     await view.findByText('35 LDC');
     expect(view.getByLabelText('增加数量')).toBeDisabled();
@@ -100,8 +112,7 @@ describe('store checkout', () => {
   });
 
   it('retains explicit coupon opt-out across a quantity edit and revalidates the subtotal', async () => {
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '选择优惠券', '不使用优惠券', '修改数量，当前 1 件');
     const input = view.getByLabelText('输入数量');
     await fireEvent.changeText(input, '3');
@@ -117,8 +128,7 @@ describe('store checkout', () => {
   });
 
   it('requires another confirmation when a different coupon gives the same price', async () => {
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     mockStore.gateway.quoteOrder.mockResolvedValue({
       ...quote(),
       coupons: [{ claimId: '6', name: '另一张券', eligible: true, payableAmount: 15 }]
@@ -129,51 +139,69 @@ describe('store checkout', () => {
   });
 
   it('only retries the original intent by explicit confirmation after a negative lookup', async () => {
-    const { recoverOrder, retryOrder, quoteOrder } = mockStore.gateway;
-    recoverOrder
-      .mockResolvedValueOnce({ state: 'unknown', intent })
-      .mockResolvedValueOnce({ state: 'missing', intent });
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const { recoverOrder, quoteOrder } = mockStore.gateway;
+    recoverOrder.mockResolvedValueOnce({ state: 'unknown', intent, check: original.check });
+    const view = await renderStorePage(page(), '上次订单待核对');
     expect(view.queryByLabelText('重试原订单')).toBeNull();
     expect(view.queryByLabelText('核对并移除记录')).toBeNull();
     await pressLabels(view, '核对订单', '重试原订单');
-    expect(retryOrder).not.toHaveBeenCalled();
+    expect(original.check).toHaveBeenCalledTimes(1);
+    expect(recoverOrder).toHaveBeenCalledTimes(1);
+    expect(original.retry).not.toHaveBeenCalled();
     expect(view.getByText(/计时器.*五元券.*35 LDC/s)).toBeTruthy();
     await fireEvent.press(within(view.getByTestId('app-dialog')).getByText('重试原订单'));
-    expect(retryOrder).toHaveBeenCalledWith(intent, expect.anything());
+    expect(original.retry).toHaveBeenCalledWith(expect.anything());
     expect(quoteOrder).toHaveBeenCalledWith('1', 2, expect.anything());
     expect(mockStore.replace).toHaveBeenCalledWith({ kind: 'order', orderNo: 'O1' });
   });
 
+  it.each(['check', 'remove', 'retry'] as const)(
+    'does not adopt a replacement while attempting to %s the original order',
+    async (action) => {
+      const { recoverOrder, submitOrder } = mockStore.gateway;
+      recoverOrder.mockResolvedValueOnce(original).mockResolvedValueOnce(missingFixture());
+      original[action].mockRejectedValueOnce(new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED'));
+      const view = await renderStorePage(page(), '上次订单待核对');
+      if (action === 'check') await pressLabels(view, '核对订单');
+      else if (action === 'remove') await pressLabels(view, '核对并移除记录', '确认移除');
+      else {
+        await pressLabels(view, '重试原订单');
+        await fireEvent.press(within(view.getByTestId('app-dialog')).getByText('重试原订单'));
+      }
+      await view.findByText('待核对订单已变化，请重新查看。');
+      expect(recoverOrder).toHaveBeenCalledTimes(1);
+      expect(submitOrder).not.toHaveBeenCalled();
+      expect(mockStore.replace).not.toHaveBeenCalled();
+      expect(mockStore.back).not.toHaveBeenCalled();
+    }
+  );
+
   it('can remove a missing submission after confirmation without a purchasable product or a new order', async () => {
-    const { recoverOrder, reopenCheckout, retryOrder, submitOrder, product, quoteOrder } = mockStore.gateway;
-    recoverOrder.mockResolvedValueOnce({ state: 'missing', intent });
+    const { recoverOrder, submitOrder, product, quoteOrder } = mockStore.gateway;
+    recoverOrder.mockResolvedValueOnce(original);
     product.mockRejectedValue(new StoreError('商品已下架', '', 404));
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const view = await renderStorePage(page(), '上次订单待核对');
     await pressLabels(view, '重试原订单');
     expect(view.getByText('商品已下架')).toBeTruthy();
     await pressLabels(view, '核对并移除记录', '保留记录');
-    expect(reopenCheckout).not.toHaveBeenCalled();
+    expect(original.remove).not.toHaveBeenCalled();
     await pressLabels(view, '核对并移除记录', '确认移除');
-    expect(reopenCheckout).toHaveBeenCalledWith(intent, expect.anything());
+    expect(original.remove).toHaveBeenCalledWith(expect.anything());
     expect(product).toHaveBeenCalledTimes(1);
     expect(quoteOrder).not.toHaveBeenCalled();
-    expect(retryOrder).not.toHaveBeenCalled();
+    expect(original.retry).not.toHaveBeenCalled();
     expect(submitOrder).not.toHaveBeenCalled();
     expect(mockStore.back).toHaveBeenCalledTimes(1);
   });
 
   it('retains an uncertain record and opens a late order even with new orders disabled', async () => {
-    const { recoverOrder, reopenCheckout, product } = mockStore.gateway;
+    const { recoverOrder, product } = mockStore.gateway;
     mockStore.status.features.orderCreate = false;
-    recoverOrder.mockResolvedValue({ state: 'missing', intent });
-    reopenCheckout
-      .mockResolvedValueOnce({ state: 'unknown', intent })
+    recoverOrder.mockResolvedValue(original);
+    original.remove
+      .mockResolvedValueOnce({ state: 'unknown', intent, check: original.check })
       .mockResolvedValueOnce({ state: 'created', orderNo: 'O1' });
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const view = await renderStorePage(page(), '上次订单待核对');
     expect(view.queryByLabelText('重试原订单')).toBeNull();
     await pressLabels(view, '核对并移除记录', '确认移除');
     expect(view.queryByLabelText('核对并移除记录')).toBeNull();
@@ -186,8 +214,7 @@ describe('store checkout', () => {
   it('does not resume a checkout under expired credentials after a rejected submission', async () => {
     const { recoverOrder, submitOrder } = mockStore.gateway;
     submitOrder.mockRejectedValueOnce(new StoreError('士多授权过期', 'AUTH_EXPIRED', 401));
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '确认兑换');
     expect(recoverOrder).toHaveBeenCalledTimes(1);
     expect(view.queryByLabelText('确认兑换')).toBeNull();
@@ -196,8 +223,8 @@ describe('store checkout', () => {
   it.each(['price', 'coupon', 'limit', 'unavailable'])(
     'does not retry an obsolete order after a change to %s',
     async (change) => {
-      const { recoverOrder, retryOrder, submitOrder, quoteOrder } = mockStore.gateway;
-      recoverOrder.mockResolvedValue({ state: 'missing', intent });
+      const { recoverOrder, submitOrder, quoteOrder } = mockStore.gateway;
+      recoverOrder.mockResolvedValue(original);
       if (change === 'price') quoteOrder.mockResolvedValue(quote(2, 30));
       if (change === 'coupon')
         quoteOrder.mockResolvedValue({
@@ -206,66 +233,61 @@ describe('store checkout', () => {
         });
       if (change === 'limit') quoteOrder.mockResolvedValue({ ...quote(2), remainingQuantity: 1 });
       if (change === 'unavailable') quoteOrder.mockRejectedValue(new StoreError('暂时无法报价'));
-      const view = await render(page());
-      await view.findByText('上次订单待核对');
+      const view = await renderStorePage(page(), '上次订单待核对');
       await pressLabels(view, '重试原订单');
       expect(quoteOrder).toHaveBeenCalledWith('1', 2, expect.anything());
       const dialog = view.queryByTestId('app-dialog');
       if (dialog) expect(within(dialog).queryByText('重试原订单')).toBeNull();
-      expect(retryOrder).not.toHaveBeenCalled();
+      expect(original.retry).not.toHaveBeenCalled();
       expect(submitOrder).not.toHaveBeenCalled();
     }
   );
 
   it('catches a changed delivery method even when the confirmed retry amount is unchanged', async () => {
-    const { recoverOrder, retryOrder, product } = mockStore.gateway;
-    recoverOrder.mockResolvedValue({ state: 'missing', intent });
+    const { recoverOrder, product } = mockStore.gateway;
+    recoverOrder.mockResolvedValue(original);
     const item = await product('1');
     product.mockResolvedValueOnce({ ...item, autoDelivery: true }).mockResolvedValue({ ...item, autoDelivery: false });
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const view = await renderStorePage(page(), '上次订单待核对');
     await pressLabels(view, '重试原订单');
     await fireEvent.press(within(view.getByTestId('app-dialog')).getByText('重试原订单'));
-    expect(retryOrder).not.toHaveBeenCalled();
+    expect(original.retry).not.toHaveBeenCalled();
     expect(view.getByText(/商品或优惠已变化/)).toBeTruthy();
   });
 
   it('asks before returning to a fresh quote after the original price changes and never sends an order', async () => {
-    const { recoverOrder, retryOrder, submitOrder, quoteOrder, reopenCheckout } = mockStore.gateway;
-    recoverOrder.mockResolvedValueOnce({ state: 'missing', intent });
+    const { recoverOrder, submitOrder, quoteOrder } = mockStore.gateway;
+    recoverOrder.mockResolvedValueOnce(original);
     quoteOrder.mockResolvedValue(quote(2, 30));
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const view = await renderStorePage(page(), '上次订单待核对');
     await pressLabels(view, '重试原订单', '取消');
-    expect(reopenCheckout).not.toHaveBeenCalled();
+    expect(original.remove).not.toHaveBeenCalled();
     await pressLabels(view, '重试原订单', '重新选择');
-    expect(reopenCheckout).toHaveBeenCalledWith(intent, expect.anything());
+    expect(original.remove).toHaveBeenCalledWith(expect.anything());
     await view.findByText('55 LDC');
     expect(view.getByLabelText('确认兑换')).toBeEnabled();
-    expect(retryOrder).not.toHaveBeenCalled();
+    expect(original.retry).not.toHaveBeenCalled();
     expect(submitOrder).not.toHaveBeenCalled();
   });
 
   it('allows reselecting when the current product limit is lower than the original quantity', async () => {
-    const { recoverOrder, product, retryOrder, submitOrder, quoteOrder } = mockStore.gateway;
-    recoverOrder.mockResolvedValueOnce({ state: 'missing', intent });
+    const { recoverOrder, product, submitOrder, quoteOrder } = mockStore.gateway;
+    recoverOrder.mockResolvedValueOnce(original);
     const item = await product('1');
     product.mockResolvedValue({ ...item, maxQuantity: 1 });
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const view = await renderStorePage(page(), '上次订单待核对');
     await pressLabels(view, '重试原订单', '重新选择');
     expect(view.getByText('1 件（本次上限）')).toBeTruthy();
     expect(quoteOrder.mock.calls.every(([, quantity]) => quantity === 1)).toBe(true);
-    expect(retryOrder).not.toHaveBeenCalled();
+    expect(original.retry).not.toHaveBeenCalled();
     expect(submitOrder).not.toHaveBeenCalled();
   });
 
   it('unlocks fresh choices after a rejected retry is removed from the journal', async () => {
-    const { recoverOrder, retryOrder, submitOrder } = mockStore.gateway;
-    recoverOrder.mockResolvedValueOnce({ state: 'missing', intent });
-    retryOrder.mockRejectedValue(new StoreError('价格已变化'));
-    const view = await render(page());
-    await view.findByText('上次订单待核对');
+    const { recoverOrder, submitOrder } = mockStore.gateway;
+    recoverOrder.mockResolvedValueOnce(original);
+    original.retry.mockRejectedValue(new StoreError('价格已变化'));
+    const view = await renderStorePage(page(), '上次订单待核对');
     await pressLabels(view, '重试原订单');
     await fireEvent.press(within(view.getByTestId('app-dialog')).getByText('重试原订单'));
     await view.findByText('价格已变化');
@@ -276,8 +298,7 @@ describe('store checkout', () => {
 
   it('keeps an explicit opt-out after a rejected order and never retries automatically', async () => {
     const { submitOrder, quoteOrder } = mockStore.gateway;
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '选择优惠券', '不使用优惠券', '增加数量');
     submitOrder.mockImplementationOnce(async () => {
       quoteOrder.mockResolvedValue(quote(2, 21));
@@ -294,8 +315,7 @@ describe('store checkout', () => {
     const { submitOrder } = mockStore.gateway;
     const result = Promise.withResolvers<StoreSubmission>();
     submitOrder.mockReturnValue(result.promise);
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     await pressLabels(view, '确认兑换', '确认兑换');
     expect(submitOrder).toHaveBeenCalledTimes(1);
     mockStore = orderFixture();
@@ -310,8 +330,7 @@ describe('store checkout', () => {
 
   it('does not send an order if focus is lost during the final price check', async () => {
     const { quoteOrder, submitOrder } = mockStore.gateway;
-    const view = await render(page());
-    await view.findByText('15 LDC');
+    const view = await renderStorePage(page(), '15 LDC');
     const check = Promise.withResolvers<StoreQuote>();
     quoteOrder.mockReturnValueOnce(check.promise);
     await pressLabels(view, '确认兑换');

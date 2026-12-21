@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { runAdbCommand } from './adb-runtime.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -54,7 +56,7 @@ function agentDeviceCommand() {
 
 export function runAgentDevice(
   args,
-  { capture = false, cwd = process.cwd(), echoCapture = true, env = process.env, timeout = 0 } = {}
+  { capture = false, cwd = process.cwd(), echoCapture = true, env = process.env, timeout = 60_000 } = {}
 ) {
   const executable = agentDeviceCommand();
   const result = spawnSync(executable.command, [...executable.prefixArgs, ...args], {
@@ -85,10 +87,94 @@ export function runAgentDevice(
   return String(result.stdout || '');
 }
 
-export function androidGestureCommands(serial) {
-  const run = (...args) =>
-    runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
-  return { run, snapshot: () => JSON.parse(run('snapshot', '--json')).data.nodes };
+const sharedCodes = new Set([
+  'BLOCKED_BY_ENV',
+  'SESSION_BUSY',
+  'SESSION_CONFLICT',
+  'LEASE_CONFLICT',
+  'DEVICE_BUSY',
+  'DEVICE_NOT_FOUND',
+  'DEVICE_OFFLINE',
+  'DEVICE_UNAUTHORIZED',
+  'SESSION_NOT_FOUND',
+  'SESSION_LOCKED',
+  'DEVICE_IN_USE',
+  'LEASE_BUSY'
+]);
+export function deviceBlockCode(error) {
+  const code = error?.error?.code || agentErrorCode(error) || error?.code;
+  if (sharedCodes.has(code)) return code;
+  if (error?.message?.startsWith('BLOCKED_BY_ENV')) return 'BLOCKED_BY_ENV';
+}
+function agentErrorCode(error) {
+  for (const output of [error?.stdout, error?.stderr]) {
+    if (!output) continue;
+    try {
+      const code = JSON.parse(output).error?.code;
+      if (code) return code;
+    } catch {
+      // CLI diagnostics can precede a structured result on the other stream.
+    }
+  }
+}
+
+function requireConnectedAndroid(serial) {
+  assertAgentDeviceVersion();
+  const state = runAdbCommand(['-s', serial, 'get-state'], { allowFailure: true });
+  if (state.trim() !== 'device') throw new Error('BLOCKED_BY_ENV：指定设备未连接或未授权，未启动或重置设备');
+}
+
+// A caller-supplied agent-device session belongs to its caller. Otherwise every check
+// uses a private name, including after a failed first command that may have allocated it.
+/** @param {string} serial
+ * @param {(gesture: {run: (...args: string[]) => string, snapshot: () => any[]}) => unknown} action */
+export async function withAndroidGestures(
+  serial,
+  action,
+  { execute = runAgentDevice, preflight = requireConnectedAndroid, env = process.env, sessionName = undefined } = {}
+) {
+  if (!serial?.trim()) throw new Error('BLOCKED_BY_ENV：缺少 Android 设备序列号');
+  const inherited = env.AGENT_DEVICE_SESSION?.trim();
+  if (sessionName && inherited && sessionName !== inherited)
+    throw new Error('BLOCKED_BY_ENV：参数和环境指定了不同会话');
+  preflight(serial);
+  const owned = !inherited && !sessionName;
+  const session = owned ? ['--session', `wz-gesture-${randomUUID()}`] : sessionName ? ['--session', sessionName] : [];
+  const options = { capture: true, echoCapture: false, env };
+  let used = false;
+  const run = (...args) => {
+    used = true;
+    try {
+      const wait = args[0] === 'wait' ? Number(args.at(-1)) : 0;
+      const timeout = Number.isSafeInteger(wait) && wait > 0 ? Math.min(wait + 10000, 300000) : 30000;
+      if (!args.includes('--json')) args.push('--json');
+      return execute([...args, ...session, '--platform', 'android', '--serial', serial], { ...options, timeout });
+    } catch (error) {
+      const code = deviceBlockCode(error);
+      if (code) {
+        throw new Error(`BLOCKED_BY_ENV：设备或会话不可用（${code}），保留已有会话`, { cause: error });
+      }
+      throw error;
+    }
+  };
+  let failure;
+  try {
+    return await action({ run, snapshot: () => JSON.parse(run('snapshot')).data.nodes });
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    if (used && owned) {
+      try {
+        execute(['close', ...session, '--platform', 'android', '--json'], { ...options, timeout: 15000 });
+      } catch (error) {
+        // Read-only commands such as wait can finish without leaving an active session.
+        if (agentErrorCode(error) !== 'SESSION_NOT_FOUND') {
+          throw new AggregateError(failure ? [failure, error] : [error], 'Android 手势验收会话清理失败');
+        }
+      }
+    }
+  }
 }
 
 export function assertCompleteDeviceReplay(junit, replayFile, session) {
@@ -156,8 +242,8 @@ export function isVersionSupported(version) {
   return !actual.suffix.startsWith('-');
 }
 
-export function assertAgentDeviceVersion(cwd = process.cwd()) {
-  const version = runAgentDevice(['--version'], { capture: true, cwd, echoCapture: false }).trim();
+export function assertAgentDeviceVersion(cwd = process.cwd(), env = process.env) {
+  const version = runAgentDevice(['--version'], { capture: true, cwd, echoCapture: false, env }).trim();
   if (!isVersionSupported(version)) {
     throw new Error(`需要 agent-device >= ${MIN_AGENT_DEVICE_VERSION}，当前为 ${version || 'unknown'}。`);
   }

@@ -15,7 +15,7 @@ import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestCont
 import { act, fireEvent, render, within } from '../render';
 import { actResolveAndWait } from '../../helpers/actAndWait';
 import { layoutEvent } from '../../helpers/nativeEvents';
-import { expectNoCalls, expectTexts } from '../checks';
+import { ancestor, expectNoCalls, expectTexts } from '../checks';
 import { createTestTopic } from '../../helpers/topicFixtures';
 
 const native = require('react-native') as typeof import('react-native');
@@ -140,7 +140,11 @@ jest.mock('expo-file-system', () => {
 
 const captureUri = 'file:///cache/capture.png';
 const imageBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const mediaContext: ForumMediaRequestContext = { contentSource: 'v2ex', sessionIdentity: 'public:0' };
+const mediaContext: ForumMediaRequestContext = {
+  contentSource: 'v2ex',
+  readLane: 'public' as const,
+  sessionIdentity: 'public:0'
+};
 const topic: TopicDetail = {
   ...createTestTopic('v2ex', 'share-proof', {
     title: '完整主帖长图',
@@ -156,6 +160,50 @@ function renderShareSheet(item: TopicDetail = topic) {
   return render(<TopicShareSheet topic={item} mediaContext={context} onClose={jest.fn()} />);
 }
 
+function renderShareHtml(contentHtml: string) {
+  return renderShareSheet({ ...topic, contentHtml });
+}
+
+function linuxDoContext(sessionIdentity: string) {
+  return {
+    contentSource: 'linuxdo',
+    readLane: 'authenticated' as const,
+    sessionIdentity,
+    referrer: { documentUrl: 'https://linux.do/t/42' }
+  } as const;
+}
+
+function renderLinuxDoPicture(context: ReturnType<typeof linuxDoContext>, contentHtml: string) {
+  return render(
+    <TopicShareSheet
+      topic={{ ...topic, source: 'linuxdo', url: context.referrer.documentUrl, contentHtml }}
+      mediaContext={context}
+      onClose={jest.fn()}
+    />
+  );
+}
+
+const bodyImage = '<p>正文</p><img src="https://example.com/image.png" alt="正文图">';
+async function startCapture(view: Awaited<ReturnType<typeof render>>, height?: number) {
+  await layout(view, height);
+  await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
+  await settleFrames();
+  expect(mockLongCapture).toHaveBeenCalledTimes(1);
+}
+
+async function startImageCapture() {
+  const view = await renderShareHtml(bodyImage);
+  await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 640, height: 480 } });
+  await fireEvent(view.getByLabelText('正文图'), 'display');
+  await startCapture(view, 100_000);
+  return view;
+}
+
+function holdCapture() {
+  const pending = Promise.withResolvers<{ uri: string; width: number; height: number }>();
+  mockLongCapture.mockReturnValueOnce(pending.promise);
+  return pending;
+}
 async function layout(view: Awaited<ReturnType<typeof render>>, height = 1200) {
   await fireEvent(view.getByTestId('topic-share-content'), 'contentSizeChange', 400, height);
 }
@@ -228,12 +276,15 @@ describe('Topic body image sharing', () => {
 
   it('balances the title between equal-width toolbar slots when only close is shown', async () => {
     const view = await renderShareSheet();
-    const toolbar = view.getByRole('header', { name: '正文长图' }).parent!.parent!;
+    const toolbar = ancestor(view.getByRole('header', { name: '正文长图' }), (node) => !!node.props.onLayout);
     const spacer = toolbar.children.at(-1)!;
     if (typeof spacer === 'string') throw new Error('Expected a toolbar spacer');
-    let close = view.getByRole('button', { name: '关闭' });
-    while (StyleSheet.flatten(close.props.style)?.width === undefined) close = close.parent!;
-    expect(StyleSheet.flatten(spacer.props.style).width).toBe(StyleSheet.flatten(close.props.style).width);
+    const close = within(toolbar).getByRole('button', { name: '关闭' });
+    const slot =
+      StyleSheet.flatten(close.props.style)?.width === undefined
+        ? ancestor(close, (node) => StyleSheet.flatten(node.props.style)?.width !== undefined)
+        : close;
+    expect(StyleSheet.flatten(spacer.props.style).width).toBe(StyleSheet.flatten(slot.props.style).width);
   });
 
   it('keeps the export typography and action layout independent at opposite sizes', async () => {
@@ -413,11 +464,9 @@ describe('Topic body image sharing', () => {
   });
 
   it('uses reading typography and preserves safe alignment and emphasis in the exported body', async () => {
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml:
-        '<h2>正文标题</h2><p style="text-align:right;color:#bb2222"><span class="bbcode-s">右对齐删除线</span></p><font size="5">放大正文</font>'
-    });
+    const view = await renderShareHtml(
+      '<h2>正文标题</h2><p style="text-align:right;color:#bb2222"><span class="bbcode-s">右对齐删除线</span></p><font size="5">放大正文</font>'
+    );
     expect(view.getByText('正文标题')).toHaveStyle({ fontSize: 20, lineHeight: 28, fontFamily: 'WzNotoSansSC' });
     expect(view.getByText('右对齐删除线')).toHaveStyle({ textDecorationLine: 'line-through' });
     expect(view.getByText('右对齐删除线')).toHaveStyle({ textAlign: 'right', color: '#bb2222' });
@@ -427,7 +476,6 @@ describe('Topic body image sharing', () => {
   it.each([1, 3])('exports short Android bodies at the same resolution at density %s', async (density) => {
     jest.replaceProperty(Platform, 'OS', 'android');
     jest.spyOn(PixelRatio, 'get').mockReturnValue(density);
-    jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
     const view = await renderShareSheet();
     await layout(view, 1200);
     await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
@@ -437,10 +485,7 @@ describe('Topic body image sharing', () => {
   });
 
   it('decodes original image detail for export independently of the preview size and releases it on unmount', async () => {
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: '<img src="https://example.com/original.png" alt="原图">'
-    });
+    const view = await renderShareHtml('<img src="https://example.com/original.png" alt="原图">');
     expect(mockLoadImage).toHaveBeenCalledWith(expect.objectContaining({ uri: 'https://example.com/original.png' }), {
       maxWidth: 1440,
       maxHeight: 10_000
@@ -457,7 +502,7 @@ describe('Topic body image sharing', () => {
     async (count, available, maxHeight) => {
       mockLongCaptureAvailable = available;
       const urls = Array.from({ length: count }, (_, i) => `https://example.com/${i}.png`);
-      const view = await renderShareSheet({ ...topic, contentHtml: urls.map((uri) => `<img src="${uri}">`).join('') });
+      const view = await renderShareHtml(urls.map((uri) => `<img src="${uri}">`).join(''));
       expect(mockLoadImage).toHaveBeenCalledWith(expect.objectContaining({ uri: urls[0] }), {
         maxWidth: 1440,
         maxHeight
@@ -475,10 +520,7 @@ describe('Topic body image sharing', () => {
   it('prepares and exports all images in an image-heavy topic within a shared decode budget', async () => {
     const count = 64;
     const urls = Array.from({ length: count }, (_, index) => `https://example.com/picture-${index}.png`);
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: urls.map((url, index) => `<img src="${url}" alt="图片 ${index}">`).join('')
-    });
+    const view = await renderShareHtml(urls.map((url, index) => `<img src="${url}" alt="图片 ${index}">`).join(''));
     for (let first = 0; first < count; first += 4) {
       expect(mockLoadImage).toHaveBeenCalledTimes(first + 4);
       const batch = Array.from({ length: 4 }, (_, index) => view.getByLabelText(`图片 ${first + index}`));
@@ -513,7 +555,7 @@ describe('Topic body image sharing', () => {
     const count = 13;
     jest
       .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
-      .mockResolvedValue({ base64: Buffer.from('<svg width="256" height="256"/>').toString('base64'), noStore: true });
+      .mockResolvedValue({ bytes: Buffer.from('<svg width="256" height="256"/>'), noStore: true });
     jest.spyOn(svgPosterRenderer, 'renderSvgPoster').mockResolvedValue({
       uri: 'data:image/png;base64,AA==',
       documentWidth: 256,
@@ -521,13 +563,12 @@ describe('Topic body image sharing', () => {
       width: 2048,
       height: 2048
     });
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: Array.from(
+    const view = await renderShareHtml(
+      Array.from(
         { length: count },
         (_, i) => `<img src="https://images.example.com/transient-${i}.svg" alt="临时 ${i}">`
       ).join('')
-    });
+    );
     let decodedPixels = 0;
     for (let first = 0; first < count; first += 4) {
       const batch = Array.from({ length: Math.min(4, count - first) }, (_, i) =>
@@ -559,15 +600,13 @@ describe('Topic body image sharing', () => {
     });
     const picture = '<img src="https://example.com/tall.png" alt="长原图">';
     const measure = async (otherImageCount: number) => {
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml:
-          picture +
+      const view = await renderShareHtml(
+        picture +
           Array.from(
             { length: otherImageCount },
             (_, index) => `<img src="https://example.com/other-${index}.png">`
           ).join('')
-      });
+      );
       const first = view.getByLabelText('长原图');
       const decoded = first.props.source as { width: number; height: number };
       await fireEvent(first, 'load', { source: decoded });
@@ -588,28 +627,17 @@ describe('Topic body image sharing', () => {
   it('exports the existing request-matched PNG for a linked SVG picture and retains its document dimensions', async () => {
     const uri = 'https://images.example/packet-cover';
     const posterUri = 'file:///cache/linked-packet.png';
-    const context = {
-      contentSource: 'linuxdo',
-      sessionIdentity: 'linuxdo:2',
-      referrer: { documentUrl: 'https://linux.do/t/42' }
-    } as const;
+    const context = linuxDoContext('linuxdo:2');
     const source = { uri, ...imageSourceFromUrl(uri, { mediaContext: context, referrerPolicy: 'no-referrer' }) };
+    jest
+      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
+      .mockResolvedValue({ bytes: Buffer.from('<svg width="42" height="56"/>') });
     await compatibleImages.recoverCompatibleSvgArtifact(source, {
-      fetcher: async () =>
-        new Response('<svg width="42" height="56"/>', { headers: { 'content-type': 'image/svg+xml' } }),
       renderPoster: async () => ({ uri: posterUri, documentWidth: 42, documentHeight: 56, width: 840, height: 1120 })
     });
-    const view = await render(
-      <TopicShareSheet
-        topic={{
-          ...topic,
-          source: 'linuxdo',
-          url: context.referrer.documentUrl,
-          contentHtml: `<a href="https://packet.example/open"><picture><source type="image/svg+xml" srcset="${uri} 1x"><img alt="入口" referrerpolicy="no-referrer"></picture></a>`
-        }}
-        mediaContext={context}
-        onClose={jest.fn()}
-      />
+    const view = await renderLinuxDoPicture(
+      context,
+      `<a href="https://packet.example/open"><picture><source type="image/svg+xml" srcset="${uri} 1x"><img alt="入口" referrerpolicy="no-referrer"></picture></a>`
     );
     expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual([posterUri]);
     const picture = view.container.queryAll(
@@ -629,27 +657,15 @@ describe('Topic body image sharing', () => {
     const fetchDocument = jest
       .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
       .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValue({ base64: Buffer.from('<svg width="420" height="560"/>').toString('base64') });
+      .mockResolvedValue({ bytes: Buffer.from('<svg width="420" height="560"/>') });
     const poster = jest
       .spyOn(svgPosterRenderer, 'renderSvgPoster')
       .mockResolvedValue({ uri: posterUri, documentWidth: 420, documentHeight: 560, width: 840, height: 1120 });
     mockLoadImage.mockRejectedValueOnce(new Error('native SVG decode failed'));
-    const context = {
-      contentSource: 'linuxdo',
-      sessionIdentity: 'linuxdo:3',
-      referrer: { documentUrl: 'https://linux.do/t/42' }
-    } as const;
-    const view = await render(
-      <TopicShareSheet
-        topic={{
-          ...topic,
-          source: 'linuxdo',
-          url: context.referrer.documentUrl,
-          contentHtml: `<a href="/entry"><picture><source type="image/svg+xml" srcset="${uri} 1x"><img alt="新封面" referrerpolicy="origin"></picture></a>`
-        }}
-        mediaContext={context}
-        onClose={jest.fn()}
-      />
+    const context = linuxDoContext('linuxdo:3');
+    const view = await renderLinuxDoPicture(
+      context,
+      `<a href="/entry"><picture><source type="image/svg+xml" srcset="${uri} 1x"><img alt="新封面" referrerpolicy="origin"></picture></a>`
     );
     expect(view.getByRole('alert')).toHaveTextContent(/有图片未能加载/);
     await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
@@ -659,7 +675,9 @@ describe('Topic body image sharing', () => {
       uri,
       expect.objectContaining({ Referer: 'https://linux.do/', 'X-WZ-Forum-Media-Identity': 'linuxdo:3' }),
       expect.any(Number),
-      expect.any(AbortSignal)
+      expect.any(AbortSignal),
+      'image',
+      undefined
     );
     expect(poster).toHaveBeenCalledTimes(1);
     expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual([uri, posterUri]);
@@ -675,10 +693,9 @@ describe('Topic body image sharing', () => {
   it('cancels every pending native decode when retrying and closing a multi-batch preview', async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof mockLoadImage>>>();
     mockLoadImage.mockReturnValue(pending.promise);
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: Array.from({ length: 5 }, (_, i) => '<img src="https://example.com/' + i + '.png">').join('')
-    });
+    const view = await renderShareHtml(
+      Array.from({ length: 5 }, (_, i) => '<img src="https://example.com/' + i + '.png">').join('')
+    );
     await act(async () => jest.advanceTimersByTime(30_000));
     expect(mockCancelImageLoad.mock.calls.flat()).toEqual(['1', '2', '3', '4']);
     await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
@@ -703,10 +720,9 @@ describe('Topic body image sharing', () => {
       );
       let next = 0;
       mockLoadImage.mockImplementation(() => pending[next++].promise);
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml: pending.map((_, i) => `<img alt="第${i}张" src="https://example.com/${i}.png">`).join('')
-      });
+      const view = await renderShareHtml(
+        pending.map((_, i) => `<img alt="第${i}张" src="https://example.com/${i}.png">`).join('')
+      );
       await layout(view);
       const display = async (i: number) => {
         await act(async () => {
@@ -745,13 +761,11 @@ describe('Topic body image sharing', () => {
     }));
     const cancelSvgRequest = installSvgRenderer(fetchSvgDocument, renderPoster);
     const show = (prefix: string) =>
-      renderShareSheet({
-        ...topic,
-        contentHtml: Array.from(
-          { length: 5 },
-          (_, i) => `<img alt="第${i}张" src="https://example.com/${prefix}-${i}.svg">`
-        ).join('')
-      });
+      renderShareHtml(
+        Array.from({ length: 5 }, (_, i) => `<img alt="第${i}张" src="https://example.com/${prefix}-${i}.svg">`).join(
+          ''
+        )
+      );
     try {
       const first = await show('old');
       expect(fetchSvgDocument).toHaveBeenCalledTimes(2);
@@ -833,7 +847,7 @@ describe('Topic body image sharing', () => {
           throw timeout;
         }
       );
-      const view = await renderShareSheet({ ...topic, contentHtml: `<img src="https://example.com/${code}.svg">` });
+      const view = await renderShareHtml(`<img src="https://example.com/${code}.svg">`);
       expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
       expect(mockLoadImage).not.toHaveBeenCalled();
     }
@@ -847,10 +861,9 @@ describe('Topic body image sharing', () => {
     );
     const cancel = installSvgRenderer(read, jest.fn());
     try {
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml: Array.from({ length: 5 }, (_, i) => `<img src="https://example.com/timeout-${i}.svg">`).join('')
-      });
+      const view = await renderShareHtml(
+        Array.from({ length: 5 }, (_, i) => `<img src="https://example.com/timeout-${i}.svg">`).join('')
+      );
       expect(read).toHaveBeenCalledTimes(2);
       await act(async () => slow.reject(Object.assign(new Error('timeout'), { code: 'svg_fetch_timeout' })));
       expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
@@ -865,7 +878,7 @@ describe('Topic body image sharing', () => {
   it('treats a native deadline as terminal without starting a second SVG or raster request', async () => {
     mockLoadImage.mockResolvedValueOnce(null);
     const recovery = jest.spyOn(compatibleImages, 'recoverCompatibleSvgArtifact');
-    const view = await renderShareSheet({ ...topic, contentHtml: '<img src="https://example.com/slow.png">' });
+    const view = await renderShareHtml('<img src="https://example.com/slow.png">');
     expect(view.getByRole('alert')).toHaveTextContent(/图片加载超时/);
     expect(mockLoadImage).toHaveBeenCalledTimes(1);
     expect(recovery).not.toHaveBeenCalled();
@@ -874,7 +887,7 @@ describe('Topic body image sharing', () => {
   it('releases a late decode exactly once when it arrives between timeout and retry', async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof mockLoadImage>>>();
     mockLoadImage.mockReturnValueOnce(pending.promise);
-    const view = await renderShareSheet({ ...topic, contentHtml: '<img src="https://example.com/late.png">' });
+    const view = await renderShareHtml('<img src="https://example.com/late.png">');
     await act(async () => jest.advanceTimersByTime(30_000));
     const release = jest.fn<() => void>();
     await actResolveAndWait(pending, () => pending.promise, {
@@ -976,10 +989,7 @@ describe('Topic body image sharing', () => {
   it.each(['failure', 'timeout'])(
     'reloads images after %s and ignores callbacks from the old attempt',
     async (failure) => {
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml: '<p>正文</p><img src="https://example.com/image.png" alt="正文图">'
-      });
+      const view = await renderShareHtml(bodyImage);
       await layout(view);
       const oldImage: ComponentProps<typeof Image> = view.getByLabelText('正文图').props;
       if (failure === 'failure') await fireEvent(view.getByLabelText('正文图'), 'error', { error: 'load failed' });
@@ -1013,10 +1023,9 @@ describe('Topic body image sharing', () => {
 
   it('keeps failures and timeouts terminal despite late display events until an explicit retry', async () => {
     const show = () =>
-      renderShareSheet({
-        ...topic,
-        contentHtml: '<img alt="甲图" src="https://example.com/a.png"><img alt="乙图" src="https://example.com/b.png">'
-      });
+      renderShareHtml(
+        '<img alt="甲图" src="https://example.com/a.png"><img alt="乙图" src="https://example.com/b.png">'
+      );
     const view = await show();
     await layout(view);
     await fireEvent(view.getByLabelText('甲图'), 'error', { error: 'native decode failed' });
@@ -1079,10 +1088,9 @@ describe('Topic body image sharing', () => {
 
   it('waits for redisplay after decoding restarts without unloading images already admitted', async () => {
     const names = ['图片一', '图片二', '图片三', '图片四', '图片五'];
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: names.map((name, index) => `<img src="https://example.com/${index}.png" alt="${name}">`).join('')
-    });
+    const view = await renderShareHtml(
+      names.map((name, index) => `<img src="https://example.com/${index}.png" alt="${name}">`).join('')
+    );
     await layout(view);
     expect(view.getByLabelText('图片五').props.source).toBeNull();
     for (const name of names) {
@@ -1106,12 +1114,10 @@ describe('Topic body image sharing', () => {
   });
 
   it('fits images within table cells and preserves small emoji dimensions', async () => {
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml:
-        '<table><tr><td><img src="https://example.com/table.png" alt="表格图"></td>' +
+    const view = await renderShareHtml(
+      '<table><tr><td><img src="https://example.com/table.png" alt="表格图"></td>' +
         '<td><img src="https://example.com/emoji.png" width="20" height="20" alt="表情图"></td></tr></table>'
-    });
+    );
     for (const name of ['表格图', '表情图']) {
       const container = view.getByLabelText(name).parent;
       if (!container) throw new Error('Image container missing');
@@ -1124,11 +1130,9 @@ describe('Topic body image sharing', () => {
   });
 
   it('keeps a table image mixed with text within the measured cell content width', async () => {
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml:
-        '<table><tr><td>前<img src="https://example.com/mixed.png" alt="混排图">后</td><td>另一列</td></tr></table>'
-    });
+    const view = await renderShareHtml(
+      '<table><tr><td>前<img src="https://example.com/mixed.png" alt="混排图">后</td><td>另一列</td></tr></table>'
+    );
     await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(96, 120));
     await fireEvent(view.getByLabelText('混排图'), 'load', { source: { width: 640, height: 480 } });
     expect(view.getByLabelText('混排图')).toHaveStyle({ width: 96, height: 72 });
@@ -1137,11 +1141,9 @@ describe('Topic body image sharing', () => {
   it.each(['before', 'after'] as const)(
     'fits a tall table image when the column is measured %s image load',
     async (order) => {
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml:
-          '<table><tr><td><img src="https://example.com/tall.png" alt="长图"></td><td>另一列</td></tr></table>'
-      });
+      const view = await renderShareHtml(
+        '<table><tr><td><img src="https://example.com/tall.png" alt="长图"></td><td>另一列</td></tr></table>'
+      );
       const measureColumn = () =>
         fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(64, 100));
 
@@ -1158,10 +1160,7 @@ describe('Topic body image sharing', () => {
   );
 
   it('scales an oversized projected image to a bounded height without cropping', async () => {
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: '<img src="https://example.com/tall.png" width="240" alt="超长图">'
-    });
+    const view = await renderShareHtml('<img src="https://example.com/tall.png" width="240" alt="超长图">');
     await fireEvent(view.getByLabelText('超长图'), 'load', { source: { width: 40, height: 4_000 } });
     await fireEvent(view.getByLabelText('超长图'), 'display');
     await layout(view, 12_000);
@@ -1176,7 +1175,6 @@ describe('Topic body image sharing', () => {
       jest.replaceProperty(Platform, 'OS', 'android');
       jest.spyOn(Platform, 'Version', 'get').mockReturnValue(35);
       jest.spyOn(PixelRatio, 'get').mockReturnValue(3);
-      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
       const view = await renderShareSheet();
       await layout(view, action === 'share' ? 10_000 : 1200);
       expectTexts(view, '主帖开头', '主帖结尾');
@@ -1202,14 +1200,9 @@ describe('Topic body image sharing', () => {
 
   it('cancels a long capture on close and releases a late result without sharing it', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
-    jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-    const pending = Promise.withResolvers<{ uri: string; width: number; height: number }>();
-    mockLongCapture.mockReturnValueOnce(pending.promise);
+    const pending = holdCapture();
     const view = await renderShareSheet();
-    await layout(view, 100_000);
-    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-    await settleFrames();
-    expect(mockLongCapture).toHaveBeenCalledTimes(1);
+    await startCapture(view, 100_000);
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
     await actResolveAndWait(pending, () => pending.promise, { uri: captureUri, width: 1080, height: 100_000 });
@@ -1219,19 +1212,8 @@ describe('Topic body image sharing', () => {
 
   it('invalidates a long capture if an image starts decoding again, even when it redisplays before capture returns', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
-    jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-    const pending = Promise.withResolvers<{ uri: string; width: number; height: number }>();
-    mockLongCapture.mockReturnValueOnce(pending.promise);
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: '<p>正文</p><img src="https://example.com/image.png" alt="正文图">'
-    });
-    await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 640, height: 480 } });
-    await fireEvent(view.getByLabelText('正文图'), 'display');
-    await layout(view, 100_000);
-    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-    await settleFrames();
-    expect(mockLongCapture).toHaveBeenCalledTimes(1);
+    const pending = holdCapture();
+    const view = await startImageCapture();
     await fireEvent(view.getByLabelText('正文图'), 'loadStart');
     expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
     await fireEvent(view.getByLabelText('正文图'), 'display');
@@ -1243,21 +1225,11 @@ describe('Topic body image sharing', () => {
 
   it('discards a pending capture when an image reloads and preserves an image already shared', async () => {
     jest.replaceProperty(Platform, 'OS', 'android');
-    jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
     const pending = Promise.withResolvers<void>();
     mockLongCapture.mockReturnValueOnce(
       pending.promise.then(() => ({ uri: captureUri, width: 1080, height: 100_000 }))
     );
-    const view = await renderShareSheet({
-      ...topic,
-      contentHtml: '<p>正文</p><img src="https://example.com/image.png" alt="正文图">'
-    });
-    await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 640, height: 480 } });
-    await fireEvent(view.getByLabelText('正文图'), 'display');
-    await layout(view, 100_000);
-    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-    await settleFrames();
-    expect(mockLongCapture).toHaveBeenCalledTimes(1);
+    const view = await startImageCapture();
     const image: ComponentProps<typeof Image> = view.getByLabelText('正文图').props;
     await act(() => {
       image.onLoadStart?.();
@@ -1287,7 +1259,6 @@ describe('Topic body image sharing', () => {
     'shows a %s capture failure and lets the user retry successfully',
     async (mode) => {
       jest.replaceProperty(Platform, 'OS', 'android');
-      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
       if (mode === 'unsupported') mockLongCaptureAvailable = false;
       else mockLongCapture.mockRejectedValueOnce(new Error('capture unavailable'));
       const view = await renderShareSheet();
@@ -1313,9 +1284,7 @@ describe('Topic body image sharing', () => {
     'does not share a late capture after %s',
     async (action) => {
       jest.replaceProperty(Platform, 'OS', 'android');
-      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-      const pendingCapture = Promise.withResolvers<{ uri: string; width: number; height: number }>();
-      mockLongCapture.mockReturnValueOnce(pendingCapture.promise);
+      const pendingCapture = holdCapture();
       const onClose = jest.fn();
       const onBack = jest.fn();
       const view = await render(
@@ -1326,10 +1295,7 @@ describe('Topic body image sharing', () => {
           onBack={action === 'close button' || action === 'Android back to options' ? onBack : undefined}
         />
       );
-      await layout(view);
-      await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-      await settleFrames();
-      expect(mockLongCapture).toHaveBeenCalledTimes(1);
+      await startCapture(view);
       if (action === 'close button') await fireEvent.press(view.getByRole('button', { name: '关闭' }));
       else if (action === 'Android back' || action === 'Android back to options') {
         const [modal] = view.container.queryAll(({ props }) => typeof props.onRequestClose === 'function');

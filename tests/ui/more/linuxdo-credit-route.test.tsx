@@ -11,7 +11,6 @@ import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
 import type { LinuxDoCreditGateway } from '@/features/more/useLinuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import {
   createLoggedInSession,
@@ -45,7 +44,7 @@ function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['l
       total: 0,
       nextPage: null
     });
-  const gateway: LinuxDoCreditGateway = {
+  const gateway = {
     getReadPlan: authenticatedReadPlan(),
     getLinuxDoCreditAccount,
     getLinuxDoCreditTransactions
@@ -56,7 +55,6 @@ function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['l
       enabledSessionSources,
       read: {
         gateway,
-        sessionEpochs: initialForumSessionEpochs,
         sessions: projectTestAccountSessions(
           createSiteSessionStates({
             linuxdo: createLoggedInSession('linuxdo', {
@@ -100,10 +98,7 @@ async function openRoute() {
         ref={navigation}
         initialState={{
           index: 1,
-          routes: [
-            { name: 'MainTabs' },
-            { name: 'LinuxDoCredit', params: { identityKey: 'linuxdo:42', userId: '42', username: 'reader' } }
-          ]
+          routes: [{ name: 'MainTabs' }, { name: 'LinuxDoCredit', params: { userId: '42' } }]
         }}
       >
         <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
@@ -180,9 +175,7 @@ describe('LDC route access gates', () => {
         refetchType: 'none'
       });
     expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(1);
-    await act(async () =>
-      navigation.navigate('LinuxDoCredit', { identityKey: 'linuxdo:42', userId: '42', username: 'reader' })
-    );
+    await act(async () => navigation.navigate('LinuxDoCredit', { userId: '42' }));
     await waitFor(() => expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(gateway.getLinuxDoCreditTransactions).toHaveBeenCalledTimes(2));
   });

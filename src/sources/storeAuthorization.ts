@@ -1,3 +1,5 @@
+import type { UserIdentity } from '@/domain/forum/models';
+import { accountUserIdentityKey } from '@/domain/session/siteSessionState';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import {
@@ -36,8 +38,8 @@ export type StoreAuthorizationOptions = {
   fetcher: Fetcher;
   gateway: Pick<ReadGateway, 'getLinuxDoForumIdentity' | 'getLinuxDoCreditAccount'>;
   runtime: () => SessionRuntimeSnapshot;
-  pendingHandoff?: () => Promise<unknown> | undefined;
-  currentUser: () => { id: string; username: string } | undefined;
+  pendingHandoff: () => Promise<unknown> | undefined;
+  currentUser: () => Pick<UserIdentity, 'source' | 'id' | 'username'> | undefined;
   present: (document: StoreDocument, signal: AbortSignal, onMounted?: () => void) => Promise<string | null>;
   dismiss: () => void;
 };
@@ -53,10 +55,10 @@ export function createStoreAuthorization(options: () => StoreAuthorizationOption
   const ownerIsCurrent = (owner: Owner) => {
     const current = options().runtime();
     return (
-      current.sourceEnabled !== false &&
+      current.sourceEnabled === true &&
       current.authenticated &&
       current.identityTrust === 'confirmed' &&
-      !current.authSurfaceOpen &&
+      !current.sessionTransitionPending &&
       current.sessionEpoch === owner.sessionEpoch &&
       current.identityKey === owner.identityKey
     );
@@ -64,7 +66,7 @@ export function createStoreAuthorization(options: () => StoreAuthorizationOption
 
   async function authorize(mode: 'connect' | 'restore', signal: AbortSignal) {
     if (signal.aborted) throw new RequestCanceledError();
-    const handoff = mode === 'restore' && options().pendingHandoff?.();
+    const handoff = mode === 'restore' && options().pendingHandoff();
     if (handoff) {
       const { identityKey, sessionEpoch } = options().runtime();
       await withAbortableTimeout(handoff, { signal });
@@ -77,11 +79,17 @@ export function createStoreAuthorization(options: () => StoreAuthorizationOption
       throw new StoreAccessError('正在连接 LD 士多，请稍候');
     const user = currentUser();
     const { identityKey, sessionEpoch } = runtime();
-    if (!user || !user.id || !user.username || identityKey !== 'linuxdo:' + user.id) {
+    const userId = user?.id.trim();
+    if (
+      user?.source !== 'linuxdo' ||
+      !userId ||
+      !user.username ||
+      identityKey !== accountUserIdentityKey('linuxdo', userId)
+    ) {
       if (mode === 'restore') return null;
       throw new StoreAccessError('请先登录 L 站，再连接 LD 士多');
     }
-    const owner = { identityKey, sessionEpoch, userId: user.id, username: user.username };
+    const owner = { identityKey, sessionEpoch, userId, username: user.username };
     if (!ownerIsCurrent(owner)) throw new StoreAccessError('请先确认当前 L 站登录状态');
     retire();
     const pending = { phase: 'connecting', owner, signal } as const;

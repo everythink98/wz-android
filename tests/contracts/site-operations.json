@@ -1,0 +1,240 @@
+[
+  {
+    "site": "yaohuo",
+    "operation": "主题回复、楼层回复",
+    "access": "write",
+    "capabilityIds": ["WRITE-01"],
+    "owners": ["src/sources/yaohuo/actionClient.ts", "src/sources/yaohuo/actionRequest.ts"],
+    "tests": ["src/sources/yaohuo/actionClient.test.ts", "src/sources/yaohuo/actionRequest.test.ts"],
+    "check": "先区分 book_view 和 book_re。楼层还要核对回复目标。登录有效时的 403 CSRFERR 先查新表单下发的临时会话是否随提交发送，分别复现首次进入与已有会话。",
+    "terms": ["评论", "快速回复", "临时会话"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "私信发送",
+    "access": "write",
+    "capabilityIds": ["NOTIFY-02"],
+    "owners": ["src/sources/yaohuo/actionClient.ts", "src/sources/yaohuo/notifications.ts"],
+    "tests": ["src/sources/yaohuo/actionClient.test.ts", "src/sources/yaohuo/notifications.test.ts"],
+    "check": "先查表单下发的临时会话。403 CSRFERR 与登录失效分开，发送结果不明确时只核对聊天记录。",
+    "terms": ["消息", "聊天"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "聊天记录翻页",
+    "access": "read",
+    "capabilityIds": ["NOTIFY-02"],
+    "owners": ["src/sources/yaohuo/notifications.ts"],
+    "tests": ["src/sources/yaohuo/notifications.test.ts"],
+    "check": "核对首次请求后临时会话的连续性，缺失会触发 403。标记已读和发送须另外授权。",
+    "terms": ["私信", "分页"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "结束、删除主帖",
+    "access": "write",
+    "capabilityIds": ["WRITE-02"],
+    "owners": ["src/sources/yaohuo/topicManagement.ts"],
+    "tests": ["src/sources/yaohuo/topicManagement.test.ts"],
+    "check": "管理链接首次 GET 即可能写入。核对本人、帖子、版块和目标链接，禁止用 GET 探测。",
+    "terms": ["删帖", "结帖"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "修改主帖",
+    "access": "write",
+    "capabilityIds": ["WRITE-02"],
+    "owners": ["src/sources/yaohuo/topicEditing.ts"],
+    "tests": ["src/sources/yaohuo/topicEditing.test.ts"],
+    "check": "密码由本人输入。验证跳转后要等 Cookie 交接完成，再读取原目标。不得猜测版块。",
+    "terms": ["编辑", "密码"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "发帖、悬赏",
+    "access": "write",
+    "capabilityIds": ["WRITE-07"],
+    "owners": ["src/sources/yaohuo/topicCreation.ts", "src/sources/yaohuo/topicForm.ts"],
+    "tests": ["src/sources/yaohuo/topicCreation.test.ts"],
+    "check": "写入版块与浏览分类不同。核对当前表单、分类与费用，不能回退到茶馆。",
+    "terms": ["新建主题"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "删除楼层",
+    "access": "write",
+    "capabilityIds": ["WRITE-02"],
+    "owners": ["src/sources/yaohuo/actionClient.ts", "src/sources/yaohuo/actionRequest.ts"],
+    "tests": ["src/sources/yaohuo/actionClient.test.ts", "src/sources/yaohuo/actionRequest.test.ts"],
+    "check": "核对自己的楼层、原站费用和删除回执。原主题管理链接不能替代楼层表单。",
+    "terms": ["删除回复"]
+  },
+  {
+    "site": "yaohuo",
+    "operation": "图片与附件上传",
+    "access": "write",
+    "capabilityIds": ["WRITE-04"],
+    "owners": ["src/sources/yaohuo/imageUpload.ts", "src/sources/yaohuo/replyFiles.ts"],
+    "tests": ["src/sources/yaohuo/imageUpload.test.ts"],
+    "check": "分开发帖和回复附件的表单。外站图床需要单独判断，结果未知先核对。",
+    "terms": []
+  },
+  {
+    "site": "yaohuo",
+    "operation": "主题、楼层与评论视频解析",
+    "access": "read",
+    "capabilityIds": ["TOPIC-01", "TOPIC-02", "TOPIC-03"],
+    "owners": ["src/sources/yaohuo/reader.ts", "src/sources/yaohuo/topicParser.ts"],
+    "tests": ["src/sources/yaohuo/reader.test.ts"],
+    "check": "先确认原楼层及视频来源，区分解析缺失、触摸拦截与播放器错误。",
+    "terms": ["播放"]
+  },
+  {
+    "site": "nodeseek",
+    "operation": "账号、网页验证与读取恢复",
+    "access": "read",
+    "capabilityIds": ["ACCOUNT-01", "ACCOUNT-02", "TOPIC-01"],
+    "owners": [
+      "src/sources/nodeseek/reader.ts",
+      "src/sources/nodeseek/accountStatus.ts",
+      "src/sources/nodeseek/browserFallback.ts"
+    ],
+    "tests": ["src/sources/nodeseek/reader.test.ts"],
+    "check": "区分 security、Cloudflare 挑战和普通 403。公开页可读不表示登录成功，核对权威身份和原操作。",
+    "terms": ["登录", "验证恢复", "cf"]
+  },
+  {
+    "site": "nodeseek",
+    "operation": "列表分页",
+    "access": "read",
+    "capabilityIds": ["FEED-04"],
+    "owners": ["src/sources/nodeseek/reader.ts", "src/sources/nodeseek/feedParser.ts"],
+    "tests": ["src/sources/nodeseek/reader.test.ts", "src/sources/nodeseek/feedParser.test.ts"],
+    "check": "原站按 /page-N 翻页，核对整页与本地切片位置，单改 pageSize 不会翻页。",
+    "terms": ["首页"]
+  },
+  {
+    "site": "nodeseek",
+    "operation": "通知快照",
+    "access": "read",
+    "capabilityIds": ["NOTIFY-01"],
+    "owners": ["src/sources/nodeseek/notifications.ts"],
+    "tests": ["src/sources/nodeseek/notifications.test.ts"],
+    "check": "通知是完整快照。读取与标记已读分开核对。",
+    "terms": ["消息"]
+  },
+  {
+    "site": "nodeseek",
+    "operation": "投票",
+    "access": "write",
+    "capabilityIds": ["WRITE-03"],
+    "owners": ["src/sources/nodeseek/polls.ts", "src/sources/nodeseek/actionClient.ts"],
+    "tests": ["src/sources/nodeseek/polls.test.ts", "src/sources/nodeseek/actionClient.test.ts"],
+    "check": "403 按实际响应单独定位。不要把登录验证和投票拒绝混在一起。",
+    "terms": []
+  },
+  {
+    "site": "nodeseek",
+    "operation": "发帖与编辑",
+    "access": "write",
+    "capabilityIds": ["WRITE-07", "WRITE-02"],
+    "owners": ["src/sources/nodeseek/topicCreation.ts", "src/sources/nodeseek/topicEditing.ts"],
+    "tests": ["src/sources/nodeseek/topicCreation.test.ts", "src/sources/nodeseek/topicEditing.test.ts"],
+    "check": "区分发布与修改，先核对当前作者、目标和回执。",
+    "terms": []
+  },
+  {
+    "site": "linuxdo",
+    "operation": "网页验证与登录初始化",
+    "access": "read",
+    "capabilityIds": ["ACCOUNT-01", "ACCOUNT-02"],
+    "owners": [
+      "src/sources/linuxdo/session.ts",
+      "src/sources/linuxdo/browserFallback.ts",
+      "src/platform/network/linuxDoLoginInitialization.ts"
+    ],
+    "tests": ["src/sources/linuxdo/session.test.ts", "src/platform/network/linuxDoLoginInitialization.test.ts"],
+    "check": "403 先区分挑战页和业务拒绝。核对初始化、账号、会话代次与原页面，只有仍有效的读取可恢复。",
+    "terms": ["Cloudflare", "CF", "验证恢复"]
+  },
+  {
+    "site": "linuxdo",
+    "operation": "等级与 Connect",
+    "access": "read",
+    "capabilityIds": ["ACCOUNT-02", "ACCOUNT-04"],
+    "owners": ["src/sources/linuxdo/level.ts", "src/sources/linuxdo/connectLevel.ts"],
+    "tests": ["src/sources/linuxdo/level.test.ts"],
+    "check": "区分 Connect 和主站挑战，只恢复原等级读取。",
+    "terms": []
+  },
+  {
+    "site": "linuxdo",
+    "operation": "阅读统计与阅读进度",
+    "access": "write",
+    "capabilityIds": ["TOPIC-01", "ACCOUNT-02"],
+    "owners": ["src/sources/linuxdo/reading.ts", "src/platform/query/discourseReadingRuntime.ts"],
+    "tests": ["src/sources/linuxdo/reading.test.ts", "src/platform/query/discourseReadingRuntime.test.ts"],
+    "check": "区分读取进度与登记阅读。核对批次、账号、过期状态与帖子序号，禁止把登记当成普通查询。",
+    "terms": ["timings", "阅读恢复", "阅读记录"]
+  },
+  {
+    "site": "linuxdo",
+    "operation": "私信已读",
+    "access": "write",
+    "capabilityIds": ["NOTIFY-01", "NOTIFY-02"],
+    "owners": ["src/sources/discourseNotifications.ts", "src/sources/notificationGateway.ts"],
+    "tests": ["src/sources/discourseNotifications.test.ts", "src/sources/notificationGateway.test.ts"],
+    "check": "按 post_number 核对 /topics/timings。公告确认和通知已读是不同操作。",
+    "terms": ["消息"]
+  },
+  {
+    "site": "linuxdo",
+    "operation": "新帖横幅",
+    "access": "read",
+    "capabilityIds": ["FEED-02", "FEED-04"],
+    "owners": ["src/sources/linuxdo/newTopics.ts", "src/sources/linuxdo/reader.ts"],
+    "tests": ["src/sources/linuxdo/newTopics.test.ts", "src/sources/linuxdo/reader.test.ts"],
+    "check": "订阅事件提供候选，实际可见性由当前身份和分类下的查询确认。翻页不能解除订阅阻断。",
+    "terms": ["首页", "刷新"]
+  },
+  {
+    "site": "linuxdo",
+    "operation": "图片上传",
+    "access": "write",
+    "capabilityIds": ["WRITE-04"],
+    "owners": ["src/sources/linuxdo/imageUpload.ts"],
+    "tests": ["src/sources/linuxdo/imageUpload.test.ts"],
+    "check": "核对当前会话 /latest 预载设置中的图片限制与允许扩展，不能沿用实测当天的数值。",
+    "terms": ["附件"]
+  },
+  {
+    "site": "linuxdo",
+    "operation": "士多订单与支付核对",
+    "access": "write",
+    "capabilityIds": ["STORE-04", "STORE-05"],
+    "owners": ["src/sources/linuxdo/storeOrders.ts", "src/sources/linuxdo/storeRequest.ts"],
+    "tests": ["src/sources/linuxdo/storeOrders.test.ts", "src/sources/linuxdo/storeRequest.test.ts"],
+    "check": "核对订单、金额和当前授权身份。提交与核对各自判断，支付凭据由本人操作。",
+    "terms": []
+  },
+  {
+    "site": "v2ex",
+    "operation": "SOV2EX 搜索",
+    "access": "read",
+    "capabilityIds": ["SEARCH-01", "SEARCH-02", "SEARCH-04"],
+    "owners": ["src/sources/v2ex/search.ts", "src/sources/v2ex/reader.ts"],
+    "tests": ["src/sources/v2ex/reader.test.ts"],
+    "check": "公开只读，搜索交给 SOV2EX。timed_out 时保留命中并提供同页重试，深度上限 1000。",
+    "terms": ["超时", "分页"]
+  },
+  {
+    "site": "v2ex",
+    "operation": "用户主页与回复定位",
+    "access": "read",
+    "capabilityIds": ["USER-01", "TOPIC-03"],
+    "owners": ["src/sources/v2ex/reader.ts", "src/sources/v2ex/protocol.ts"],
+    "tests": ["src/sources/v2ex/reader.test.ts"],
+    "check": "公开只读。#replyN 表示总回复数，按 #r_<id> 查找回复。",
+    "terms": ["楼层", "深链"]
+  }
+]

@@ -133,7 +133,7 @@ export function useSessionController({
   notify,
   onSiteSessionEvent
 }: {
-  refreshAnonymousUserAgent?: (source: SessionSite, isCurrent: () => boolean) => Promise<void>;
+  refreshAnonymousUserAgent: (source: SessionSite, isCurrent: () => boolean) => Promise<void>;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   defaultFetcher: Fetcher;
@@ -142,7 +142,7 @@ export function useSessionController({
   nodeSeekBrowserWebViewRef: WebViewStopRef;
   nodeSeekRecoveryThreshold: number;
   notify: (message: string) => void;
-  onSiteSessionEvent?: (event: ScopedSiteSessionEvent) => void;
+  onSiteSessionEvent: (event: ScopedSiteSessionEvent) => boolean;
 }) {
   const browserFetchIds = useRef({ nodeseek: 0, linuxdo: 0 });
   const [nodeSeekBrowserFetchRequest, setNodeSeekBrowserFetchRequest] = useState<BrowserFetchRequestView | null>(null);
@@ -242,27 +242,27 @@ export function useSessionController({
         source: event.site,
         eventType: event.type
       });
-      onSiteSessionEvent?.(event);
-      markDiagnosticStage(trace, 'apply', {
+      const applied = onSiteSessionEvent(event);
+      finishDiagnosticTrace(trace, applied ? 'success' : 'stale', {
         source: event.site,
         eventType: event.type,
-        state: 'published'
+        ...(applied ? { state: 'applied' as const } : { reason: 'stale' as const })
       });
-      finishDiagnosticTrace(trace, 'success', { source: event.site, state: 'published' });
+      return applied;
     },
     [onSiteSessionEvent]
   );
 
   const updateNodeSeekSession = useCallback(
     (event: SiteSessionEvent) => {
-      dispatchSiteSessionEvent({ ...event, site: 'nodeseek' });
+      return dispatchSiteSessionEvent({ ...event, site: 'nodeseek' });
     },
     [dispatchSiteSessionEvent]
   );
 
   const updateLinuxDoSession = useCallback(
     (event: SiteSessionEvent) => {
-      dispatchSiteSessionEvent({ ...event, site: 'linuxdo' });
+      return dispatchSiteSessionEvent({ ...event, site: 'linuxdo' });
     },
     [dispatchSiteSessionEvent]
   );
@@ -313,7 +313,7 @@ export function useSessionController({
         if (!data.url || !isBrowserReadPair('nodeseek', data.url, current.url))
           throw new Error('NodeSeek 页面跳转到外部地址，已停止读取');
         if (!isCredentialWriteCurrent(credentialGates.nodeseek, current.credentialGeneration))
-          throw new Error('请求已取消');
+          throw new RequestCanceledError();
         if (data.error) throw new Error(data.error);
         const userAgent = sanitizeWebViewUserAgent(data.userAgent);
         if (userAgent) commitNodeSeekWebViewUserAgent(userAgent);
@@ -394,7 +394,7 @@ export function useSessionController({
         if (!data.url || !isBrowserReadPair('linuxdo', data.url, current.url))
           throw new Error('linux.do 页面跳转到外部地址，已停止读取');
         if (!isCredentialWriteCurrent(credentialGates.linuxdo, current.credentialGeneration))
-          throw new Error('请求已取消');
+          throw new RequestCanceledError();
         if (data.error)
           throw data.failureReason
             ? new LinuxDoHiddenBrowserFailureError(data.failureReason, data.error)
@@ -450,7 +450,7 @@ export function useSessionController({
   );
 
   const clearManagedLoginState = useCallback(
-    async (source: SessionSite, isAccountCurrent: () => boolean = () => true) => {
+    async (source: SessionSite, isAccountCurrent: () => boolean) => {
       const trace = beginDiagnosticTrace('credential', 'clear', { source });
       const gate = credentialGates[source];
       const sessionEpoch = forumSessionEpochsRef.current[source];
@@ -474,11 +474,11 @@ export function useSessionController({
         const legacyKeys = legacyCookieSnapshotKeys(source);
         const [cleanup] = await Promise.all([
           Promise.allSettled(legacyKeys.map((key) => SecureStore.deleteItemAsync(key))),
-          refreshAnonymousUserAgent?.(source, isCurrent)
+          refreshAnonymousUserAgent(source, isCurrent)
         ]);
         if (!isCurrent()) return finishStale();
         const legacyCleanupFailed = cleanup.some((result) => result.status === 'rejected');
-        dispatchSiteSessionEvent({ type: 'cleared', site: source });
+        if (!dispatchSiteSessionEvent({ type: 'cleared', site: source })) return finishStale();
         finishDiagnosticTrace(trace, legacyCleanupFailed ? 'partial' : 'success', {
           source,
           ...(legacyCleanupFailed ? { reason: 'storage_error' } : {})

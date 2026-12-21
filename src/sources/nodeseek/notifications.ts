@@ -219,6 +219,13 @@ function notificationKind(group: NodeSeekGroup, row: Record<string, unknown>) {
   return explicitKinds[explicit.toLowerCase().replace(/_/g, '-')] || 'other';
 }
 
+function privateMessageUnread(row: Record<string, unknown>, senderId: string, ownUserId: string) {
+  if (!senderId) return undefined;
+  if (senderId === ownUserId) return false;
+  const viewed = bool(row, 'viewed', 'is_read', 'read');
+  return viewed === undefined ? undefined : !viewed;
+}
+
 function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, ownUserId: string) {
   const rawId = text(row, 'id');
   const postId = text(row, 'post_id', 'postId', 'discussion_id');
@@ -258,6 +265,10 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
       : text(row, 'post_title', 'discussion_title', 'title') || (group === 'at-me' ? '提到了你' : '回复了你');
   const floor = positiveInteger(floorValue);
   if ((group === 'message' && !actorId) || (group !== 'message' && !postId)) return null;
+  const unread =
+    group === 'message'
+      ? privateMessageUnread(row, senderId, ownUserId)
+      : !(bool(row, 'viewed', 'is_read', 'read') ?? false);
   const target =
     group === 'message'
       ? ({ type: 'private-conversation', conversationId: actorId } as const)
@@ -285,10 +296,8 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
     ...(preview ? { preview } : {}),
     createdAt,
     ...(!createdAt && createdValue ? { displayTime: createdValue } : {}),
-    unread:
-      group === 'message'
-        ? Boolean(senderId && senderId !== ownUserId && !(bool(row, 'viewed', 'is_read', 'read') ?? false))
-        : !(bool(row, 'viewed', 'is_read', 'read') ?? false),
+    unread: unread === true,
+    ...(unread === undefined && { readStatusUnknown: true as const }),
     target,
     remoteGroup: group,
     ...(rawId ? { remoteReadId: rawId } : {})
@@ -355,7 +364,7 @@ export const nodeSeekNotificationAdapter = {
     const quality = notificationPageQuality(
       results.reduce((count, result) => count + result.candidateCount, 0),
       parsedItems.length,
-      fallbackCounts.size > 0
+      fallbackCounts.size > 0 || parsedItems.some((item) => item.readStatusUnknown)
     );
     return mergeSourceDiagnosticSummaries(
       { items, cursor: null, hasMore: false, quality },
@@ -415,21 +424,27 @@ export const nodeSeekNotificationAdapter = {
               ...(isMarkdown ? { contentHtml: nodeSeekMarkdownToHtml(content) } : { contentText: content }),
               createdAt: toIsoString(createdValue) || null,
               mine: senderId === options.userId,
-              unread: !(bool(row, 'viewed', 'is_read', 'read') ?? true),
+              unread: privateMessageUnread(row, senderId, options.userId),
               senderId
             }
           ];
         }),
         'oldest'
       );
+      const unreadMessageIds: string[] = [];
+      const unknownReadMessageIds: string[] = [];
+      for (const message of messages) {
+        if (message.senderId !== conversationId || message.unread === false) continue;
+        if (message.unread && /^\d+$/.test(message.id)) unreadMessageIds.push(message.id);
+        else unknownReadMessageIds.push(message.id);
+      }
       return {
         notification: item,
         title: item.actor.name,
         messages: messages.map(({ unread: _unread, senderId: _senderId, ...message }) => message),
         reply: { format: 'markdown' },
-        unreadMessageIds: messages
-          .filter((message) => message.unread && message.senderId === conversationId && /^\d+$/.test(message.id))
-          .map((message) => message.id)
+        unreadMessageIds,
+        ...(unknownReadMessageIds.length && { unknownReadMessageIds })
       };
     }
     if (item.target.type !== 'topic' && item.target.type !== 'topic-post') {
@@ -536,8 +551,8 @@ export const nodeSeekNotificationAdapter = {
     });
     const receipt = nodeSeekReplyReceipt(data);
     if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
-    if (receipt.kind !== 'confirmed') return { confirmed: false, message: 'NodeSeek 未确认私信已发送' };
-    return { confirmed: true, ...(receipt.message ? { message: receipt.message } : {}) };
+    if (receipt.kind !== 'confirmed') return { kind: 'unconfirmed', message: 'NodeSeek 未确认私信已发送' };
+    return { kind: 'confirmed', ...(receipt.message ? { message: receipt.message } : {}) };
   },
 
   async markAllRead(options: NotificationAdapterAccess): Promise<NotificationMarkResult> {

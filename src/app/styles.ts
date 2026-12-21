@@ -1,5 +1,5 @@
 import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
-import { absoluteTop, centered, topDivider } from '@/ui/theme/layout';
+import { absoluteTop, centered } from '@/ui/theme/layout';
 import { READER_APP_FONT_FAMILY, readerRadii, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
 
 export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_APP_FONT_FAMILY, uiFontScale = 1) {
@@ -37,13 +37,9 @@ export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_
     nav: {
       height: 'auto',
       flexDirection: 'row' as const,
-      ...topDivider(theme),
-      backgroundColor: theme.surface,
+      borderTopWidth: StyleSheet.hairlineWidth,
       elevation: 0,
-      paddingHorizontal: 10,
-      paddingTop: 4
-    },
-    navOverlay: {
+      paddingTop: 4,
       position: 'absolute',
       backgroundColor: 'transparent',
       borderTopColor: theme.dark ? '#2B2D30' : '#ECEEF0'

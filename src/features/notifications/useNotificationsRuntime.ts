@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import { confirmedAccountIdentityKey, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { NotificationSessionAccess, RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { Fetcher } from '@/platform/network/request';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { appQueryClient, forumQueryKeys, notificationQueries } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { createNotificationReadBlocks, notificationReadAction } from './notificationReadBlocks';
@@ -16,6 +16,7 @@ import {
   confirmDisabledNotificationDismissal,
   defaultNotificationState,
   loadNotificationState,
+  notificationBackgroundRegistration,
   notificationDeliveryAllowed,
   readNotificationDeliveryScope,
   markAndroidNotificationPermissionRequestStarted,
@@ -101,9 +102,8 @@ async function settleAndroidPermissionRequest(request: AndroidPermissionRequest,
 
 function notificationIdentity(source: NotificationSource, sessions: SiteSessionViewModels, state: NotificationState) {
   const session = sessions[source];
-  if (session.identityTrust === 'unknown') return state.sources[source].identityKey;
-  const userId = String(session.currentUser?.id || '').trim();
-  return session.isLoggedIn && session.identityTrust === 'confirmed' && userId ? `${source}:${userId}` : undefined;
+  if (session.identityTrust === 'unknown' || session.loggingOut) return state.sources[source].identityKey;
+  return confirmedAccountIdentityKey(session);
 }
 
 // Keep lifecycle effects stable when a render recreates the same ordered selection.
@@ -122,23 +122,11 @@ function sourceStateAfterRead(saved: SourceState, before: SourceState, local: So
   return savedGeneration > localGeneration || (savedGeneration === localGeneration && before === local) ? saved : local;
 }
 
-function eligibleBackgroundSources(state: NotificationState, deliveryIdentities: NotificationIdentities) {
-  return notificationSources.filter((source) => {
-    const identity = deliveryIdentities[source];
-    return identity && state.sources[source].intentEnabled && state.sources[source].identityKey === identity;
-  });
-}
-
-function notificationQueryIdentity(queryKey: readonly unknown[]) {
-  const scope = queryKey[4];
-  return scope && typeof scope === 'object' && 'identityKey' in scope ? scope.identityKey : undefined;
-}
-
 export function useNotificationsRuntime({
   appActive,
-  contentSourcesReady,
-  enabledNotificationSources,
-  committedNotificationSources,
+  hasCommittedSourceSettings,
+  visibleNotificationSources,
+  persistedNotificationAccess,
   fetcher,
   getLinuxDoUserAgent,
   getNodeSeekUserAgent,
@@ -151,9 +139,9 @@ export function useNotificationsRuntime({
   sessions
 }: {
   appActive: boolean;
-  contentSourcesReady: boolean;
-  enabledNotificationSources: readonly NotificationSource[];
-  committedNotificationSources?: {
+  hasCommittedSourceSettings: boolean;
+  visibleNotificationSources: readonly NotificationSource[];
+  persistedNotificationAccess: {
     enabled: readonly NotificationSource[];
     disableCounts: Partial<Record<NotificationSource, number>>;
   };
@@ -168,41 +156,66 @@ export function useNotificationsRuntime({
   sessionEpochs: ForumSessionEpochs;
   sessions: SiteSessionViewModels;
 }) {
-  const { key: committedSourceOrder, sources: committedSources } = useOrderedSources(
-    committedNotificationSources?.enabled ?? enabledNotificationSources
+  const [bootstrap] = useState(createNotificationBootstrap);
+  const { storage, permission } = useSyncExternalStore(bootstrap.subscribe, bootstrap.getSnapshot);
+  const ready = storage === 'restored';
+  const runtimeReady = ready && hasCommittedSourceSettings;
+  const { disableCounts } = persistedNotificationAccess;
+  const { sources: committedSources } = useOrderedSources(
+    hasCommittedSourceSettings
+      ? notificationSources.filter((source) => persistedNotificationAccess.enabled.includes(source))
+      : []
   );
-  const disableCounts = committedNotificationSources?.disableCounts;
-  const previousDisableCounts = useRef(disableCounts);
-  const { sources: enabledSources } = useOrderedSources(enabledNotificationSources);
-  const { key: enabledSourcesKey, sources: enabledNetworkSources } = useOrderedSources(
-    notificationSources.filter((source) => enabledSources.includes(source) && committedSources.includes(source))
+  // A settings preview changes the foreground surface. Only committed changes revoke a saved registration.
+  const { sources: visibleSources } = useOrderedSources(hasCommittedSourceSettings ? visibleNotificationSources : []);
+  const { key: foregroundSourcesKey, sources: foregroundSources } = useOrderedSources(
+    committedSources.filter((source) => visibleSources.includes(source))
   );
-  const enabledSourcesRef = useRef<readonly NotificationSource[]>(enabledSources);
-  const contentSourcesReadyRef = useRef(contentSourcesReady);
-  const runtimeReadyRef = useRef(false);
   const previousAppActiveRef = useRef(appActive);
-  const committedSourcesRef = useRef<readonly NotificationSource[]>(notificationSources);
-  const contentPreferenceChangedRef = useRef(false);
   const sourceLifecycleSnapshot = useSyncExternalStore(
     notificationSourceLifecycles.subscribe,
     notificationSourceLifecycles.getSnapshot
   );
   const [loadedLifecycles, setLoadedLifecycles] = useState(notificationSourceLifecycles.getSnapshot);
-  const loadedLifecyclesRef = useCommittedRef(loadedLifecycles);
-  const mountedRef = useRef(true);
-  const [runtimeOwner] = useState(() => Symbol('notifications-runtime'));
-  const ownsRuntime = useCallback(
-    () => mountedRef.current && activeNotificationsRuntimeOwner === runtimeOwner,
-    [runtimeOwner]
+  const accessRef = useRef({
+    runtimeReady: false,
+    hasCommittedSourceSettings: false,
+    committedSources,
+    foregroundSources,
+    disableCounts,
+    loadedLifecycles,
+    identitySignature: ''
+  });
+  const { sources: availableSources } = useOrderedSources(
+    runtimeReady
+      ? committedSources.filter((source) =>
+          notificationSourceCleanupSettled(sourceLifecycleSnapshot, loadedLifecycles, source)
+        )
+      : []
   );
+  const { sources: operationalSources } = useOrderedSources(
+    availableSources.filter((source) => visibleSources.includes(source))
+  );
+  const [runtimeOwner] = useState(() => Symbol('notifications-runtime'));
+  const ownsRuntime = useCallback(() => activeNotificationsRuntimeOwner === runtimeOwner, [runtimeOwner]);
   useLayoutEffect(() => {
-    mountedRef.current = true;
     activeNotificationsRuntimeOwner = runtimeOwner;
     return () => {
-      mountedRef.current = false;
       if (activeNotificationsRuntimeOwner === runtimeOwner) activeNotificationsRuntimeOwner = null;
     };
   }, [runtimeOwner]);
+  const sourceIsOperational = useCallback(
+    (source: NotificationSource) => {
+      const access = accessRef.current;
+      return (
+        ownsRuntime() &&
+        access.runtimeReady &&
+        access.foregroundSources.includes(source) &&
+        notificationSourceCleanupSettled(notificationSourceLifecycles.getSnapshot(), access.loadedLifecycles, source)
+      );
+    },
+    [ownsRuntime]
+  );
   const privateAccessAllowedRef = useCommittedRef(privateAccessAllowed);
   const sessionEpochsRef = useCommittedRef(sessionEpochs);
   const [readBlocks] = useState(createNotificationReadBlocks);
@@ -211,11 +224,9 @@ export function useNotificationsRuntime({
   const getReadBlock = useCallback(
     (source: NotificationSource) => {
       const block = readBlocks.getSnapshot().get(source);
-      return enabledSourcesRef.current.includes(source) && block?.epoch === sessionEpochsRef.current[source]
-        ? block.error
-        : undefined;
+      return sourceIsOperational(source) && block?.epoch === sessionEpochsRef.current[source] ? block.error : undefined;
     },
-    [readBlocks, sessionEpochsRef]
+    [readBlocks, sessionEpochsRef, sourceIsOperational]
   );
   const clearReadBlock = useCallback(
     (source: NotificationSource, epoch: number) => {
@@ -229,7 +240,7 @@ export function useNotificationsRuntime({
     (source: NotificationSource, error: SourceErrorInfo, epoch: number) => {
       if (
         epoch !== sessionEpochsRef.current[source] ||
-        !enabledSourcesRef.current.includes(source) ||
+        !sourceIsOperational(source) ||
         notificationReadAction(error) === 'retry' ||
         error.reason === 'private-access-stale'
       )
@@ -243,7 +254,7 @@ export function useNotificationsRuntime({
         reason: normalizeDiagnosticReason(error.reason ?? error.message)
       });
     },
-    [readBlocks, sessionEpochsRef, sessionsRef]
+    [readBlocks, sessionEpochsRef, sessionsRef, sourceIsOperational]
   );
   useEffect(() => {
     for (const [source, block] of blockedSources) {
@@ -254,20 +265,15 @@ export function useNotificationsRuntime({
         !session.isVerifying &&
         !session.lastError &&
         session.lastVerifiedAt !== block.verifiedAt;
-      if (!enabledSources.includes(source) || sessionEpochs[source] !== block.epoch || reconciledLogin) {
+      if (
+        (hasCommittedSourceSettings && !committedSources.includes(source)) ||
+        sessionEpochs[source] !== block.epoch ||
+        reconciledLogin
+      ) {
         clearReadBlock(source, block.epoch);
       }
     }
-  }, [blockedSources, clearReadBlock, enabledSources, sessionEpochs, sessions]);
-  const sourceIsOperational = useCallback(
-    (source: NotificationSource) =>
-      ownsRuntime() &&
-      runtimeReadyRef.current &&
-      committedSourcesRef.current.includes(source) &&
-      enabledSourcesRef.current.includes(source) &&
-      notificationSourceCleanupSettled(notificationSourceLifecycles.getSnapshot(), loadedLifecyclesRef.current, source),
-    [loadedLifecyclesRef, ownsRuntime]
-  );
+  }, [blockedSources, clearReadBlock, committedSources, hasCommittedSourceSettings, sessionEpochs, sessions]);
   const readAccess = useMemo<NotificationAccessReader>(
     () => (source) =>
       readForegroundNotificationAccess({
@@ -305,50 +311,12 @@ export function useNotificationsRuntime({
   const [state, setState] = useState(defaultNotificationState);
   const stateRef = useRef(state);
   const [identityWrites] = useState(() => new Map<NotificationSource, Promise<NotificationState>>());
-  const [bootstrap] = useState(createNotificationBootstrap);
-  const { storage, permission } = useSyncExternalStore(bootstrap.subscribe, bootstrap.getSnapshot);
-  const ready = storage === 'restored';
   const backgroundErrorRef = useRef('');
   const joinedAndroidPermissionRequest = useRef<AndroidPermissionRequest | null>(null);
   const [foregroundDeliveries] = useState(createNotificationForegroundDeliveries);
   const snapshotResultRevisionRef = useRef(0);
   const [centerVisible, setCenterVisible]: [boolean, (visible: boolean) => void] = useState(false);
   const [backgroundError, setBackgroundError] = useState('');
-  const runtimeReady = ready && contentSourcesReady;
-  const { sources: operationalSources } = useOrderedSources(
-    runtimeReady
-      ? enabledNetworkSources.filter((source) =>
-          notificationSourceCleanupSettled(sourceLifecycleSnapshot, loadedLifecycles, source)
-        )
-      : []
-  );
-
-  useLayoutEffect(() => {
-    enabledSourcesRef.current = enabledSources;
-    contentSourcesReadyRef.current = contentSourcesReady;
-    runtimeReadyRef.current = runtimeReady;
-    if (contentSourcesReady && ownsRuntime()) {
-      const removedSources = notificationSources.filter(
-        (source) =>
-          (committedSourcesRef.current.includes(source) && !committedSources.includes(source)) ||
-          (disableCounts?.[source] ?? 0) > (previousDisableCounts.current?.[source] ?? 0)
-      );
-      if (removedSources.length || committedSourcesRef.current.join('|') !== committedSourceOrder) {
-        contentPreferenceChangedRef.current = true;
-      }
-      notificationSourceLifecycles.markCleaning(removedSources);
-      committedSourcesRef.current = committedSources;
-      previousDisableCounts.current = disableCounts;
-    }
-  }, [
-    contentSourcesReady,
-    committedSourceOrder,
-    committedSources,
-    disableCounts,
-    enabledSources,
-    runtimeReady,
-    ownsRuntime
-  ]);
 
   const commitState = useCallback((next: NotificationState) => {
     stateRef.current = next;
@@ -403,7 +371,7 @@ export function useNotificationsRuntime({
         const previous = latest.sources[source];
         const persisted = settled.sources[source];
         if (
-          mountedRef.current &&
+          ownsRuntime() &&
           latest.globalEnabled === before.globalEnabled &&
           previous === before.sources[source] &&
           previous.identityKey === persisted.identityKey &&
@@ -413,7 +381,7 @@ export function useNotificationsRuntime({
         )
           commitState({ ...latest, sources: { ...latest.sources, [source]: persisted } });
       }),
-    [commitState]
+    [commitState, ownsRuntime]
   );
 
   const retryDisabledDigests = useCallback(() => {
@@ -430,13 +398,10 @@ export function useNotificationsRuntime({
 
   const deliveryIdentitiesRef = useRef<NotificationIdentities>({});
   const syncBackground = useCallback(async () => {
-    if (!ownsRuntime()) return;
-    const next = stateRef.current;
+    if (!ownsRuntime() || !accessRef.current.runtimeReady) return;
     try {
       await syncNotificationBackgroundRegistration(
-        next,
-        bootstrap.granted,
-        eligibleBackgroundSources(next, deliveryIdentitiesRef.current)
+        notificationBackgroundRegistration(stateRef.current, bootstrap.granted, deliveryIdentitiesRef.current)
       );
       if (ownsRuntime() && backgroundErrorRef.current) {
         const trace = beginDiagnosticTrace('app', 'notification-runtime');
@@ -451,7 +416,7 @@ export function useNotificationsRuntime({
         setBackgroundError(message);
       }
     }
-  }, [bootstrap, ownsRuntime]);
+  }, [accessRef, bootstrap, ownsRuntime]);
 
   useEffect(() => () => foregroundDeliveries.invalidate(), [foregroundDeliveries]);
 
@@ -541,33 +506,35 @@ export function useNotificationsRuntime({
     [linuxdoIdentity, nodeseekIdentity, yaohuoIdentity]
   );
   const identityKeysRef = useCommittedRef(identityKeys);
-  const identitySignature = `${enabledSourcesKey}:${enabledNetworkSources
+  const identitySignature = `${foregroundSourcesKey}:${foregroundSources
     .map((source) => identityKeys[source] || `${source}:none`)
     .join('|')}`;
   const observedSources: NotificationSource[] = [];
   const deliveryIdentities: NotificationIdentities = {};
-  for (const source of operationalSources) {
+  const readBlocked = (source: NotificationSource) => blockedSources.get(source)?.epoch === sessionEpochs[source];
+  for (const source of availableSources) {
     const identity = identityKeys[source];
     if (!identity || sessions[source].identityTrust !== 'confirmed') continue;
-    const allowed = privateAccessAllowed(source, identity, 'foreground-read');
-    const blocked = getReadBlock(source);
-    // A paused Query must stay observed for the existing verification recovery.
-    if (allowed || blocked) observedSources.push(source);
-    if (allowed && !blocked && privateAccessAllowed(source, identity, 'settled-session'))
+    const blocked = readBlocked(source);
+    // Registration follows SQLite even while an edit temporarily hides the foreground list.
+    if (!blocked && privateAccessAllowed(source, identity, 'background-registration'))
       deliveryIdentities[source] = identity;
+    // A paused Query must stay observed for the existing verification recovery.
+    if (operationalSources.includes(source) && (blocked || privateAccessAllowed(source, identity, 'foreground-read')))
+      observedSources.push(source);
   }
   useCommitRefValue(deliveryIdentitiesRef, deliveryIdentities);
   const { sources: activeNetworkSources } = useOrderedSources(observedSources);
   const activeSources = useMemo(
-    () => enabledSources.filter((source) => activeNetworkSources.includes(source)),
-    [activeNetworkSources, enabledSources]
+    () => visibleSources.filter((source) => activeNetworkSources.includes(source)),
+    [activeNetworkSources, visibleSources]
   );
-  const eligibleSourcesKey = eligibleBackgroundSources(state, deliveryIdentities).join('|');
-  const previousContentScopeRef = useRef<{
-    identitySignature: string;
-    sources: readonly NotificationSource[];
-    sourcesKey: string;
-  }>(undefined);
+  const { eligibleSources, shouldRun: backgroundEnabled } = notificationBackgroundRegistration(
+    state,
+    permission === 'granted',
+    deliveryIdentities
+  );
+  const eligibleSourcesKey = eligibleSources.join('|');
 
   const cleanSource = useCallback((source: NotificationSource, cancelled: Promise<void>) => {
     const previous = stateRef.current.sources[source];
@@ -593,7 +560,7 @@ export function useNotificationsRuntime({
   }, []);
 
   const sourceCleanupFailures: Partial<Record<NotificationSource, { message: string; retry(): Promise<void> }>> = {};
-  for (const source of enabledSources) {
+  for (const source of visibleSources) {
     const failure = sourceLifecycleSnapshot[source];
     if (failure.phase !== 'cleanup-failed') continue;
     const identity = identityKeys[source];
@@ -603,9 +570,8 @@ export function useNotificationsRuntime({
       async retry() {
         if (
           !ownsRuntime() ||
-          !runtimeReadyRef.current ||
-          !enabledSourcesRef.current.includes(source) ||
-          !committedSourcesRef.current.includes(source) ||
+          !accessRef.current.runtimeReady ||
+          !accessRef.current.foregroundSources.includes(source) ||
           identityKeysRef.current[source] !== identity ||
           sessionEpochsRef.current[source] !== epoch ||
           notificationSourceLifecycles.getSnapshot()[source] !== failure
@@ -619,52 +585,65 @@ export function useNotificationsRuntime({
     };
   }
 
-  useEffect(() => {
-    if (!runtimeReady || !ownsRuntime()) return;
-    const previousScope = previousContentScopeRef.current;
-    const membershipChanged = previousScope?.sourcesKey !== enabledSourcesKey;
-    const preferenceChanged = contentPreferenceChangedRef.current;
-    contentPreferenceChangedRef.current = false;
-    previousContentScopeRef.current = {
-      identitySignature,
-      sources: enabledNetworkSources,
-      sourcesKey: enabledSourcesKey
+  useLayoutEffect(() => {
+    if (!ownsRuntime()) return;
+    const previous = accessRef.current;
+    accessRef.current = {
+      runtimeReady,
+      hasCommittedSourceSettings,
+      committedSources,
+      foregroundSources,
+      disableCounts: hasCommittedSourceSettings ? disableCounts : previous.disableCounts,
+      loadedLifecycles,
+      identitySignature
     };
-    if (!membershipChanged && !preferenceChanged) return;
-    const previousSources = membershipChanged ? previousScope?.sources || notificationSources : enabledNetworkSources;
-    const disabledSources = previousSources.filter((source) => !enabledSources.includes(source));
-    const sourcesToClean = notificationSources.filter(
-      (source) => notificationSourceLifecycles.getSnapshot()[source].phase !== 'clean'
+    if (!hasCommittedSourceSettings) return;
+    // A disabled source on disk still needs cleanup on launch. A later disable and re-enable may share a render.
+    const previouslySaved = previous.hasCommittedSourceSettings ? previous.committedSources : notificationSources;
+    const revoked = notificationSources.filter(
+      (source) =>
+        (previouslySaved.includes(source) && !committedSources.includes(source)) ||
+        (disableCounts[source] ?? 0) > (previous.disableCounts[source] ?? 0)
     );
-    const sourcesToCancel = [...new Set([...disabledSources, ...sourcesToClean])];
+    notificationSourceLifecycles.markCleaning(revoked);
+    if (!runtimeReady) return;
+
+    const prior = previous.runtimeReady ? previous.foregroundSources : notificationSources;
+    const lifecycles = notificationSourceLifecycles.getSnapshot();
+    const sourcesToClean = notificationSources.filter((source) => {
+      const { phase } = lifecycles[source];
+      return (
+        phase === 'cleanup-required' ||
+        (phase === 'cleanup-failed' &&
+          (!previous.runtimeReady || (!prior.includes(source) && foregroundSources.includes(source))))
+      );
+    });
+    const sourcesToCancel = notificationSources.filter(
+      (source) => sourcesToClean.includes(source) || (prior.includes(source) && !foregroundSources.includes(source))
+    );
     if (!sourcesToCancel.length) return;
     const cancelPreviousQueries = async () => {
-      const ownsPreviousAggregate = (query: { queryKey: readonly unknown[] }) =>
-        Boolean(
-          membershipChanged &&
-          previousScope &&
-          query.queryKey[0] === 'forum' &&
-          query.queryKey[1] === 'all' &&
-          query.queryKey[2] === 'notifications' &&
-          notificationQueryIdentity(query.queryKey) === previousScope.identitySignature
-        );
+      const previousAggregate =
+        previous.runtimeReady && prior.some((source) => sourcesToCancel.includes(source))
+          ? notificationQueries('all', ({ identityKey }) => identityKey === previous.identitySignature)
+          : undefined;
       await Promise.all([
         ...sourcesToCancel.map((source) =>
           appQueryClient.cancelQueries({ queryKey: forumQueryKeys.notifications(source) })
         ),
-        ...(membershipChanged && previousScope
-          ? [appQueryClient.cancelQueries({ predicate: ownsPreviousAggregate })]
-          : [])
+        ...(previousAggregate ? [appQueryClient.cancelQueries(previousAggregate)] : [])
       ]);
       if (ownsRuntime()) {
         for (const source of sourcesToCancel) {
-          if (
-            !enabledSourcesRef.current.includes(source) ||
-            notificationSourceLifecycles.getSnapshot()[source].phase !== 'clean'
-          )
+          if (!sourceIsOperational(source))
             appQueryClient.removeQueries({ queryKey: forumQueryKeys.notifications(source) });
         }
-        if (membershipChanged && previousScope) appQueryClient.removeQueries({ predicate: ownsPreviousAggregate });
+        if (
+          previousAggregate &&
+          (accessRef.current.identitySignature !== previous.identitySignature ||
+            prior.some((source) => !sourceIsOperational(source)))
+        )
+          appQueryClient.removeQueries(previousAggregate);
       }
     };
     const cancelled = cancelPreviousQueries();
@@ -673,13 +652,14 @@ export function useNotificationsRuntime({
   }, [
     cleanSource,
     committedSources,
+    hasCommittedSourceSettings,
     disableCounts,
-    enabledNetworkSources,
-    enabledSourcesKey,
-    enabledSources,
+    foregroundSources,
     identitySignature,
+    loadedLifecycles,
     ownsRuntime,
-    runtimeReady
+    runtimeReady,
+    sourceIsOperational
   ]);
 
   useEffect(() => {
@@ -716,15 +696,13 @@ export function useNotificationsRuntime({
       const latest = sourceStateAfterRead(next, before, state.sources[source]);
       if (latest !== state.sources[source]) commitState({ ...state, sources: { ...state.sources, [source]: latest } });
       identityWrites.delete(source);
-      appQueryClient.removeQueries({
-        queryKey: forumQueryKeys.notifications(source),
-        predicate: ({ queryKey }) =>
-          queryKey[3] !== 'snapshot' && (!nextIdentity || notificationQueryIdentity(queryKey) !== nextIdentity)
-      });
-      appQueryClient.removeQueries({
-        queryKey: forumQueryKeys.notifications('all'),
-        predicate: ({ queryKey }) => notificationQueryIdentity(queryKey) !== identitySignature
-      });
+      appQueryClient.removeQueries(
+        notificationQueries(
+          source,
+          ({ identityKey, snapshot }) => !snapshot && (!nextIdentity || identityKey !== nextIdentity)
+        )
+      );
+      appQueryClient.removeQueries(notificationQueries('all', ({ identityKey }) => identityKey !== identitySignature));
       await syncBackground();
     };
 
@@ -758,7 +736,7 @@ export function useNotificationsRuntime({
     queries: snapshotSources.map((source) => {
       const identityKey = identityKeys[source]!;
       const epoch = sessionEpochs[source];
-      const paused = Boolean(getReadBlock(source));
+      const paused = readBlocked(source);
       return {
         queryKey: forumQueryKeys.notificationSnapshot({ source, identityKey, sessionEpoch: epoch }),
         enabled: remoteQueryEnabled,
@@ -826,7 +804,7 @@ export function useNotificationsRuntime({
   const refetchSnapshots = useCallback(
     async (target?: NotificationSnapshotTarget, options?: { ifStale?: boolean }) => {
       const snapshots = snapshotsRef.current;
-      if (!mountedRef.current || !snapshots.enabled) return [];
+      if (!ownsRuntime() || !snapshots.enabled) return [];
       const generation = foregroundDeliveries.generation;
       const reads = snapshots.sources.flatMap((source, index) => {
         const identityKey = identityKeysRef.current[source];
@@ -873,7 +851,7 @@ export function useNotificationsRuntime({
         )
       );
     },
-    [foregroundDeliveries, identityKeysRef, sessionEpochsRef, ownsSnapshot, snapshotsRef]
+    [foregroundDeliveries, identityKeysRef, sessionEpochsRef, ownsRuntime, ownsSnapshot, snapshotsRef]
   );
 
   const runForegroundDelivery = useCallback(
@@ -920,8 +898,12 @@ export function useNotificationsRuntime({
             captureDeliverySettlement: (settlement) => {
               deliverySettlement = settlement;
             },
-            sourceAllowed: async (source) =>
-              !contentSourcesReadyRef.current || committedSourcesRef.current.includes(source),
+            sourceAllowed: async (source) => {
+              const access = accessRef.current;
+              return access.hasCommittedSourceSettings && ownsRuntime()
+                ? access.committedSources.includes(source)
+                : null;
+            },
             privateAccessAllowed: async (source, identityKey) => {
               const job = batch.get(source);
               return Boolean(job && job.identityKey === identityKey && currentJob(job));
@@ -952,9 +934,11 @@ export function useNotificationsRuntime({
       );
     },
     [
+      accessRef,
       bootstrap,
       foregroundDeliveries,
       getReadBlock,
+      ownsRuntime,
       ownsSnapshot,
       privateAccessAllowedRef,
       readAccessRef,
@@ -1050,17 +1034,16 @@ export function useNotificationsRuntime({
     let current = true;
     void (async () => {
       await bootstrap.pending?.catch(() => undefined);
-      if (!current || !ownsRuntime() || !runtimeReadyRef.current) return;
+      if (!current || !ownsRuntime() || !accessRef.current.runtimeReady) return;
       await bootstrap.run(() => probePermission(() => current && ownsRuntime()));
       if (current && ownsRuntime()) await syncBackground();
     })();
     return () => {
       current = false;
     };
-  }, [appActive, syncBackground, bootstrap, ownsRuntime, probePermission, retryDisabledDigests]);
+  }, [accessRef, appActive, syncBackground, bootstrap, ownsRuntime, probePermission, retryDisabledDigests]);
 
   const onNavigationReady = useNotificationNavigation({
-    enabledSources,
     openSource,
     ownsRuntime,
     ready: runtimeReady,
@@ -1142,14 +1125,14 @@ export function useNotificationsRuntime({
   );
 
   const requestPermission = useCallback(async (): Promise<NotificationOperationOutcome> => {
-    if (!runtimeReadyRef.current) throw new Error('通知存储尚未恢复，请先重试初始化');
+    if (!accessRef.current.runtimeReady) throw new Error('通知存储尚未恢复，请先重试初始化');
     if (!ownsRuntime() || !stateRef.current.globalEnabled) return { status: 'invalidated' };
     return syncEnabledNotifications(true);
-  }, [ownsRuntime, syncEnabledNotifications]);
+  }, [accessRef, ownsRuntime, syncEnabledNotifications]);
 
   const setGlobalEnabled = useCallback(
     async (enabled: boolean): Promise<NotificationOperationOutcome> => {
-      if (!runtimeReadyRef.current) throw new Error('通知存储尚未恢复，请先重试初始化');
+      if (!accessRef.current.runtimeReady) throw new Error('通知存储尚未恢复，请先重试初始化');
       if (!ownsRuntime()) return { status: 'invalidated' };
       const next = await setGlobalNotificationIntent(enabled);
       if (!ownsRuntime()) return { status: 'invalidated' };
@@ -1164,12 +1147,12 @@ export function useNotificationsRuntime({
       if (failed) throw failed.reason;
       return ownsRuntime() ? { status: 'completed', granted: bootstrap.granted } : { status: 'invalidated' };
     },
-    [bootstrap, commitState, dismissDisabledDigest, ownsRuntime, syncBackground, syncEnabledNotifications]
+    [accessRef, bootstrap, commitState, dismissDisabledDigest, ownsRuntime, syncBackground, syncEnabledNotifications]
   );
 
   const setSourceEnabled = useCallback(
     async (source: NotificationSource, enabled: boolean) => {
-      if (!runtimeReadyRef.current) throw new Error('通知存储尚未恢复，请先重试初始化');
+      if (!accessRef.current.runtimeReady) throw new Error('通知存储尚未恢复，请先重试初始化');
       if (!ownsRuntime()) return;
       const next = await setSourceNotificationIntent(source, enabled);
       if (!ownsRuntime()) return;
@@ -1181,10 +1164,8 @@ export function useNotificationsRuntime({
       }
       if (enabled && ownsRuntime()) void refetchSnapshots();
     },
-    [commitState, ownsRuntime, refetchSnapshots, syncBackground, dismissDisabledDigest]
+    [accessRef, commitState, ownsRuntime, refetchSnapshots, syncBackground, dismissDisabledDigest]
   );
-
-  const backgroundEnabled = state.globalEnabled && permission === 'granted' && eligibleSourcesKey.length > 0;
 
   return {
     clearReadBlock,
@@ -1205,7 +1186,7 @@ export function useNotificationsRuntime({
     gateway,
     identityKeys,
     identitySignature,
-    enabledNotificationSources: enabledSources,
+    visibleNotificationSources: visibleSources,
     permission,
     ready: runtimeReady,
     sessions,

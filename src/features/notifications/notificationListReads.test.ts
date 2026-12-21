@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createNotificationListReads, type NotificationListReadFilter } from './notificationListReads';
+import {
+  createNotificationListReads,
+  type NotificationListReadFilter,
+  type NotificationSourceAccessCheck
+} from './notificationListReads';
 import { mergeRefreshedNotificationPages, refreshPage } from './notificationRefreshMerge';
 
 describe('notification list read manager', () => {
@@ -13,14 +17,7 @@ describe('notification list read manager', () => {
   const accessFor = (
     identityKey: string,
     sessionEpoch = 0,
-    overrides: Partial<{
-      focused: boolean;
-      appFocused: boolean;
-      ready: boolean;
-      queryKey: readonly unknown[] | null;
-      enabled: boolean;
-      active: boolean;
-    }> = {}
+    overrides: Partial<NotificationSourceAccessCheck> = {}
   ) => ({
     focused: true,
     appFocused: true,
@@ -33,23 +30,31 @@ describe('notification list read manager', () => {
     ...overrides
   });
 
-  it('preserves linuxdo backfill commit ownership when a newer 60s aggregate poll skips linuxdo', () => {
+  function listReads() {
     const reads = createNotificationListReads();
-    const backfill = reads.beginSourceRetry({
-      source: 'linuxdo',
-      authority: { identityKey: 'linuxdo:2', sessionEpoch: 0 },
-      filter: aggregateFilter,
-      pageIndex: 0,
-      cursor: undefined
-    });
-    const poll = reads.beginQueryRead({
-      mode: 'full-chain',
-      signal: new AbortController().signal,
-      filter: aggregateFilter,
-      requestedSources: ['nodeseek'],
-      sourceAuthorities: { nodeseek: { identityKey: 'nodeseek:1', sessionEpoch: 0 } },
-      cursor: {}
-    });
+    const linuxdo = { identityKey: 'linuxdo:2', sessionEpoch: 0 };
+    const nodeseek = { identityKey: 'nodeseek:1', sessionEpoch: 0 };
+    const aggregate = (requestedSources: ('linuxdo' | 'nodeseek')[], signal = new AbortController().signal) =>
+      reads.beginQueryRead({
+        mode: 'full-chain',
+        signal,
+        filter: aggregateFilter,
+        requestedSources,
+        sourceAuthorities: {
+          ...(requestedSources.includes('linuxdo') && { linuxdo }),
+          ...(requestedSources.includes('nodeseek') && { nodeseek })
+        },
+        cursor: {}
+      });
+    const retryLinuxDo = (pageIndex = 0, cursor?: string) =>
+      reads.beginSourceRetry({ source: 'linuxdo', authority: linuxdo, filter: aggregateFilter, pageIndex, cursor });
+    return { reads, aggregate, retryLinuxDo, linuxdo };
+  }
+
+  it('preserves linuxdo backfill commit ownership when a newer 60s aggregate poll skips linuxdo', () => {
+    const { reads, retryLinuxDo, aggregate } = listReads();
+    const backfill = retryLinuxDo();
+    const poll = aggregate(['nodeseek']);
 
     expect(poll.seq).toBeGreaterThan(backfill.seq);
     expect(poll.requestedSources).toEqual(['nodeseek']);
@@ -60,25 +65,9 @@ describe('notification list read manager', () => {
   });
 
   it('supersedes an older read for the same source regardless of read kind and aborts older retries', () => {
-    const reads = createNotificationListReads();
-    const olderAggregate = reads.beginQueryRead({
-      mode: 'full-chain',
-      signal: new AbortController().signal,
-      filter: aggregateFilter,
-      requestedSources: ['nodeseek', 'linuxdo'],
-      sourceAuthorities: {
-        nodeseek: { identityKey: 'nodeseek:1', sessionEpoch: 0 },
-        linuxdo: { identityKey: 'linuxdo:2', sessionEpoch: 0 }
-      },
-      cursor: {}
-    });
-    const newerRetry = reads.beginSourceRetry({
-      source: 'linuxdo',
-      authority: { identityKey: 'linuxdo:2', sessionEpoch: 0 },
-      filter: aggregateFilter,
-      pageIndex: 0,
-      cursor: undefined
-    });
+    const { reads, retryLinuxDo, aggregate } = listReads();
+    const olderAggregate = aggregate(['nodeseek', 'linuxdo']);
+    const newerRetry = retryLinuxDo();
 
     expect(reads.ownsSourceRead(olderAggregate, 'nodeseek', accessFor('nodeseek:1'))).toBe(true);
     expect(reads.ownsSourceRead(olderAggregate, 'linuxdo', accessFor('linuxdo:2'))).toBe(false);
@@ -101,17 +90,7 @@ describe('notification list read manager', () => {
       pages: [{ nextPage: { allCursors: { nodeseek: 'fresh-ns', linuxdo: 'retried-ld' } } }]
     });
 
-    const newerRefresh = reads.beginQueryRead({
-      mode: 'full-chain',
-      signal: new AbortController().signal,
-      filter: aggregateFilter,
-      requestedSources: ['nodeseek', 'linuxdo'],
-      sourceAuthorities: {
-        nodeseek: { identityKey: 'nodeseek:1', sessionEpoch: 0 },
-        linuxdo: { identityKey: 'linuxdo:2', sessionEpoch: 0 }
-      },
-      cursor: {}
-    });
+    const newerRefresh = aggregate(['nodeseek', 'linuxdo']);
 
     expect(newerRetry.signal.aborted).toBe(true);
     expect(reads.ownsSourceRead(newerRetry, 'linuxdo', accessFor('linuxdo:2'))).toBe(false);
@@ -119,14 +98,8 @@ describe('notification list read manager', () => {
   });
 
   it('rejects old commits after blur, background, account switch, session epoch bump, or scope invalidation', () => {
-    const reads = createNotificationListReads();
-    const retry = reads.beginSourceRetry({
-      source: 'linuxdo',
-      authority: { identityKey: 'linuxdo:2', sessionEpoch: 0 },
-      filter: aggregateFilter,
-      pageIndex: 2,
-      cursor: 'ld-3'
-    });
+    const { reads, retryLinuxDo } = listReads();
+    const retry = retryLinuxDo(2, 'ld-3');
 
     const rebuiltKey = [...aggregateFilter.queryKey.slice(0, -1), { unreadOnly: false, identityKey: 'ns:1|ld:2' }];
     const sameList = accessFor('linuxdo:2', 0, { queryKey: rebuiltKey });
@@ -146,17 +119,10 @@ describe('notification list read manager', () => {
   });
 
   it('rejects an aborted Query read even while its list scope is still current', () => {
-    const reads = createNotificationListReads();
+    const { reads, aggregate } = listReads();
     const controller = new AbortController();
     const access = accessFor('linuxdo:2');
-    const ticket = reads.beginQueryRead({
-      mode: 'full-chain',
-      signal: controller.signal,
-      filter: aggregateFilter,
-      requestedSources: ['linuxdo'],
-      sourceAuthorities: { linuxdo: { identityKey: 'linuxdo:2', sessionEpoch: 0 } },
-      cursor: {}
-    });
+    const ticket = aggregate(['linuxdo'], controller.signal);
 
     expect(reads.ownsSourceRead(ticket, 'linuxdo', access)).toBe(true);
     controller.abort();
@@ -165,27 +131,20 @@ describe('notification list read manager', () => {
   });
 
   it('keeps one sequence across a refresh and leaves newer retries and different pagination cursors intact', () => {
-    const reads = createNotificationListReads();
+    const { reads, retryLinuxDo, linuxdo } = listReads();
     const signal = new AbortController().signal;
-    const authority = { identityKey: 'linuxdo:2', sessionEpoch: 0 };
     const query = (cursor: string | undefined, mode: 'full-chain' | 'pagination', operationSignal: AbortSignal) =>
       reads.beginQueryRead({
         mode,
         signal: operationSignal,
         filter: aggregateFilter,
         requestedSources: ['linuxdo'],
-        sourceAuthorities: { linuxdo: authority },
+        sourceAuthorities: { linuxdo },
         cursor: cursor ? { allCursors: { linuxdo: cursor } } : {}
       });
 
     const refreshHead = query(undefined, 'full-chain', signal);
-    const retry = reads.beginSourceRetry({
-      source: 'linuxdo',
-      authority,
-      filter: aggregateFilter,
-      pageIndex: 1,
-      cursor: 'page-two'
-    });
+    const retry = retryLinuxDo(1, 'page-two');
     const refreshTail = query('page-two', 'full-chain', signal);
     const unrelatedPage = query('page-three', 'pagination', new AbortController().signal);
 

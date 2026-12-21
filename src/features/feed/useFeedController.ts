@@ -11,9 +11,9 @@ import {
   type Query,
   type QueryKey
 } from '@tanstack/react-query';
-import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
+import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import type { ReadGateway } from '@/sources/readGateway';
+import type { FeedReadGateway } from '@/sources/readGateway';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
 import {
   shouldAllowFeedRemotePagination,
@@ -27,7 +27,9 @@ import { applyFeedTopicUpdate } from '@/sources/feedRead';
 import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
 import {
   aggregateForumReadPlan,
+  resolveForumReadPlan,
   forumReadSites,
+  sameReadAccess,
   type AggregateForumReadPlan,
   type ForumReadPlan
 } from '@/domain/forum/readPlan';
@@ -35,7 +37,7 @@ import { nextPagePosition, type PagePosition } from '@/domain/forum/pagination';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceLabel } from '@/domain/forum/presentation';
-import type { Source } from '@/domain/forum/sourceCatalog';
+import { sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   siteReadVerificationRequired,
@@ -48,30 +50,38 @@ import {
 import type {
   Category,
   CategoriesResponse,
+  FeedCursor,
   FeedResponse,
+  SourceFeedFilter,
   FeedSource,
   SourceErrorInfo,
   SourceErrors,
   SourceLoadOutcomeKind,
   Topic
 } from '@/domain/forum/models';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import { forumQueryKeys, forumQueryKind } from '@/platform/query/serverState';
 import {
   resumeExactQuery,
   resumeInfiniteQueryPage,
+  samePageParam,
   useFirstPageInfiniteQuery,
   type FirstPageInfiniteQueryOptions
 } from '@/platform/query/useFirstPageInfiniteQuery';
 import { createFeedRefreshIntent } from './feedRefreshIntent';
+import { categoryQuery } from './categoryQuery';
 import { createFeedVerification, type FeedVerificationReceipt } from './feedVerification';
 import { useFeedSelection } from './useFeedSelection';
+import { useYaohuoLoginPrompt } from '@/ui/hooks/useYaohuoLoginPrompt';
 import { useLinuxDoNewTopics, type FeedPageTiming } from './useLinuxDoNewTopics';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
-type FeedPageParam = PagePosition;
+type FeedPageParam = PagePosition<FeedCursor>;
 type FeedPage = FeedResponse & FeedPageParam & FeedPageTiming;
-type FeedRead = { queryKey: ReturnType<typeof forumQueryKeys.feed>; plan: ForumReadPlan | AggregateForumReadPlan };
+type FeedRead = {
+  selection: { category?: string; feedFilter?: SourceFeedFilter };
+  queryKey: ReturnType<typeof forumQueryKeys.feed>;
+  plan: ForumReadPlan | AggregateForumReadPlan;
+};
 type FeedSnapshot = { read: FeedRead; data: InfiniteData<FeedPage> };
 
 const emptyFeedPages: FeedPage[] = [];
@@ -85,7 +95,7 @@ type FeedSourceState = {
   loadMoreErrorMessage?: string;
   loadingMore: boolean;
   manualContinuation: boolean;
-  nextCursor?: string;
+  nextCursor?: FeedCursor;
   page: number;
   refreshing: boolean;
 };
@@ -102,7 +112,7 @@ class FeedQueryError extends Error {
 }
 
 function nextFeedPage(lastPage: FeedPage): FeedPageParam | undefined {
-  return nextPagePosition(lastPage, lastPage);
+  return nextPagePosition(lastPage, lastPage, samePageParam);
 }
 
 const isLinuxDoVerify = (e?: SourceErrorInfo) => e?.kind === 'verification-required';
@@ -194,17 +204,18 @@ function mergeFeedPages(
 
 function safeFeedSnapshot(previous: FeedSnapshot | undefined, current: FeedRead) {
   if (!previous || previous.read.plan.source !== current.plan.source) return undefined;
-  const previousFilter = previous.read.queryKey[3];
-  const currentFilter = current.queryKey[3];
+  const previousFilter = previous.read.selection;
+  const currentFilter = current.selection;
   if (previousFilter.category !== currentFilter.category || previousFilter.feedFilter !== currentFilter.feedFilter)
     return undefined;
-  if (previous.read.plan.cacheScope === current.plan.cacheScope) return previous.data;
-  const currentScopes = new Map(forumReadSites(current.plan).map((site) => [site.source, site.cacheScope]));
+  const nextPlans = new Map(forumReadSites(current.plan).map((plan) => [plan.source, plan]));
   const retainedSources = new Set(
     forumReadSites(previous.read.plan)
-      .filter((site) => currentScopes.get(site.source) === site.cacheScope)
+      .filter((site) => sameReadAccess(site, nextPlans.get(site.source)))
       .map((site) => site.source)
   );
+  if (retainedSources.size === nextPlans.size && previous.read.plan.cacheScope === current.plan.cacheScope)
+    return previous.data;
   const pages = previous.data.pages.map((page) => ({
     ...page,
     errors: Object.fromEntries(
@@ -216,10 +227,14 @@ function safeFeedSnapshot(previous: FeedSnapshot | undefined, current: FeedRead)
     ...(page.topicUpdates
       ? { topicUpdates: page.topicUpdates.filter((topic) => retainedSources.has(topic.source)) }
       : {}),
+    cursor: undefined,
+    carouselTopics: page.carouselTopics?.filter((topic) => retainedSources.has(topic.source)),
     nextCursor: null,
     nextPage: null
   }));
-  return pages.some((page) => page.items.length) ? { ...previous.data, pages } : undefined;
+  return pages.some((page) => page.items.length)
+    ? { pages, pageParams: pages.map(({ page }) => ({ page })) }
+    : undefined;
 }
 
 function sourceErrorsFromFeedError(source: FeedSource, error: unknown): SourceErrors {
@@ -282,43 +297,36 @@ export function useFeedController({
   active,
   isAtTop,
   enabledSources: enabledFeedSources,
-  enabledSourcesKey,
   feedLayoutKey = '',
   catalogCategories,
-  sessionEpochs = initialForumSessionEpochs,
-  linuxDoVerificationActive,
-  nodeSeekVerificationActive = false,
-  yaohuoVerificationActive = false,
+  accountSurfaceActive,
   notify,
   readerData,
   readerDataLoaded,
   showLinuxDoVerification,
   showNodeSeekVerification,
+  requestYaohuoVerification,
   showYaohuoLogin,
   readGateway
 }: {
   active: boolean;
   isAtTop?: () => boolean;
   enabledSources: Source[];
-  enabledSourcesKey: string;
   feedLayoutKey?: string;
   catalogCategories: Category[];
-  sessionEpochs?: ForumSessionEpochs;
-  linuxDoVerificationActive: boolean;
-  nodeSeekVerificationActive?: boolean;
-  yaohuoVerificationActive?: boolean;
+  accountSurfaceActive: boolean;
   notify: (message: string) => void;
   readerData: ReaderView;
   readerDataLoaded: boolean;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
   showNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
-  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
-  readGateway: ReadGateway;
+  showYaohuoLogin: (message?: string) => void;
+  requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
+  readGateway: FeedReadGateway;
 }) {
   const queryClient = useQueryClient();
-  const getLinuxDoFeedScope = useLatestCallback(() => readGateway.getReadPlan('linuxdo', 'feed').cacheScope);
+  const currentLinuxDoFeedPlan = useLatestCallback(() => readGateway.getReadPlan('linuxdo', 'feed'));
   const feedActive = active;
-  const verificationActive = linuxDoVerificationActive || nodeSeekVerificationActive || yaohuoVerificationActive;
   const {
     feedSource,
     readingFilter,
@@ -326,13 +334,14 @@ export function useFeedController({
     feedFilter,
     feedFilters,
     selectSource,
-    selectCategory,
+    selectCategory: setCategoryFilter,
+    visit: sourceVisit,
     setFeedFilter,
     setReadingFilter
   } = useFeedSelection(feedLayoutKey);
   const appliedReadingFilter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
   const serverReading = useDiscourseVisited(
-    appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readGateway.reading?.scope() : null
+    appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readGateway.reading.scope() : null
   );
   const feedSourceIncluded = feedSource === 'all' || enabledFeedSources.includes(feedSource);
   const feedSourceRequestEnabled =
@@ -348,26 +357,24 @@ export function useFeedController({
   const handledPartialErrorsRef = useRef<unknown>(undefined);
   const [linuxDoSettlement, publishReceipt] = useState<FeedVerificationReceipt>();
   const [verification] = useState(() => createFeedVerification(publishReceipt));
-  useLayoutEffect(() => verification.resetGroup(), [enabledSourcesKey, sessionEpochs.linuxdo, verification]);
-  const yaohuoLoginPromptedRef = useRef(false);
+  const membership = hashKey(sourcesInCatalogOrder(enabledFeedSources));
+  const access = enabledFeedSources.map((source) => readGateway.getReadPlans(source, 'feed', 'categories'));
+  const selected = access.find((site) => site.feed.source === feedSource);
   const feedReadPlan =
     feedSource === 'all'
       ? aggregateForumReadPlan(
           'feed',
-          enabledFeedSources.map((source) => readGateway.getReadPlan(source, 'feed'))
+          access.map((site) => site.feed)
         )
-      : readGateway.getReadPlan(feedSource, 'feed');
-  const key = forumQueryKeys.feed({
-    category: categoryFilter || undefined,
-    enabledSourcesKey,
-    feedFilter,
-    readPlanScope: feedReadPlan.cacheScope,
-    scope: sessionEpochs,
-    source: feedReadPlan.source
-  });
+      : (selected?.feed ?? resolveForumReadPlan(feedSource, 'feed', false));
+  const selection = { category: categoryFilter || undefined, feedFilter };
+  const participants = forumReadSites(feedReadPlan);
+  const linuxDoEpoch = participants.find((plan) => plan.source === 'linuxdo')?.sessionEpoch;
+  useLayoutEffect(() => verification.resetGroup(), [membership, linuxDoEpoch, verification]);
+  const key = forumQueryKeys.feed(feedReadPlan, selection);
   // A single-site key only includes its own epoch. Keep that visit's subscription and reads intact.
   const feedQueryHash = hashKey(key);
-  const feedRead = useMemo<FeedRead>(() => ({ plan: feedReadPlan, queryKey: key }), [feedQueryHash]);
+  const feedRead = useMemo<FeedRead>(() => ({ selection, plan: feedReadPlan, queryKey: key }), [feedQueryHash]);
   const feedQueryKey = feedRead.queryKey;
   const waitingForReaderData = !readerDataLoaded && appliedReadingFilter !== 'all';
   const feedEnabled = feedSourceRequestEnabled && !waitingForReaderData;
@@ -375,46 +382,13 @@ export function useFeedController({
   const needsSourceCategories =
     feedSourceRequestEnabled && feedSource !== 'all' && shouldLoadCategoriesForSource(catalogCategories, feedSource);
   const sourceCategoriesSource = feedSource === 'all' ? 'v2ex' : feedSource;
-  const sourceCategoriesReadPlan = readGateway.getReadPlan(sourceCategoriesSource, 'categories');
-  const sourceCategoriesOptions = {
-    queryKey: forumQueryKeys.categories(
-      sourceCategoriesSource,
-      sessionEpochs,
-      undefined,
-      sourceCategoriesReadPlan.cacheScope
-    ),
-    enabled: (query: { state: { error: unknown } }) =>
-      feedActive &&
-      !verificationActive &&
-      needsSourceCategories &&
-      !siteReadVerificationRequired(sourceCategoriesSource, query.state.error),
-    ...(sourceCategoriesSource === 'yaohuo' &&
-    sourceCategoriesReadPlan.state === 'ready' &&
-    sourceCategoriesReadPlan.lane === 'authenticated'
-      ? { refetchOnReconnect: true }
-      : {}),
-    queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const trace = beginDiagnosticTrace('feed', 'categories', { source: feedSource });
-      try {
-        const data = await readGateway.getCategories(
-          { source: sourceCategoriesSource, signal },
-          { plan: sourceCategoriesReadPlan, trace }
-        );
-        const error = firstSourceError(data.errors || {});
-        if (error) {
-          throw Object.assign(new Error(error.message), error);
-        }
-        finishDiagnosticTrace(trace, 'success', { source: feedSource, itemCount: data.items.length });
-        return data;
-      } catch (error) {
-        finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
-          source: feedSource,
-          reason: signal.aborted ? 'canceled' : normalizeDiagnosticReason(error)
-        });
-        throw error;
-      }
-    }
-  };
+  const sourceCategoriesReadPlan =
+    selected?.categories ?? resolveForumReadPlan(sourceCategoriesSource, 'categories', false);
+  const sourceCategoriesOptions = categoryQuery(
+    readGateway,
+    sourceCategoriesReadPlan,
+    feedActive && !accountSurfaceActive && needsSourceCategories
+  );
   const sourceCategoriesQuery = useQuery(sourceCategoriesOptions);
   const categories = useMemo(
     () =>
@@ -433,17 +407,16 @@ export function useFeedController({
       sourceCategoriesQuery.isError
     ]
   );
+  const categoryPlans = access.map((site) => site.categories);
+  const categoryScope = hashKey(categoryPlans);
   const feedCategories = useMemo(() => {
     const groups: Category[][] = [];
-    for (const source of enabledFeedSources) {
-      const plan = readGateway.getReadPlan(source, 'categories');
-      const cached = queryClient.getQueryData<CategoriesResponse>(
-        forumQueryKeys.categories(source, sessionEpochs, undefined, plan.cacheScope)
-      );
+    for (const plan of categoryPlans) {
+      const cached = queryClient.getQueryData<CategoriesResponse>(forumQueryKeys.categories(plan));
       if (cached?.items.length) groups.push(cached.items);
     }
     return groups.length ? mergeCategories(categories, ...groups) : categories;
-  }, [categories, enabledFeedSources, queryClient, readGateway, sessionEpochs]);
+  }, [categories, categoryScope, queryClient]);
 
   const [feedSnapshot, setFeedSnapshot] = useState<FeedSnapshot>();
   const feedScope = hashKey([feedQueryHash, feedLayoutKey]);
@@ -473,7 +446,12 @@ export function useFeedController({
     if (prior?.error && (!scoped || prior.promptAt || (p.page === 1 && !rejected && prior.nextParam)))
       verification.retainBlocked(prior, p.page === 1 && !rejected);
   };
-  const nodeSeekReadScope = hashKey([feedLayoutKey, categoryFilter, feedFilter, sessionEpochs.nodeseek]);
+  const nodeSeekReadScope = hashKey([
+    feedLayoutKey,
+    categoryFilter,
+    feedFilter,
+    feedReadPlan.source === 'nodeseek' ? feedReadPlan.sessionEpoch : undefined
+  ]);
   const nodeSeekRead = useScopedVisit(
     feedActive && feedSourceRequestEnabled && feedSource === 'nodeseek' ? nodeSeekReadScope : null
   );
@@ -505,9 +483,8 @@ export function useFeedController({
             page: pageParam.page,
             cursor: pageParam.cursor,
             limit: 30,
-            category: categoryFilter || undefined,
+            ...feedRead.selection,
             categories: feedCategories,
-            feedFilter,
             signal
           },
           {
@@ -615,11 +592,12 @@ export function useFeedController({
   const queryErrors = feedQuery.isError ? sourceErrorsFromFeedError(feedSource, feedQuery.error) : {};
   const newTopics = useLinuxDoNewTopics({
     active: feedActive && feedEnabled,
-    paused: verificationActive || isLinuxDoVerify(queryErrors.linuxdo),
+    paused: accountSurfaceActive || isLinuxDoVerify(queryErrors.linuxdo),
     categories: feedCategories,
     showVerification: showLinuxDoVerification,
     scope: feedScope,
     queryKey: feedQueryKey,
+    category: feedRead.selection.category,
     plan:
       feedRead.plan.source === 'linuxdo' && feedRead.plan.state === 'ready' && feedFilter === 'latest'
         ? feedRead.plan
@@ -630,18 +608,21 @@ export function useFeedController({
     notify
   });
   const publishRefresh = useCallback(() => setManualRefreshing(refreshIntent.refreshing), [refreshIntent]);
-  useLayoutEffect(() => {
-    refreshIntent.invalidate();
-    publishRefresh();
-    return () => refreshIntent.invalidate();
-  }, [feedActive, feedLayoutKey, feedQueryHash, feedSourceRequestEnabled, publishRefresh, refreshIntent]);
+  useLayoutEffect(
+    () => () => {
+      if (!refreshIntent.refreshing) return;
+      refreshIntent.invalidate();
+      publishRefresh();
+    },
+    [activeFeedRead, publishRefresh, refreshIntent]
+  );
   const [projectPages] = useState(createTopicPageProjection);
   const mergedFeed = useMemo(() => mergeFeedPages(pages, feedSource, projectPages), [feedSource, pages, projectPages]);
   const canRefreshInPlace = useLatestCallback(
     () =>
       feedEnabled &&
       appliedReadingFilter === 'all' &&
-      !verificationActive &&
+      !accountSurfaceActive &&
       !refreshIntent.refreshing &&
       focusManager.isFocused() &&
       isAtTop?.() === true
@@ -683,11 +664,12 @@ export function useFeedController({
   const hasSiblingFeedSources = feedSource === 'all' && enabledFeedSources.some((source) => source !== 'linuxdo');
   const canDeferLinuxDo = hasSiblingFeedSources && mergedFeed.items.length > 0;
   const loadMoreError = feedSourceRequestEnabled && feedQuery.isFetchNextPageError;
-  useEffect(() => {
-    if (feedSource === 'yaohuo' && feedQuery.isSuccess) {
-      yaohuoLoginPromptedRef.current = false;
-    }
-  }, [feedQuery.isSuccess, feedSource]);
+  const { claimLoginPrompt, allowNextPrompt } = useYaohuoLoginPrompt(
+    feedSource === 'yaohuo' && feedSourceRequestEnabled ? hashKey([sourceVisit, categoryFilter]) : null
+  );
+  useLayoutEffect(() => {
+    if (feedQuery.isSuccess) allowNextPrompt();
+  }, [allowNextPrompt, feedQuery.isSuccess]);
   const activeFeedState = useMemo<FeedSourceState>(
     () => ({
       hasMore: Boolean(nextPage),
@@ -772,12 +754,14 @@ export function useFeedController({
   const requestLinuxDoFeedRecovery = useLatestCallback(
     (message: string, pageParam: FeedPageParam | undefined, at: number, explicit?: true) => {
       if (!canPublishFeed()) return;
-      const expectedScope = getLinuxDoFeedScope();
+      const plans = forumReadSites(feedRead.plan);
+      const expected = plans.find((site) => site.source === 'linuxdo');
+      if (!expected || !sameReadAccess(expected, currentLinuxDoFeedPlan())) return;
       const prompt = verification.openPrompt(feedScope, at);
       const key = feedOptions.queryKey;
       let completed = false;
       const isCurrent = () =>
-        Boolean(canPublishFeed() && prompt.isCurrentRound() && getLinuxDoFeedScope() === expectedScope);
+        Boolean(canPublishFeed() && prompt.isCurrentRound() && sameReadAccess(expected, currentLinuxDoFeedPlan()));
       const ownsRead = () => !completed && isCurrent();
       const hasValidReceipt = () => {
         const cur = verification.receiptFor(feedScope);
@@ -785,10 +769,11 @@ export function useFeedController({
       };
       void showLinuxDoVerification(message, {
         queryKey: key,
+        plans,
         ...(explicit && { explicit }),
         dismissalGroup: prompt.dismissalGroup,
         isCurrent,
-        resume: async (signal): Promise<LinuxDoReadResumeOutcome> => {
+        resume: async (signal): Promise<ReadResumeOutcome> => {
           const res = await prompt.resume(() =>
             resumeInfiniteQueryPage(
               queryClient,
@@ -797,11 +782,15 @@ export function useFeedController({
                 if (feedSource !== 'all') return pageParam ? { kind: 'next', pageParam } : { kind: 'first' };
                 if (hasValidReceipt() && !isLinuxDoVerify(sourceErrorsFromFeedError('all', state.error).linuxdo))
                   return { kind: 'settled' };
-                const n = state.data?.pages.length ? nextFeedPage(state.data.pages.at(-1)!) : undefined;
-                if (!n || hasLinuxDoVerifyPage(state.data!.pages)) return { kind: 'first' };
-                const cur = verification.receiptFor(feedScope);
-                const c = cur ? cur.nextParam : (loadMoreVerifyParam(state.error) ?? pageParam);
-                return c && hashKey([n]) === hashKey([c]) ? { kind: 'next', pageParam: c } : { kind: 'first' };
+                const pages = state.data?.pages;
+                const last = pages?.at(-1);
+                if (!pages || !last || hasLinuxDoVerifyPage(pages)) return { kind: 'first' };
+                const next = nextFeedPage(last);
+                const receipt = verification.receiptFor(feedScope);
+                const blocked = receipt ? receipt.nextParam : (loadMoreVerifyParam(state.error) ?? pageParam);
+                return next && blocked && samePageParam(next, blocked)
+                  ? { kind: 'next', pageParam: next }
+                  : { kind: 'first' };
               },
               ownsRead,
               signal
@@ -861,7 +850,7 @@ export function useFeedController({
     const source = plan.source;
     const yaohuo = source === 'yaohuo';
     const { isCurrent } = yaohuo ? activeFeedRead : nodeSeekRead;
-    if (verificationActive || !isCurrent()) return;
+    if (accountSurfaceActive || !isCurrent()) return;
 
     // A single website prompt owns the two reads of this visit. NodeSeek may
     // display the public lane while checking, so retain the original query keys.
@@ -883,9 +872,10 @@ export function useFeedController({
     const second = first === 'feed' ? 'categories' : 'feed';
     const pending = challenge(second);
     if (pending) claimFeedError(reads[second].key, pending);
-    const present = yaohuo ? showYaohuoLogin : showNodeSeekVerification;
+    const present = yaohuo ? requestYaohuoVerification : showNodeSeekVerification;
     present(message, {
       queryKey: reads[first].key,
+      plans: [reads[first].plan, ...(pending ? [reads[second].plan] : [])],
       isCurrent,
       resume: async (signal) => {
         let completed = false;
@@ -893,8 +883,7 @@ export function useFeedController({
           const { key, plan } = reads[kind];
           const error = challenge(kind);
           if (!error) continue;
-          const ownsRead = () =>
-            isCurrent() && readGateway.getReadPlan(source, plan.operation).cacheScope === plan.cacheScope;
+          const ownsRead = () => isCurrent() && sameReadAccess(plan, readGateway.getReadPlan(source, plan.operation));
           if (signal?.aborted || !ownsRead()) return 'stale';
           claimFeedError(key, error);
           const pageParam = error instanceof FeedQueryError ? error.pageParam : undefined;
@@ -981,14 +970,14 @@ export function useFeedController({
       return;
     }
     if (feedSource === 'yaohuo' && yaohuoErrorRequiresLoginPanel(sourceError)) {
-      if (yaohuoLoginPromptedRef.current) return;
-      yaohuoLoginPromptedRef.current = true;
+      if (!claimLoginPrompt()) return;
       showYaohuoLogin(sourceError.kind === 'login-expired' ? '妖火登录已失效，请重新登录。' : message);
       return;
     }
     if (!loadMoreError) notify(message);
   }, [
     claimFeedError,
+    claimLoginPrompt,
     feedQuery.error,
     feedQuery.errorUpdatedAt,
     feedQuery.isFetching,
@@ -1038,13 +1027,13 @@ export function useFeedController({
     requestLinuxDoFeedRecovery
   ]);
 
-  const loadFeed = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
+  const loadFeed = useCallback(async (): Promise<ReadResumeOutcome> => {
     if (!activeFeedRead.isCurrent() || !nextPage) return 'stale';
     const current = queryClient.getQueryState<InfiniteData<FeedPage, FeedPageParam>>(feedQueryKey);
     if (!current || current.fetchStatus !== 'idle') return 'stale';
     const last = current.data?.pages.at(-1);
     const currentNextPage = last ? nextFeedPage(last) : undefined;
-    if (currentNextPage?.page !== nextPage.page || currentNextPage.cursor !== nextPage.cursor) return 'stale';
+    if (!samePageParam(currentNextPage, nextPage)) return 'stale';
     const result = await feedQuery.fetchNextPage({ cancelRefetch: false });
     if (!activeFeedRead.isCurrent()) return 'stale';
     return result.isError ? 'failed' : 'completed';
@@ -1057,13 +1046,11 @@ export function useFeedController({
     // try the network again before offering a new verification.
     if (siteReadVerificationRequired(feedSource, previous?.error)) {
       const plan = sourceCategoriesReadPlan;
-      if (previous?.fetchStatus === 'idle' && plan.state === 'ready' && !verificationActive) {
+      if (previous?.fetchStatus === 'idle' && plan.state === 'ready' && !accountSurfaceActive) {
         await resumeExactQuery(
           queryClient,
           sourceCategoriesOptions,
-          () =>
-            activeFeedRead.isCurrent() &&
-            readGateway.getReadPlan(plan.source, 'categories').cacheScope === plan.cacheScope
+          () => activeFeedRead.isCurrent() && sameReadAccess(plan, readGateway.getReadPlan(plan.source, 'categories'))
         );
       }
       return;
@@ -1072,14 +1059,14 @@ export function useFeedController({
     const catalog = readGateway.getReadPlan('yaohuo', 'categories');
     if (catalog.state === 'ready' && catalog.lane === 'authenticated')
       await queryClient.invalidateQueries({
-        queryKey: forumQueryKeys.categories('yaohuo', sessionEpochs, undefined, catalog.cacheScope),
+        queryKey: forumQueryKeys.categories(catalog),
         exact: true
       });
   });
 
   const refreshFeed = useCallback(async () => {
     if (!activeFeedRead.isCurrent()) return;
-    if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
+    allowNextPrompt();
     if (feedSource === 'all' || feedSource === 'linuxdo') {
       verification.refresh();
     }
@@ -1095,6 +1082,7 @@ export function useFeedController({
     }
   }, [
     activeFeedRead,
+    allowNextPrompt,
     refreshFeedFirstPage,
     refreshDirectory,
     feedQueryKey,
@@ -1110,29 +1098,18 @@ export function useFeedController({
       if (source === feedSource || (source !== 'all' && !enabledFeedSources.includes(source))) {
         return;
       }
-      queryClient.removeQueries({
-        predicate: ({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === source && queryKey[2] === 'feed'
-      });
-      if (source === 'yaohuo') yaohuoLoginPromptedRef.current = false;
+      queryClient.removeQueries({ queryKey: forumQueryKeys.feedPrefix(source) });
       selectSource(source);
     },
     [enabledFeedSources, feedSource, queryClient, selectSource]
   );
 
-  const setCategoryFilter = useCallback(
-    (category: string) => {
-      if (category === categoryFilter) return;
-      if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
-      selectCategory(category);
-    },
-    [categoryFilter, feedSource, selectCategory]
-  );
-
   const abortFeedRequests = useCallback(() => {
     void queryClient.cancelQueries({
-      predicate: (query) =>
-        query.queryKey[0] === 'forum' &&
-        (query.queryKey[2] === 'feed' || (query.queryKey[2] === 'categories' && !query.isActive()))
+      predicate: (query) => {
+        const kind = forumQueryKind(query.queryKey);
+        return kind === 'feed' || (kind === 'categories' && !query.isActive());
+      }
     });
   }, [queryClient]);
 

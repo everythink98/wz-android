@@ -91,7 +91,9 @@ export async function verifyEditorReceiptReview(host: {
         intent: { kind: 'edit', source, topicId },
         active: true,
         onPosted: unexpected,
-        onAccepted: unexpected
+        isRouteFocused: () => true,
+        refreshSavedTopic: unexpected,
+        closeEditor: unexpected
       });
     });
     await host.until(() => get().editContext && !get().loading, 'Retained editor did not hydrate');
@@ -108,8 +110,10 @@ export async function verifyEditorReceiptReview(host: {
     const writes = transport.writes().map((write) => new URLSearchParams(write.body));
     check(
       writes.length === 2 &&
-        writes[0]?.get('additionalReward') === '1000' &&
-        !writes[1]?.has('additionalReward') &&
+        writes[0]?.getAll('additionalReward').length === 1 &&
+        writes[0].get('additionalReward') === '1000' &&
+        writes[1]?.getAll('additionalReward').length === 1 &&
+        writes[1].get('additionalReward') === '' &&
         writes[1]?.get('book_content') === latest,
       'Retained editor lost the new content or repeated the settled reward'
     );

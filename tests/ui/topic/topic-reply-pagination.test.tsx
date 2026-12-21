@@ -23,7 +23,6 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
 import { waitForState, actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { RepliesResponse, Topic, TopicDetail } from '@/domain/forum/models';
 import { expectCalledOnce } from '../checks';
 
@@ -31,6 +30,9 @@ function v2exReplyRange(firstFloor: number, lastFloor: number) {
   return Array.from({ length: lastFloor - firstFloor + 1 }, (_, index) => replyAt(firstFloor + index));
 }
 
+function renderPagedTopic(detail: TopicDetail, getReplies: TestGetReplies, topic?: Topic) {
+  return renderTopicController({ readGateway: replyPageGateway(detail, getReplies), topic });
+}
 describe('topic reply pagination', () => {
   setupTopicReads();
 
@@ -84,9 +86,7 @@ describe('topic reply pagination', () => {
       replyNextOffset: null
     };
     const getReplies = jest.fn<TestGetReplies>();
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
+    const hook = await renderPagedTopic(detail, getReplies);
 
     await waitForReplies(hook, [firstReply]);
     expect(hook.result.current.controller.replyRowsPartial).toBe(true);
@@ -158,10 +158,7 @@ describe('topic reply pagination', () => {
       nextOffset: null,
       totalCount: 5
     }));
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies),
-      topic
-    });
+    const hook = await renderPagedTopic(detail, getReplies, topic);
 
     await waitForState(() => expect(hook.result.current.controller.topicReplies).toHaveLength(2));
     await actAndWait(() => hook.result.current.controller.loadMoreReplies({ silent: true }));
@@ -213,9 +210,7 @@ describe('topic reply pagination', () => {
       throw new Error(`unexpected reply position ${JSON.stringify(request.position)}`);
     });
     const recordedEvents = captureDiagnosticEvents();
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
+    const hook = await renderPagedTopic(detail, getReplies);
 
     await waitForFloors(hook, [1, 2]);
     const oldestKey = forumQueryKeys.replies(hook.result.current.controller.topicQueryKey, 'oldest', 'authenticated:0');
@@ -292,13 +287,7 @@ describe('topic reply pagination', () => {
       nextOffset: null,
       totalCount: 3
     }));
-    const hook = await renderTopicController({
-      readGateway: {
-        getTopic,
-        getReplies
-      },
-      topic
-    });
+    const hook = await renderTopicController({ readGateway: { getTopic, getReplies }, topic });
 
     await waitForFloors(hook, [1, 2, 3]);
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
@@ -319,10 +308,7 @@ describe('topic reply pagination', () => {
       const { topic, detail } = v2exOpeningPage(prefix, 147, '<p>V2EX body</p>');
       const pendingReplies = Promise.withResolvers<RepliesResponse>();
       const getReplies = jest.fn<TestGetReplies>(() => pendingReplies.promise);
-      const hook = await renderTopicController({
-        readGateway: replyPageGateway(detail, getReplies),
-        topic
-      });
+      const hook = await renderPagedTopic(detail, getReplies, topic);
 
       await waitFor(() => expect(hook.result.current.controller.topicDetail?.contentHtml).toContain('V2EX body'));
       expect(hook.result.current.controller.topicDetail?.contentHtml).toContain('V2EX body');
@@ -332,11 +318,9 @@ describe('topic reply pagination', () => {
       expect(hook.result.current.controller.replyHasMore).toBe(true);
       expect(hook.result.current.controller.replyRowsPartial).toBe(false);
 
-      let loadMore: ReturnType<typeof hook.result.current.controller.loadMoreReplies>;
-      await act(async () => {
-        loadMore = hook.result.current.controller.loadMoreReplies({ silent: true });
-        await Promise.resolve();
-      });
+      const { pending: loadMore } = await actStart(() =>
+        hook.result.current.controller.loadMoreReplies({ silent: true })
+      );
       await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
       expect(getReplies).toHaveBeenCalledWith(
         expect.objectContaining({ position: { kind: 'cursor', page: 2, offset: null } }),
@@ -361,10 +345,7 @@ describe('topic reply pagination', () => {
     const partialReplies = v2exReplyRange(101, 146);
     const { topic, detail } = v2exOpeningPage(prefix, 147);
     const getReplies = jest.fn<TestGetReplies>(async () => v2exLastPage(partialReplies, 147, 'partial'));
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies),
-      topic
-    });
+    const hook = await renderPagedTopic(detail, getReplies, topic);
 
     await waitForState(() => expect(hook.result.current.controller.topicReplies).toHaveLength(100));
     expect(getReplies).not.toHaveBeenCalled();
@@ -384,10 +365,7 @@ describe('topic reply pagination', () => {
       const getReplies = jest.fn<TestGetReplies>(async () => {
         throw new Error('V2EX 回复总数已变化，无法确认完整集合');
       });
-      const hook = await renderTopicController({
-        readGateway: replyPageGateway(detail, getReplies),
-        topic
-      });
+      const hook = await renderPagedTopic(detail, getReplies, topic);
 
       await waitFor(() => expect(hook.result.current.controller.topicReplies).toHaveLength(100));
       expect(getReplies).not.toHaveBeenCalled();
@@ -435,10 +413,7 @@ describe('topic reply pagination', () => {
         nextOffset: null,
         totalCount: undefined
       }));
-      const hook = await renderTopicController({
-        readGateway: replyPageGateway(detail, getReplies),
-        topic
-      });
+      const hook = await renderPagedTopic(detail, getReplies, topic);
 
       await waitForReplies(hook, [recovered]);
       expect(getReplies).toHaveBeenCalledTimes(1);
@@ -516,7 +491,9 @@ describe('topic reply pagination', () => {
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForReplies(hook, [tail]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.locateReply({ floor: 35 }, { silent: true })).resolves.toBe('completed')
+      expect(hook.result.current.controller.requestReplyLocation({ floor: 35 }, { silent: true })).resolves.toBe(
+        'window-ready'
+      )
     );
     await waitForReplies(hook, [target]);
 
@@ -590,9 +567,7 @@ describe('topic reply pagination', () => {
         nextPage: null,
         totalCount: 45
       });
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
+    const hook = await renderPagedTopic(detail, getReplies);
 
     await waitForTopicDetail(hook, detail);
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
@@ -634,9 +609,7 @@ describe('topic reply pagination', () => {
     const getReplies = jest.fn<TestGetReplies>(async () => {
       throw new Error('offline');
     });
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
+    const hook = await renderPagedTopic(detail, getReplies);
 
     await actAndWait(() => hook.result.current.controller.openTopic(firstTopic));
     await waitForState(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
@@ -739,9 +712,7 @@ describe('topic reply pagination', () => {
     const getReplies = jest.fn<TestGetReplies>(async () =>
       tenReplyPage(terminalReplies, { current: 2, previous: 1, next: null })
     );
-    const hook = await renderTopicController({
-      readGateway: replyPageGateway(detail, getReplies)
-    });
+    const hook = await renderPagedTopic(detail, getReplies);
 
     await waitForState(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
     await actAndWait(() => hook.result.current.controller.loadMoreReplies({ silent: true }));
@@ -787,11 +758,7 @@ describe('topic reply pagination', () => {
     await actAndWait(() => hook.result.current.controller.loadPreviousReplies());
     await waitFor(() => expect(hook.result.current.controller.replyStartError).not.toBeNull());
 
-    let retryPromise!: Promise<LinuxDoReadResumeOutcome>;
-    await act(async () => {
-      retryPromise = hook.result.current.controller.retryReplies('start');
-      await Promise.resolve();
-    });
+    const { pending: retryPromise } = await actStart(() => hook.result.current.controller.retryReplies('start'));
     await waitFor(() =>
       expect(getReplies.mock.calls.flatMap(([request]) => replyRequestPage(request) ?? [])).toEqual([1, 1])
     );

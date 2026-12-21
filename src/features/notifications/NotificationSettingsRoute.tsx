@@ -5,12 +5,12 @@ import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { NotificationSettingsScreen } from './NotificationSettingsScreen';
-import { useNotificationRouteRuntime } from './NotificationRouteRuntime';
+import { useNotificationSettingsRuntime } from './NotificationRouteRuntime';
 import type { NotificationOperationOutcome } from './useNotificationsRuntime';
 
 export function NotificationSettingsRoute() {
   const navigation = useNavigation();
-  const runtime = useNotificationRouteRuntime();
+  const runtime = useNotificationSettingsRuntime();
   const latestRuntimeRef = useCommittedRef(runtime);
   const [busy, setBusy] = useState(false);
   const operation = useRef<{ phase: 'idle' | 'confirming' | 'running' }>({ phase: 'idle' });
@@ -90,7 +90,7 @@ export function NotificationSettingsRoute() {
       backgroundEnabled={runtime.backgroundEnabled}
       backgroundError={runtime.backgroundError}
       busy={busy || !runtime.ready}
-      enabledSources={runtime.enabledNotificationSources}
+      enabledSources={runtime.visibleNotificationSources}
       permission={runtime.permission}
       sessions={runtime.sessions}
       state={runtime.state}

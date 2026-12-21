@@ -1,0 +1,370 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { apkDigest, checkAndroidArtifact, withCandidate } from './android-artifact.mjs';
+import { readAndroidAppConfig } from './adb-runtime.mjs';
+import { buildDeviceProof, offlineEntry, offlinePackage } from './device-proof-build.mjs';
+import { aapt2FromApkSigner, findApkSignerJar, parseApkBadging } from './device-apk-signer.mjs';
+import {
+  assertSameInstalledApk,
+  installDeviceApk,
+  readInstalledDeviceApk,
+  readIsolatedDeviceApk
+} from './device-apk-install.mjs';
+import { unsignedReleaseChildEnv } from './release-environment.mjs';
+import { withAndroidGestures } from './agent-device-runtime.mjs';
+import { visualFrames, assertVisualFontFrames, compareVisualFrame } from './run-visual-device.mjs';
+
+const main = 'WZ_Pixel_API_35';
+const reader = 'com.wz.reader';
+const activity = reader + '.MainActivity';
+const root = path.resolve(import.meta.dirname, '..');
+
+export function assertOfflineApk(badging, manifest) {
+  const expected = readAndroidAppConfig(root);
+  const apk = parseApkBadging(badging);
+  // Manifest queries describe apps we can see. Only the application section registers handlers.
+  const app = manifest.split(/^\s*E: application\b/mu);
+  if (
+    apk?.package !== offlinePackage ||
+    apk.versionCode !== expected.versionCode ||
+    apk.versionName !== expected.versionName ||
+    badging.includes('android.permission.INTERNET') ||
+    !badging.includes(`launchable-activity: name='${activity}'`) ||
+    !manifest.includes(`package="${offlinePackage}"`) ||
+    app.length !== 2 ||
+    /android\.permission\.INTERNET|android:sharedUserId/u.test(manifest) ||
+    /android\.intent\.action\.VIEW|android:scheme/u.test(app[1])
+  )
+    throw new Error('拒绝安装：离线包身份、网络权限或链接入口不符合要求');
+}
+
+function checkDevice(serial, adb) {
+  if (
+    !/^emulator-\d+$/.test(serial) ||
+    adb('emu', 'avd', 'name').split(/[\r\n]/u)[0] !== main ||
+    adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== '35'
+  )
+    throw new Error('仅允许在主模拟器 WZ_Pixel_API_35 验收');
+}
+
+export function installOffline({ serial, apk, firstInstall, adb, install = installDeviceApk }) {
+  checkDevice(serial, adb);
+  const daily = readInstalledDeviceApk(adb, reader);
+  const old = readIsolatedDeviceApk(adb, offlinePackage);
+  if (!old && !firstInstall) throw new Error('独立测试包首次安装需要明确授权');
+  if (old?.uid === daily.uid) throw new Error('应用身份未隔离');
+  try {
+    const result = install({
+      adb,
+      pkg: offlinePackage,
+      apk: apk.path,
+      candidateSha256: apk.sha256,
+      expected: old,
+      allowNew: !old && firstInstall,
+      install() {
+        checkDevice(serial, adb);
+        adb('install', '-r', apk.path);
+      }
+    });
+    if (result.uid === daily.uid) throw new Error('应用身份未隔离');
+    return result;
+  } finally {
+    assertSameInstalledApk(readInstalledDeviceApk(adb, reader), daily, reader);
+  }
+}
+
+function foreground(adb) {
+  const activities = adb('shell', 'dumpsys', 'activity', 'activities');
+  const rows = activities.split(/[\r\n]+/u).filter((line) => line.includes('topResumedActivity='));
+  return rows.length === 1 ? rows[0] : '';
+}
+
+export function requireOfflineFocus(adb) {
+  if (!foreground(adb).includes(' ' + offlinePackage + '/' + activity + ' '))
+    throw new Error('独立包未独占前台，停止操作');
+}
+
+export const offlineCapabilities = {
+  guest: { ids: ['FEED-01', 'TOPIC-01'], checks: 'V2EX 游客从未读主题进入详情，查看回复后返回已读' },
+  private: { ids: ['NOTIFY-02', 'WRITE-01'], checks: 'linux.do 已有私信的回复回执未知，切到主题取消重发' },
+  gallery: { ids: ['WRITE-04'], checks: '深色 140% 上传确认框的取消和重新打开' },
+  upload: { ids: ['WRITE-04'], checks: '系统选图后回执丢失，取消后保留草稿且不自动重传' }
+};
+export function offlineChecks(scenario) {
+  if (scenario === undefined) return Object.keys(offlineCapabilities);
+  if (scenario === 'frames') return [scenario];
+  if (!Object.hasOwn(offlineCapabilities, scenario)) throw new Error('未知离线场景');
+  return [scenario];
+}
+
+export function checkGuestRow(rows, state) {
+  const cards = rows.filter((row) => row.identifier === 'feed-topic-first');
+  if (cards.length !== 1 || !cards[0].label?.startsWith(`V2EX latest，${state}，`))
+    throw new Error('游客主题应显示' + state);
+}
+
+// Use the system picker on the primary API 35 image. Never choose a file by position.
+function pickSample({ serial, adb, run, press }) {
+  const name = 'wz-' + randomUUID().slice(0, 13) + '.png';
+  const file = '/sdcard/Download/' + name;
+  const sample = path.join(root, 'assets/notification-icon.png');
+  const sha = apkDigest(sample);
+  const verifyFile = () => {
+    checkDevice(serial, adb);
+    if (adb('shell', 'sha256sum', file).split(/\s+/u)[0] !== sha) throw new Error('测试图片已变化，禁止继续');
+  };
+  const awaitWindow = (matches) => {
+    const end = Date.now() + 4000;
+    do {
+      checkDevice(serial, adb);
+      if (matches(foreground(adb))) return;
+    } while (Date.now() < end);
+    throw new Error('独立包与系统选图器交接超时');
+  };
+  const picker = (...args) => {
+    awaitWindow((line) => / com\.google\.android\.(?:providers\.media\.module|documentsui)\//u.test(line));
+    return run(...args);
+  };
+  checkDevice(serial, adb);
+  requireOfflineFocus(adb);
+  adb('shell', 'test', '!', '-e', file);
+  adb('push', sample, file);
+  try {
+    verifyFile();
+    press('图片');
+    for (const entry of ['More options', 'Browse…', 'Show roots']) {
+      const label = 'label="' + entry + '"';
+      picker('wait', label, '6000');
+      picker('press', label);
+    }
+    const snapshot = () => JSON.parse(picker('snapshot')).data.nodes;
+    picker('wait', 'label="Downloads"', '6000');
+    const drawer = snapshot();
+    const downloads = drawer.filter((n) => {
+      if (n.label !== 'Downloads') return false;
+      for (let parent = drawer[n.parentIndex]; parent; parent = drawer[parent.parentIndex])
+        if (parent.identifier === 'com.google.android.documentsui:id/roots_list') return true;
+      return false;
+    });
+    if (downloads.length !== 1) throw new Error('系统选图器缺少下载目录入口');
+    picker('press', '@' + downloads[0].ref);
+    let rows;
+    const end = Date.now() + 6000;
+    do {
+      const nodes = snapshot();
+      rows = nodes.filter((n) => n.label?.startsWith(name + ',') || n.label === name);
+    } while (!rows.length && Date.now() < end);
+    if (rows.length !== 1) throw new Error('下载目录中没有唯一匹配的测试图');
+    verifyFile();
+    picker('press', '@' + rows[0].ref);
+    // The editor must have finished copying the file before cleanup.
+    awaitWindow((line) => line.includes(' ' + offlinePackage + '/' + activity + ' '));
+    const timeout = Date.now() + 10000;
+    do {
+      requireOfflineFocus(adb);
+      const nodes = JSON.parse(run('snapshot')).data.nodes;
+      if (nodes.some((n) => n.label?.startsWith('上传结果未知，请先核对，勿重复上传'))) return;
+    } while (Date.now() < timeout);
+    throw new Error('编辑器未提示核对上传结果');
+  } finally {
+    verifyFile();
+    adb('shell', 'rm', '--', file);
+  }
+}
+
+// A repeatability check in the offline package cannot approve a visual baseline.
+function repeatFrames(step, wait, press) {
+  const directory = mkdtempSync(path.join(root, '.codex-tmp', 'offline-frames-'));
+  press('视觉画廊');
+  for (let round = 1; round <= 3; round++) {
+    const target = path.join(directory, String(round));
+    mkdirSync(target);
+    for (const frame of visualFrames) {
+      const image = path.join(target, frame.name);
+      const id = `visual-frame-${frame.scene}-${frame.theme}-${frame.font}`;
+      wait('id="visual-gallery-search"');
+      step('fill', 'id="visual-gallery-search"', frame.scene);
+      press(frame.theme === 'light' ? '浅色' : '深色');
+      press(frame.font === 1 ? '100%' : '140%');
+      press('标准');
+      press('全屏预览');
+      wait(`id="${id}-full"`);
+      wait('id="visual-gallery-ready"');
+      step('wait', '1000');
+      step('screenshot', image);
+      step('back');
+      wait(`id="${id}-controls"`);
+      if (round > 1) compareVisualFrame(path.join(directory, '1', frame.name), image, image + '.diff.png');
+      console.log('FRAME', round, frame.name);
+    }
+    assertVisualFontFrames(target);
+  }
+}
+
+async function replay(serial, adb, sha256, scenario) {
+  const selected = offlineChecks(scenario);
+  checkDevice(serial, adb);
+  const daily = readInstalledDeviceApk(adb, reader);
+  const isolated = readInstalledDeviceApk(adb, offlinePackage);
+  if (isolated.uid === daily.uid || isolated.apkSha256 !== sha256)
+    throw new Error('设备上的独立包与已核验的构建不一致');
+  if (process.env.AGENT_DEVICE_SESSION?.trim()) throw new Error('此验收需要单独的手势会话');
+  try {
+    await withAndroidGestures(serial, ({ run }) => {
+      const step = (...args) => {
+        checkDevice(serial, adb);
+        if (args[0] !== 'open') requireOfflineFocus(adb);
+        return run(...args);
+      };
+      const wait = (selector) => step('wait', selector, '10000');
+      const label = (text) => 'label="' + text + '"';
+      const press = (text) => {
+        wait(label(text));
+        step('press', label(text));
+      };
+      const draft = () => {
+        wait(label('输入回复内容…'));
+        step('type', 'offline42');
+        wait(label('offline42'));
+      };
+      const submit = () => {
+        draft();
+        press('发送回复');
+      };
+      for (const name of selected) {
+        assertSameInstalledApk(readInstalledDeviceApk(adb, offlinePackage), isolated);
+        step('open', offlinePackage, '--relaunch', '--no-test-ime', '--no-record');
+        if (name === 'private') {
+          press('私信与主题');
+          press('回复私信');
+          submit();
+          wait(label('原站未确认发送成功，请刷新会话后确认。'));
+          press('取消');
+          const oneReply = label('本机接收回复 1 次，上传 0 次');
+          wait(oneReply);
+          press('清除测试读取缓存并打开主题');
+          wait(label('本机已有会话'));
+          press('写回复');
+          submit();
+          wait(label('上次回复可能已发送'));
+          press('取消');
+          wait(label('offline42'));
+          press('收起回复');
+          wait(oneReply);
+        } else if (name === 'upload') {
+          const cancelRetry = () => {
+            press('图片');
+            wait(label('核对上次上传结果'));
+            wait(label('已核对，重新上传'));
+            press('取消');
+            wait(label('offline42'));
+            wait(label('上传结果未知，请先核对，勿重复上传'));
+          };
+          const oneImage = label('本机接收回复 0 次，上传 1 次');
+          press('私信与主题');
+          press('回复私信');
+          draft();
+          pickSample({ serial, adb, run, press });
+          cancelRetry();
+          press('取消');
+          wait(oneImage);
+          press('清除测试读取缓存并打开主题');
+          wait(label('本机已有会话'));
+          press('写回复');
+          draft();
+          wait(label('上传结果未知，请先核对，勿重复上传'));
+          cancelRetry();
+          press('收起回复');
+          wait(oneImage);
+        } else if (name === 'frames') {
+          repeatFrames(step, wait, press);
+        } else if (name === 'gallery') {
+          press('视觉画廊');
+          press('深色');
+          press('140%');
+          step('press', 'id="visual-gallery-search"');
+          step('type', 'write.up');
+          wait(label('已核对，重新上传'));
+          wait(label('改用备用图床'));
+          press('取消');
+          press('全屏预览');
+          wait('id="visual-frame-write.upload.retry-dialog-dark-1.4-full"');
+          press('再次预览上传确认框');
+          wait(label('已核对，重新上传'));
+          press('取消');
+          wait(label('再次预览上传确认框'));
+        } else if (name === 'guest') {
+          press('游客首页');
+          wait(label('V2EX latest'));
+          checkGuestRow(JSON.parse(step('snapshot')).data.nodes, '未读');
+          press('V2EX latest');
+          wait(label('V2EX detail'));
+          wait(label('detail'));
+          wait(label('bob'));
+          wait(label('reply'));
+          press('返回');
+          wait(label('V2EX latest'));
+          checkGuestRow(JSON.parse(step('snapshot')).data.nodes, '已读');
+        } else throw new Error('场景尚未执行');
+        requireOfflineFocus(adb);
+      }
+    });
+  } finally {
+    assertSameInstalledApk(readInstalledDeviceApk(adb, reader), daily, reader);
+    assertSameInstalledApk(readInstalledDeviceApk(adb, offlinePackage), isolated, offlinePackage);
+  }
+  for (const name of selected) console.log(name === 'frames' ? 'REPEATABLE_ONLY' : 'PASS', name);
+}
+
+if (import.meta.main) {
+  const { values, positionals } = parseArgs({
+    options: { serial: { type: 'string' }, 'first-install': { type: 'boolean' }, scenario: { type: 'string' } },
+    allowPositionals: true
+  });
+  if (positionals.length === 1 && positionals[0] === 'build' && !Object.keys(values).length) {
+    const { apk } = buildDeviceProof(root, { name: 'reader-e2e', entryFile: offlineEntry, scheme: '' });
+    console.log(apk);
+  } else {
+    const [action, file] = positionals;
+    const serial = values.serial;
+    if (
+      !['install', 'check'].includes(action) ||
+      !serial ||
+      !file ||
+      positionals.length !== 2 ||
+      (action === 'check' ? values['first-install'] : values.scenario)
+    )
+      throw new Error(
+        'offline-device.mjs build | install <apk> --serial <serial> [--first-install] | check <apk> --serial <serial> [--scenario <name>]'
+      );
+    const apk = path.resolve(file);
+    const { sha256 } = checkAndroidArtifact(root, apk, { entry: offlineEntry });
+    const run = (command, ...args) =>
+      execFileSync(command, args, {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: unsignedReleaseChildEnv(process.env, {})
+      });
+    const signer = findApkSignerJar();
+    if (!signer) throw new Error('找不到 Android 构建工具');
+    const aapt = aapt2FromApkSigner(signer);
+    const verify = (file) =>
+      assertOfflineApk(
+        run(aapt, 'dump', 'badging', file),
+        run(aapt, 'dump', 'xmltree', file, '--file', 'AndroidManifest.xml')
+      );
+    const adb = (...args) => run('adb', '-s', serial, ...args);
+    if (action === 'check') {
+      withCandidate(root, apk, sha256, verify);
+      await replay(serial, adb, sha256, values.scenario);
+    } else
+      withCandidate(root, apk, sha256, (candidate) => {
+        verify(candidate);
+        installOffline({ apk: { path: candidate, sha256 }, serial, firstInstall: !!values['first-install'], adb });
+        console.log('独立测试包已安装，日常版身份与安装包摘要未变');
+      });
+  }
+}

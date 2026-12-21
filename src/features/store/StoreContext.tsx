@@ -6,7 +6,6 @@ import { useMemo, useCallback, useLayoutEffect } from 'react';
 import type { StoreSystemStatus } from '@/domain/store/catalog';
 import { StoreError, type StoreDestination } from '@/domain/store/store';
 import type { StoreAccess, StoreSession } from '@/platform/network/storeAccess';
-import { forumQueryKeys } from '@/platform/query/serverState';
 import { createStoreGateway, type StoreGateway } from '@/sources/storeGateway';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
@@ -39,7 +38,7 @@ interface StoreOwner {
   reload: () => void;
   catalogs: CatalogSearches;
   connect: () => void;
-  skip: () => void;
+  dismissPrompt: (choice: 'cancel' | 'browse') => void;
   checkAccount: (page: string) => void;
   confirm: () => void;
   disconnect: () => Promise<void>;
@@ -120,22 +119,12 @@ export function useStorePage(navigation: StorePageProps['navigation']): StoreCon
       },
       async pay(url, signal, onMounted) {
         if (!isCurrent() || !session) throw new StoreError('请重新打开订单核对账号');
-        try {
-          await access.pay(url, signal, onMounted);
-        } finally {
-          for (const kind of ['ldc-account', 'ldc-transactions'] as const) {
-            void client.invalidateQueries({
-              queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
-              refetchType: 'none'
-            });
-          }
-        }
+        await access.pay(url, signal, onMounted);
       }
     }),
     [
       access,
       active,
-      client,
       connect,
       disconnect,
       gateway,

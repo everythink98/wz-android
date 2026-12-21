@@ -1,3 +1,4 @@
+import type { WebView } from 'react-native-webview';
 import { casePairs } from '../../../tests/helpers/casePairs';
 import { linuxDoWebViewMessage } from '../../../tests/helpers/linuxDoWebViewMessage';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
@@ -12,6 +13,7 @@ vi.mock('react', () => ({
     if (cleanup) effectCleanups.push(cleanup);
   },
   useLayoutEffect: (effect: () => void) => effect(),
+  useState: <T>(value: T) => [value, vi.fn()],
   useRef: <T>(value: T) => ({ current: value })
 }));
 
@@ -71,15 +73,18 @@ vi.mock('@/platform/query/serverState', async (importOriginal) => {
 });
 
 import type { SiteSessionEvent, SiteSessionState } from '@/domain/session/siteSessionState';
-import type { AccountReconcileResult, LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
+import type {
+  AccountReconcileResult,
+  LinuxDoReadingRecovery,
+  ReadResumeOutcome
+} from '@/domain/session/sessionContracts';
 import type { Fetcher } from '@/platform/network/request';
 import { waitForLinuxDoLoginInitialization } from '@/platform/network/linuxDoLoginInitialization';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { useVerificationController } from './useVerificationController';
-import { webViewMessage } from '../../../tests/helpers/nativeEvents';
+import { useVerificationController, type LinuxDoRecoveryScope } from './useVerificationController';
+import { aggregateForumReadPlan, resolveForumReadPlan, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 import { testForumUser } from '../../../tests/helpers/topicFixtures';
 import { createTestSiteSession } from '../../../tests/helpers/accountSessions';
@@ -99,12 +104,17 @@ const anonymousReconcile = async (): Promise<AccountReconcileResult> => ({
   status: 'anonymous',
   session: anonymousSession
 });
+const unknownIdentity = (message: string): AccountReconcileResult => ({
+  status: 'unknown',
+  error: message,
+  errorInfo: { kind: 'ordinary', message }
+});
 const flushEffectCleanups = () => effectCleanups.splice(0).forEach((cleanup) => cleanup());
 
 function createReadingRecovery(
   batchId = 1,
   overrides: Partial<Omit<LinuxDoReadingRecovery, 'kind' | 'batchId'>> & {
-    outcome?: 'completed' | 'verification-required' | 'failed' | 'stale';
+    outcome?: ReadResumeOutcome;
   } = {}
 ) {
   const { outcome = 'completed', ...rest } = overrides;
@@ -121,7 +131,7 @@ function createReadingRecovery(
 function pageRecovery(
   id: string,
   overrides: {
-    outcome?: 'completed' | 'verification-required' | 'failed' | 'stale';
+    outcome?: ReadResumeOutcome;
     cancel?: ReturnType<typeof vi.fn<() => void>>;
     isCurrent?: () => boolean;
     dismissalGroup?: object;
@@ -131,7 +141,8 @@ function pageRecovery(
   const { outcome = 'completed', ...rest } = overrides;
   return {
     queryKey: recoveryQueryKeyFor(id),
-    resume: vi.fn<() => Promise<'completed' | 'verification-required' | 'failed' | 'stale'>>(async () => outcome),
+    isCurrent: serverStateMocks.recoveryActive,
+    resume: vi.fn<() => Promise<ReadResumeOutcome>>(async () => outcome),
     ...rest
   };
 }
@@ -156,125 +167,116 @@ function sendWebViewPage(
 const autoCheckReasons = (events: ReturnType<typeof captureDiagnosticEvents>) =>
   events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason);
 
-const publicTopicKey = (topicId: string, readPlanScope = 'public:omit') =>
-  forumQueryKeys.topic({ source: 'linuxdo', topicId, scope: initialForumSessionEpochs, readPlanScope });
+const recoveryScope = (
+  identityKey: string,
+  identityTrust: LinuxDoRecoveryScope['identityTrust'] = 'confirmed',
+  sessionEpoch = 0,
+  sourceEnabled = true
+): LinuxDoRecoveryScope => ({ identityKey, identityTrust, sessionEpoch, sourceEnabled });
+const publicPlan = (operation: 'topic' | 'feed' | 'replies') =>
+  resolveForumReadPlan('linuxdo', operation, true, {
+    source: 'linuxdo',
+    authenticated: false,
+    sourceEnabled: true,
+    sessionTransitionPending: false,
+    identityKey: 'linuxdo:anonymous',
+    identityTrust: 'none',
+    sessionEpoch: 0
+  });
 
-function createController(
-  options: {
-    fetcher?: Fetcher;
-    getLinuxDoSurfaceGeneration?: () => number | undefined;
-    onBeforeLinuxDoSurfaceOpened?: () => void;
-    prepareLinuxDoCookieResponseBarrier?: () => Promise<void>;
-    reconcileAccountStatus?: (
-      source: 'linuxdo',
-      options?: { publishAnonymous: boolean }
-    ) => Promise<AccountReconcileResult>;
-    awaitLinuxDoCookieHandoff?: () => Promise<void>;
-    handoffLinuxDoCookies?: (parentTraceId?: string) => Promise<void>;
-    awaitLinuxDoWebViewUnmount?: () => Promise<void>;
-    canOpenLinuxDoPanel?: () => boolean;
-    getRecoveryScope?: () => string;
-    isRecoveryRouteFocused?: (routeKey: string) => boolean;
-  } = {}
-) {
-  const showLinuxDoPanelRef = ref(false);
-  const linuxDoWebViewSessionRef = ref(0);
-  const linuxDoWebViewUserAgentRef = ref('');
-  const linuxDoWebViewRef = ref({
-    stopLoading: vi.fn(),
-    injectJavaScript: vi.fn()
-  });
-  const onLoginWebViewFailure = vi.fn();
-  const onLinuxDoSurfaceClosed = vi.fn(() => {
-    showLinuxDoPanelRef.current = false;
-  });
-  const onLinuxDoSurfaceOpened = vi.fn(() => {
-    showLinuxDoPanelRef.current = true;
-  });
-  const notify = vi.fn();
-  const reconcileAccountStatus = vi.fn(
-    options.reconcileAccountStatus || (async () => ({ status: 'same', session: loggedInSession }) as const)
-  );
-  const setLinuxDoWebViewError = vi.fn();
-  const setChecking = vi.fn();
-  const setMountLinuxDoWebView = vi.fn();
-  const onRecoveryStateChanged = vi.fn();
-  const setLinuxDoWebViewUserAgent = vi.fn();
-  const commitLinuxDoWebViewUserAgent = vi.fn((userAgent: string) => {
-    linuxDoWebViewUserAgentRef.current = userAgent;
-    setLinuxDoWebViewUserAgent(userAgent);
-  });
-  const updateLinuxDoSession = vi.fn<(event: SiteSessionEvent) => void>();
+const publicTopicKey = (topicId: string) => forumQueryKeys.topic(publicPlan('topic'), topicId);
+
+type ControllerOptions = Partial<
+  Pick<
+    Parameters<typeof useVerificationController>[0],
+    | 'fetcher'
+    | 'getLinuxDoSurfaceGeneration'
+    | 'onBeforeLinuxDoSurfaceOpened'
+    | 'prepareLinuxDoCookieResponseBarrier'
+    | 'reconcileAccountStatus'
+    | 'awaitLinuxDoCookieHandoff'
+    | 'handoffLinuxDoCookies'
+    | 'awaitLinuxDoWebViewUnmount'
+    | 'canOpenLinuxDoPanel'
+    | 'getRecoveryScope'
+    | 'isRecoveryRouteFocused'
+  >
+>;
+
+function createController(options: ControllerOptions = {}) {
+  const panel = {
+    visible: ref(false),
+    session: ref(0),
+    userAgent: ref(''),
+    view: ref({ stopLoading: vi.fn(), injectJavaScript: vi.fn() }),
+    setMounted: vi.fn(),
+    setError: vi.fn(),
+    setUserAgent: vi.fn(),
+    commitUserAgent: vi.fn((userAgent: string) => {
+      panel.userAgent.current = userAgent;
+      panel.setUserAgent(userAgent);
+    }),
+    opened: vi.fn(() => {
+      panel.visible.current = true;
+    }),
+    closed: vi.fn(() => {
+      panel.visible.current = false;
+    })
+  };
+  const nativeViewRef: { current: Pick<WebView, 'stopLoading' | 'injectJavaScript'> } = panel.view;
+  const callbacks = {
+    onLoginWebViewFailure: vi.fn(),
+    notify: vi.fn(),
+    reconcileAccountStatus: vi.fn(
+      options.reconcileAccountStatus || (async () => ({ status: 'same', session: loggedInSession }) as const)
+    ),
+    onRecoveryStateChanged: vi.fn(),
+    updateLinuxDoSession: vi.fn<(event: SiteSessionEvent) => void>()
+  };
   const controller = useVerificationController({
-    fetcher: options.fetcher,
-    getLinuxDoSurfaceGeneration: options.getLinuxDoSurfaceGeneration,
-    awaitLinuxDoCookieHandoff: options.awaitLinuxDoCookieHandoff,
-    handoffLinuxDoCookies: options.handoffLinuxDoCookies,
-    awaitLinuxDoWebViewUnmount: options.awaitLinuxDoWebViewUnmount,
-    canOpenLinuxDoPanel: options.canOpenLinuxDoPanel,
-    getRecoveryScope: options.getRecoveryScope,
-    onRecoveryStateChanged,
+    getLinuxDoSurfaceGeneration: () => undefined,
+    canOpenLinuxDoPanel: () => true,
+    canRecheckPreviousAccount: () => false,
+    awaitLinuxDoWebViewUnmount: async () => undefined,
+    isRecoveryRouteFocused: () => true,
+    onBeforeLinuxDoSurfaceOpened: () => undefined,
+    onQueuedLinuxDoLoginCanceled: () => undefined,
+    prepareLinuxDoCookieResponseBarrier: async () => undefined,
+    awaitLinuxDoCookieHandoff: async () => undefined,
+    fetcher: vi.fn<Fetcher>(),
+    handoffLinuxDoCookies: options.awaitLinuxDoCookieHandoff ?? (async () => undefined),
+    ...options,
+    ...callbacks,
+    getRecoveryScope: options.getRecoveryScope ?? (() => recoveryScope('linuxdo:test')),
     changeNodeSeekLoginPanel: vi.fn(),
-    checkingRequestIdRef: ref(0),
     closeYaohuoLoginPanel: vi.fn(),
-    commitLinuxDoWebViewUserAgent,
     linuxDoWebViewMountTimerRef: ref<ReturnType<typeof setTimeout> | null>(null),
-    linuxDoWebViewRef: linuxDoWebViewRef as never,
-    linuxDoWebViewSessionRef,
-    isLinuxDoSurfaceVisible: () => showLinuxDoPanelRef.current,
-    isRecoveryRouteFocused: options.isRecoveryRouteFocused,
-    notify,
-    onBeforeLinuxDoSurfaceOpened: options.onBeforeLinuxDoSurfaceOpened,
-    prepareLinuxDoCookieResponseBarrier: options.prepareLinuxDoCookieResponseBarrier,
-    onLoginWebViewFailure,
-    onLinuxDoSurfaceClosed,
-    onLinuxDoSurfaceOpened,
-    reconcileAccountStatus,
-    setChecking,
-    setLinuxDoWebViewError,
+    linuxDoWebViewRef: nativeViewRef as { current: WebView },
+    linuxDoWebViewSessionRef: panel.session,
+    isLinuxDoSurfaceVisible: () => panel.visible.current,
+    onLinuxDoSurfaceClosed: panel.closed,
+    onLinuxDoSurfaceOpened: panel.opened,
+    setLinuxDoWebViewError: panel.setError,
+    setMountLinuxDoWebView: panel.setMounted,
+    commitLinuxDoWebViewUserAgent: panel.commitUserAgent,
     setLinuxDoWebViewKey: vi.fn(),
     setLoadingLinuxDoPage: vi.fn(),
-    setMountLinuxDoWebView,
-    updateLinuxDoSession,
     updateNodeSeekSession: vi.fn()
   });
-  const handleLinuxDoMessage = controller.handleLinuxDoMessage;
-  controller.handleLinuxDoMessage = (event, webViewKey) =>
-    handleLinuxDoMessage(
-      {
-        ...event,
-        nativeEvent: {
-          ...event.nativeEvent,
-          url: event.nativeEvent.url || 'https://linux.do/latest'
-        }
-      },
-      webViewKey
-    );
-  return {
-    onRecoveryStateChanged,
-    controller,
-    setMountLinuxDoWebView,
-    commitLinuxDoWebViewUserAgent,
-    linuxDoWebViewRef,
-    linuxDoWebViewSessionRef,
-    linuxDoWebViewUserAgentRef,
-    notify,
-    onLoginWebViewFailure,
-    onLinuxDoSurfaceClosed,
-    onLinuxDoSurfaceOpened,
-    reconcileAccountStatus,
-    setChecking,
-    setLinuxDoWebViewError,
-    setLinuxDoWebViewUserAgent,
-    showLinuxDoPanelRef,
-    updateLinuxDoSession
-  };
+  return { ...callbacks, controller, panel };
+}
+
+function pendingInitialization() {
+  const initialization = Promise.withResolvers<boolean>();
+  vi.mocked(waitForLinuxDoLoginInitialization).mockReturnValueOnce(initialization.promise);
+  return initialization;
 }
 
 afterEach(() => {
-  effectCleanups.splice(0).forEach((cleanup) => cleanup());
+  flushEffectCleanups();
   setDiagnosticWriter(null);
   vi.clearAllMocks();
+  egressMocks.start.mockReset();
   vi.mocked(waitForLinuxDoLoginInitialization).mockReset().mockResolvedValue(true);
   serverStateMocks.recoveryActive.mockReset().mockReturnValue(true);
   serverStateMocks.query = null;
@@ -284,7 +286,7 @@ afterEach(() => {
 describe('linux.do visible verification coordinator', () => {
   it('checks the original site from standalone website verification without waiting for a login document', async () => {
     vi.mocked(waitForLinuxDoLoginInitialization).mockRejectedValue(new Error('no shared login document'));
-    const { controller, reconcileAccountStatus, notify, showLinuxDoPanelRef } = createController({
+    const { controller, panel, reconcileAccountStatus, notify } = createController({
       reconcileAccountStatus: anonymousReconcile
     });
     await expect(
@@ -294,13 +296,13 @@ describe('linux.do visible verification coordinator', () => {
     expect(reconcileAccountStatus).toHaveBeenCalledOnce();
     expect(waitForLinuxDoLoginInitialization).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('linux.do 主站可访问，当前未登录。');
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it('checks the origin again before opening a queued website verification', async () => {
     vi.useFakeTimers();
     let current = true;
-    const { controller, showLinuxDoPanelRef, onLinuxDoSurfaceOpened } = createController();
+    const { controller, panel } = createController();
     controller.changeLinuxDoPanel(true);
     controller.closeLinuxDoPanel();
     const pending = controller.showLinuxDoVerification('需要验证', {
@@ -310,60 +312,54 @@ describe('linux.do visible verification coordinator', () => {
     current = false;
     await vi.advanceTimersByTimeAsync(400);
     await expect(pending).resolves.toBe(false);
-    expect(showLinuxDoPanelRef.current).toBe(false);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
+    expect(panel.visible.current).toBe(false);
+    expect(panel.opened).toHaveBeenCalledTimes(1);
   });
 
   it.each(casePairs(['challenge-return', 'navigation'], ['check', 'close']))(
     'protects the standalone main document on %s before its first page observation during %s',
     async (entry, action) => {
-      const { controller, linuxDoWebViewSessionRef, onLinuxDoSurfaceClosed, reconcileAccountStatus } =
-        createController();
+      const { controller, panel, reconcileAccountStatus } = createController();
       controller.changeLinuxDoPanel(true, true);
-      controller.observeLinuxDoForumDocument(linuxDoWebViewSessionRef.current, entry);
+      controller.observeLinuxDoForumDocument(panel.session.current, entry);
       if (action === 'close') {
         controller.closeLinuxDoPanel();
-        expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-          reason: 'initialization-incomplete'
-        });
+        expect(panel.closed).toHaveBeenCalledWith({ reason: 'initialization-incomplete' });
       } else {
         vi.mocked(waitForLinuxDoLoginInitialization).mockRejectedValueOnce(new Error('initialization pending'));
         await controller.checkLinuxDoCookie();
         expect(waitForLinuxDoLoginInitialization).toHaveBeenCalledOnce();
-        expect(onLinuxDoSurfaceClosed).not.toHaveBeenCalled();
+        expect(panel.closed).not.toHaveBeenCalled();
       }
       expect(reconcileAccountStatus).not.toHaveBeenCalled();
     }
   );
 
   it('does not confirm a replacement login document from an obsolete initialization', async () => {
-    const initialization = Promise.withResolvers<boolean>();
-    vi.mocked(waitForLinuxDoLoginInitialization).mockReturnValueOnce(initialization.promise);
-    const { controller, onLinuxDoSurfaceClosed } = createController();
+    const initialization = pendingInitialization();
+    const { controller, panel } = createController();
     controller.changeLinuxDoPanel(true);
     const previous = controller.checkLinuxDoCookie();
     controller.resetLinuxDoWebView();
     initialization.resolve(true);
     await previous;
     controller.closeLinuxDoPanel();
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      reason: 'initialization-incomplete'
-    });
+    expect(panel.closed).toHaveBeenCalledWith({ reason: 'initialization-incomplete' });
   });
 
   it('preserves one explicit login open while the previous panel is closing', async () => {
     const events = captureDiagnosticEvents();
     vi.useFakeTimers();
-    const { controller, showLinuxDoPanelRef, onLinuxDoSurfaceOpened, updateLinuxDoSession } = createController();
+    const { controller, panel, updateLinuxDoSession } = createController();
     expect(controller.changeLinuxDoPanel(true)).toBe(true);
     controller.closeLinuxDoPanel();
     await vi.advanceTimersByTimeAsync(100);
     expect(controller.changeLinuxDoPanel(true)).toBe(true);
     expect(controller.changeLinuxDoPanel(true)).toBe(true);
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
     await vi.advanceTimersByTimeAsync(400);
-    expect(showLinuxDoPanelRef.current).toBe(true);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(2);
+    expect(panel.visible.current).toBe(true);
+    expect(panel.opened).toHaveBeenCalledTimes(2);
     expect(updateLinuxDoSession).not.toHaveBeenCalled();
     const queued = events.filter(
       (event) => event.area === 'webview' && event.state === 'queued' && event.phase === 'intent'
@@ -382,10 +378,10 @@ describe('linux.do visible verification coordinator', () => {
 
   function expectNativeCloseFailure({
     controller,
-    linuxDoWebViewRef
-  }: Pick<ReturnType<typeof createController>, 'controller' | 'linuxDoWebViewRef'>) {
+    panel
+  }: Pick<ReturnType<typeof createController>, 'controller' | 'panel'>) {
     const nativeFailure = new Error('native stop failed');
-    linuxDoWebViewRef.current.stopLoading.mockImplementationOnce(() => {
+    panel.view.current.stopLoading.mockImplementationOnce(() => {
       throw nativeFailure;
     });
     let thrown: unknown;
@@ -402,70 +398,56 @@ describe('linux.do visible verification coordinator', () => {
     'finishes a %s close and permits another login when the native stop command throws',
     async (surface) => {
       vi.useFakeTimers();
-      const {
-        controller,
-        linuxDoWebViewRef,
-        onLinuxDoSurfaceClosed,
-        onLinuxDoSurfaceOpened,
-        setMountLinuxDoWebView,
-        showLinuxDoPanelRef
-      } = createController();
+      const { controller, panel } = createController();
       if (surface === 'result') {
-        await controller.showLinuxDoVerification('读取验证', {
-          queryKey: recoveryQueryKeyFor('native-stop-result'),
-          resume: vi.fn(async () => 'verification-required' as const)
-        });
+        await controller.showLinuxDoVerification(
+          '读取验证',
+          pageRecovery('native-stop-result', { outcome: 'verification-required' })
+        );
         await controller.checkLinuxDoCookie();
-        expect(showLinuxDoPanelRef.current).toBe(false);
+        expect(panel.visible.current).toBe(false);
       } else {
         await controller.showLinuxDoVerification();
         await vi.advanceTimersByTimeAsync(100);
       }
-      const previousCloses = onLinuxDoSurfaceClosed.mock.calls.length;
-      const previousOpens = onLinuxDoSurfaceOpened.mock.calls.length;
-      expectNativeCloseFailure({ controller, linuxDoWebViewRef });
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      expect(setMountLinuxDoWebView).toHaveBeenLastCalledWith(false);
-      expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(previousCloses + Number(surface === 'visible'));
+      const previousCloses = panel.closed.mock.calls.length;
+      const previousOpens = panel.opened.mock.calls.length;
+      expectNativeCloseFailure({ controller, panel });
+      expect(panel.visible.current).toBe(false);
+      expect(panel.setMounted).toHaveBeenLastCalledWith(false);
+      expect(panel.closed).toHaveBeenCalledTimes(previousCloses + Number(surface === 'visible'));
       expect(controller.changeLinuxDoPanel(true)).toBe(true);
       if (surface === 'visible') {
         await vi.advanceTimersByTimeAsync(349);
-        expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(previousOpens);
+        expect(panel.opened).toHaveBeenCalledTimes(previousOpens);
         await vi.advanceTimersByTimeAsync(1);
       }
-      expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(previousOpens + 1);
-      expect(showLinuxDoPanelRef.current).toBe(true);
+      expect(panel.opened).toHaveBeenCalledTimes(previousOpens + 1);
+      expect(panel.visible.current).toBe(true);
     }
   );
 
   it('finishes repeated close cleanup and cancels queued reading when the native stop command throws', async () => {
     vi.useFakeTimers();
-    const {
-      controller,
-      linuxDoWebViewRef,
-      onLinuxDoSurfaceClosed,
-      onLinuxDoSurfaceOpened,
-      setLinuxDoWebViewError,
-      setMountLinuxDoWebView
-    } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification();
     await vi.advanceTimersByTimeAsync(100);
     controller.closeLinuxDoPanel();
     const reading = createReadingRecovery(8123905);
     const queued = controller.showLinuxDoVerification('queued reading', reading);
-    setMountLinuxDoWebView.mockClear();
-    setLinuxDoWebViewError.mockClear();
-    expectNativeCloseFailure({ controller, linuxDoWebViewRef });
+    panel.setMounted.mockClear();
+    panel.setError.mockClear();
+    expectNativeCloseFailure({ controller, panel });
     await expect(queued).resolves.toBe(false);
     expect(reading.cancel).toHaveBeenCalledTimes(1);
     expect(reading.resume).not.toHaveBeenCalled();
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(1);
-    expect(setMountLinuxDoWebView).toHaveBeenCalledWith(false);
-    expect(setLinuxDoWebViewError).toHaveBeenCalledWith('');
+    expect(panel.closed).toHaveBeenCalledTimes(1);
+    expect(panel.setMounted).toHaveBeenCalledWith(false);
+    expect(panel.setError).toHaveBeenCalledWith('');
     await vi.advanceTimersByTimeAsync(350);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
+    expect(panel.opened).toHaveBeenCalledTimes(1);
     expect(controller.changeLinuxDoPanel(true)).toBe(true);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(2);
+    expect(panel.opened).toHaveBeenCalledTimes(2);
   });
 
   it.each(['close', 'navigation', 'disabled', 'background', 'unmount'] as const)(
@@ -474,7 +456,7 @@ describe('linux.do visible verification coordinator', () => {
       const events = captureDiagnosticEvents();
       vi.useFakeTimers();
       let enabled = true;
-      const { controller, showLinuxDoPanelRef, onLinuxDoSurfaceOpened } = createController({
+      const { controller, panel } = createController({
         canOpenLinuxDoPanel: () => enabled
       });
       controller.changeLinuxDoPanel(true);
@@ -484,10 +466,10 @@ describe('linux.do visible verification coordinator', () => {
       if (exit === 'navigation') controller.closeLinuxDoPanel(true, 'navigation-away');
       if (exit === 'disabled') enabled = false;
       if (exit === 'background') controller.cancelLinuxDoCheckForInactiveApp();
-      if (exit === 'unmount') effectCleanups.splice(0).forEach((cleanup) => cleanup());
+      if (exit === 'unmount') flushEffectCleanups();
       await vi.advanceTimersByTimeAsync(400);
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
+      expect(panel.visible.current).toBe(false);
+      expect(panel.opened).toHaveBeenCalledTimes(1);
       const queued = events.find(
         (event) => event.area === 'webview' && event.state === 'queued' && event.phase === 'intent'
       );
@@ -504,7 +486,7 @@ describe('linux.do visible verification coordinator', () => {
   it('cancels queued reading recovery when an explicit login open replaces it', async () => {
     const events = captureDiagnosticEvents();
     vi.useFakeTimers();
-    const { controller, showLinuxDoPanelRef, updateLinuxDoSession } = createController();
+    const { controller, panel, updateLinuxDoSession } = createController();
     controller.changeLinuxDoPanel(true);
     controller.closeLinuxDoPanel();
     const reading = createReadingRecovery(1);
@@ -512,7 +494,7 @@ describe('linux.do visible verification coordinator', () => {
     controller.changeLinuxDoPanel(true);
     await expect(recovery).resolves.toBe(false);
     await vi.advanceTimersByTimeAsync(450);
-    expect(showLinuxDoPanelRef.current).toBe(true);
+    expect(panel.visible.current).toBe(true);
     expect(reading.cancel).toHaveBeenCalledTimes(1);
     expectNoCalls({ resume: reading.resume, updateLinuxDoSession });
     const queued = events.find((event) => event.area === 'webview' && event.state === 'queued' && event.isRecovery);
@@ -530,18 +512,22 @@ describe('linux.do visible verification coordinator', () => {
       const { settle: settleProbe } = createPendingProbe();
       const handoff = Promise.withResolvers<void>();
       const resume = vi.fn(async () => 'verification-required' as const);
-      const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      const { controller, panel, reconcileAccountStatus } = createController({
         fetcher: vi.fn<Fetcher>(),
         awaitLinuxDoCookieHandoff: () => handoff.promise,
         getRecoveryScope: () => {
           const reenter = reenterScopeRead;
           reenterScopeRead = undefined;
           reenter?.();
-          return 'current';
+          return recoveryScope('current');
         }
       });
-      await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('return'), resume });
-      const key = linuxDoWebViewSessionRef.current;
+      await controller.showLinuxDoVerification('验证', {
+        queryKey: recoveryQueryKeyFor('return'),
+        isCurrent: serverStateMocks.recoveryActive,
+        resume
+      });
+      const key = panel.session.current;
       const ready = () =>
         sendWebViewPage(controller, key, {
           documentKey: 'https://linux.do/latest:1',
@@ -580,11 +566,11 @@ describe('linux.do visible verification coordinator', () => {
   );
 
   async function returnFromChallenge() {
-    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+    const { controller, panel, reconcileAccountStatus } = createController({
       fetcher: vi.fn<Fetcher>()
     });
     await controller.showLinuxDoVerification();
-    const key = linuxDoWebViewSessionRef.current;
+    const key = panel.session.current;
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
     return { controller, key, reconcileAccountStatus };
   }
@@ -651,15 +637,15 @@ describe('linux.do visible verification coordinator', () => {
   ] as const)('revokes pending automatic detection on %s without a late or duplicate resume', async (exit) => {
     vi.useFakeTimers();
     const { settle: settleProbe } = createPendingProbe();
-    let scope = 'current';
+    let scope = recoveryScope('current');
     let expired = false;
     const reading = createReadingRecovery(1, { outcome: 'verification-required', isExpired: () => expired });
-    const { controller, linuxDoWebViewSessionRef } = createController({
+    const { controller, panel } = createController({
       fetcher: vi.fn<Fetcher>(),
       getRecoveryScope: () => scope
     });
     await controller.showLinuxDoVerification('验证', reading);
-    const key = linuxDoWebViewSessionRef.current;
+    const key = panel.session.current;
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
     const ready = (documentKey: string, status: string) =>
       sendWebViewPage(controller, key, { documentKey, status, hasChallengeMarker: false });
@@ -671,7 +657,7 @@ describe('linux.do visible verification coordinator', () => {
     if (exit === 'navigation' || exit === 'unknown-navigation') controller.beginLinuxDoDocumentNavigation(key);
     if (exit === 'document' || exit === 'unknown-document') ready('https://linux.do/latest:2', 'logged-in');
     if (exit === 'manual') await controller.checkLinuxDoCookie();
-    if (exit === 'identity') scope = 'changed';
+    if (exit === 'identity') scope = recoveryScope('changed');
     if (exit === 'expired') expired = true;
     settleProbe();
     await vi.advanceTimersByTimeAsync(0);
@@ -682,22 +668,22 @@ describe('linux.do visible verification coordinator', () => {
 
   it('does not refresh page evidence or user agent from a stopped document after navigation begins', async () => {
     const events = captureDiagnosticEvents();
-    const { controller, linuxDoWebViewSessionRef, commitLinuxDoWebViewUserAgent } = createController({
+    const { controller, panel } = createController({
       fetcher: vi.fn<Fetcher>()
     });
     await controller.showLinuxDoVerification();
     const send = (status: string, userAgent: string, documentKey = 'https://linux.do/latest:1') =>
       sendWebViewPage(
         controller,
-        linuxDoWebViewSessionRef.current,
+        panel.session.current,
         { documentKey, status, userAgent, hasChallengeMarker: true },
         'https://linux.do/latest'
       );
     send('logged-out', 'current-agent');
-    expect(commitLinuxDoWebViewUserAgent).toHaveBeenCalledTimes(1);
+    expect(panel.commitUserAgent).toHaveBeenCalledTimes(1);
     const probe = egressMocks.start.mock.results[0].value;
     probe.cancel.mockImplementationOnce(() => send('logged-in', 'reentrant-agent', 'https://linux.do/latest:2'));
-    controller.beginLinuxDoDocumentNavigation(linuxDoWebViewSessionRef.current);
+    controller.beginLinuxDoDocumentNavigation(panel.session.current);
     expect(egressMocks.start).toHaveBeenCalledTimes(2);
     expect(probe.cancel).toHaveBeenCalledTimes(2);
     const replacement = egressMocks.start.mock.results[1].value;
@@ -705,7 +691,7 @@ describe('linux.do visible verification coordinator', () => {
     const parseCount = events.filter((event) => event.phase === 'parse').length;
     send('logged-in', 'late-agent');
     expect(events.filter((event) => event.phase === 'parse')).toHaveLength(parseCount);
-    expect(commitLinuxDoWebViewUserAgent).toHaveBeenCalledTimes(2);
+    expect(panel.commitUserAgent).toHaveBeenCalledTimes(2);
     await controller.checkLinuxDoCookie();
     const checkpoint = events.find((event) => event.egressCheckpoint === 'check');
     expect(checkpoint?.pageStatus).toBeUndefined();
@@ -718,7 +704,7 @@ describe('linux.do visible verification coordinator', () => {
     'links a reading batch to its verification attempt and %s result without an identity probe',
     async (outcome) => {
       const events = captureDiagnosticEvents();
-      const { controller, reconcileAccountStatus, onLinuxDoSurfaceClosed } = createController({
+      const { controller, panel, reconcileAccountStatus } = createController({
         getLinuxDoSurfaceGeneration: () => 23
       });
       const recovery = createReadingRecovery(31, { outcome });
@@ -734,7 +720,7 @@ describe('linux.do visible verification coordinator', () => {
         outcome === 'verification-required' ? 'blocked' : outcome
       ]);
       expect(new Set(records.map((event) => event.traceId)).size).toBe(1);
-      expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
+      expect(panel.closed).toHaveBeenCalledWith({
         reason: 'authoritative-recovery',
         parentTraceId: records[0].traceId
       });
@@ -752,7 +738,7 @@ describe('linux.do visible verification coordinator', () => {
       vi.useFakeTimers();
       vi.setSystemTime(5000);
       const events = captureDiagnosticEvents();
-      const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      const { controller, panel, reconcileAccountStatus } = createController({
         fetcher: vi.fn<Fetcher>()
       });
       await controller.showLinuxDoVerification();
@@ -766,7 +752,7 @@ describe('linux.do visible verification coordinator', () => {
             body: 'PRIVATE_PAGE_TEXT',
             ip: '192.0.2.70'
           }),
-          linuxDoWebViewSessionRef.current
+          panel.session.current
         );
         egressMocks.start.mock.results[0].value.snapshot.mockReturnValue({
           traceId: 'trace-997',
@@ -800,15 +786,12 @@ describe('linux.do visible verification coordinator', () => {
     'starts one egress comparison per trusted document using the Android bridge URL %s',
     async (nativeUrl) => {
       const fetcher = vi.fn<Fetcher>();
-      const { controller, linuxDoWebViewRef, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      const { controller, panel, reconcileAccountStatus } = createController({
         fetcher
       });
       await controller.showLinuxDoVerification();
       const send = (documentKey: string, url = nativeUrl) =>
-        controller.handleLinuxDoMessage(
-          linuxDoWebViewMessage(url, { userAgent: 'agent', documentKey }),
-          linuxDoWebViewSessionRef.current
-        );
+        sendWebViewPage(controller, panel.session.current, { documentKey }, url);
       send('https://linux.do/latest:1', 'https://sub.linux.do/latest');
       send('https://other.invalid/latest:1');
       expect(egressMocks.start).not.toHaveBeenCalled();
@@ -828,9 +811,9 @@ describe('linux.do visible verification coordinator', () => {
         parentTraceId: expect.any(String)
       });
       options.injectJavaScript('probe-script');
-      expect(linuxDoWebViewRef.current.injectJavaScript).toHaveBeenCalledWith('probe-script');
+      expect(panel.view.current.injectJavaScript).toHaveBeenCalledWith('probe-script');
       expect(reconcileAccountStatus).not.toHaveBeenCalled();
-      controller.beginLinuxDoDocumentNavigation(linuxDoWebViewSessionRef.current);
+      controller.beginLinuxDoDocumentNavigation(panel.session.current);
       expect(egressMocks.start.mock.results[0].value.cancel).toHaveBeenCalledOnce();
       send('https://linux.do/latest:1');
       expect(egressMocks.start).toHaveBeenCalledOnce();
@@ -849,12 +832,9 @@ describe('linux.do visible verification coordinator', () => {
     ['navigation userinfo', 'https://user@linux.do/latest', 'https://linux.do/latest:1'],
     ['explicit navigation port', 'https://linux.do:443/latest', 'https://linux.do/latest:1']
   ])('rejects verification evidence with %s', async (_reason, url, documentKey) => {
-    const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
+    const { controller, panel } = createController({ fetcher: vi.fn<Fetcher>() });
     await controller.showLinuxDoVerification();
-    controller.handleLinuxDoMessage(
-      linuxDoWebViewMessage(url, { userAgent: 'agent', documentKey }),
-      linuxDoWebViewSessionRef.current
-    );
+    sendWebViewPage(controller, panel.session.current, { documentKey }, url);
     expect(egressMocks.start).not.toHaveBeenCalled();
   });
 
@@ -863,18 +843,19 @@ describe('linux.do visible verification coordinator', () => {
     async (exit) => {
       const events = captureDiagnosticEvents();
       let active = true;
-      const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      const { controller, panel, reconcileAccountStatus } = createController({
         fetcher: vi.fn<Fetcher>(),
         canOpenLinuxDoPanel: () => active
       });
       await controller.showLinuxDoVerification();
-      const key = linuxDoWebViewSessionRef.current;
+      const key = panel.session.current;
       const send = (type: string) =>
         controller.handleLinuxDoMessage(
-          webViewMessage(
-            { type, userAgent: 'agent', documentKey: 'https://linux.do/latest:1' },
-            'https://linux.do/latest'
-          ) as never,
+          linuxDoWebViewMessage('https://linux.do/latest', {
+            type,
+            userAgent: 'agent',
+            documentKey: 'https://linux.do/latest:1'
+          }),
           key
         );
       send('linuxdo-webview');
@@ -890,7 +871,7 @@ describe('linux.do visible verification coordinator', () => {
         active = false;
         controller.cancelLinuxDoCheckForInactiveApp();
       }
-      if (exit === 'unmount') effectCleanups.splice(0).forEach((cleanup) => cleanup());
+      if (exit === 'unmount') flushEffectCleanups();
       expect(probe.cancel).toHaveBeenCalledOnce();
       const reason = exit === 'renderer-error' ? 'webview-error' : exit;
       expect(probe.cancel).toHaveBeenCalledWith(reason);
@@ -942,6 +923,7 @@ describe('linux.do visible verification coordinator', () => {
       const commit = vi.fn();
       await controller.showLinuxDoVerification('页面验证', {
         queryKey: recoveryQueryKeyFor('pending'),
+        isCurrent: serverStateMocks.recoveryActive,
         resume: async (signal) => {
           entered.resolve(signal);
           await pending.promise;
@@ -955,7 +937,7 @@ describe('linux.do visible verification coordinator', () => {
       if (exit === 'close') controller.closeLinuxDoPanel();
       if (exit === 'replace') controller.showNodeSeekVerification();
       if (exit === 'background') controller.cancelLinuxDoCheckForInactiveApp();
-      if (exit === 'unmount') effectCleanups.splice(0).forEach((cleanup) => cleanup());
+      if (exit === 'unmount') flushEffectCleanups();
       pending.resolve();
       await check;
       expect(signal?.aborted).toBe(true);
@@ -991,7 +973,7 @@ describe('linux.do visible verification coordinator', () => {
   });
 
   it('acquires one account barrier when manual login takes over a dedicated read document', async () => {
-    const { controller, onLinuxDoSurfaceOpened } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification(
       '读取验证',
       pageRecovery('login-takeover', { isCurrent: () => true }),
@@ -999,18 +981,22 @@ describe('linux.do visible verification coordinator', () => {
     );
     controller.changeLinuxDoPanel(true);
     controller.changeLinuxDoPanel(true);
-    expect(onLinuxDoSurfaceOpened.mock.calls).toEqual([[{ accountBarrier: false }], [{ accountBarrier: true }]]);
+    expect(panel.opened.mock.calls).toEqual([[{ accountBarrier: false }], [{ accountBarrier: true }]]);
   });
 
   it('attaches reading to an existing verification without resetting its WebView', async () => {
-    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController();
+    const { controller, panel, reconcileAccountStatus } = createController();
     const resumePage = vi.fn(async () => 'completed' as const);
-    await controller.showLinuxDoVerification('页面验证', { queryKey: ['page'], resume: resumePage });
-    const generation = linuxDoWebViewSessionRef.current;
+    await controller.showLinuxDoVerification('页面验证', {
+      queryKey: ['page'],
+      isCurrent: serverStateMocks.recoveryActive,
+      resume: resumePage
+    });
+    const generation = panel.session.current;
     const recovery = createReadingRecovery(1);
     await controller.showLinuxDoVerification('阅读验证', recovery);
     await controller.showLinuxDoVerification('阅读验证', recovery);
-    expect(linuxDoWebViewSessionRef.current).toBe(generation);
+    expect(panel.session.current).toBe(generation);
     await controller.checkLinuxDoCookie();
     expectCalledOnce({ resumePage, resume: recovery.resume });
     expect(reconcileAccountStatus).not.toHaveBeenCalled();
@@ -1030,80 +1016,61 @@ describe('linux.do visible verification coordinator', () => {
   it('waits for native cookie writes to settle before mounting the login page', async () => {
     vi.useFakeTimers();
     const barrier = Promise.withResolvers<void>();
-    const { controller, setMountLinuxDoWebView } = createController({
+    const { controller, panel } = createController({
       prepareLinuxDoCookieResponseBarrier: () => barrier.promise
     });
     await controller.showLinuxDoVerification();
     await vi.advanceTimersByTimeAsync(100);
-    expect(setMountLinuxDoWebView).not.toHaveBeenCalledWith(true);
+    expect(panel.setMounted).not.toHaveBeenCalledWith(true);
     barrier.resolve();
     await vi.advanceTimersByTimeAsync(100);
-    expect(setMountLinuxDoWebView).toHaveBeenCalledWith(true);
+    expect(panel.setMounted).toHaveBeenCalledWith(true);
   });
 
   it('keeps a failed cookie handoff unmounted and allows refresh to retry', async () => {
     vi.useFakeTimers();
     const prepare = vi.fn().mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(undefined);
-    const { controller, setMountLinuxDoWebView, setLinuxDoWebViewError } = createController({
+    const { controller, panel } = createController({
       prepareLinuxDoCookieResponseBarrier: prepare
     });
     await controller.showLinuxDoVerification();
     await vi.advanceTimersByTimeAsync(100);
-    expect(setMountLinuxDoWebView).not.toHaveBeenCalledWith(true);
-    expect(setLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('重试'));
+    expect(panel.setMounted).not.toHaveBeenCalledWith(true);
+    expect(panel.setError).toHaveBeenCalledWith(expect.stringContaining('重试'));
     controller.resetLinuxDoWebView();
     await vi.advanceTimersByTimeAsync(100);
-    expect(setMountLinuxDoWebView).toHaveBeenCalledWith(true);
+    expect(panel.setMounted).toHaveBeenCalledWith(true);
   });
   it('opens the surface without probing identity or accepting page cookies', async () => {
-    const {
-      controller,
-      commitLinuxDoWebViewUserAgent,
-      onLinuxDoSurfaceOpened,
-      reconcileAccountStatus,
-      showLinuxDoPanelRef
-    } = createController();
+    const { controller, panel, reconcileAccountStatus } = createController();
 
     await expect(controller.showLinuxDoVerification()).resolves.toBe(true);
     controller.handleLinuxDoMessage(
-      webViewMessage(
-        {
-          type: 'linuxdo-webview',
-          cookie: 'PAGE_COOKIE_MUST_BE_IGNORED',
-          userAgent: '  trusted-agent  '
-        },
-        'https://linux.do/latest'
-      ) as never
+      linuxDoWebViewMessage('https://linux.do/latest', {
+        cookie: 'PAGE_COOKIE_MUST_BE_IGNORED',
+        userAgent: '  trusted-agent  '
+      })
     );
 
-    expect(showLinuxDoPanelRef.current).toBe(true);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledWith({ accountBarrier: true });
-    expect(commitLinuxDoWebViewUserAgent).toHaveBeenCalledWith('trusted-agent');
+    expect(panel.visible.current).toBe(true);
+    expect(panel.opened).toHaveBeenCalledTimes(1);
+    expect(panel.opened).toHaveBeenCalledWith({ accountBarrier: true });
+    expect(panel.commitUserAgent).toHaveBeenCalledWith('trusted-agent');
     expect(reconcileAccountStatus).not.toHaveBeenCalled();
   });
 
   it('ignores WebView messages from third-party frames', async () => {
-    const { controller, linuxDoWebViewUserAgentRef, setLinuxDoWebViewUserAgent } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification();
 
-    controller.handleLinuxDoMessage(
-      webViewMessage(
-        {
-          type: 'linuxdo-webview',
-          userAgent: 'forged-agent'
-        },
-        'https://evil.example/frame'
-      ) as never
-    );
+    controller.handleLinuxDoMessage(linuxDoWebViewMessage('https://evil.example/frame', { userAgent: 'forged-agent' }));
 
-    expect(linuxDoWebViewUserAgentRef.current).toBe('');
-    expect(setLinuxDoWebViewUserAgent).not.toHaveBeenCalled();
+    expect(panel.userAgent.current).toBe('');
+    expect(panel.setUserAgent).not.toHaveBeenCalled();
   });
 
   it('uses the canonical Account verifier as the only manual identity proof and authoritatively closes', async () => {
-    const { controller, notify, reconcileAccountStatus, showLinuxDoPanelRef, updateLinuxDoSession } =
-      createController();
+    const { controller, panel, notify, reconcileAccountStatus, updateLinuxDoSession } = createController();
     await controller.showLinuxDoVerification();
 
     await controller.checkLinuxDoCookie();
@@ -1113,18 +1080,16 @@ describe('linux.do visible verification coordinator', () => {
     expect(updateLinuxDoSession).toHaveBeenCalledTimes(1);
     expect(updateLinuxDoSession).toHaveBeenCalledWith(expect.objectContaining({ type: 'verification-started' }));
     expect(notify).toHaveBeenCalledWith('linux.do 登录身份已确认。');
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it('keeps the open document and its manual check when another action requests verification', async () => {
-    const initialization = Promise.withResolvers<boolean>();
-    vi.mocked(waitForLinuxDoLoginInitialization).mockReturnValueOnce(initialization.promise);
-    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus, showLinuxDoPanelRef, updateLinuxDoSession } =
-      createController();
+    const initialization = pendingInitialization();
+    const { controller, panel, reconcileAccountStatus, updateLinuxDoSession } = createController();
     await controller.showLinuxDoVerification();
-    const originalDocument = linuxDoWebViewSessionRef.current;
+    const originalDocument = panel.session.current;
     await controller.showLinuxDoVerification('另一项操作也需要验证');
-    const repeatedDocument = linuxDoWebViewSessionRef.current;
+    const repeatedDocument = panel.session.current;
     const check = controller.checkLinuxDoCookie();
     await controller.showLinuxDoVerification('检测期间收到迟到的验证提示');
     initialization.resolve(true);
@@ -1132,7 +1097,7 @@ describe('linux.do visible verification coordinator', () => {
 
     expect(repeatedDocument).toBe(originalDocument);
     expectCalledOnce({ updateLinuxDoSession, reconcileAccountStatus });
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it.each(['manual', 'recovery', 'challenge-return'] as const)(
@@ -1146,19 +1111,15 @@ describe('linux.do visible verification coordinator', () => {
       const awaitUnmount = vi.fn(() => unmount.promise);
       const awaitHandoff = vi.fn(() => handoff.promise);
       const reading = createReadingRecovery(91);
-      const {
-        controller,
-        reconcileAccountStatus,
-        linuxDoWebViewRef,
-        linuxDoWebViewSessionRef,
-        onRecoveryStateChanged,
-        setMountLinuxDoWebView
-      } = createController({ awaitLinuxDoWebViewUnmount: awaitUnmount, awaitLinuxDoCookieHandoff: awaitHandoff });
+      const { controller, panel, reconcileAccountStatus, onRecoveryStateChanged } = createController({
+        awaitLinuxDoWebViewUnmount: awaitUnmount,
+        awaitLinuxDoCookieHandoff: awaitHandoff
+      });
       await controller.showLinuxDoVerification('验证', entry === 'manual' ? undefined : reading);
       await vi.advanceTimersByTimeAsync(100);
-      const documentSession = linuxDoWebViewSessionRef.current;
-      linuxDoWebViewRef.current.stopLoading.mockClear();
-      setMountLinuxDoWebView.mockClear();
+      const documentSession = panel.session.current;
+      panel.view.current.stopLoading.mockClear();
+      panel.setMounted.mockClear();
 
       let check: Promise<void> | undefined;
       if (entry === 'challenge-return') {
@@ -1172,9 +1133,9 @@ describe('linux.do visible verification coordinator', () => {
       } else check = controller.checkLinuxDoCookie();
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(linuxDoWebViewRef.current.stopLoading).not.toHaveBeenCalled();
-      expect(setMountLinuxDoWebView).not.toHaveBeenCalledWith(false);
-      expect(linuxDoWebViewSessionRef.current).toBe(documentSession);
+      expect(panel.view.current.stopLoading).not.toHaveBeenCalled();
+      expect(panel.setMounted).not.toHaveBeenCalledWith(false);
+      expect(panel.session.current).toBe(documentSession);
       expectNoCalls({ reconcileAccountStatus, resume: reading.resume, awaitUnmount, awaitHandoff });
       if (entry !== 'manual')
         expect(onRecoveryStateChanged).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'web' }));
@@ -1184,8 +1145,8 @@ describe('linux.do visible verification coordinator', () => {
 
       initialization.resolve(true);
       await vi.advanceTimersByTimeAsync(0);
-      expect(linuxDoWebViewRef.current.stopLoading).toHaveBeenCalledOnce();
-      expect(setMountLinuxDoWebView).toHaveBeenCalledWith(false);
+      expect(panel.view.current.stopLoading).toHaveBeenCalledOnce();
+      expect(panel.setMounted).toHaveBeenCalledWith(false);
       expect(awaitUnmount).toHaveBeenCalledOnce();
       expect(awaitHandoff).not.toHaveBeenCalled();
       unmount.resolve();
@@ -1208,27 +1169,21 @@ describe('linux.do visible verification coordinator', () => {
       vi.mocked(waitForLinuxDoLoginInitialization).mockRejectedValueOnce(new Error('initialization pending'));
       const reading = createReadingRecovery(92);
       const handoff = vi.fn(async () => undefined);
-      const {
-        controller,
-        reconcileAccountStatus,
-        linuxDoWebViewRef,
-        onRecoveryStateChanged,
-        setMountLinuxDoWebView,
-        setLinuxDoWebViewError,
-        showLinuxDoPanelRef
-      } = createController({ awaitLinuxDoCookieHandoff: handoff });
+      const { controller, panel, reconcileAccountStatus, onRecoveryStateChanged } = createController({
+        awaitLinuxDoCookieHandoff: handoff
+      });
       await controller.showLinuxDoVerification('验证', entry === 'manual' ? undefined : reading);
       await vi.advanceTimersByTimeAsync(100);
-      linuxDoWebViewRef.current.stopLoading.mockClear();
-      setMountLinuxDoWebView.mockClear();
+      panel.view.current.stopLoading.mockClear();
+      panel.setMounted.mockClear();
 
       await controller.checkLinuxDoCookie();
 
-      expect(linuxDoWebViewRef.current.stopLoading).not.toHaveBeenCalled();
-      expect(setMountLinuxDoWebView).not.toHaveBeenCalledWith(false);
+      expect(panel.view.current.stopLoading).not.toHaveBeenCalled();
+      expect(panel.setMounted).not.toHaveBeenCalledWith(false);
       expectNoCalls({ reconcileAccountStatus, handoff, resume: reading.resume, cancel: reading.cancel });
-      expect(showLinuxDoPanelRef.current).toBe(true);
-      expect(setLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('initialization pending'));
+      expect(panel.visible.current).toBe(true);
+      expect(panel.setError).toHaveBeenCalledWith(expect.stringContaining('initialization pending'));
       if (entry === 'recovery')
         expect(onRecoveryStateChanged).toHaveBeenLastCalledWith(
           expect.objectContaining({ phase: 'web', results: [{ kind: 'reading', outcome: 'pending' }] })
@@ -1247,12 +1202,11 @@ describe('linux.do visible verification coordinator', () => {
       'does not hand off a late initialization result after %s',
       async (exit) => {
         vi.useFakeTimers();
-        const initialization = Promise.withResolvers<boolean>();
-        vi.mocked(waitForLinuxDoLoginInitialization).mockReturnValueOnce(initialization.promise);
+        const initialization = pendingInitialization();
         let enabled = true;
         const reading = createReadingRecovery(93);
         const handoff = vi.fn(async () => undefined);
-        const { controller, reconcileAccountStatus, linuxDoWebViewRef, linuxDoWebViewSessionRef } = createController({
+        const { controller, panel, reconcileAccountStatus } = createController({
           awaitLinuxDoCookieHandoff: handoff,
           canOpenLinuxDoPanel: () => enabled
         });
@@ -1265,13 +1219,13 @@ describe('linux.do visible verification coordinator', () => {
         if (exit === 'refresh') controller.resetLinuxDoWebView();
         if (exit === 'background') controller.cancelLinuxDoCheckForInactiveApp();
         if (exit === 'disabled') enabled = false;
-        if (exit === 'unmount') effectCleanups.splice(0).forEach((cleanup) => cleanup());
-        if (exit === 'navigation') controller.beginLinuxDoDocumentNavigation(linuxDoWebViewSessionRef.current);
-        const stopCount = linuxDoWebViewRef.current.stopLoading.mock.calls.length;
+        if (exit === 'unmount') flushEffectCleanups();
+        if (exit === 'navigation') controller.beginLinuxDoDocumentNavigation(panel.session.current);
+        const stopCount = panel.view.current.stopLoading.mock.calls.length;
         initialization.resolve(true);
         await check;
 
-        expect(linuxDoWebViewRef.current.stopLoading).toHaveBeenCalledTimes(stopCount);
+        expect(panel.view.current.stopLoading).toHaveBeenCalledTimes(stopCount);
         expectNoCalls({ handoff, reconcileAccountStatus, resume: reading.resume });
       }
     );
@@ -1281,14 +1235,14 @@ describe('linux.do visible verification coordinator', () => {
     const unmount = Promise.withResolvers<void>();
     const handoff = Promise.withResolvers<void>();
     const awaitUnmount = vi.fn(() => unmount.promise);
-    const { controller, reconcileAccountStatus, setMountLinuxDoWebView } = createController({
+    const { controller, panel, reconcileAccountStatus } = createController({
       awaitLinuxDoWebViewUnmount: awaitUnmount,
       awaitLinuxDoCookieHandoff: () => handoff.promise
     });
     await controller.showLinuxDoVerification();
     const check = controller.checkLinuxDoCookie();
     await vi.waitFor(() => expect(awaitUnmount).toHaveBeenCalledOnce());
-    expect(setMountLinuxDoWebView).toHaveBeenLastCalledWith(false);
+    expect(panel.setMounted).toHaveBeenLastCalledWith(false);
     expect(reconcileAccountStatus).not.toHaveBeenCalled();
     unmount.resolve();
     await Promise.resolve();
@@ -1317,7 +1271,7 @@ describe('linux.do visible verification coordinator', () => {
       if (exit === 'refresh') controller.resetLinuxDoWebView();
       if (exit === 'background') controller.cancelLinuxDoCheckForInactiveApp();
       if (exit === 'disabled') enabled = false;
-      if (exit === 'unmount') effectCleanups.splice(0).forEach((cleanup) => cleanup());
+      if (exit === 'unmount') flushEffectCleanups();
       unmount.resolve();
       await check;
       expectNoCalls({ handoff, reconcileAccountStatus });
@@ -1326,153 +1280,113 @@ describe('linux.do visible verification coordinator', () => {
 
   it('keeps the panel available to retry a failed handoff without probing identity', async () => {
     const handoff = vi.fn().mockRejectedValueOnce(new Error('disk unavailable')).mockResolvedValue(undefined);
-    const { controller, reconcileAccountStatus, showLinuxDoPanelRef, setLinuxDoWebViewError } = createController({
+    const { controller, panel, reconcileAccountStatus } = createController({
       awaitLinuxDoCookieHandoff: handoff
     });
     await controller.showLinuxDoVerification();
     await controller.checkLinuxDoCookie();
     expect(reconcileAccountStatus).not.toHaveBeenCalled();
-    expect(showLinuxDoPanelRef.current).toBe(true);
-    expect(setLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('disk unavailable'));
+    expect(panel.visible.current).toBe(true);
+    expect(panel.setError).toHaveBeenCalledWith(expect.stringContaining('disk unavailable'));
     await controller.checkLinuxDoCookie();
     expect(reconcileAccountStatus).toHaveBeenCalledOnce();
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
-  it('reports confirmed anonymous without clearing cookies or synthesizing login expiry', async () => {
-    const { controller, setLinuxDoWebViewError, showLinuxDoPanelRef, updateLinuxDoSession } = createController({
-      reconcileAccountStatus: anonymousReconcile
+  it.each([
+    [
+      'reports confirmed anonymous without clearing cookies or synthesizing login expiry',
+      anonymousReconcile,
+      'linux.do 当前为未登录状态，请刷新页面登录后再检测。'
+    ],
+    [
+      'keeps unknown identity read-only and leaves the panel open for retry',
+      async () => unknownIdentity('network unavailable'),
+      'linux.do 登录状态暂时无法确认：network unavailable'
+    ]
+  ] as const)('%s', async (_, reconcileAccountStatus, message) => {
+    const { controller, panel, updateLinuxDoSession } = createController({
+      reconcileAccountStatus
     });
     await controller.showLinuxDoVerification();
-
     await controller.checkLinuxDoCookie();
-
-    expect(setLinuxDoWebViewError).toHaveBeenCalledWith('linux.do 当前为未登录状态，请刷新页面登录后再检测。');
+    expect(panel.setError).toHaveBeenCalledWith(message);
     expect(updateLinuxDoSession).not.toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: expect.stringMatching(/^(?:cleared|login-expired|session-updated)$/)
-      })
+      expect.objectContaining({ type: expect.stringMatching(/^(?:cleared|login-expired)$/) })
     );
-    expect(showLinuxDoPanelRef.current).toBe(true);
-  });
-
-  it('keeps unknown identity read-only and leaves the panel open for retry', async () => {
-    const { controller, setLinuxDoWebViewError, showLinuxDoPanelRef, updateLinuxDoSession } = createController({
-      reconcileAccountStatus: async () => ({
-        status: 'unknown',
-        error: 'network unavailable',
-        errorInfo: { kind: 'ordinary', message: 'network unavailable' }
-      })
-    });
-    await controller.showLinuxDoVerification();
-
-    await controller.checkLinuxDoCookie();
-
-    expect(setLinuxDoWebViewError).toHaveBeenCalledWith('linux.do 登录状态暂时无法确认：network unavailable');
-    expect(updateLinuxDoSession).not.toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: expect.stringMatching(/^(?:cleared|login-expired|session-updated)$/)
-      })
-    );
-    expect(showLinuxDoPanelRef.current).toBe(true);
+    expect(panel.visible.current).toBe(true);
   });
 
   it('keeps an exact CF read recovery outside the account identity lifecycle', async () => {
-    const resume = vi.fn(async () => 'completed' as const);
-    const {
-      controller,
-      onLinuxDoSurfaceClosed,
-      onLinuxDoSurfaceOpened,
-      reconcileAccountStatus,
-      showLinuxDoPanelRef,
-      updateLinuxDoSession
-    } = createController();
-    await controller.showLinuxDoVerification('需要验证', {
-      queryKey: recoveryQueryKeyFor('level'),
-      resume
-    });
+    const recovery = pageRecovery('level');
+    const { controller, panel, reconcileAccountStatus, updateLinuxDoSession } = createController();
+    await controller.showLinuxDoVerification('需要验证', recovery);
 
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledWith({ accountBarrier: false });
+    expect(panel.opened).toHaveBeenCalledWith({ accountBarrier: false });
     await controller.checkLinuxDoCookie();
 
     expect(reconcileAccountStatus).not.toHaveBeenCalled();
-    expect(resume).toHaveBeenCalledTimes(1);
-    expect(onLinuxDoSurfaceClosed.mock.invocationCallOrder[0]).toBeLessThan(resume.mock.invocationCallOrder[0]);
+    expect(recovery.resume).toHaveBeenCalledTimes(1);
+    expect(panel.closed.mock.invocationCallOrder[0]).toBeLessThan(recovery.resume.mock.invocationCallOrder[0]);
     expect(updateLinuxDoSession).not.toHaveBeenCalled();
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
+    expect(panel.closed).toHaveBeenCalledWith({
       reason: 'authoritative-recovery',
       parentTraceId: expect.stringMatching(/^trace-\d+$/)
     });
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it('never resumes a recovery merely because a WebView document posted a message', async () => {
-    const resume = vi.fn(async () => 'completed' as const);
+    const recovery = pageRecovery('topic');
     const { controller, reconcileAccountStatus } = createController();
-    await controller.showLinuxDoVerification('需要验证', {
-      queryKey: recoveryQueryKeyFor('topic'),
-      resume
-    });
+    await controller.showLinuxDoVerification('需要验证', recovery);
 
     controller.handleLinuxDoMessage(
-      webViewMessage(
-        {
-          type: 'linuxdo-webview',
-          status: 'logged-in',
-          cookie: 'PAGE_COOKIE_MUST_BE_IGNORED'
-        },
-        'https://linux.do/latest'
-      ) as never
+      linuxDoWebViewMessage('https://linux.do/latest', { status: 'logged-in', cookie: 'PAGE_COOKIE_MUST_BE_IGNORED' })
     );
     await Promise.resolve();
 
-    expectNoCalls({ reconcileAccountStatus, resume });
+    expectNoCalls({ reconcileAccountStatus, resume: recovery.resume });
   });
 
   it('keeps a recovery open for another explicit check when verification is still required', async () => {
     vi.useFakeTimers();
-    const resume = vi.fn(async () => 'verification-required' as const);
-    const { controller, showLinuxDoPanelRef, updateLinuxDoSession, onRecoveryStateChanged } = createController();
-    await controller.showLinuxDoVerification('需要验证', {
-      queryKey: recoveryQueryKeyFor('feed'),
-      resume
-    });
+    const recovery = pageRecovery('feed', { outcome: 'verification-required' });
+    const { controller, panel, updateLinuxDoSession, onRecoveryStateChanged } = createController();
+    await controller.showLinuxDoVerification('需要验证', recovery);
 
-    try {
-      await controller.checkLinuxDoCookie();
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      await vi.advanceTimersByTimeAsync(350);
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      expect(onRecoveryStateChanged).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'result' }));
-      await controller.checkLinuxDoCookie();
-      expect(resume).toHaveBeenCalledTimes(1);
-      controller.retryLinuxDoRecovery();
-      expect(showLinuxDoPanelRef.current).toBe(true);
-      await controller.checkLinuxDoCookie();
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      await vi.advanceTimersByTimeAsync(350);
-    } finally {
-      vi.useRealTimers();
-    }
+    await controller.checkLinuxDoCookie();
+    expect(panel.visible.current).toBe(false);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(panel.visible.current).toBe(false);
+    expect(onRecoveryStateChanged).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'result' }));
+    await controller.checkLinuxDoCookie();
+    expect(recovery.resume).toHaveBeenCalledTimes(1);
+    controller.retryLinuxDoRecovery();
+    expect(panel.visible.current).toBe(true);
+    await controller.checkLinuxDoCookie();
+    expect(panel.visible.current).toBe(false);
+    await vi.advanceTimersByTimeAsync(350);
 
-    expect(resume).toHaveBeenCalledTimes(2);
+    expect(recovery.resume).toHaveBeenCalledTimes(2);
     expect(updateLinuxDoSession).not.toHaveBeenCalled();
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it('reports a CF recovery exception without mutating account state', async () => {
     const resume = vi.fn(async () => {
       throw new Error('resume exploded');
     });
-    const { controller, onRecoveryStateChanged, onLinuxDoSurfaceClosed, updateLinuxDoSession } = createController();
+    const { controller, panel, onRecoveryStateChanged, updateLinuxDoSession } = createController();
     await controller.showLinuxDoVerification('需要验证', {
       queryKey: recoveryQueryKeyFor('throwing'),
+      isCurrent: serverStateMocks.recoveryActive,
       resume
     });
 
     await controller.checkLinuxDoCookie();
 
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
+    expect(panel.closed).toHaveBeenCalledWith({
       reason: 'authoritative-recovery',
       parentTraceId: expect.stringMatching(/^trace-\d+$/)
     });
@@ -1487,31 +1401,26 @@ describe('linux.do visible verification coordinator', () => {
 
   it('does not resume an inactive recovery query', async () => {
     serverStateMocks.recoveryActive.mockReturnValue(false);
-    const resume = vi.fn(async () => 'completed' as const);
-    const { controller, showLinuxDoPanelRef } = createController();
+    const recovery = pageRecovery('stale');
+    const { controller, panel } = createController();
 
-    await expect(
-      controller.showLinuxDoVerification('迟到的恢复', {
-        queryKey: recoveryQueryKeyFor('stale'),
-        resume
-      })
-    ).resolves.toBe(false);
+    await expect(controller.showLinuxDoVerification('迟到的恢复', recovery)).resolves.toBe(false);
 
-    expect(resume).not.toHaveBeenCalled();
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(recovery.resume).not.toHaveBeenCalled();
+    expect(panel.visible.current).toBe(false);
   });
 
   it('allows a pending login page mount to finish while the App is inactive', async () => {
     vi.useFakeTimers();
-    const { controller, onLinuxDoSurfaceClosed, showLinuxDoPanelRef, setMountLinuxDoWebView } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification();
 
     controller.cancelLinuxDoCheckForInactiveApp();
     await vi.advanceTimersByTimeAsync(100);
 
-    expect(showLinuxDoPanelRef.current).toBe(true);
-    expect(onLinuxDoSurfaceClosed).not.toHaveBeenCalled();
-    expect(setMountLinuxDoWebView).toHaveBeenLastCalledWith(true);
+    expect(panel.visible.current).toBe(true);
+    expect(panel.closed).not.toHaveBeenCalled();
+    expect(panel.setMounted).toHaveBeenLastCalledWith(true);
   });
 
   it('keeps a fresh login check active when its backgrounded predecessor settles', async () => {
@@ -1521,7 +1430,7 @@ describe('linux.do visible verification coordinator', () => {
       .fn<() => Promise<AccountReconcileResult>>()
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise);
-    const { controller, onLinuxDoSurfaceClosed, setChecking, reconcileAccountStatus } = createController({
+    const { controller, panel, reconcileAccountStatus } = createController({
       reconcileAccountStatus: reconcile
     });
     await controller.showLinuxDoVerification();
@@ -1532,14 +1441,12 @@ describe('linux.do visible verification coordinator', () => {
     await vi.waitFor(() => expect(reconcileAccountStatus).toHaveBeenCalledTimes(2));
     first.resolve({ status: 'same', session: loggedInSession });
     await oldCheck;
-    expect(onLinuxDoSurfaceClosed).not.toHaveBeenCalled();
-    expect(setChecking).toHaveBeenLastCalledWith(true);
+    expect(panel.closed).not.toHaveBeenCalled();
     await controller.checkLinuxDoCookie();
     expect(reconcileAccountStatus).toHaveBeenCalledTimes(2);
     second.resolve({ status: 'same', session: loggedInSession });
     await currentCheck;
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(1);
-    expect(setChecking).toHaveBeenLastCalledWith(false);
+    expect(panel.closed).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -1551,12 +1458,12 @@ describe('linux.do visible verification coordinator', () => {
     'closes a visible surface once and makes hidden repeated closes no-op after initialization %s',
     async ({ initialized, pageInitialized, hasChallengeMarker }) => {
       const events = captureDiagnosticEvents();
-      const { controller, onLinuxDoSurfaceClosed, showLinuxDoPanelRef, linuxDoWebViewSessionRef } = createController({
+      const { controller, panel } = createController({
         reconcileAccountStatus: anonymousReconcile
       });
       await controller.showLinuxDoVerification();
       if (pageInitialized)
-        sendWebViewPage(controller, linuxDoWebViewSessionRef.current, {
+        sendWebViewPage(controller, panel.session.current, {
           documentKey: 'https://linux.do/latest:1234',
           userAgent: 'WebView fixture agent',
           status: 'logged-in',
@@ -1569,9 +1476,9 @@ describe('linux.do visible verification coordinator', () => {
       controller.closeLinuxDoPanel();
       controller.closeLinuxDoPanel();
 
-      expect(showLinuxDoPanelRef.current).toBe(false);
-      expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(1);
-      expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
+      expect(panel.visible.current).toBe(false);
+      expect(panel.closed).toHaveBeenCalledTimes(1);
+      expect(panel.closed).toHaveBeenCalledWith({
         reason: ready ? 'close-button' : 'initialization-incomplete'
       });
       if (!ready)
@@ -1592,20 +1499,20 @@ describe('linux.do visible verification coordinator', () => {
     'requires fresh initialization after %s instead of reusing the previous document confirmation',
     async (action) => {
       vi.useFakeTimers();
-      const { controller, linuxDoWebViewSessionRef, onLinuxDoSurfaceClosed } = createController({
+      const { controller, panel } = createController({
         reconcileAccountStatus: anonymousReconcile
       });
       await controller.showLinuxDoVerification();
       await controller.checkLinuxDoCookie();
       if (action === 'refresh') controller.resetLinuxDoWebView();
-      if (action === 'navigation') controller.beginLinuxDoDocumentNavigation(linuxDoWebViewSessionRef.current);
+      if (action === 'navigation') controller.beginLinuxDoDocumentNavigation(panel.session.current);
       if (action === 'reopen') {
         controller.closeLinuxDoPanel();
         await vi.advanceTimersByTimeAsync(350);
         await controller.showLinuxDoVerification();
       }
       controller.closeLinuxDoPanel();
-      expect(onLinuxDoSurfaceClosed).toHaveBeenLastCalledWith({
+      expect(panel.closed).toHaveBeenLastCalledWith({
         reason: 'initialization-incomplete'
       });
     }
@@ -1613,7 +1520,7 @@ describe('linux.do visible verification coordinator', () => {
 
   it.each(['close', 'replace', 'unmount'] as const)('cancels queued reading ownership on %s', async (action) => {
     vi.useFakeTimers();
-    const { controller, showLinuxDoPanelRef } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification();
     controller.closeLinuxDoPanel();
     const reading = createReadingRecovery(1);
@@ -1633,14 +1540,31 @@ describe('linux.do visible verification coordinator', () => {
       await controller.checkLinuxDoCookie();
       expect(replacement.resume).toHaveBeenCalledTimes(1);
     } else if (action === 'close') {
-      expect(showLinuxDoPanelRef.current).toBe(false);
+      expect(panel.visible.current).toBe(false);
     }
+  });
+
+  it('coalesces a repeated read during close and hands it to one live panel', async () => {
+    vi.useFakeTimers();
+    const { controller, panel } = createController();
+    await controller.showLinuxDoVerification();
+    controller.closeLinuxDoPanel();
+    const pending = pageRecovery('duplicate', { isCurrent: () => true, cancel: vi.fn() });
+    const first = controller.showLinuxDoVerification('first', pending);
+    const duplicate = controller.showLinuxDoVerification('latest', pending);
+    expect(panel.visible.current).toBe(false);
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(Promise.all([first, duplicate])).resolves.toEqual([true, true]);
+    expect(panel.visible.current).toBe(true);
+    await controller.checkLinuxDoCookie();
+    expect(pending.resume).toHaveBeenCalledTimes(1);
+    expect(pending.cancel).not.toHaveBeenCalled();
   });
 
   it('keeps only the latest foreground recovery queued while the panel is closing', async () => {
     vi.useFakeTimers();
     const [first, queued, latest] = ['first', 'queued', 'latest'].map((id) => pageRecovery(id));
-    const { controller, showLinuxDoPanelRef } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification('first', first);
     controller.closeLinuxDoPanel();
 
@@ -1650,7 +1574,7 @@ describe('linux.do visible verification coordinator', () => {
 
     await expect(queuedResult).resolves.toBe(false);
     await expect(latestResult).resolves.toBe(true);
-    expect(showLinuxDoPanelRef.current).toBe(true);
+    expect(panel.visible.current).toBe(true);
     expect(queued.resume).not.toHaveBeenCalled();
   });
 
@@ -1673,7 +1597,7 @@ describe('linux.do visible verification coordinator', () => {
   });
 
   it('closes as superseded when another site verification replaces it', async () => {
-    const { controller, linuxDoWebViewRef, onLinuxDoSurfaceClosed, showLinuxDoPanelRef } = createController({
+    const { controller, panel } = createController({
       reconcileAccountStatus: anonymousReconcile
     });
     await controller.showLinuxDoVerification();
@@ -1681,21 +1605,19 @@ describe('linux.do visible verification coordinator', () => {
 
     controller.showNodeSeekVerification();
 
-    expect(showLinuxDoPanelRef.current).toBe(false);
-    expect(linuxDoWebViewRef.current.stopLoading).toHaveBeenCalled();
-    expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      reason: 'switch-surface'
-    });
+    expect(panel.visible.current).toBe(false);
+    expect(panel.view.current.stopLoading).toHaveBeenCalled();
+    expect(panel.closed).toHaveBeenCalledWith({ reason: 'switch-surface' });
   });
 
   it('closes other surfaces before linux.do becomes logically visible', () => {
     const events: string[] = [];
-    const { controller, onLinuxDoSurfaceOpened } = createController({
+    const { controller, panel } = createController({
       onBeforeLinuxDoSurfaceOpened: () => {
         events.push('close-other-surfaces');
       }
     });
-    onLinuxDoSurfaceOpened.mockImplementation(() => {
+    panel.opened.mockImplementation(() => {
       events.push('open-linuxdo');
     });
 
@@ -1705,19 +1627,11 @@ describe('linux.do visible verification coordinator', () => {
   });
 
   it('reports renderer loss once for the current WebView session', async () => {
-    const { controller, linuxDoWebViewSessionRef, onLoginWebViewFailure } = createController();
+    const { controller, panel, onLoginWebViewFailure } = createController();
     await controller.showLinuxDoVerification();
 
-    controller.setLinuxDoWebViewErrorForSession(
-      'linux.do 验证页面已停止，请刷新页面重试。',
-      linuxDoWebViewSessionRef.current,
-      9
-    );
-    controller.setLinuxDoWebViewErrorForSession(
-      'linux.do 页面加载失败，请刷新页面重试。',
-      linuxDoWebViewSessionRef.current,
-      9
-    );
+    controller.setLinuxDoWebViewErrorForSession('linux.do 验证页面已停止，请刷新页面重试。', panel.session.current, 9);
+    controller.setLinuxDoWebViewErrorForSession('linux.do 页面加载失败，请刷新页面重试。', panel.session.current, 9);
 
     expect(onLoginWebViewFailure).toHaveBeenCalledTimes(1);
     expect(onLoginWebViewFailure).toHaveBeenCalledWith('linuxdo', 9, 'renderer_gone');
@@ -1730,7 +1644,7 @@ describe('reading recovery ownership', () => {
     async (exit) => {
       let current = true;
       const unmounted = Promise.withResolvers<void>();
-      const { controller, onLinuxDoSurfaceClosed, setMountLinuxDoWebView } = createController({
+      const { controller, panel } = createController({
         awaitLinuxDoWebViewUnmount: () => unmounted.promise
       });
       await controller.showLinuxDoVerification();
@@ -1742,25 +1656,23 @@ describe('reading recovery ownership', () => {
         controller.resetLinuxDoWebView();
       } else {
         check = controller.checkLinuxDoCookie();
-        await vi.waitFor(() => expect(setMountLinuxDoWebView).toHaveBeenLastCalledWith(false));
+        await vi.waitFor(() => expect(panel.setMounted).toHaveBeenLastCalledWith(false));
         controller.cancelLinuxDoCheckForInactiveApp();
       }
       unmounted.resolve();
       await check;
-      expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-        reason: 'initialization-incomplete'
-      });
+      expect(panel.closed).toHaveBeenCalledWith({ reason: 'initialization-incomplete' });
       expect(reading.resume).not.toHaveBeenCalled();
     }
   );
 
   it('resumes reading attached to a manually opened verification panel', async () => {
-    const { controller, showLinuxDoPanelRef, reconcileAccountStatus } = createController();
+    const { controller, panel, reconcileAccountStatus } = createController();
     await controller.showLinuxDoVerification();
     const reading = createReadingRecovery(8001);
     await controller.showLinuxDoVerification('reading', reading);
     await controller.checkLinuxDoCookie();
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
     expect(reconcileAccountStatus).toHaveBeenCalledWith('linuxdo', { publishAnonymous: true });
     expect(reading.resume).toHaveBeenCalledTimes(1);
   });
@@ -1781,6 +1693,7 @@ describe('reading recovery ownership', () => {
       const { controller } = createController();
       await controller.showLinuxDoVerification('page', {
         queryKey: ['page'],
+        isCurrent: serverStateMocks.recoveryActive,
         resume: vi.fn(async () => 'stale' as const)
       });
       const reading = createReadingRecovery(8002);
@@ -1793,8 +1706,21 @@ describe('reading recovery ownership', () => {
 });
 
 function challengeSender(controller: ReturnType<typeof createController>['controller'], key: number) {
-  return (documentKey: string, status: string, hasChallengeMarker: boolean, hasSessionInitialization: boolean) =>
-    sendWebViewPage(controller, key, { documentKey, status, hasChallengeMarker, hasSessionInitialization });
+  return (
+    documentKey: string,
+    status: string,
+    hasChallengeMarker: boolean | undefined,
+    hasSessionInitialization: boolean
+  ) => sendWebViewPage(controller, key, { documentKey, status, hasChallengeMarker, hasSessionInitialization });
+}
+
+async function startChallengeRecovery(id: string, options: ControllerOptions = {}, route?: string) {
+  const recovery = pageRecovery(id);
+  const { controller, panel } = createController({ fetcher: vi.fn<Fetcher>(), ...options });
+  await controller.showLinuxDoVerification('验证', recovery, route);
+  const key = panel.session.current;
+  controller.observeLinuxDoForumDocument(key, 'challenge-return');
+  return { controller, key, resume: recovery.resume, send: challengeSender(controller, key) };
 }
 
 describe('bounded recovery sessions', () => {
@@ -1803,7 +1729,7 @@ describe('bounded recovery sessions', () => {
     const oldCancel = vi.fn();
     const oldResume = vi.fn(async () => 'completed' as const);
     const nextResume = vi.fn(async () => 'completed' as const);
-    const { controller, onLinuxDoSurfaceOpened, showLinuxDoPanelRef } = createController();
+    const { controller, panel } = createController();
     await controller.showLinuxDoVerification('标签读取', {
       queryKey: ['create-topic', 'tags'],
       isCurrent: () => current,
@@ -1819,8 +1745,8 @@ describe('bounded recovery sessions', () => {
     await controller.checkLinuxDoCookie();
     expect(oldCancel).toHaveBeenCalledTimes(1);
     expect(oldResume).not.toHaveBeenCalled();
-    expectCalledOnce({ nextResume, onLinuxDoSurfaceOpened });
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expectCalledOnce({ nextResume, opened: panel.opened });
+    expect(panel.visible.current).toBe(false);
   });
   it.each([
     ['completed', 'verification-required'],
@@ -1828,9 +1754,13 @@ describe('bounded recovery sessions', () => {
     ['completed', 'failed'],
     ['failed', 'completed']
   ] as const)('settles page %s and reading %s independently', async (pageOutcome, readingOutcome) => {
-    const page = { queryKey: ['partial'], resume: vi.fn(async () => pageOutcome) };
+    const page = {
+      queryKey: ['partial'],
+      isCurrent: serverStateMocks.recoveryActive,
+      resume: vi.fn(async () => pageOutcome)
+    };
     const reading = createReadingRecovery(8, { outcome: readingOutcome });
-    const { controller, onRecoveryStateChanged, onLinuxDoSurfaceOpened } = createController();
+    const { controller, panel, onRecoveryStateChanged } = createController();
     await controller.showLinuxDoVerification('page', page);
     await controller.showLinuxDoVerification('reading', reading);
     await controller.checkLinuxDoCookie();
@@ -1846,7 +1776,7 @@ describe('bounded recovery sessions', () => {
     await controller.showLinuxDoVerification('duplicate page', { ...page });
     await controller.showLinuxDoVerification('duplicate reading', { ...reading });
     await controller.checkLinuxDoCookie();
-    expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
+    expect(panel.opened).toHaveBeenCalledTimes(1);
     expect(page.resume).toHaveBeenCalledTimes(1);
     expect(reading.resume).toHaveBeenCalledTimes(1);
     controller.retryLinuxDoRecovery();
@@ -1867,7 +1797,7 @@ describe('bounded recovery sessions', () => {
           return 'verification-required' as const;
         })
       });
-      const { controller, onRecoveryStateChanged, onLinuxDoSurfaceOpened } = createController({
+      const { controller, panel, onRecoveryStateChanged } = createController({
         awaitLinuxDoWebViewUnmount: () => (stage === 'unmount' ? pending.promise : Promise.resolve()),
         awaitLinuxDoCookieHandoff: () => (stage === 'handoff' ? pending.promise : Promise.resolve())
       });
@@ -1882,7 +1812,7 @@ describe('bounded recovery sessions', () => {
       expect(reading.cancel).toHaveBeenCalledTimes(1);
       expect(reading.resume).toHaveBeenCalledTimes(stage === 'request' ? 1 : 0);
       expect(await controller.showLinuxDoVerification('late', reading)).toBe(false);
-      expect(onLinuxDoSurfaceOpened).toHaveBeenCalledTimes(1);
+      expect(panel.opened).toHaveBeenCalledTimes(1);
       expect(onRecoveryStateChanged).toHaveBeenLastCalledWith({ phase: 'idle', dedicated: false, results: [] });
     }
   );
@@ -1890,12 +1820,12 @@ describe('bounded recovery sessions', () => {
   it('does not load verification for an expired batch on retry or first notification', async () => {
     let expired = false;
     const reading = createReadingRecovery(10, { outcome: 'verification-required', isExpired: () => expired });
-    const { controller, onLinuxDoSurfaceOpened, onRecoveryStateChanged } = createController();
+    const { controller, panel, onRecoveryStateChanged } = createController();
     await controller.showLinuxDoVerification('reading', reading);
     await controller.checkLinuxDoCookie();
     expired = true;
     controller.retryLinuxDoRecovery();
-    expectCalledOnce({ onLinuxDoSurfaceOpened, resume: reading.resume });
+    expectCalledOnce({ opened: panel.opened, resume: reading.resume });
     expect(onRecoveryStateChanged).toHaveBeenLastCalledWith(
       expect.objectContaining({
         phase: 'result',
@@ -1905,12 +1835,12 @@ describe('bounded recovery sessions', () => {
     controller.closeLinuxDoPanel();
     const next = createController();
     await next.controller.showLinuxDoVerification('expired', { ...reading, batchId: 11 });
-    expect(next.onLinuxDoSurfaceOpened).not.toHaveBeenCalled();
+    expect(next.panel.opened).not.toHaveBeenCalled();
   });
 
   it('hands off cookies before checking account and resumes public reads attached to manual login when stably anonymous', async () => {
     const order: string[] = [];
-    const anonymousScope = JSON.stringify(['linuxdo:anonymous', 'none', 0, true]);
+    const anonymousScope = recoveryScope('linuxdo:anonymous', 'none', 0, true);
     const handoffLinuxDoCookies = vi.fn(async () => {
       order.push('handoff');
     });
@@ -1918,13 +1848,14 @@ describe('bounded recovery sessions', () => {
       order.push('reconcile');
       return anonymousReconcile();
     });
-    const { controller, showLinuxDoPanelRef } = createController({
+    const { controller, panel } = createController({
       getRecoveryScope: () => anonymousScope,
       handoffLinuxDoCookies,
       reconcileAccountStatus
     });
     controller.changeLinuxDoPanel(true);
-    const makeOrderedRead = (label: string, queryKey: readonly unknown[]) => ({
+    const makeOrderedRead = (label: string, plans: ForumReadPlan[], queryKey: readonly unknown[]) => ({
+      plans,
       queryKey,
       isCurrent: () => true,
       cancel: vi.fn(),
@@ -1933,19 +1864,14 @@ describe('bounded recovery sessions', () => {
         return 'completed' as const;
       })
     });
-    const topicRead = makeOrderedRead('resume-topic', publicTopicKey('101'));
-    const feedRead = makeOrderedRead(
-      'resume-feed',
-      forumQueryKeys.feed({ source: 'linuxdo', scope: initialForumSessionEpochs, readPlanScope: 'public:omit' })
-    );
+    const topicRead = makeOrderedRead('resume-topic', [publicPlan('topic')], ['opaque-topic-key', '101']);
+    const feed = publicPlan('feed');
+    const feedRead = makeOrderedRead('resume-feed', [feed], forumQueryKeys.feed(feed));
+    const sites = [resolveForumReadPlan('v2ex', 'feed', true), feed];
     const aggregateRead = makeOrderedRead(
       'resume-aggregate',
-      forumQueryKeys.feed({
-        source: 'all',
-        enabledSourcesKey: 'v2ex,linuxdo',
-        scope: initialForumSessionEpochs,
-        readPlanScope: 'v2ex:public:omit,linuxdo:public:omit'
-      })
+      sites,
+      forumQueryKeys.feed(aggregateForumReadPlan('feed', sites))
     );
     await controller.showLinuxDoVerification('主题验证', topicRead);
     await controller.showLinuxDoVerification('首页验证', feedRead);
@@ -1959,11 +1885,11 @@ describe('bounded recovery sessions', () => {
       expect(target.resume).toHaveBeenCalledTimes(1);
       expect(target.cancel).not.toHaveBeenCalled();
     }
-    expect(showLinuxDoPanelRef.current).toBe(false);
+    expect(panel.visible.current).toBe(false);
   });
 
   it('resumes only anonymous-allowed public reads and rejects private or reading targets when stably anonymous', async () => {
-    const anonymousScope = JSON.stringify(['linuxdo:anonymous', 'none', 0, true]);
+    const anonymousScope = recoveryScope('linuxdo:anonymous', 'none', 0, true);
     const { controller, onRecoveryStateChanged } = createController({
       getRecoveryScope: () => anonymousScope,
       reconcileAccountStatus: anonymousReconcile
@@ -1975,24 +1901,32 @@ describe('bounded recovery sessions', () => {
       cancel: vi.fn(),
       resume: vi.fn(async () => 'completed' as const)
     });
-    const publicTopic = makeTarget(publicTopicKey('202'));
+    const publicTopic = { ...makeTarget(publicTopicKey('202')), plans: [publicPlan('topic'), publicPlan('replies')] };
+    const privateSession = {
+      source: 'linuxdo',
+      authenticated: true,
+      sourceEnabled: true,
+      sessionTransitionPending: false,
+      identityKey: 'linuxdo:alice',
+      identityTrust: 'confirmed',
+      sessionEpoch: 0
+    } as const;
+    const privateReply = resolveForumReadPlan('linuxdo', 'replies', true, privateSession);
     const privateReads = [
-      forumQueryKeys.levelProfile({
-        source: 'linuxdo',
-        sessionEpochs: initialForumSessionEpochs,
-        readPlanScope: 'authenticated:0'
-      }),
+      forumQueryKeys.levelProfile(resolveForumReadPlan('linuxdo', 'level', true, privateSession)),
       forumQueryKeys.accountData({
-        source: 'linuxdo',
+        plan: resolveForumReadPlan('linuxdo', 'account-data', true, privateSession),
         kind: 'ldc-account',
-        userId: 'alice',
-        sessionEpoch: 0,
-        readPlanScope: 'authenticated:0'
+        userId: 'alice'
       }),
       forumQueryKeys.notificationList({ source: 'linuxdo', identityKey: 'linuxdo:alice', unreadOnly: false }),
-      publicTopicKey('203', 'authenticated:0'),
+      forumQueryKeys.topic(resolveForumReadPlan('linuxdo', 'topic', true, privateSession), '203'),
       ['create-topic', 'linuxdo:alice', 'draft-1', 0, 'tags'] as const
-    ].map(makeTarget);
+    ]
+      .map(makeTarget)
+      .concat([makeTarget(publicTopicKey('204'))]);
+    const mixed = { ...makeTarget(publicTopicKey('205')), plans: [publicPlan('topic'), privateReply] };
+    privateReads.push(mixed);
     const reading = createReadingRecovery(404);
     await controller.showLinuxDoVerification('公开主题', publicTopic);
     for (const target of privateReads) await controller.showLinuxDoVerification('私有读取', target);
@@ -2020,85 +1954,65 @@ describe('bounded recovery sessions', () => {
     );
   });
 
-  it.each([
-    'account-switch',
-    'logged-in-to-anonymous',
-    'unknown-to-anonymous',
-    'unknown-to-logged-in',
-    'identity-still-unknown',
-    'source-disabled',
-    'session-epoch-changed',
-    'left-original-page',
-    'stale-webview-callback'
-  ] as const)('never resumes attached reads when %s prevents stable recovery', async (scenario) => {
-    let scope =
-      scenario === 'account-switch' || scenario === 'logged-in-to-anonymous'
-        ? JSON.stringify(['linuxdo:alice', 'confirmed', 0, true])
-        : scenario === 'unknown-to-anonymous' ||
-            scenario === 'unknown-to-logged-in' ||
-            scenario === 'identity-still-unknown'
-          ? JSON.stringify(['linuxdo:anonymous', 'unknown', 0, true])
-          : JSON.stringify(['linuxdo:anonymous', 'none', 0, true]);
-    let pageCurrent = true;
-    const deferredReconcile = Promise.withResolvers<AccountReconcileResult>();
-    const reconcileAccountStatus = vi.fn(async (): Promise<AccountReconcileResult> => {
-      if (scenario === 'stale-webview-callback') return deferredReconcile.promise;
-      if (scenario === 'account-switch') {
-        scope = JSON.stringify(['linuxdo:bob', 'confirmed', 1, true]);
-        return {
-          status: 'changed',
-          session: {
-            ...loggedInSession,
-            currentUser: { ...loggedInSession.currentUser!, id: '99', username: 'bob', displayName: 'Bob' }
-          }
-        };
-      }
-      if (scenario === 'logged-in-to-anonymous' || scenario === 'session-epoch-changed') {
-        scope = JSON.stringify(['linuxdo:anonymous', 'none', 1, true]);
-        return anonymousReconcile();
-      }
-      if (scenario === 'unknown-to-anonymous') {
-        scope = JSON.stringify(['linuxdo:anonymous', 'none', 0, true]);
-        return anonymousReconcile();
-      }
-      if (scenario === 'unknown-to-logged-in') {
-        scope = JSON.stringify(['linuxdo:alice', 'confirmed', 0, true]);
-        return { status: 'same', session: loggedInSession };
-      }
-      if (scenario === 'identity-still-unknown') {
-        return {
-          status: 'unknown',
-          error: 'identity still unknown',
-          errorInfo: { kind: 'ordinary', message: 'identity still unknown' }
-        };
-      }
-      if (scenario === 'source-disabled') {
-        scope = JSON.stringify(['linuxdo:anonymous', 'none', 0, false]);
-      }
-      return anonymousReconcile();
-    });
-    const { controller } = createController({ getRecoveryScope: () => scope, reconcileAccountStatus });
-    controller.changeLinuxDoPanel(true);
-    const cancel = vi.fn();
-    const resume = vi.fn(async () => 'completed' as const);
-    await controller.showLinuxDoVerification('公开主题', {
-      queryKey: publicTopicKey('303'),
-      isCurrent: () => pageCurrent,
-      cancel,
-      resume
-    });
-    if (scenario === 'left-original-page') pageCurrent = false;
-    const checking = controller.checkLinuxDoCookie();
-    if (scenario === 'stale-webview-callback') {
-      await vi.waitFor(() => expect(reconcileAccountStatus).toHaveBeenCalledOnce());
-      controller.closeLinuxDoPanel();
-      deferredReconcile.resolve({ status: 'anonymous', session: anonymousSession });
+  const alice = recoveryScope('linuxdo:alice');
+  const bob = recoveryScope('linuxdo:bob', 'confirmed', 1);
+  const unknown = recoveryScope('linuxdo:anonymous', 'unknown');
+  const anonymous = recoveryScope('linuxdo:anonymous', 'none');
+  const signedOut = recoveryScope('linuxdo:anonymous', 'none', 1);
+  const disabled = recoveryScope('linuxdo:anonymous', 'none', 0, false);
+  const changedAccount: AccountReconcileResult = {
+    status: 'changed',
+    session: {
+      ...loggedInSession,
+      currentUser: { ...loggedInSession.currentUser!, id: '99', username: 'bob', displayName: 'Bob' }
     }
-    await checking;
+  };
+  const sameAccount: AccountReconcileResult = { status: 'same', session: loggedInSession };
+  it.each([
+    ['account-switch', alice, bob, () => changedAccount],
+    ['logged-in-to-anonymous', alice, signedOut, anonymousReconcile],
+    ['unknown-to-anonymous', unknown, anonymous, anonymousReconcile],
+    ['unknown-to-logged-in', unknown, alice, () => sameAccount],
+    ['identity-still-unknown', unknown, unknown, () => unknownIdentity('identity still unknown')],
+    ['source-disabled', anonymous, disabled, anonymousReconcile],
+    ['session-epoch-changed', anonymous, signedOut, anonymousReconcile],
+    ['left-original-page', anonymous, anonymous, anonymousReconcile],
+    ['stale-webview-callback', anonymous, anonymous, anonymousReconcile]
+  ] as const)(
+    'never resumes attached reads when %s prevents stable recovery',
+    async (scenario, initialScope, checkedScope, reconcile) => {
+      let scope = initialScope;
+      let pageCurrent = true;
+      const deferredReconcile = Promise.withResolvers<AccountReconcileResult>();
+      const reconcileAccountStatus = vi.fn(async (): Promise<AccountReconcileResult> => {
+        if (scenario === 'stale-webview-callback') return deferredReconcile.promise;
+        scope = checkedScope;
+        return reconcile();
+      });
+      const { controller } = createController({ getRecoveryScope: () => scope, reconcileAccountStatus });
+      controller.changeLinuxDoPanel(true);
+      const cancel = vi.fn();
+      const resume = vi.fn(async () => 'completed' as const);
+      await controller.showLinuxDoVerification('公开主题', {
+        queryKey: publicTopicKey('303'),
+        plans: [publicPlan('topic')],
+        isCurrent: () => pageCurrent,
+        cancel,
+        resume
+      });
+      if (scenario === 'left-original-page') pageCurrent = false;
+      const checking = controller.checkLinuxDoCookie();
+      if (scenario === 'stale-webview-callback') {
+        await vi.waitFor(() => expect(reconcileAccountStatus).toHaveBeenCalledOnce());
+        controller.closeLinuxDoPanel();
+        deferredReconcile.resolve({ status: 'anonymous', session: anonymousSession });
+      }
+      await checking;
 
-    expect(resume).not.toHaveBeenCalled();
-    expect(cancel).toHaveBeenCalledTimes(1);
-  });
+      expect(resume).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('allows a new refresh round with incremented dataUpdateCount while blocking unchanged stamps and same-round dismissal groups', async () => {
     vi.useFakeTimers();
@@ -2123,34 +2037,21 @@ describe('bounded recovery sessions', () => {
   it('keeps the 5s egress probe and post-challenge auto-check across a same-document Discourse SPA route change', async () => {
     vi.useFakeTimers();
     const { probe, settle: settleProbe } = createPendingProbe();
-    const resume = vi.fn(async () => 'completed' as const);
-    const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
-    await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('spa'), resume });
-    const key = linuxDoWebViewSessionRef.current;
-    controller.observeLinuxDoForumDocument(key, 'challenge-return');
-    const post = (data: Record<string, unknown>, url = 'https://linux.do') =>
-      controller.handleLinuxDoMessage(webViewMessage(data, url) as never, key);
-    post({
-      type: 'linuxdo-webview',
-      documentKey: 'https://linux.do/latest:100',
-      status: 'unknown',
-      hasChallengeMarker: false,
-      hasSessionInitialization: false,
-      userAgent: 'agent'
-    });
+    const { controller, key, send, resume } = await startChallengeRecovery('spa');
+    send('https://linux.do/latest:100', 'unknown', false, false);
     expect(egressMocks.start).toHaveBeenCalledTimes(1);
-    // Same-document SPA route change (/latest -> /, same timeOrigin 100) must NOT cancel probe or consume automatic.
-    post({
-      type: 'linuxdo-webview',
-      documentKey: 'https://linux.do/:100',
-      status: 'logged-in',
-      hasChallengeMarker: false,
-      hasSessionInitialization: true,
-      userAgent: 'agent'
-    });
+    // Changing paths within the same document keeps the original probe.
+    send('https://linux.do/:100', 'logged-in', false, true);
     expect(probe.cancel).not.toHaveBeenCalled();
     expect(egressMocks.start).toHaveBeenCalledTimes(1);
-    post({ type: 'linuxdo-egress-probe', documentKey: 'https://linux.do/latest:100', result: 'success' });
+    controller.handleLinuxDoMessage(
+      linuxDoWebViewMessage('https://linux.do', {
+        type: 'linuxdo-egress-probe',
+        documentKey: 'https://linux.do/latest:100',
+        result: 'success'
+      }),
+      key
+    );
     expect(probe.receive).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(0);
     expect(resume).not.toHaveBeenCalled();
@@ -2165,27 +2066,20 @@ describe('bounded recovery sessions', () => {
       vi.useFakeTimers();
       const first = createPendingProbe();
       const second = createPendingProbe(scenario === 'continuation-race');
-      let scope = 'scope-1';
-      const resume = vi.fn(async () => 'completed' as const);
-      const { controller, linuxDoWebViewSessionRef } = createController({
-        fetcher: vi.fn<Fetcher>(),
+      let scope = recoveryScope('scope-1');
+      const { controller, key, send, resume } = await startChallengeRecovery(`stale-${scenario}`, {
         getRecoveryScope: () => scope
       });
-      await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor(`stale-${scenario}`), resume });
-      const key = linuxDoWebViewSessionRef.current;
-      controller.observeLinuxDoForumDocument(key, 'challenge-return');
-      const send = (documentKey: string, hasChallengeMarker: boolean, status = 'logged-in') =>
-        sendWebViewPage(controller, key, { documentKey, status, hasChallengeMarker, hasSessionInitialization: true });
-      send('https://linux.do/latest:100', false);
-      if (scenario === 'document') send('https://linux.do/latest:200', false);
+      send('https://linux.do/latest:100', 'logged-in', false, true);
+      if (scenario === 'document') send('https://linux.do/latest:200', 'logged-in', false, true);
       if (scenario === 'continuation-race') {
-        // Turnstile reappears on doc 1, then main-site challenge reloads /latest -> doc 2 enters Wait #2 on secondProbe.
-        send('https://linux.do/latest:100', true, 'unknown');
+        // A renewed challenge leaves the second document waiting for its own probe.
+        send('https://linux.do/latest:100', 'unknown', true, true);
         controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest?__cf_chl_tk=1');
-        send('https://linux.do/latest?__cf_chl_tk=1:200', false);
+        send('https://linux.do/latest?__cf_chl_tk=1:200', 'logged-in', false, true);
       }
       if (scenario === 'generation') controller.changeLinuxDoPanel(true);
-      if (scenario === 'scope') scope = 'scope-2';
+      if (scenario === 'scope') scope = recoveryScope('scope-2');
       if (scenario === 'cancel') controller.resetLinuxDoWebView();
 
       first.settle();
@@ -2193,7 +2087,7 @@ describe('bounded recovery sessions', () => {
       expect(resume).not.toHaveBeenCalled();
 
       if (scenario === 'scope') {
-        scope = 'scope-1';
+        scope = recoveryScope('scope-1');
         controller.tryLinuxDoPostChallengeCheck();
         await vi.advanceTimersByTimeAsync(10);
         expect(resume).not.toHaveBeenCalled();
@@ -2226,21 +2120,10 @@ describe('bounded recovery sessions', () => {
     'strictly gates main-site challenge continuation on %s',
     async (_label, priorChallenge, navUrl, nextDocumentKey, shouldAutoCheck) => {
       vi.useFakeTimers();
-      const resume = vi.fn(async () => 'completed' as const);
-      const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
-      await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor(`cont-${_label}`), resume });
-      const key = linuxDoWebViewSessionRef.current;
-      controller.observeLinuxDoForumDocument(key, 'challenge-return');
-      const send = (documentKey: string, status: string, hasChallengeMarker?: boolean) =>
-        sendWebViewPage(controller, key, {
-          documentKey,
-          status,
-          hasChallengeMarker,
-          hasSessionInitialization: status === 'logged-in'
-        });
-      send('https://linux.do/latest:100', 'unknown', priorChallenge);
+      const { controller, key, send, resume } = await startChallengeRecovery(`cont-${_label}`);
+      send('https://linux.do/latest:100', 'unknown', priorChallenge, false);
       if (navUrl !== null) controller.beginLinuxDoDocumentNavigation(key, navUrl);
-      send(nextDocumentKey, 'logged-in', false);
+      send(nextDocumentKey, 'logged-in', false, true);
       await vi.advanceTimersByTimeAsync(0);
       expect(resume).toHaveBeenCalledTimes(shouldAutoCheck ? 1 : 0);
     }
@@ -2248,11 +2131,11 @@ describe('bounded recovery sessions', () => {
 
   it('keeps manual login strictly manual even after a confirmed main-site challenge reload', async () => {
     vi.useFakeTimers();
-    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+    const { controller, panel, reconcileAccountStatus } = createController({
       fetcher: vi.fn<Fetcher>()
     });
     controller.changeLinuxDoPanel(true);
-    const key = linuxDoWebViewSessionRef.current;
+    const key = panel.session.current;
     const send = challengeSender(controller, key);
     send('https://linux.do/latest:100', 'unknown', true, false);
     controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest');
@@ -2267,15 +2150,11 @@ describe('bounded recovery sessions', () => {
     const first = createPendingProbe();
     const second = createPendingProbe();
     let focused = false;
-    const resume = vi.fn(async () => 'completed' as const);
-    const { controller, linuxDoWebViewSessionRef } = createController({
-      fetcher: vi.fn<Fetcher>(),
-      isRecoveryRouteFocused: () => focused
-    });
-    await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('diag'), resume }, 'feed');
-    const key = linuxDoWebViewSessionRef.current;
-    controller.observeLinuxDoForumDocument(key, 'challenge-return');
-    const send = challengeSender(controller, key);
+    const { controller, key, send } = await startChallengeRecovery(
+      'diag',
+      { isRecoveryRouteFocused: () => focused },
+      'feed'
+    );
     // Routine unknown/challenge reports must NOT emit autoCheckReason spam (even while unfocused).
     send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
     send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
@@ -2301,12 +2180,9 @@ describe('bounded recovery sessions', () => {
     // Verify revocation & stale-callback diagnostic reasons on an active trace.
     events.length = 0;
     const third = createPendingProbe();
-    const rev = createController({ fetcher: vi.fn<Fetcher>() });
-    await rev.controller.showLinuxDoVerification('验证', pageRecovery('diag-rev'));
-    const rKey = rev.linuxDoWebViewSessionRef.current;
-    rev.controller.observeLinuxDoForumDocument(rKey, 'challenge-return');
-    challengeSender(rev.controller, rKey)('https://linux.do/latest:300', 'logged-in', false, true);
-    rev.controller.beginLinuxDoDocumentNavigation(rKey, 'https://linux.do/t/999');
+    const rev = await startChallengeRecovery('diag-rev');
+    rev.send('https://linux.do/latest:300', 'logged-in', false, true);
+    rev.controller.beginLinuxDoDocumentNavigation(rev.key, 'https://linux.do/t/999');
     third.settle();
     await vi.advanceTimersByTimeAsync(0);
     expect(autoCheckReasons(events)).toEqual([
@@ -2321,12 +2197,7 @@ describe('bounded recovery sessions', () => {
   it('does not treat an ordinary unknown page without a challenge marker as a challenge continuation', async () => {
     vi.useFakeTimers();
     const events = captureDiagnosticEvents();
-    const resume = vi.fn(async () => 'completed' as const);
-    const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
-    await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('plain-http-unknown'), resume });
-    const key = linuxDoWebViewSessionRef.current;
-    controller.observeLinuxDoForumDocument(key, 'challenge-return');
-    const send = challengeSender(controller, key);
+    const { send, resume } = await startChallengeRecovery('plain-http-unknown');
     send('https://linux.do/latest:1', 'unknown', false, false);
     await vi.advanceTimersByTimeAsync(0);
     send('https://linux.do/latest:2', 'logged-in', false, true);
@@ -2338,79 +2209,40 @@ describe('bounded recovery sessions', () => {
   it('continues auto-check once when returning to the original tab after the probe settled while unfocused, and ends invalidated recoveries cleanly', async () => {
     vi.useFakeTimers();
     const events = captureDiagnosticEvents();
-    async function mountWaitingFeedRecovery(
-      id: string,
-      docClock: number,
-      extra?: Parameters<typeof createController>[0]
-    ) {
+    for (const [id, clock, expectedReasons] of [
+      ['refocus-after-settle', 100, ['armed', 'waiting-probe', 'skipped-unfocused', 'waiting-probe', 'triggered']],
+      ['invalid-while-waiting', 200, ['armed', 'waiting-probe', 'revoked-scope']],
+      ['disabled-while-waiting', 300, ['armed', 'waiting-probe', 'skipped-stale-callback']]
+    ] as const) {
       events.length = 0;
       const pending = createPendingProbe();
       let focused = true;
-      const recovery = pageRecovery(id);
-      const harness = createController({ fetcher: vi.fn<Fetcher>(), isRecoveryRouteFocused: () => focused, ...extra });
-      await harness.controller.showLinuxDoVerification('验证', recovery, 'feed');
-      const key = harness.linuxDoWebViewSessionRef.current;
-      harness.controller.observeLinuxDoForumDocument(key, 'challenge-return');
-      challengeSender(harness.controller, key)(`https://linux.do/latest:${docClock}`, 'logged-in', false, true);
-      return {
-        controller: harness.controller,
-        resume: recovery.resume,
-        setFocused: (next: boolean) => {
-          focused = next;
+      let scope = recoveryScope('scope-a');
+      let enabled = true;
+      const { controller, send, resume } = await startChallengeRecovery(
+        id,
+        {
+          isRecoveryRouteFocused: () => focused,
+          ...(id === 'invalid-while-waiting' && { getRecoveryScope: () => scope }),
+          ...(id === 'disabled-while-waiting' && { canOpenLinuxDoPanel: () => enabled })
         },
-        settle: pending.settle
-      };
+        'feed'
+      );
+      send(`https://linux.do/latest:${clock}`, 'logged-in', false, true);
+      focused = false;
+      if (id === 'invalid-while-waiting') scope = recoveryScope('scope-b');
+      if (id === 'disabled-while-waiting') enabled = false;
+      pending.settle();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resume, id).not.toHaveBeenCalled();
+      enabled = true;
+      focused = true;
+      scope = recoveryScope('scope-a');
+      controller.tryLinuxDoPostChallengeCheck();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resume, id).toHaveBeenCalledTimes(id === 'refocus-after-settle' ? 1 : 0);
+      expect(autoCheckReasons(events), id).toEqual(expectedReasons);
     }
-
-    // Switch to another in-app tab while waiting for the egress probe, let the probe settle, then return.
-    const refocused = await mountWaitingFeedRecovery('refocus-after-settle', 100);
-    refocused.setFocused(false);
-    refocused.settle();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(refocused.resume).not.toHaveBeenCalled();
-    refocused.setFocused(true);
-    refocused.controller.tryLinuxDoPostChallengeCheck();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(refocused.resume).toHaveBeenCalledTimes(1);
-    expect(autoCheckReasons(events)).toEqual([
-      'armed',
-      'waiting-probe',
-      'skipped-unfocused',
-      'waiting-probe',
-      'triggered'
-    ]);
-
-    // If recovery scope became invalid while waiting unfocused, probe settlement explicitly ends auto-check.
-    let invalidScope = 'scope-a';
-    const scoped = await mountWaitingFeedRecovery('invalid-while-waiting', 200, {
-      getRecoveryScope: () => invalidScope
-    });
-    scoped.setFocused(false);
-    invalidScope = 'scope-b';
-    scoped.settle();
-    await vi.advanceTimersByTimeAsync(0);
-    scoped.setFocused(true);
-    invalidScope = 'scope-a';
-    scoped.controller.tryLinuxDoPostChallengeCheck();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(scoped.resume).not.toHaveBeenCalled();
-    expect(autoCheckReasons(events)).toEqual(['armed', 'waiting-probe', 'revoked-scope']);
-
-    // If panel availability became invalid while waiting unfocused, probe settlement also explicitly terminates.
-    let panelEnabled = true;
-    const disabled = await mountWaitingFeedRecovery('disabled-while-waiting', 300, {
-      canOpenLinuxDoPanel: () => panelEnabled
-    });
-    disabled.setFocused(false);
-    panelEnabled = false;
-    disabled.settle();
-    await vi.advanceTimersByTimeAsync(0);
-    panelEnabled = true;
-    disabled.setFocused(true);
-    disabled.controller.tryLinuxDoPostChallengeCheck();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(disabled.resume).not.toHaveBeenCalled();
-    expect(autoCheckReasons(events)).toEqual(['armed', 'waiting-probe', 'skipped-stale-callback']);
   });
 
   it.each(['direct-reload', 'with-navigation'] as const)(
@@ -2420,16 +2252,7 @@ describe('bounded recovery sessions', () => {
       const events = captureDiagnosticEvents();
       const challenge = createPendingProbe();
       const forum = createPendingProbe();
-      const resume = vi.fn(async () => 'completed' as const);
-      const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
-      await controller.showLinuxDoVerification('验证', {
-        queryKey: recoveryQueryKeyFor(`late-old-doc-${mode}`),
-        resume
-      });
-      const key = linuxDoWebViewSessionRef.current;
-      controller.observeLinuxDoForumDocument(key, 'challenge-return');
-      const send = challengeSender(controller, key);
-
+      const { controller, key, send, resume } = await startChallengeRecovery(`late-old-doc-${mode}`);
       // 1. Old challenge page (Doc #1)
       send('https://linux.do/latest:100', 'unknown', true, false);
       if (mode === 'with-navigation') {

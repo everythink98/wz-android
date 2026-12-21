@@ -1,4 +1,7 @@
+import { readyToolbar } from '../../helpers/composerToolbar';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
+import { webViewMessage } from '../../helpers/nativeEvents';
+import { hostCommand, pressTogether, sendEditorMessage } from './composerEvents';
 import { composerHostMessages, postedMessages } from '../composerHostMessages';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -22,9 +25,9 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { act, fireEvent, render, waitFor } from '../render';
-import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { actAndWait, actResolveAndWait, actStart } from '../../helpers/actAndWait';
 import { nonEmptyRichSnapshot } from './replySnapshot';
-import { expectCalledOnce, expectNoCalls, expectNoLabels } from '../checks';
+import { ancestor, expectCalledOnce, expectNoCalls, expectNoLabels } from '../checks';
 
 type ComposerProps = ComponentProps<typeof StructuredReplyComposer>;
 type EditorWebView = Parameters<typeof fireEvent>[0];
@@ -57,11 +60,25 @@ function sheetReplyProps(overrides: Partial<ComposerProps> = {}): ComposerProps 
 }
 
 function message(type: string, payload: unknown) {
-  return { nativeEvent: { data: JSON.stringify({ type, payload }) } };
+  return webViewMessage({ type, payload });
 }
 
-function sendEditorMessage(webView: EditorWebView, type: string, payload: unknown) {
-  return fireEvent(webView, 'message', message(type, payload));
+function replyDraft(
+  site: ComposerIntent['site'],
+  topicId: string,
+  content: string,
+  initialMode: 'rich' | 'source' = 'rich'
+) {
+  return { content, initialMode, intent: { kind: 'reply', site, topicId } as const };
+}
+
+function newTopic(
+  site: ComposerIntent['site'],
+  draftId: string,
+  content: string,
+  initialMode: 'rich' | 'source' = 'rich'
+) {
+  return { content, initialMode, intent: { kind: 'create-topic', site, draftId } as const };
 }
 
 function sendReady(webView: EditorWebView, documentEpoch?: number, revision = 0) {
@@ -83,7 +100,7 @@ function sendUploadRequest(
   action: 'upload-image' | 'upload-video',
   uploadId: string
 ) {
-  return sendHostAction(webView, action, requestId, { data: { uploadId, documentEpoch: 0 } });
+  return sendHostAction(webView, action, requestId, { documentEpoch: 0, data: { uploadId } });
 }
 
 function sendUploadResult(
@@ -106,25 +123,7 @@ function sendNonEmptyState(
 function sendToolbarState(webView: EditorWebView, state: Record<string, unknown> = {}, documentEpoch = 0) {
   return sendEditorMessage(webView, 'TOOLBAR_STATE', {
     documentEpoch,
-    state: {
-      mode: 'rich',
-      builder: null,
-      heading: 0,
-      bold: false,
-      italic: false,
-      underline: false,
-      strike: false,
-      code: false,
-      codeBlock: false,
-      blockquote: false,
-      bulletList: false,
-      orderedList: false,
-      taskList: false,
-      table: false,
-      link: false,
-      imageBusy: false,
-      ...state
-    }
+    state: { ...readyToolbar, ...state }
   });
 }
 
@@ -137,10 +136,6 @@ function initialDocumentJson(webView: EditorWebView) {
     /id="composer-initial-document">([\s\S]*?)<\/script>/
   )?.[1];
   return { serialized, parsed: serialized ? JSON.parse(serialized) : null };
-}
-
-function hostCommand(name: string, payload: Record<string, unknown> = {}) {
-  return { type: 'COMMAND', payload: { name, ...payload } };
 }
 
 function latestAppStateChange(previousSubscriptions: number) {
@@ -170,26 +165,15 @@ function createPickerRoute() {
   };
 }
 
-async function mountComposer(
-  overrides: Partial<ComposerProps> = {},
-  {
-    loadEnd = false,
-    ready = false,
-    readyEpoch = 0,
-    withRef = false
-  }: { loadEnd?: boolean; ready?: boolean; readyEpoch?: number | undefined; withRef?: boolean } = {}
-) {
-  const ref = withRef ? createRef<StructuredReplyComposerHandle>() : undefined;
-  const props = composerProps(overrides);
-  const renderElement = (patch: Partial<ComposerProps> = {}) => (
-    <StructuredReplyComposer {...props} {...patch} {...(ref ? { ref } : {})} />
-  );
-  const view = await render(renderElement());
-  const webView = view.getByTestId('structured-composer-webview');
-  if (loadEnd) await fireEvent(webView, 'loadEnd');
-  if (ready) await sendReady(webView, readyEpoch);
-  const messages = () => postedMessages(webView);
-  const latestOf = (type: string) => messages().findLast((entry: { type: string }) => entry.type === type);
+const loadedEditor = { loadEnd: true, ready: true };
+const loadedEditorWithRef = { ...loadedEditor, withRef: true };
+
+function editorBridge(webView: EditorWebView) {
+  const messages = (type?: string) => {
+    const all = postedMessages(webView);
+    return type === undefined ? all : all.filter((entry: { type: string }) => entry.type === type);
+  };
+  const latestOf = (type: string) => messages(type).at(-1);
   const answerLatestSnapshot = async (snapshot: ComposerSnapshot, documentEpoch?: number) => {
     const request = latestOf('REQUEST_SNAPSHOT');
     if (!request) throw new Error('Expected a REQUEST_SNAPSHOT message');
@@ -199,18 +183,68 @@ async function mountComposer(
       snapshot
     });
   };
+  return { messages, latestOf, answerLatestSnapshot };
+}
+async function mountComposer(
+  overrides: Partial<ComposerProps> = {},
+  { loadEnd = false, ready = false, withRef = false }: { loadEnd?: boolean; ready?: boolean; withRef?: boolean } = {}
+) {
+  const ref = withRef ? createRef<StructuredReplyComposerHandle>() : undefined;
+  const props = composerProps(overrides);
+  const renderElement = (patch: Partial<ComposerProps> = {}) => (
+    <StructuredReplyComposer {...props} {...patch} {...(ref ? { ref } : {})} />
+  );
+  const view = await render(renderElement());
+  const webView = view.getByTestId('structured-composer-webview');
+  if (loadEnd) await fireEvent(webView, 'loadEnd');
+  if (ready) await sendReady(webView, 0);
   return {
     view,
     webView,
     ref: ref!,
     props,
     rerender: (patch: Partial<ComposerProps> = {}) => view.rerender(renderElement(patch)),
-    messages,
-    latestOf,
-    answerLatestSnapshot
+    ...editorBridge(webView)
   };
 }
 
+async function mountPicker(intent: ComposerIntent, action: 'upload-image' | 'upload-video', openImmediately = true) {
+  const previousSubscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
+  const pickerRoute = createPickerRoute();
+  const upload = Promise.withResolvers<string>();
+  let openPicker: (() => void) | undefined;
+  const onUpload = jest.fn((onPickerOpening?: () => void) => {
+    openPicker = onPickerOpening;
+    if (openImmediately) openPicker?.();
+    return upload.promise;
+  });
+  const editor = await mountComposer(
+    {
+      content: '保留正文',
+      initialMode: 'rich',
+      intent,
+      pickerRoute: pickerRoute.route,
+      awaitKeyboardSettled: async () => undefined,
+      ...(action === 'upload-image'
+        ? { onUploadImage: onUpload }
+        : { presentation: 'embedded', onUploadVideo: onUpload })
+    },
+    { ready: true }
+  );
+  async function start(requestId: string, uploadId: string) {
+    await sendUploadRequest(editor.webView, requestId, action, uploadId);
+    await sendUploadResult(editor.webView, 'begin-image-upload', uploadId);
+    expect(onUpload).toHaveBeenCalledTimes(1);
+    const onAppState = latestAppStateChange(previousSubscriptions);
+    return (state: 'active' | 'background') =>
+      act(() => {
+        AppState.currentState = state;
+        onAppState?.(state);
+        focusManager.setFocused(state === 'active');
+      });
+  }
+  return { ...editor, pickerRoute, upload, start, openPicker: () => openPicker!() };
+}
 async function withFakeTimers(run: () => Promise<void>) {
   jest.useFakeTimers();
   try {
@@ -283,9 +317,7 @@ describe('StructuredReplyComposer', () => {
   });
   it('updates the Yaohuo classic face without replacing the editor or the draft', async () => {
     const { view, webView, rerender } = await mountComposer({
-      content: '保留的正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'yaohuo', topicId: '42' },
+      ...replyDraft('yaohuo', '42', '保留的正文'),
       yaohuoFace: ''
     });
     expect(webView.props.source.html.includes('<div id="root" data-site="yaohuo">')).toBe(true);
@@ -305,9 +337,7 @@ describe('StructuredReplyComposer', () => {
     const secondReplacement = { onReady: jest.fn() };
     const { view, webView, rerender } = await mountComposer(
       {
-        content: '保留的正文',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'yaohuo', topicId: '42' },
+        ...replyDraft('yaohuo', '42', '保留的正文'),
         replacementDocument: firstReplacement,
         yaohuoFace: ''
       },
@@ -333,13 +363,12 @@ describe('StructuredReplyComposer', () => {
 
   it('gives native upload feedback vertical padding when cancellation is unavailable', async () => {
     const { view } = await mountComposer({
-      content: '正文',
-      initialMode: 'rich',
-      intent: { kind: 'create-topic', site: 'yaohuo', draftId: 'draft' },
+      ...newTopic('yaohuo', 'draft', '正文'),
       uploadProgress: { phase: 'waiting-response', indeterminate: true }
     });
     const label = view.getByText('等待服务器响应…');
-    const rowStyle = StyleSheet.flatten(label.parent?.parent?.props.style);
+    const row = ancestor(label, (node) => StyleSheet.flatten(node.props.style)?.flexDirection === 'row');
+    const rowStyle = StyleSheet.flatten(row.props.style);
     expect(rowStyle.paddingHorizontal).toBe(12);
     expect(rowStyle.paddingVertical).toBeGreaterThan(0);
   });
@@ -387,9 +416,7 @@ describe('StructuredReplyComposer', () => {
     const load = jest.fn((_query: string, _signal?: AbortSignal) => pending.promise);
     const { view, webView, rerender } = await mountComposer({
       readOnly: false,
-      content: '正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'yaohuo', topicId: '42' },
+      ...replyDraft('yaohuo', '42', '正文'),
       onLoadYaohuoEmoji: load,
       onLoadYaohuoMentions: load
     });
@@ -471,7 +498,7 @@ describe('StructuredReplyComposer', () => {
     try {
       const { view, webView } = await mountComposer(
         { initialMode: 'rich', intent: { kind: 'reply', site: 'linuxdo', topicId: 'mode' } },
-        { loadEnd: true, ready: true }
+        loadedEditor
       );
       await sendEditorMessage(webView, 'STATE_CHANGED', {
         documentEpoch: 0,
@@ -491,7 +518,7 @@ describe('StructuredReplyComposer', () => {
   it('settles both concurrent snapshot requests with their own responses even when the clock and entropy repeat', async () => {
     const { view, webView, ref } = await mountComposer(
       { initialMode: 'rich', intent: { kind: 'reply', site: 'linuxdo', topicId: 'snapshots' } },
-      { loadEnd: true, ready: true, withRef: true }
+      loadedEditorWithRef
     );
     await withFakeTimers(async () => {
       const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
@@ -523,12 +550,10 @@ describe('StructuredReplyComposer', () => {
     const used = jest.fn(async (_id: string) => undefined);
     const { view, webView, rerender } = await mountComposer(
       {
-        content: '正文',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'linuxdo', topicId: '1' },
+        ...replyDraft('linuxdo', '1', '正文'),
         onUseLinuxDoTemplate: used
       },
-      { loadEnd: true, ready: true }
+      loadedEditor
     );
     await rerender({ intent: { kind: 'reply', site: 'linuxdo', topicId: '2' } });
     const epoch = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload.documentEpoch;
@@ -583,23 +608,17 @@ describe('StructuredReplyComposer', () => {
 
   it('passes initial Markdown with literal dollar signs through the document JSON', async () => {
     const markdown = "$$\nE = mc^2\n$$\n$& $' $` <text>";
-    const { webView } = await mountComposer({
-      content: markdown,
-      initialMode: 'source',
-      intent: { kind: 'reply', site: 'linuxdo', topicId: 'initial-dollars' }
-    });
+    const { webView } = await mountComposer(replyDraft('linuxdo', 'initial-dollars', markdown, 'source'));
     expect(initialDocumentJson(webView).parsed).toMatchObject({ payload: { markdown } });
   });
 
   it('updates and clears the NodeSeek member in the same ready editor document', async () => {
     const { view, webView, rerender, messages } = await mountComposer(
       {
-        content: '正文不变',
-        initialMode: 'source',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: 'member-switch' },
+        ...replyDraft('nodeseek', 'member-switch', '正文不变', 'source'),
         nodeSeekMemberId: '42'
       },
-      { loadEnd: true, ready: true }
+      loadedEditor
     );
     await rerender({ nodeSeekMemberId: '84' });
     await rerender({ nodeSeekMemberId: undefined });
@@ -617,12 +636,8 @@ describe('StructuredReplyComposer', () => {
   it('keeps ready feedback while a replacement document waits for its own READY', async () => {
     await withFakeTimers(async () => {
       const { view, webView, ref, rerender, answerLatestSnapshot } = await mountComposer(
-        {
-          content: '原正文',
-          initialMode: 'rich',
-          intent: { kind: 'reply', site: 'nodeseek', topicId: 'retained-old' }
-        },
-        { loadEnd: true, ready: true, withRef: true }
+        replyDraft('nodeseek', 'retained-old', '原正文'),
+        loadedEditorWithRef
       );
       await rerender({ content: '新正文', intent: { kind: 'reply', site: 'nodeseek', topicId: 'retained-new' } });
       const epoch = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload.documentEpoch;
@@ -648,14 +663,9 @@ describe('StructuredReplyComposer', () => {
       await withFakeTimers(async () => {
         const recordedEvents = captureDiagnosticEvents();
         const previous = jest.mocked(AppState.addEventListener).mock.calls.length;
-        const { view, webView, rerender } = await mountComposer(
-          {
-            content: '保留本机草稿',
-            initialMode: 'rich',
-            intent: { kind: 'reply', site: 'linuxdo', topicId: 'pending-init' }
-          },
-          { loadEnd: true }
-        );
+        const { view, webView, rerender } = await mountComposer(replyDraft('linuxdo', 'pending-init', '保留本机草稿'), {
+          loadEnd: true
+        });
         await act(() => jest.advanceTimersByTime(800));
         const onAppState = jest
           .mocked(AppState.addEventListener)
@@ -685,11 +695,7 @@ describe('StructuredReplyComposer', () => {
 
   it('rejects a snapshot request immediately when the editor reports an oversized draft', async () => {
     const { view, webView, ref, latestOf } = await mountComposer(
-      {
-        content: '保留正文',
-        initialMode: 'source',
-        intent: { kind: 'reply', site: 'linuxdo', topicId: 'snapshot-error' }
-      },
+      replyDraft('linuxdo', 'snapshot-error', '保留正文', 'source'),
       { ready: true, withRef: true }
     );
     let settled = false;
@@ -725,9 +731,7 @@ describe('StructuredReplyComposer', () => {
       const awaitKeyboardSettled = jest.fn(() => hidden.promise);
       const { webView, rerender, messages } = await mountComposer(
         {
-          content: '保留正文',
-          initialMode: 'rich',
-          intent: { kind: 'reply', site: 'linuxdo', topicId: 'panel-handoff' },
+          ...replyDraft('linuxdo', 'panel-handoff', '保留正文'),
           awaitKeyboardSettled: outcome === 'missing-handoff' ? undefined : awaitKeyboardSettled
         },
         { ready: true }
@@ -759,7 +763,7 @@ describe('StructuredReplyComposer', () => {
     }
   );
 
-  it('rejects missing or conflicting panel versions and accepts a legacy version for the current document', async () => {
+  it('opens a panel only with the current document version on the request', async () => {
     const awaitKeyboardSettled = jest.fn(async () => undefined);
     const { view, webView } = await mountComposer(
       {
@@ -784,11 +788,12 @@ describe('StructuredReplyComposer', () => {
     expect((await request('conflict', { documentEpoch: 0, data: { documentEpoch: 1 } }))?.error).toEqual(
       expect.any(String)
     );
+    expect((await request('nested', { data: { documentEpoch: 0 } }))?.error).toEqual(expect.any(String));
     expect(await request('stale', { documentEpoch: 1 })).toBeUndefined();
     expect(awaitKeyboardSettled).not.toHaveBeenCalled();
-    expect(await request('legacy', { data: { documentEpoch: 0 } })).toEqual({
+    expect(await request('current', { documentEpoch: 0 })).toEqual({
       name: 'host-action-result',
-      requestId: 'legacy'
+      requestId: 'current'
     });
     expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
   });
@@ -798,9 +803,7 @@ describe('StructuredReplyComposer', () => {
     const newSubmit = jest.fn();
     const { view, rerender, answerLatestSnapshot } = await mountComposer(
       {
-        content: '待发送正文',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'yaohuo', topicId: 'same-topic' },
+        ...replyDraft('yaohuo', 'same-topic', '待发送正文'),
         onSubmit: oldSubmit
       },
       { ready: true }
@@ -815,11 +818,7 @@ describe('StructuredReplyComposer', () => {
   });
 
   describe('Yaohuo reply attachment opening', () => {
-    const yaohuoAttachmentProps: Partial<ComposerProps> = {
-      content: '待发送正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'yaohuo', topicId: 'attachment-topic' }
-    };
+    const yaohuoAttachmentProps: Partial<ComposerProps> = replyDraft('yaohuo', 'attachment-topic', '待发送正文');
 
     async function mountWithToolbar(overrides: Partial<ComposerProps> = {}) {
       const mounted = await mountComposer({ ...yaohuoAttachmentProps, ...overrides }, { ready: true });
@@ -863,15 +862,11 @@ describe('StructuredReplyComposer', () => {
           onUploadVideo: async () => undefined,
           awaitKeyboardSettled: async () => undefined
         });
-        const submit = view.getByLabelText('发送回复').props.onClick;
-        const attachment = view.getByLabelText('添加附件').props.onClick;
-        const image = view.getByLabelText('图片').props.onClick;
-        await act(() => {
-          const press = { target: 1, currentTarget: 1, nativeEvent: {} };
-          submit(press);
-          attachment(press);
-          image(press);
-        });
+        await pressTogether(
+          view.getByLabelText('发送回复'),
+          view.getByLabelText('添加附件'),
+          view.getByLabelText('图片')
+        );
         await sendUploadRequest(webView, 'queued-media', action, 'queued-upload');
         expect(onPickAttachment).not.toHaveBeenCalled();
         const posted = messages();
@@ -894,9 +889,7 @@ describe('StructuredReplyComposer', () => {
     const { view, webView, rerender } = await mountComposer(
       {
         presentation: 'fullscreen',
-        content: '保留正文和选区',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: 'native-tools' }
+        ...replyDraft('nodeseek', 'native-tools', '保留正文和选区')
       },
       { ready: true }
     );
@@ -922,9 +915,7 @@ describe('StructuredReplyComposer', () => {
     const hidden = Promise.withResolvers<void>();
     const onSubmit = jest.fn();
     const { view, webView } = await mountComposer({
-      content: '待发送正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'linuxdo', topicId: 'handoff' },
+      ...replyDraft('linuxdo', 'handoff', '待发送正文'),
       submitLabel: '发送回复',
       onSubmit,
       onUploadImage: async () => undefined,
@@ -955,9 +946,7 @@ describe('StructuredReplyComposer', () => {
     const onReturnToEditor = jest.fn();
     const { webView, rerender } = await mountComposer({
       presentation: 'embedded',
-      content: '保留正文',
-      initialMode: 'rich',
-      intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'return-draft' },
+      ...newTopic('linuxdo', 'return-draft', '保留正文'),
       onReturnToEditor
     });
     const returnToBody = async (documentEpoch = 0) => sendEditorMessage(webView, 'RETURN_TO_EDITOR', { documentEpoch });
@@ -979,9 +968,7 @@ describe('StructuredReplyComposer', () => {
   it('consumes each focus request once and waits for a writable editor for a new request', async () => {
     const { view, webView, rerender, messages } = await mountComposer({
       presentation: 'embedded',
-      content: '保留正文和光标',
-      initialMode: 'rich',
-      intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'focus-draft' },
+      ...newTopic('linuxdo', 'focus-draft', '保留正文和光标'),
       focusSignal: 1
     });
     const source = webView.props.source;
@@ -1002,7 +989,7 @@ describe('StructuredReplyComposer', () => {
     expect(requestFocus).toHaveBeenCalledTimes(2);
     expect(view.getByTestId('structured-composer-webview').props.postMessageMock).toBe(postMessage);
     expect(view.getByTestId('structured-composer-webview').props.source).toBe(source);
-    expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(0);
+    expect(messages('INIT')).toHaveLength(0);
     expect(
       messages().filter((entry: { type: string; payload: { name?: string } }) => entry.payload.name === 'focus')
     ).toHaveLength(2);
@@ -1021,12 +1008,10 @@ describe('StructuredReplyComposer', () => {
         return current.promise;
       });
     const { view, webView, messages, answerLatestSnapshot } = await mountComposer({
-      content: '正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'nodeseek', topicId: 'same-epoch' },
+      ...replyDraft('nodeseek', 'same-epoch', '正文'),
       onSubmit
     });
-    const requests = () => messages().filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
+    const requests = () => messages('REQUEST_SNAPSHOT');
     let retained: Promise<boolean> | undefined;
     try {
       await fireEvent(webView, 'loadEnd');
@@ -1064,9 +1049,7 @@ describe('StructuredReplyComposer', () => {
       .mockReturnValueOnce(previous.promise)
       .mockReturnValueOnce(current.promise);
     const { view, webView, rerender, messages, latestOf, answerLatestSnapshot } = await mountComposer({
-      content: '原正文',
-      initialMode: 'rich',
-      intent: { kind: 'reply', site: 'nodeseek', topicId: 'old' },
+      ...replyDraft('nodeseek', 'old', '原正文'),
       onSubmit
     });
     try {
@@ -1084,7 +1067,7 @@ describe('StructuredReplyComposer', () => {
       expect(view.queryByText('旧提交失败')).toBeNull();
       expect(view.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(true);
       await fireEvent.press(view.getByLabelText('发送回复'));
-      expect(messages().filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT')).toHaveLength(2);
+      expect(messages('REQUEST_SNAPSHOT')).toHaveLength(2);
       await answerLatestSnapshot(nonEmptyRichSnapshot(1, '新正文'), documentEpoch);
       expect(onSubmit).toHaveBeenCalledTimes(2);
       await act(async () => current.resolve());
@@ -1102,9 +1085,7 @@ describe('StructuredReplyComposer', () => {
     async (initialPresentation) => {
       const onPresentationChange = jest.fn();
       const { view, webView, rerender, messages } = await mountComposer({
-        content: '保留正文',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: '123' },
+        ...replyDraft('nodeseek', '123', '保留正文'),
         presentation: initialPresentation,
         onPresentationChange
       });
@@ -1137,9 +1118,7 @@ describe('StructuredReplyComposer', () => {
     async (presentation) => {
       const onPresentationChange = jest.fn();
       const { view, webView } = await mountComposer({
-        content: '保留正文',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: 'expressions' },
+        ...replyDraft('nodeseek', 'expressions', '保留正文'),
         presentation,
         onPresentationChange
       });
@@ -1160,11 +1139,9 @@ describe('StructuredReplyComposer', () => {
     const content = '已恢复的草稿 </script><script>window.unexpected=true</script>';
     const { webView, rerender, messages } = await mountComposer({
       presentation: 'embedded',
-      content,
-      initialMode: 'rich',
-      intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'entry-draft' }
+      ...newTopic('linuxdo', 'entry-draft', content)
     });
-    const inits = () => messages().filter((entry: { type: string }) => entry.type === 'INIT');
+    const inits = () => messages('INIT');
     const source = webView.props.source;
     const { serialized, parsed } = initialDocumentJson(webView);
     expect(parsed).toEqual(
@@ -1190,9 +1167,7 @@ describe('StructuredReplyComposer', () => {
     } = await mountComposer(
       {
         presentation: 'embedded',
-        content: '打开时的正文',
-        initialMode: 'rich',
-        intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'reload-draft' }
+        ...newTopic('linuxdo', 'reload-draft', '打开时的正文')
       },
       { ready: true, withRef: true }
     );
@@ -1214,11 +1189,9 @@ describe('StructuredReplyComposer', () => {
     const { webView, ref, props, rerender, messages, answerLatestSnapshot } = await mountComposer(
       {
         presentation: 'embedded',
-        content: 'IME末字',
-        initialMode: 'rich',
-        intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'upload-draft' }
+        ...newTopic('linuxdo', 'upload-draft', 'IME末字')
       },
-      { loadEnd: true, ready: true, withRef: true }
+      loadedEditorWithRef
     );
     const acknowledge = async (markdown = props.content) => {
       const command = messages().at(-1).payload;
@@ -1282,14 +1255,12 @@ describe('StructuredReplyComposer', () => {
       const progress = { phase: 'uploading' as const, fraction: 0.25, indeterminate: false };
       const { view, webView, rerender, messages } = await mountComposer(
         {
-          content: '保留正文',
-          initialMode: 'rich',
-          intent: { kind: 'reply', site, topicId: 'upload-progress' },
+          ...replyDraft(site, 'upload-progress', '保留正文'),
           onUploadImage,
           onCancelUpload,
           awaitKeyboardSettled: async () => {}
         },
-        { loadEnd: true, ready: true }
+        loadedEditor
       );
       await sendUploadRequest(webView, 'file-chooser', 'upload-image', 'live-anchor');
       await sendUploadResult(webView, 'begin-image-upload', 'live-anchor', 0);
@@ -1315,9 +1286,7 @@ describe('StructuredReplyComposer', () => {
       const { view, webView, ref, messages, answerLatestSnapshot } = await mountComposer(
         {
           presentation: 'embedded',
-          content: '正文',
-          initialMode: 'rich',
-          intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'upload-recovery' }
+          ...newTopic('linuxdo', 'upload-recovery', '正文')
         },
         { ready: true, withRef: true }
       );
@@ -1326,7 +1295,7 @@ describe('StructuredReplyComposer', () => {
         ok = true
       ) => sendUploadResult(webView, command.name, command.uploadId, 0, ok);
       const begin = async (beforeAcknowledge?: () => Promise<void>) => {
-        const { pending } = await act(() => ({ pending: ref.current!.beginImageUpload() }));
+        const { pending } = await actStart(() => ref.current!.beginImageUpload());
         await beforeAcknowledge?.();
         await acknowledge(messages().at(-1).payload);
         await answerLatestSnapshot(nonEmptyRichSnapshot(1, '正文'), 0);
@@ -1352,9 +1321,9 @@ describe('StructuredReplyComposer', () => {
       // The first finish may already have inserted the image; cleanup must never resend the markup.
       await actAndWait(() => ref.current!.finishImageUpload(id).catch(() => undefined));
       const next = await begin(async () => {
-        const before = messages().filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT').length;
+        const before = messages('REQUEST_SNAPSHOT').length;
         await acknowledge(command);
-        expect(messages().filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT')).toHaveLength(before);
+        expect(messages('REQUEST_SNAPSHOT')).toHaveLength(before);
       });
       expect(next).not.toBe(id);
       await expect(ref.current!.beginImageUpload()).rejects.toThrow('请等待当前上传完成');
@@ -1368,11 +1337,30 @@ describe('StructuredReplyComposer', () => {
     }
   );
 
-  it('restores only the acknowledged Markdown while taking fresh snapshot metadata', async () => {
-    const { webView, ref, messages } = await mountComposer(
-      { content: '原文' },
-      { loadEnd: true, ready: true, withRef: true }
+  it('hands a topic body to its requesting draft once and still publishes autosaves and close snapshots (WRITE-01)', async () => {
+    const onSnapshot = jest.fn();
+    const { webView, ref, answerLatestSnapshot } = await mountComposer(
+      { onSnapshot, initialMode: 'rich', intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'capture' } },
+      loadedEditorWithRef
     );
+    const requested = ref.current!.requestSnapshot('draft');
+    const captured = nonEmptyRichSnapshot(1, '准备提交的正文');
+    await answerLatestSnapshot(captured);
+    await expect(requested).resolves.toEqual(captured);
+    await answerLatestSnapshot(captured);
+    expect(onSnapshot).not.toHaveBeenCalled();
+
+    const autosaved = nonEmptyRichSnapshot(2, '下一次编辑');
+    await sendEditorMessage(webView, 'SNAPSHOT', { documentEpoch: 0, snapshot: autosaved });
+    const close = ref.current!.requestCloseSnapshot(new AbortController().signal);
+    const last = nonEmptyRichSnapshot(3, '关闭前最后一字');
+    await answerLatestSnapshot(last);
+    await expect(close).resolves.toEqual(last);
+    expect(onSnapshot.mock.calls).toEqual([[autosaved], [last]]);
+  });
+
+  it('restores only the acknowledged Markdown while taking fresh snapshot metadata', async () => {
+    const { webView, ref, messages } = await mountComposer({ content: '原文' }, loadedEditorWithRef);
     const last = () =>
       messages()
         .filter((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT')
@@ -1413,15 +1401,15 @@ describe('StructuredReplyComposer', () => {
               ? { kind, site: 'nodeseek', draftId: 'picker-draft' }
               : { kind, site: 'nodeseek', topicId: '42' }
         },
-        { loadEnd: true, ready: true, withRef: true }
+        loadedEditorWithRef
       );
       const onAppState = latestAppStateChange(previousSubscriptions);
       expect(onAppState).toBeDefined();
-      const requests = () => messages().filter((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT');
+      const requests = () => messages('REQUEST_SNAPSHOT');
       await act(() => onAppState?.('background'));
       expect(requests()).toHaveLength(kind === 'create-topic' ? 0 : 1);
       await act(() => onAppState?.('active'));
-      const { pending } = await act(() => ({ pending: ref.current!.requestSnapshot() }));
+      const { pending } = await actStart(() => ref.current!.requestSnapshot());
       const snapshot = nonEmptyRichSnapshot(1, '最新正文');
       for (const request of requests()) {
         await sendEditorMessage(webView, 'SNAPSHOT', {
@@ -1438,11 +1426,9 @@ describe('StructuredReplyComposer', () => {
     const { webView, rerender, messages } = await mountComposer(
       {
         presentation: 'embedded',
-        content: '模板甲',
-        initialMode: 'source',
-        intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'draft-templates' }
+        ...newTopic('linuxdo', 'draft-templates', '模板甲', 'source')
       },
-      { loadEnd: true, ready: true }
+      loadedEditor
     );
     await rerender({ content: '模板乙' });
     await sendReady(webView, 1);
@@ -1465,9 +1451,7 @@ describe('StructuredReplyComposer', () => {
     const { view, webView, ref, rerender, messages, answerLatestSnapshot } = await mountComposer(
       {
         presentation: 'embedded',
-        content: '正文',
-        initialMode: 'source',
-        intent: { kind: 'create-topic', site: 'linuxdo', draftId: 'draft-1' },
+        ...newTopic('linuxdo', 'draft-1', '正文', 'source'),
         footerActions: <Text>页面媒体操作</Text>,
         onTogglePreview,
         onPanelChange
@@ -1500,7 +1484,7 @@ describe('StructuredReplyComposer', () => {
     );
     await answerLatestSnapshot(editorSnapshot('正文[附件](https://example.com/a.pdf)', { mode: 'source' }), 0);
     await inserted!;
-    expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(0);
+    expect(messages('INIT')).toHaveLength(0);
     await rerender({ readOnly: true });
     expect(messages()).toContainEqual({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
     await expect(ref.current!.insertMarkup('不能编辑')).rejects.toThrow('退出预览');
@@ -1531,12 +1515,7 @@ describe('StructuredReplyComposer', () => {
   });
   it('records snapshot timeouts even when the closing caller handles the rejection', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const { ref } = await mountComposer(sheetReplyProps({ content: 'private draft' }), {
-      loadEnd: true,
-      ready: true,
-      readyEpoch: undefined,
-      withRef: true
-    });
+    const { ref } = await mountComposer(sheetReplyProps({ content: 'private draft' }), loadedEditorWithRef);
     await withFakeTimers(async () => {
       await act(async () => {
         const pending = ref.current!.requestSnapshot().catch(() => undefined);
@@ -1560,14 +1539,7 @@ describe('StructuredReplyComposer', () => {
         view,
         webView: first,
         ref
-      } = await mountComposer(
-        {
-          content: '重开仍保留的草稿',
-          initialMode: 'source',
-          intent: { kind: 'reply', site: 'linuxdo', topicId: 'reload-timeout' }
-        },
-        { withRef: true }
-      );
+      } = await mountComposer(replyDraft('linuxdo', 'reload-timeout', '重开仍保留的草稿', 'source'), { withRef: true });
       const lateLoad = first.props.onLoadEnd;
       await fireEvent(first, 'loadEnd');
       await act(() => jest.advanceTimersByTime(1501));
@@ -1585,7 +1557,7 @@ describe('StructuredReplyComposer', () => {
         await earlyClose;
       }
       await fireEvent(next, 'loadEnd');
-      const init = postedMessages(next).findLast((entry: { type: string }) => entry.type === 'INIT');
+      const init = editorBridge(next).latestOf('INIT');
       expect(init.payload).toMatchObject({ markdown: '重开仍保留的草稿', mode: 'source' });
       expect(init.payload.documentEpoch).toBeGreaterThan(0);
     });
@@ -1593,12 +1565,8 @@ describe('StructuredReplyComposer', () => {
 
   it('settles pending snapshots and restores the header when the renderer exits in a tool panel', async () => {
     const { view, webView, ref } = await mountComposer(
-      {
-        content: '最后确认稿',
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'linuxdo', topicId: 'renderer-exit' }
-      },
-      { loadEnd: true, ready: true, withRef: true }
+      replyDraft('linuxdo', 'renderer-exit', '最后确认稿'),
+      loadedEditorWithRef
     );
     await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' });
     expect(view.queryByTestId('structured-composer-header')).toBeNull();
@@ -1615,14 +1583,7 @@ describe('StructuredReplyComposer', () => {
       view,
       webView: first,
       rerender
-    } = await mountComposer(
-      {
-        content: '相同初始正文',
-        initialMode: 'source',
-        intent: { kind: 'reply', site: 'linuxdo', topicId: 'old-topic' }
-      },
-      { loadEnd: true, ready: true }
-    );
+    } = await mountComposer(replyDraft('linuxdo', 'old-topic', '相同初始正文', 'source'), loadedEditor);
     await sendEditorMessage(first, 'SNAPSHOT', {
       documentEpoch: 0,
       snapshot: editorSnapshot('只属于旧帖的编辑内容', { mode: 'source' })
@@ -1632,7 +1593,7 @@ describe('StructuredReplyComposer', () => {
     await fireEvent.press(view.getByRole('button', { name: '重载编辑器' }));
     const next = view.getByTestId('structured-composer-webview');
     await fireEvent(next, 'loadEnd');
-    const init = postedMessages(next).findLast((entry: { type: string }) => entry.type === 'INIT');
+    const init = editorBridge(next).latestOf('INIT');
     expect(init.payload.markdown).toBe('相同初始正文');
   });
 
@@ -1642,7 +1603,7 @@ describe('StructuredReplyComposer', () => {
         initialMode: 'source',
         intent: { kind: 'reply', site: 'nodeseek', topicId: 'reload-poll' }
       },
-      { loadEnd: true, ready: true }
+      loadedEditor
     );
     const poll = {
       localId: 'polltest01',
@@ -1661,7 +1622,7 @@ describe('StructuredReplyComposer', () => {
     await fireEvent.press(view.getByRole('button', { name: '重载编辑器' }));
     const next = view.getByTestId('structured-composer-webview');
     await fireEvent(next, 'loadEnd');
-    const init = postedMessages(next).findLast((entry: { type: string }) => entry.type === 'INIT');
+    const init = editorBridge(next).latestOf('INIT');
     expect(init.payload).toMatchObject({ markdown, pendingNodeSeekPolls: [poll] });
   });
 
@@ -1691,6 +1652,7 @@ describe('StructuredReplyComposer', () => {
       const settled = Promise.withResolvers<void>();
       const awaitKeyboardSettled = jest.fn(() => settled.promise);
       const onUploadImage = jest.fn(async () => '![图片](https://example.com/a.png)');
+      const onMediaInserted = jest.fn();
       try {
         const {
           webView,
@@ -1704,9 +1666,10 @@ describe('StructuredReplyComposer', () => {
                 ? { kind, site: 'nodeseek', topicId: '42' }
                 : { kind, site: 'nodeseek', draftId: 'draft-42' },
             onUploadImage,
+            onMediaInserted,
             awaitKeyboardSettled
           },
-          { loadEnd: true, ready: true, withRef: true }
+          loadedEditorWithRef
         );
         webView.props.postMessageMock.mockClear();
         await sendUploadRequest(webView, 'image', 'upload-image', 'image-anchor');
@@ -1727,24 +1690,47 @@ describe('StructuredReplyComposer', () => {
         expect(onUploadImage).not.toHaveBeenCalled();
         await ack('image-anchor', 0);
         await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(1));
-        if (kind === 'create-topic') {
-          expect(editor.current?.hasPendingImageInsert?.()).toBe(true);
-          expect(sent()).toContainEqual(
-            hostCommand('finish-image-upload', {
-              uploadId: 'image-anchor',
-              documentEpoch: 0,
-              markdown: '![图片](https://example.com/a.png)'
-            })
-          );
-          await sendUploadResult(webView, 'finish-image-upload', 'image-anchor', 0);
-          expect(editor.current?.hasPendingImageInsert?.()).toBe(false);
-        }
+        expect(onMediaInserted).not.toHaveBeenCalled();
+        expect(editor.current?.hasPendingImageInsert?.()).toBe(true);
+        expect(sent()).toContainEqual(
+          hostCommand('finish-image-upload', {
+            uploadId: 'image-anchor',
+            documentEpoch: 0,
+            markdown: '![图片](https://example.com/a.png)'
+          })
+        );
+        await sendUploadResult(webView, 'finish-image-upload', 'another', 0);
+        expect(onMediaInserted).not.toHaveBeenCalled();
+        await sendUploadResult(webView, 'finish-image-upload', 'image-anchor', 0);
+        expect(editor.current?.hasPendingImageInsert?.()).toBe(false);
+        expect(onMediaInserted).toHaveBeenCalledWith('image');
+        expect(onMediaInserted).toHaveBeenCalledTimes(1);
         expect(sent()).not.toContainEqual(hostCommand('blur'));
       } finally {
         keyboardVisible.mockRestore();
       }
     }
   );
+
+  it('does not report insertion when the reply editor rejects an uploaded image', async () => {
+    const onMediaInserted = jest.fn();
+    const { webView, messages } = await mountComposer(
+      {
+        ...replyDraft('linuxdo', 'upload-rejection', '草稿'),
+        onUploadImage: async () => '![图片](upload://example.png)',
+        onMediaInserted,
+        awaitKeyboardSettled: async () => undefined
+      },
+      { ready: true }
+    );
+    await sendUploadRequest(webView, 'reject', 'upload-image', 'reply-upload');
+    await sendUploadResult(webView, 'begin-image-upload', 'reply-upload', 0);
+    await sendUploadResult(webView, 'finish-image-upload', 'reply-upload', 0, false);
+    expect(messages()).toContainEqual(
+      hostCommand('host-action-result', { requestId: 'reject', error: expect.any(String) })
+    );
+    expect(onMediaInserted).not.toHaveBeenCalled();
+  });
 
   it.each(['rejected', 'timeout'] as const)(
     'clears a toolbar upload after its activation ACK is %s and permits a fresh request',
@@ -1756,9 +1742,7 @@ describe('StructuredReplyComposer', () => {
         messages: sent
       } = await mountComposer(
         {
-          content: '保留正文',
-          initialMode: 'rich',
-          intent: { kind: 'reply', site: 'linuxdo', topicId: 'activation-recovery' },
+          ...replyDraft('linuxdo', 'activation-recovery', '保留正文'),
           submitLabel: '发送回复',
           onSubmit: jest.fn(),
           onUploadImage,
@@ -1797,8 +1781,7 @@ describe('StructuredReplyComposer', () => {
     async (kind) => {
       const onUploadImage = jest.fn();
       const { webView, messages } = await mountComposer({
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: '42' },
+        ...replyDraft('nodeseek', '42', ''),
         onUploadImage,
         awaitKeyboardSettled:
           kind === 'missing'
@@ -1827,12 +1810,11 @@ describe('StructuredReplyComposer', () => {
     const onUploadImage = jest.fn();
     const { view, webView, props, rerender } = await mountComposer(
       {
-        initialMode: 'rich',
-        intent: { kind: 'reply', site: 'nodeseek', topicId: '42' },
+        ...replyDraft('nodeseek', '42', ''),
         onUploadImage,
         awaitKeyboardSettled: () => settled.promise
       },
-      { loadEnd: true, ready: true }
+      loadedEditor
     );
     await sendUploadRequest(webView, 'image', 'upload-image', 'image-anchor');
     if (phase === 'activation') {
@@ -1885,12 +1867,9 @@ describe('StructuredReplyComposer', () => {
       messages: sent
     } = await mountComposer(
       {
-        content: '保留正文',
-        initialMode: 'rich',
-        intent:
-          change === 'topic-background'
-            ? { kind: 'create-topic', site: 'nodeseek', draftId: 'same-draft' }
-            : { kind: 'reply', site: 'nodeseek', topicId: 'same-topic' },
+        ...(change === 'topic-background'
+          ? newTopic('nodeseek', 'same-draft', '保留正文')
+          : replyDraft('nodeseek', 'same-topic', '保留正文')),
         onUploadImage,
         awaitKeyboardSettled: () => settled.promise
       },
@@ -1944,52 +1923,35 @@ describe('StructuredReplyComposer', () => {
     { kind: 'create-topic', transition: 'route-blur' },
     { kind: 'edit-topic', transition: 'before-picker' }
   ] as const)('settles the $kind image after a $transition transition', async ({ kind, transition }) => {
-    const upload = Promise.withResolvers<string>();
-    const previousSubscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
-    let openPicker: (() => void) | undefined;
-    const pickerRoute = createPickerRoute();
-    const onUploadImage = jest.fn((onPickerOpening?: () => void) => {
-      openPicker = onPickerOpening;
-      if (transition !== 'before-picker') openPicker?.();
-      return upload.promise;
-    });
     const {
       view,
       webView,
       rerender,
-      messages: sent
-    } = await mountComposer(
-      {
-        content: '保留正文',
-        initialMode: 'rich',
-        intent: { kind, site: 'nodeseek', topicId: 'picker-background', draftId: 'same-draft' } as ComposerIntent,
-        pickerRoute: pickerRoute.route,
-        onUploadImage,
-        awaitKeyboardSettled: async () => undefined
-      },
-      { ready: true }
+      messages: sent,
+      pickerRoute,
+      upload,
+      start,
+      openPicker
+    } = await mountPicker(
+      { kind, site: 'nodeseek', topicId: 'picker-background', draftId: 'same-draft' },
+      'upload-image',
+      transition !== 'before-picker'
     );
     const state = AppState.currentState;
     try {
-      await sendUploadRequest(webView, 'opened', 'upload-image', 'opened-anchor');
-      await sendUploadResult(webView, 'begin-image-upload', 'opened-anchor', 0);
-      expect(onUploadImage).toHaveBeenCalledTimes(1);
-      const onAppState = latestAppStateChange(previousSubscriptions);
-      await act(() => {
-        AppState.currentState = 'background';
-        onAppState?.('background');
-        focusManager.setFocused(false);
+      const appState = await start('opened', 'opened-anchor');
+      await appState('background');
+      await rerender({
+        visible: transition !== 'sheet-close',
+        actionBusy: kind === 'reply',
+        mediaBusy: kind === 'reply'
       });
-      await rerender({ visible: transition !== 'sheet-close', actionBusy: kind === 'reply' });
-      await act(() => {
-        AppState.currentState = 'active';
-        onAppState?.('active');
-        focusManager.setFocused(true);
-      });
-      await rerender({ actionBusy: kind === 'reply' });
+      await appState('active');
+      await rerender({ actionBusy: kind === 'reply', mediaBusy: kind === 'reply' });
       if (transition === 'route-blur') await pickerRoute.triggerBlur();
-      if (transition === 'before-picker') expect(() => openPicker!()).toThrow('编辑文档已变化');
-      await act(() => upload.resolve('![图片](https://example.com/picked.png)'));
+      if (transition === 'before-picker') expect(openPicker).toThrow('编辑文档已变化');
+      const markdown = '![图片](https://example.com/picked.png)';
+      await act(() => upload.resolve(markdown));
       if (transition !== 'picker') {
         expect(sent()).toContainEqual(
           hostCommand('host-action-result', { requestId: 'opened', error: '编辑文档已变化，请重新选择' })
@@ -1997,25 +1959,11 @@ describe('StructuredReplyComposer', () => {
         expect(sent()).not.toContainEqual(hostCommand('finish-image-upload', { markdown: expect.any(String) }));
         return;
       }
-      if (kind !== 'reply') {
-        expect(sent()).toContainEqual(
-          hostCommand('finish-image-upload', {
-            uploadId: 'opened-anchor',
-            documentEpoch: 0,
-            markdown: '![图片](https://example.com/picked.png)'
-          })
-        );
-        await sendUploadResult(webView, 'finish-image-upload', 'opened-anchor', 0);
-      }
       expect(sent()).toContainEqual(
-        hostCommand('host-action-result', {
-          requestId: 'opened',
-          ...(kind === 'reply' ? { result: { markdown: '![图片](https://example.com/picked.png)' } } : {})
-        })
+        hostCommand('finish-image-upload', { uploadId: 'opened-anchor', documentEpoch: 0, markdown })
       );
-      expect(
-        sent().some((event: { payload?: { name?: string } }) => event.payload?.name === 'finish-image-upload')
-      ).toBe(kind !== 'reply');
+      await sendUploadResult(webView, 'finish-image-upload', 'opened-anchor', 0);
+      expect(sent()).toContainEqual(hostCommand('host-action-result', { requestId: 'opened' }));
     } finally {
       AppState.currentState = state;
       focusManager.setFocused(undefined);
@@ -2035,9 +1983,7 @@ describe('StructuredReplyComposer', () => {
     const { webView, rerender, messages } = await mountComposer(
       {
         presentation: 'embedded',
-        content: '保留正文',
-        initialMode: 'source',
-        intent: { kind: 'create-topic', site, draftId: 'same-draft' },
+        ...newTopic(site, 'same-draft', '保留正文', 'source'),
         onUploadImage: onUpload,
         onUploadVideo: onUpload,
         awaitKeyboardSettled: async () => undefined
@@ -2064,53 +2010,25 @@ describe('StructuredReplyComposer', () => {
   it.each(['picker-resume', 'sheet-close', 'route-blur', 'still-background'] as const)(
     'settles a Yaohuo topic upload-video handoff according to foreground and ownership: %s',
     async (outcome) => {
-      const upload = Promise.withResolvers<string>();
-      const previousSubscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
-      const pickerRoute = createPickerRoute();
-      const onUploadVideo = jest.fn((onPickerOpening?: () => void) => {
-        onPickerOpening?.();
-        return upload.promise;
-      });
       const markup = '[movie]https://example.com/clip.mp4[/movie]';
       const {
         view,
         webView,
         rerender,
-        messages: sent
-      } = await mountComposer(
-        {
-          presentation: 'embedded',
-          content: '保留正文',
-          initialMode: 'rich',
-          intent: { kind: 'create-topic', site: 'yaohuo', draftId: 'video-draft' },
-          pickerRoute: pickerRoute.route,
-          onUploadVideo,
-          awaitKeyboardSettled: async () => undefined
-        },
-        { ready: true }
-      );
+        messages: sent,
+        pickerRoute,
+        upload,
+        start
+      } = await mountPicker({ kind: 'create-topic', site: 'yaohuo', draftId: 'video-draft' }, 'upload-video');
       const state = AppState.currentState;
       try {
-        await sendUploadRequest(webView, 'video-1', 'upload-video', 'video-anchor');
-        await sendUploadResult(webView, 'begin-image-upload', 'video-anchor', 0);
-        expect(onUploadVideo).toHaveBeenCalledTimes(1);
-        const onAppState = latestAppStateChange(previousSubscriptions);
-        await act(() => {
-          AppState.currentState = 'background';
-          onAppState?.('background');
-          focusManager.setFocused(false);
-        });
+        const appState = await start('video-1', 'video-anchor');
+        await appState('background');
         if (outcome === 'sheet-close') {
           await rerender({ visible: false });
           await rerender({ visible: true });
         }
-        if (outcome !== 'still-background') {
-          await act(() => {
-            AppState.currentState = 'active';
-            onAppState?.('active');
-            focusManager.setFocused(true);
-          });
-        }
+        if (outcome !== 'still-background') await appState('active');
         if (outcome === 'route-blur') await pickerRoute.triggerBlur(true);
         await act(() => upload.resolve(markup));
 
@@ -2228,21 +2146,19 @@ describe('StructuredReplyComposer', () => {
     const view = await render(<Host appearance="light" />);
     const webView = view.getByTestId('structured-composer-webview');
     const postMessage = webView.props.postMessageMock;
-    const messages = () => postedMessages(webView);
+    const { messages, latestOf, answerLatestSnapshot } = editorBridge(webView);
 
     await fireEvent(webView, 'loadEnd');
-    await waitFor(() => expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(1));
+    await waitFor(() => expect(messages('INIT')).toHaveLength(1));
 
     await view.rerender(<Host appearance="dark" />);
     expect(view.getByTestId('structured-composer-webview')).toBe(webView);
     expect(view.getByTestId('structured-composer-webview').props.postMessageMock).toBe(postMessage);
-    expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(1);
+    expect(messages('INIT')).toHaveLength(1);
 
     await sendReady(webView);
-    await waitFor(() =>
-      expect(messages().filter((entry: { type: string }) => entry.type === 'SET_THEME')).toHaveLength(1)
-    );
-    const darkThemeMessage = messages().findLast((entry: { type: string }) => entry.type === 'SET_THEME');
+    await waitFor(() => expect(messages('SET_THEME')).toHaveLength(1));
+    const darkThemeMessage = latestOf('SET_THEME');
     expect(composerHostMessageSchema.safeParse(darkThemeMessage).success).toBe(true);
     expect(darkThemeMessage).toEqual(
       expect.objectContaining({
@@ -2253,18 +2169,12 @@ describe('StructuredReplyComposer', () => {
 
     await sendNonEmptyState(webView, { revision: 7, mode: 'rich', canUndo: true });
     await view.rerender(<Host appearance="light" />);
-    await waitFor(() =>
-      expect(messages().filter((entry: { type: string }) => entry.type === 'SET_THEME')).toHaveLength(2)
-    );
-    expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(1);
+    await waitFor(() => expect(messages('SET_THEME')).toHaveLength(2));
+    expect(messages('INIT')).toHaveLength(1);
     expect(view.getByTestId('structured-composer-webview')).toBe(webView);
 
     await fireEvent.press(view.getByLabelText('发送回复'));
-    const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-    await sendEditorMessage(webView, 'SNAPSHOT', {
-      requestId: request.payload.requestId,
-      snapshot: nonEmptyRichSnapshot(6, 'stale draft')
-    });
+    await answerLatestSnapshot(nonEmptyRichSnapshot(6, 'stale draft'));
 
     await waitFor(() => expect(view.getByText('编辑器返回了过期正文，请重试')).toBeTruthy());
     expect(onSubmit).not.toHaveBeenCalled();
@@ -2306,7 +2216,7 @@ describe('StructuredReplyComposer', () => {
         submitLabel: '保存编辑',
         title: '编辑 #9'
       }),
-      { loadEnd: true, ready: true, readyEpoch: undefined }
+      loadedEditor
     );
     await fireEvent(webView, 'message', { nativeEvent: { data: 'not-json' } });
     expect(view.queryByText('编辑器返回了无效消息')).toBeNull();
@@ -2436,6 +2346,10 @@ describe('StructuredReplyComposer', () => {
     await waitFor(() => expect(view.getByText('0 字符')).toBeTruthy());
     await rerender({ content: 'table markdown' });
     await waitFor(() => expect(view.getByText('14 字符')).toBeTruthy());
+    // An echo of the preceding prop is not a request to replace the pending insertion.
+    await rerender({ content: '' });
+    expect(view.getByText('14 字符')).toBeTruthy();
+    await rerender({ content: 'table markdown' });
     await sendNonEmptyState(webView, { revision: 1, mode: 'rich', canUndo: false });
     await sendEditorMessage(webView, 'SNAPSHOT', { snapshot: nonEmptyRichSnapshot(1, 'table markdown') });
 
@@ -2466,7 +2380,7 @@ describe('StructuredReplyComposer', () => {
     const webView = view.getByTestId('structured-composer-webview');
     const postMessage = webView.props.postMessageMock;
     const requestFocus = webView.props.requestFocusMock;
-    const messages = () => postedMessages(webView);
+    const { messages, answerLatestSnapshot } = editorBridge(webView);
     expect(webView.props.nestedScrollEnabled).toBe(true);
     expect(webView.props.androidPrewarmOnWindowVisible).toBe(true);
     expect(StyleSheet.flatten(view.getByTestId('structured-composer-editor-frame').props.style)).toEqual(
@@ -2501,11 +2415,7 @@ describe('StructuredReplyComposer', () => {
 
     const submitAndReply = async (revision: number, markdown: string) => {
       await fireEvent.press(view.getByLabelText('发送回复'));
-      const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-      await sendEditorMessage(webView, 'SNAPSHOT', {
-        requestId: request.payload.requestId,
-        snapshot: nonEmptyRichSnapshot(revision, markdown)
-      });
+      await answerLatestSnapshot(nonEmptyRichSnapshot(revision, markdown));
     };
     await submitAndReply(1, 'stale');
     await waitFor(() => expect(view.getByText('编辑器返回了过期正文，请重试')).toBeTruthy());
@@ -2522,6 +2432,6 @@ describe('StructuredReplyComposer', () => {
     // A native options panel can disable interaction while this editor remains visible behind it.
     expect(view.getByTestId('structured-composer-webview').props.androidPrewarmOnWindowVisible).toBe(true);
     await waitFor(() => expect(messages()).toContainEqual(hostCommand('blur')));
-    expect(messages().filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT')).toHaveLength(0);
+    expect(messages('REQUEST_SNAPSHOT')).toHaveLength(0);
   });
 });

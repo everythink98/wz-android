@@ -75,21 +75,22 @@ export function useLinuxDoInteractionOverlayOpen() {
 
 export function LinuxDoReactionButton({
   post,
-  onPress,
   ...props
-}: Omit<ComponentProps<typeof DetailActionButton>, 'onPress'> & { post: Post; onPress: () => void }) {
+}: Omit<ComponentProps<typeof DetailActionButton>, 'onPress'> & { post: Post }) {
   const context = useContext(Context);
   const selected = post.currentUserReaction;
-  const unknown = post.siteExtension?.interactionUnconfirmed === true;
+  const unknown = context?.decisionFor({ action: 'like', target: post }).reason === 'verify';
   const imageUrl = selected && context?.emojiUrls[selected.id];
   return (
     <DetailActionButton
       {...props}
       active={Boolean(selected || post.liked)}
       accessibilityLabel={unknown ? '核对反应结果' : selected ? `取消反应 ${selected.id}` : props.accessibilityLabel}
-      disabled={unknown ? false : props.disabled}
+      disabled={!context || !post.commentId || props.disabled}
       iconContent={imageUrl ? <EmojiImage url={imageUrl} label={selected.id} size={18} /> : undefined}
-      onPress={context && post.commentId ? () => void context.reactToPost(post.commentId!) : onPress}
+      onPress={() => {
+        if (post.commentId) void context?.reactToPost(post.commentId);
+      }}
       onLongPress={context && post.commentId ? (event) => context.openReactions(post.commentId!, event) : undefined}
     />
   );
@@ -389,7 +390,8 @@ function useReactionPicker() {
       const request = { selection: selected };
       publish({ picker: selected, request });
       try {
-        if (await react(selected.postId, id)) {
+        const result = await react(selected.postId, id);
+        if (result.receipt === 'confirmed' && result.page === 'current') {
           if (current.current.request === request && current.current.picker === selected)
             publish({ ...current.current, picker: null });
         }
@@ -567,13 +569,16 @@ export function LinuxDoPostInteractionsProvider({
   }, [emojiNames, emojiQuery]);
   const content = actions.boostComposer?.content ?? presentedBoost?.composer.content ?? '';
   const stats = discourseBoostStats(content, emojiUrls);
-  const unknown = boostTarget?.siteExtension?.interactionUnconfirmed === true;
-  const canReact = currentPost && actions.decisionFor({ action: 'like', target: currentPost }).allowed;
+  const unknown = boostDecision?.reason === 'verify';
+  const reactionDecision = currentPost && actions.decisionFor({ action: 'like', target: currentPost });
+  const canReact = reactionDecision?.allowed && reactionDecision.reason !== 'verify';
   const chooseReaction = (id: string) => choosePickerReaction(id, actions.reactToPost);
   const addEmoji = (id: string) => {
-    const next = content + (content ? ' ' : '') + `:${id}:`;
-    if (!discourseBoostStats(next, emojiUrls).valid) return;
-    actions.changeBoostContent(next);
+    const inserted = actions.changeBoostContent((current) => {
+      const next = current + (current ? ' ' : '') + `:${id}:`;
+      return discourseBoostStats(next, emojiUrls).valid ? next : current;
+    });
+    if (!inserted) return;
     setEmojiPickerOpen(false);
     inputRef.current?.focus();
   };
@@ -632,7 +637,7 @@ export function LinuxDoPostInteractionsProvider({
           ) : (
             <Text style={styles.muted}>当前站点未启用表情反应</Text>
           )}
-          {picker && currentPost?.siteExtension?.interactionUnconfirmed ? (
+          {picker && reactionDecision?.reason === 'verify' ? (
             <AppButton label="核对反应结果" onPress={() => void actions.recheckLinuxDoPost(picker.postId)} />
           ) : null}
         </View>

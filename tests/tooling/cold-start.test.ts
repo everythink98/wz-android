@@ -1,19 +1,22 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { startupEvents, timingSummary } from '../../scripts/check-cold-start.mjs';
+import { temporaryDirectory } from './temporaryDirectory';
+
+const timing = (buildId: string, processSessionId: string, state: string, elapsedMs: number) => ({
+  operation: 'startup-timing',
+  buildId,
+  processSessionId,
+  state,
+  elapsedMs
+});
 
 describe('cold startup evidence', () => {
   it('parses only complete timing events with a process identity', () => {
-    const event = {
-      operation: 'startup-timing',
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
-      state: 'page-ready',
-      elapsedMs: 125
-    };
+    const event = timing('a'.repeat(32), `process-${'b'.repeat(32)}`, 'page-ready', 125);
     expect(startupEvents(`noise\nI WzStartup: ${JSON.stringify(event)}\nI WzStartup: {broken`)).toEqual([event]);
     expect(startupEvents(`I WzStartup: ${JSON.stringify({ ...event, elapsedMs: -1 })}`)).toEqual([]);
   });
@@ -25,13 +28,7 @@ describe('cold startup evidence', () => {
   it('fills only missing phases from a complete process timing summary', () => {
     const buildId = 'a'.repeat(32);
     const processSessionId = `process-${'b'.repeat(32)}`;
-    const terminal = {
-      operation: 'startup-timing',
-      buildId,
-      processSessionId,
-      state: 'feed-terminal',
-      elapsedMs: 2500
-    };
+    const terminal = timing(buildId, processSessionId, 'feed-terminal', 2500);
     const summary = {
       operation: 'startup-timing-summary',
       buildId,
@@ -47,24 +44,24 @@ describe('cold startup evidence', () => {
 });
 
 it.each([
-  'complete',
-  'delayed-terminal',
-  'summary-after-terminal',
-  'empty',
-  'error',
-  'warm',
-  'pending-feed',
-  'exited-process',
-  'reused-process',
-  'reused-pid',
-  'changed-build',
-  'changed-installation',
-  'changed-uid',
-  'changed-apk'
-] as const)('freezes cold-start evidence for %s', async (scenario) => {
+  ['complete', null, 4, 4],
+  ['delayed-terminal', null, 4, 4],
+  ['summary-after-terminal', null, 4, 4],
+  ['empty', null, 4, 4],
+  ['error', null, 4, 4],
+  ['warm', 'Expected a process cold start', 0, 1],
+  ['pending-feed', 'Feed never reached its terminal state', 0, 1],
+  ['exited-process', 'App exited during startup', 0, 1],
+  ['reused-process', 'Process evidence is missing, mixed or reused', 1, 2],
+  ['reused-pid', 'App PID was reused during the benchmark', 1, 2],
+  ['changed-build', 'Build changed during benchmark', 1, 2],
+  ['changed-installation', 'Installation identity changed', 2, 2],
+  ['changed-uid', 'Installation identity changed', 2, 2],
+  ['changed-apk', 'Installed APK SHA-256 mismatch', 2, 2]
+] as const)('freezes cold-start evidence for %s', async (scenario, error, expectedSamples, expectedLaunches) => {
   const parent = path.resolve('.codex-tmp/cold-start-tests');
   mkdirSync(parent, { recursive: true });
-  const owned = mkdtempSync(path.join(parent, 'owned-'));
+  const owned = temporaryDirectory('owned-', parent);
   const apk = path.join(owned, 'fixture.apk');
   const output = path.join(owned, 'result.json');
   const bytes = Buffer.from('controlled cold-start APK');
@@ -109,13 +106,7 @@ it.each([
         const buildId = (scenario === 'changed-build' && launches > 1 ? 'b' : 'a').repeat(32);
         if (scenario === 'summary-after-terminal') {
           expect(args).toContain('WzStartupSummary:I');
-          const terminal = {
-            operation: 'startup-timing',
-            buildId,
-            processSessionId,
-            state: 'feed-terminal',
-            elapsedMs: 12
-          };
+          const terminal = timing(buildId, processSessionId, 'feed-terminal', 12);
           const summary = {
             operation: 'startup-timing-summary',
             buildId,
@@ -134,8 +125,7 @@ it.each([
           ...(scenario === 'pending-feed' || (scenario === 'delayed-terminal' && logReads < 3) ? [] : ['feed-terminal'])
         ]
           .map(
-            (state, index) =>
-              `I WzStartup : ${JSON.stringify({ operation: 'startup-timing', buildId, processSessionId, state, elapsedMs: 10 + index })}`
+            (state, index) => `I WzStartup : ${JSON.stringify(timing(buildId, processSessionId, state, 10 + index))}`
           )
           .join('\n');
       }
@@ -166,33 +156,15 @@ it.each([
     ];
     const { checkColdStart } = await import('../../scripts/check-cold-start.mjs');
     const running = checkColdStart();
-    const succeeds = ['complete', 'delayed-terminal', 'summary-after-terminal', 'empty', 'error'].includes(scenario);
-    if (succeeds) await running;
-    else {
-      await expect(running).rejects.toThrow(
-        scenario === 'warm'
-          ? 'Expected a process cold start'
-          : scenario === 'pending-feed'
-            ? 'Feed never reached its terminal state'
-            : scenario === 'exited-process'
-              ? 'App exited during startup'
-              : scenario === 'reused-pid'
-                ? 'App PID was reused during the benchmark'
-                : scenario === 'reused-process'
-                  ? 'Process evidence is missing, mixed or reused'
-                  : scenario === 'changed-build'
-                    ? 'Build changed during benchmark'
-                    : scenario === 'changed-apk'
-                      ? 'Installed APK SHA-256 mismatch'
-                      : 'Installation identity changed'
-      );
-    }
+    if (error) await expect(running).rejects.toThrow(error);
+    else await running;
     const saved = JSON.parse(readFileSync(output, 'utf8'));
     expect(saved.apkSha256).toBe(digest);
     expect(saved.uid).toBe('10042');
     expect(saved.firstInstallTime).toBe('original');
-    if (succeeds) {
-      expect(saved.samples).toHaveLength(4);
+    expect(saved.samples).toHaveLength(expectedSamples);
+    expect(launches).toBe(expectedLaunches);
+    if (!error) {
       expect(saved.summaries).toHaveLength(2);
       expect(new Set(saved.samples.map((sample: { processSessionId: string }) => sample.processSessionId)).size).toBe(
         4
@@ -211,11 +183,7 @@ it.each([
       ).toEqual(scenario === 'empty' || scenario === 'error' ? [0, 0] : [2, 2]);
       expect(logReads).toBe(scenario === 'delayed-terminal' || scenario === 'summary-after-terminal' ? 3 : 1);
     } else {
-      const firstRunFailed = scenario === 'warm' || scenario === 'pending-feed' || scenario === 'exited-process';
-      const changedInstallation = ['changed-installation', 'changed-uid', 'changed-apk'].includes(scenario);
-      expect(saved.samples).toHaveLength(changedInstallation ? 2 : firstRunFailed ? 0 : 1);
       expect(saved.summaries).toEqual([]);
-      expect(launches).toBe(firstRunFailed ? 1 : 2);
       if (scenario === 'pending-feed') expect(clock).toBe(35_500);
     }
     if (scenario === 'warm') {
@@ -231,6 +199,5 @@ it.each([
     vi.doUnmock('node:child_process');
     vi.doUnmock('node:timers/promises');
     vi.resetModules();
-    rmSync(owned, { recursive: true, force: true });
   }
 });

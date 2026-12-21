@@ -1,3 +1,4 @@
+import { queryPlan, testReadAccess } from '../helpers/readPlans';
 import type { render } from './render';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { testPostInteractionReads } from './topicInteractionFixture';
@@ -14,6 +15,7 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
+import type { TopicActionsRuntime } from '@/features/topic/actions/topicActionRuntime';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
 import { createTopicStyles } from '@/features/topic/styles';
@@ -81,10 +83,11 @@ export function createComposerTransport(
       if (stopped || signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
       if (transport.outcome === 'network-error') throw new Error('Mock network offline');
     },
-    async refresh(..._args: Parameters<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>) {
+    async refresh(
+      ..._args: Parameters<TopicActionsRuntime['refreshTopicReplies']>
+    ): ReturnType<TopicActionsRuntime['refreshTopicReplies']> {
       transport.refreshes++;
-      if (transport.outcome === 'refresh-error') return false;
-      return true;
+      return transport.outcome === 'refresh-error' ? 'failed' : 'completed';
     },
     fetcher: (async (input, init) => {
       const url = new URL(input);
@@ -207,7 +210,7 @@ export function composerAccount(source: SessionSite, epoch = 0) {
   const snapshot: WritableSessionSnapshot = {
     source,
     authenticated: true,
-    authSurfaceOpen: false,
+    sessionTransitionPending: false,
     identityKey: `${source}:${user.id}`,
     identityTrust: sessions[source].identityTrust,
     sessionEpoch: epoch,
@@ -275,6 +278,7 @@ export function TopicSubmissionFixture({
   const topicSession = useTopicSessionController({ topic, notify: setNotice });
   const { state, commands } = topicSession;
   const actions = useTopicActionsController({
+    isRouteFocused: () => active,
     active,
     sessionEpochs,
     linuxDoUserAgent: () => 'composer-proof',
@@ -294,15 +298,9 @@ export function TopicSubmissionFixture({
     requestAccountRecheck: () => {},
     readGateway: {
       ...testPostInteractionReads(),
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        authenticated: true,
-        transport: 'managed-session',
-        cacheScope: 'composer-proof'
-      })
+      ...testReadAccess((source, operation) =>
+        queryPlan(source, operation, 'composer-proof', account.snapshot.sessionEpoch)
+      )
     },
     refreshTopicReplies: transport.refresh,
     refreshWholeTopic: async () => {
@@ -333,12 +331,10 @@ export function TopicSubmissionFixture({
   function open() {
     setNotice('');
     if (entry === 'edit') {
-      const detailKey = forumQueryKeys.topic({
-        source,
-        topicId,
-        scope: sessionEpochs,
-        readPlanScope: 'composer-proof'
-      });
+      const detailKey = forumQueryKeys.topic(
+        queryPlan(source, 'topic', 'composer-proof', sessionEpochs[source]),
+        topicId
+      );
       queryClient.setQueryData(forumQueryKeys.replies(detailKey, 'oldest', 'composer-proof'), {
         pages: [{ items: [reply], hasMore: false, nextPage: null }],
         pageParams: [null]
@@ -361,9 +357,11 @@ export function TopicSubmissionFixture({
         <Button title="填入测试草稿" onPress={() => commands.composer.changeContent(COMPOSER_DRAFT)} />
         <Button title="底层按钮" onPress={() => setTouches((value) => value + 1)} />
         <Text testID="composer-proof-touch">{`touches=${touches}`}</Text>
-        <Text testID="composer-proof-state">
-          {JSON.stringify({ visible, content: state.replyContent, busy: actions.actionBusy })}
-        </Text>
+        {!observe && (
+          <Text testID="composer-proof-state">
+            {JSON.stringify({ visible, content: state.replyContent, busy: actions.actionBusy })}
+          </Text>
+        )}
         <Text testID="composer-proof-notice">{notice}</Text>
       </View>
       <ReplyComposerSheet

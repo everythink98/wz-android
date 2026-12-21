@@ -458,10 +458,6 @@ function currentSettings(parse: (raw: string) => ReaderSettings) {
   );
 }
 
-export function loadReaderSettings() {
-  return currentSettings(parseStoredReaderSettings);
-}
-
 export async function withReaderSettings<T>(run: (read: () => Promise<ReaderSettings>) => Promise<T>): Promise<T> {
   const owner = await enqueue(async () => {
     if (connection.kind === 'retained') return connection;

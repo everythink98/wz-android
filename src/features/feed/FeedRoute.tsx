@@ -6,8 +6,7 @@ import type { Category, Topic } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import type { ReadGateway } from '@/sources/readGateway';
+import type { FeedReadGateway } from '@/sources/readGateway';
 import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import { dispatchFocusedRoute, useTopicListNavigation } from '@/ui/navigation/appRouteActions';
 import { FeedScreen } from './FeedScreen';
@@ -15,16 +14,13 @@ import { useFeedController } from './useFeedController';
 
 export type FeedRouteRuntimeValue = {
   enabledSources: Source[];
-  enabledSourcesKey: string;
   account: {
-    linuxDoVerificationVisible: boolean;
-    nodeSeekVerificationVisible: boolean;
-    yaohuoVerificationVisible: boolean;
-    readGateway: ReadGateway;
+    accountSurfaceActive: boolean;
+    readGateway: FeedReadGateway;
     requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
-    sessionEpochs: ForumSessionEpochs;
     showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
+    showYaohuoLogin: (message?: string) => void;
+    requestYaohuoVerification: (message: string, recovery: ReadRecovery) => boolean | void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;
@@ -55,18 +51,15 @@ export function FeedRoute() {
     active,
     isAtTop,
     enabledSources: runtime.enabledSources,
-    enabledSourcesKey: runtime.enabledSourcesKey,
     feedLayoutKey,
     catalogCategories: runtime.catalogCategories,
-    sessionEpochs: runtime.account.sessionEpochs,
-    linuxDoVerificationActive: runtime.account.linuxDoVerificationVisible,
-    nodeSeekVerificationActive: runtime.account.nodeSeekVerificationVisible,
-    yaohuoVerificationActive: runtime.account.yaohuoVerificationVisible,
+    accountSurfaceActive: runtime.account.accountSurfaceActive,
     notify: runtime.notify,
     readerData: runtime.reader.data,
     readerDataLoaded: runtime.reader.loaded,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
+    requestYaohuoVerification: runtime.account.requestYaohuoVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway
   });

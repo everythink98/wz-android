@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { parseAndroidPackageInfo, parseRetainedInstallation } from './adb-runtime.mjs';
 
 const flagPath = '/data/local/tmp/webview-command-line';
 const flags = '_ --use-cmd-decoder=validating --use-gl=egl';
@@ -10,19 +11,13 @@ const check = (condition, message) => {
 };
 
 function installationIdentity(dump) {
-  const uid = dump.match(/^\s*(?:userId|appId)=(\d+)/m)?.[1];
-  const versionCode = dump.match(/^\s*versionCode=(\d+)/m)?.[1];
-  const versionName = dump.match(/^\s*versionName=([^\r\n]+)/m)?.[1]?.trim();
-  const firstInstallTime = dump.match(/^\s*firstInstallTime=([^\r\n]+)/m)?.[1]?.trim();
+  const { uid, firstInstallTime } = parseRetainedInstallation(dump, 'com.wz.reader');
+  const { versionCode, versionName } = parseAndroidPackageInfo(dump);
   check(
-    /User 0:.*installed=true/.test(dump) &&
-      Number(uid) >= 10000 &&
-      Number(versionCode) > 0 &&
-      versionName &&
-      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(firstInstallTime ?? ''),
+    Number(uid) >= 10000 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(firstInstallTime ?? ''),
     'Incomplete installed com.wz.reader identity; stop device changes'
   );
-  return { uid, versionCode, versionName, firstInstallTime };
+  return { uid, versionCode: String(versionCode), versionName, firstInstallTime };
 }
 
 function assertSameIdentity(before, after) {

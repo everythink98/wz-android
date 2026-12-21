@@ -1,8 +1,10 @@
 import type { QuotedPostMetadata, QuotedPostReference, Reply, Source } from '@/domain/forum/models';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import { replyKey } from '@/domain/forum/feed';
+import { stripHtml } from '@/domain/forum/text';
 import {
   canCoalesceForumContentRows,
+  forumContentRowPlainText,
   requirePreparedForumContent,
   type CompiledForumContent,
   type CompiledForumContentRow
@@ -104,6 +106,47 @@ export function replyQuoteSlots(reply: Reply, source: Source | undefined): reado
   return slots;
 }
 
+// Inline excerpts take their place in the text. Metadata-only references are
+// headers above it. Any surplus references belong at the last placeholder.
+function orderedReplyBody(body: CompiledForumContent['rows'], quotes: readonly QuoteSlot[]) {
+  if (body.every((row) => row.type !== 'quote')) {
+    return { parts: quotes.length ? [...quotes, ...body] : body, inline: false, bodyCount: body.length };
+  }
+  const parts: (ReplyQuoteContent | QuoteSlot)[] = [];
+  const last = body.findLastIndex((row) => row.type === 'quote');
+  let next = 0;
+  body.forEach((row, index) => {
+    if (row.type !== 'quote') parts.push(row);
+    else if (index === last) {
+      while (next < quotes.length) parts.push(quotes[next++]);
+    } else if (next < quotes.length) parts.push(quotes[next++]);
+  });
+  return { parts, inline: true, bodyCount: parts.length - quotes.length };
+}
+
+export function replyCopyText(
+  reply: Reply,
+  { source, topicId }: { source?: Source; topicId?: string },
+  { expandedQuotes, repliesByFloor, loadedQuotedReplies }: ReplyQuoteState
+) {
+  if (!reply.quotedPosts?.length) return stripHtml(reply.contentHtml);
+  const body = source && reply.preparedContent ? replyContent(reply, source).body.rows : [];
+  const { parts, inline } = orderedReplyBody(body, replyQuoteSlots(reply, source));
+  const text: string[] = [];
+  for (const part of parts) {
+    if (part.type === 'quote') {
+      const quoted = expandedQuotes[part.key]
+        ? replyForQuotedPost(part.quote.reference, source, topicId, repliesByFloor, loadedQuotedReplies)
+        : undefined;
+      const fullText = quoted?.preparedContent ? stripHtml(quoted.contentHtml) : '';
+      text.push(fullText || (inline ? part.quote.preview || '' : ''));
+    } else if (inline) text.push('html' in part ? stripHtml(part.html) : forumContentRowPlainText(part));
+  }
+  // Unsplit source preserves the original line breaks across virtual row boundaries.
+  if (!inline) text.push(stripHtml(reply.contentHtml));
+  return text.filter(Boolean).join('\n');
+}
+
 function replyRowKey(row: ReplyQuoteContent) {
   return row.type === 'poll'
     ? `poll:${row.keySuffix}:${row.poll.name || row.poll.id || stableTextHash(JSON.stringify(row.poll))}`
@@ -116,19 +159,13 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
   const key = getReplyKey(reply);
   const replyFloor = reply.floor ?? 0;
   const quotes = !reply.systemAction && reply.quotedPosts?.length ? replyQuoteSlots(reply, source) : [];
-  const body = content?.body.rows ?? [];
+  const { parts, bodyCount } = orderedReplyBody(content?.body.rows ?? [], quotes);
+  const bodyContent = parts[0];
   const signature = content?.signature.rows.filter((row) => row.type !== 'poll' && row.type !== 'quote') ?? [];
-  let bodyContent: ReplyQuoteContent | undefined;
-  let inlineCount = 0;
-  for (const row of body) {
-    if (row.type === 'quote') inlineCount++;
-    else bodyContent ??= row;
-  }
-  const bodyCount = body.length - inlineCount;
   if (
-    !quotes.length &&
-    bodyCount <= 1 &&
+    parts.length <= 1 &&
     signature.length <= 1 &&
+    bodyContent?.type !== 'quote' &&
     bodyContent?.type !== 'poll' &&
     (!content ||
       canCoalesceForumContentRows([content.body.materializationBudget, content.signature.materializationBudget]))
@@ -149,19 +186,10 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
   }
 
   const rows: PlannedReplyRow[] = [{ type: 'replyStart', key, reply, replyFloor }];
-  // Excerpts without inline placeholders precede the body or follow the final inline quote.
-  let quoteIndex = 0;
   let bodyIndex = 0;
-  if (!inlineCount) {
-    for (const slot of quotes) rows.push(slot);
-  }
-  for (const row of body) {
+  for (const row of parts) {
     if (row.type === 'quote') {
-      inlineCount--;
-      while (quoteIndex < quotes.length) {
-        rows.push(quotes[quoteIndex++]);
-        if (inlineCount) break;
-      }
+      rows.push(row);
       continue;
     }
     rows.push({
@@ -232,7 +260,6 @@ function quotedPostContent(reply: Reply, source: Source): QuotedPostContentEntry
 }
 
 type ReplyListOptions = ReplyQuoteState & {
-  materializeAllQuotes?: boolean;
   primedQuoteContentTokens?: ReadonlyMap<string, string>;
   replies: Reply[];
   source: Source | undefined;
@@ -260,8 +287,7 @@ function appendQuoteRows(rows: ReplyRow[], reply: Reply, { key, quote }: QuoteSl
   if (!entry) return;
 
   const { token, rows: content } = entry;
-  const fullyMaterialized =
-    options.materializeAllQuotes || content.length <= 2 || options.primedQuoteContentTokens?.get(key) === token;
+  const fullyMaterialized = content.length <= 2 || options.primedQuoteContentTokens?.get(key) === token;
   const visibleCount = fullyMaterialized ? content.length : 2;
   for (let index = 0; index < visibleCount; index++) {
     const item = content[index];

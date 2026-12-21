@@ -1,3 +1,4 @@
+import { AuthenticatedMedia, authenticatedMediaLanes } from '../../helpers/media';
 import { nativeHostMocks } from '../nativeHostMocks';
 import {
   createLoggedInSession,
@@ -298,6 +299,41 @@ describe('notification screens', () => {
     }
   });
 
+  it('requires new private row measurements after a session change even when message IDs match', async () => {
+    jest.useFakeTimers();
+    const onPrivateVisiblePosts = jest.fn<(floors: readonly number[]) => void>();
+    const props = detailProps({
+      detail: privateMessageDetail({
+        source: 'linuxdo',
+        messages: [{ id: 'same', postNumber: 2, author: 'alice', createdAt: null, contentText: '正文' }]
+      }),
+      onPrivateVisiblePosts
+    });
+    try {
+      const view = await render(<NotificationDetailScreen {...props} replySessionEpoch={1} />);
+      const row = () => view.getByTestId('notification-message-same');
+      const beforeSwitch = row().props.onLayout;
+      const layout = { nativeEvent: { layout: { y: 0, height: 100 } } };
+      await fireEvent(view.getByTestId('notification-detail-scroll'), 'layout', layout);
+      await fireEvent(row(), 'layout', layout);
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
+      onPrivateVisiblePosts.mockClear();
+
+      await view.rerender(<NotificationDetailScreen {...props} replySessionEpoch={2} />);
+      await act(() => beforeSwitch(layout));
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([]);
+      expect(onPrivateVisiblePosts).not.toHaveBeenCalledWith([2]);
+      await fireEvent(row(), 'layout', layout);
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('shares presentation styles across HTML messages and recalculates when the theme changes', async () => {
     const screenStyles = jest.spyOn(notificationStyles, 'createNotificationStyles');
     const htmlStyles = jest.spyOn(forumHtmlStyles, 'buildHtmlRenderingStyles');
@@ -477,7 +513,7 @@ describe('notification screens', () => {
     });
     const tree = () => (
       <ReaderStyleProvider value={appearance}>
-        <ForumSessionEpochProvider sessionEpochs={sessionEpochs}>
+        <ForumSessionEpochProvider readLanes={authenticatedMediaLanes} sessionEpochs={sessionEpochs}>
           <NotificationDetailScreen {...props} />
         </ForumSessionEpochProvider>
       </ReaderStyleProvider>
@@ -604,7 +640,9 @@ describe('notification screens', () => {
     const onOpenTopic = jest.fn();
     const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     try {
-      const view = await render(detailScreen(imageDetail, { onOpenExternalUrl, onOpenTopic }));
+      const view = await render(detailScreen(imageDetail, { onOpenExternalUrl, onOpenTopic }), {
+        wrapper: AuthenticatedMedia
+      });
       const scroll = view.getByTestId('notification-detail-scroll');
       const imageHeaders = view.getByLabelText('第一张').props.source[0].headers;
       expect(imageHeaders).toMatchObject({
@@ -684,6 +722,7 @@ describe('notification screens', () => {
     async (change) => {
       const tree = (changed: boolean) => (
         <ForumSessionEpochProvider
+          readLanes={authenticatedMediaLanes}
           sessionEpochs={{ ...initialForumSessionEpochs, nodeseek: changed && change === 'identity' ? 1 : 0 }}
         >
           <NotificationDetailScreen
@@ -878,12 +917,15 @@ describe('notification screens', () => {
       const nearBottom = {
         nativeEvent: { ...position.nativeEvent, contentOffset: { x: 0, y: 520 } }
       };
-      await fireEvent.scroll(scroll, position);
-      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
-      await flushFrames();
-      expect(scrollToEnd).toHaveBeenCalledTimes(1);
-      expect(scrollToEnd).toHaveBeenLastCalledWith({ animated: false });
-      scrollToEnd.mockClear();
+      async function expectFollow() {
+        await fireEvent.scroll(scroll, position);
+        await fireEvent(scroll, 'contentSizeChange', 360, 1200);
+        await flushFrames();
+        expect(scrollToEnd).toHaveBeenCalledTimes(1);
+        expect(scrollToEnd).toHaveBeenLastCalledWith({ animated: false });
+        scrollToEnd.mockClear();
+      }
+      await expectFollow();
 
       await fireEvent(scroll, 'contentSizeChange', 360, 1200);
       await fireEvent(scroll, 'scrollBeginDrag');
@@ -920,12 +962,7 @@ describe('notification screens', () => {
       expect(view.getByRole('button', { name: '回到最新消息' })).toBeTruthy();
       await fireEvent.press(view.getByRole('button', { name: '回到最新消息' }));
       scrollToEnd.mockClear();
-      await fireEvent.scroll(scroll, position);
-      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
-      await flushFrames();
-      expect(scrollToEnd).toHaveBeenCalledTimes(1);
-      expect(scrollToEnd).toHaveBeenLastCalledWith({ animated: false });
-      scrollToEnd.mockClear();
+      await expectFollow();
 
       await fireEvent.scroll(scroll, position);
       await fireEvent(scroll, 'contentSizeChange', 360, 1200);
@@ -1364,28 +1401,21 @@ describe('notification screens', () => {
     expect(view.queryByText(/暂停：/)).toBeNull();
   });
 
-  it('shows a signed-in source as confirming while its identity is pending', async () => {
-    const view = await render(
-      <NotificationsScreen {...listProps('linuxdo', true)} activeSources={[]} items={[]} source="linuxdo" />
-    );
+  async function unresolvedInbox(source: NotificationSource, verifying: boolean, items: ForumNotification[] = []) {
+    const props = listProps(source, verifying);
+    const view = await render(<NotificationsScreen {...props} activeSources={[]} items={items} source={source} />);
+    return { view, onRetryAccountStatus: props.onRetryAccountStatus };
+  }
 
+  it('shows a signed-in source as confirming while its identity is pending', async () => {
+    const { view } = await unresolvedInbox('linuxdo', true);
     expectTexts(view, '账号确认中', '正在确认linux.do账号身份；完成后会自动加载消息。');
     expect(view.queryByText(/请先登录/)).toBeNull();
     expect(view.queryByLabelText('重试账号核对')).toBeNull();
   });
 
   it('presents a terminal unknown message source as retryable instead of logged out', async () => {
-    const onRetryAccountStatus = jest.fn();
-    const view = await render(
-      <NotificationsScreen
-        {...listProps('yaohuo')}
-        activeSources={[]}
-        items={[]}
-        source="yaohuo"
-        onRetryAccountStatus={onRetryAccountStatus}
-      />
-    );
-
+    const { view, onRetryAccountStatus } = await unresolvedInbox('yaohuo', false);
     expectTexts(view, '账号状态暂不可确认', '本次账号核对失败；消息请求已暂停，可在账号中心重试核对。');
     expect(view.queryByText('请先登录 妖火，并确认账号身份。')).toBeNull();
     await fireEvent.press(view.getByLabelText('重试账号核对'));
@@ -1393,10 +1423,7 @@ describe('notification screens', () => {
   });
 
   it('never renders cached private rows for a pending source', async () => {
-    const view = await render(
-      <NotificationsScreen {...listProps('nodeseek', true)} activeSources={[]} source="nodeseek" />
-    );
-
+    const { view } = await unresolvedInbox('nodeseek', true, [notification]);
     expect(view.getByText('账号确认中')).toBeTruthy();
     expect(view.queryByLabelText('NodeSeek，未读，张三，回复了你，一个主题')).toBeNull();
   });
@@ -2074,10 +2101,12 @@ describe('notification screens', () => {
     expect(view.getByLabelText('ac04')).toBeTruthy();
   });
 
+  function renderSettings(overrides: Partial<SettingsScreenProps>) {
+    return render(<NotificationSettingsScreen {...settingsProps(overrides)} />);
+  }
+
   it('shows notification settings only for enabled sources in user order', async () => {
-    const view = await render(
-      <NotificationSettingsScreen {...settingsProps({ enabledSources: ['linuxdo', 'nodeseek'] })} />
-    );
+    const view = await renderSettings({ enabledSources: ['linuxdo', 'nodeseek'] });
 
     const sourceToggles = view
       .getAllByRole('switch')
@@ -2089,7 +2118,7 @@ describe('notification screens', () => {
 
   it('forwards every source toggle', async () => {
     const onToggleSource = jest.fn();
-    const view = await render(<NotificationSettingsScreen {...settingsProps({ onToggleSource })} />);
+    const view = await renderSettings({ onToggleSource });
 
     for (const [label, source] of [
       ['NodeSeek', 'nodeseek'],
@@ -2110,7 +2139,7 @@ describe('notification screens', () => {
         })
       })
     );
-    const view = await render(<NotificationSettingsScreen {...settingsProps({ sessions })} />);
+    const view = await renderSettings({ sessions });
 
     expect(view.getByTestId('notification-source-switch-linuxdo').props.disabled).toBe(false);
     expect(view.queryByText('账号状态暂不可确认')).toBeNull();
@@ -2120,7 +2149,7 @@ describe('notification screens', () => {
   it('shows terminal unknown as retryable instead of logged out', async () => {
     const sessions = projectTestAccountSessions(createSiteSessionStates());
     sessions.yaohuo = { ...sessions.yaohuo, identityTrust: 'unknown' };
-    const view = await render(<NotificationSettingsScreen {...settingsProps({ sessions })} />);
+    const view = await renderSettings({ sessions });
 
     expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
     expect(view.getAllByText('未登录')).toHaveLength(2);
@@ -2128,9 +2157,7 @@ describe('notification screens', () => {
 
   it('keeps denied permission intent visible and offers system settings', async () => {
     const onOpenSystemSettings = jest.fn();
-    const view = await render(
-      <NotificationSettingsScreen {...settingsProps({ permission: 'denied', onOpenSystemSettings })} />
-    );
+    const view = await renderSettings({ permission: 'denied', onOpenSystemSettings });
 
     expect(view.getByText('系统通知权限未开启')).toBeTruthy();
     expect(view.getByText(/开启应用通知和「消息通知」类别/)).toBeTruthy();
@@ -2140,15 +2167,11 @@ describe('notification screens', () => {
 
   it('distinguishes system permission read failure from user denial in notification settings', async () => {
     const onRetryInitialization = jest.fn();
-    const view = await render(
-      <NotificationSettingsScreen
-        {...settingsProps({
-          permission: 'unavailable',
-          state: { ...notificationState(), globalEnabled: true },
-          onRetryInitialization
-        })}
-      />
-    );
+    const view = await renderSettings({
+      permission: 'unavailable',
+      state: { ...notificationState(), globalEnabled: true },
+      onRetryInitialization
+    });
 
     expect(view.getByText('系统通知权限读取失败')).toBeTruthy();
     expectNoTexts(view, '系统通知权限未开启', '打开系统设置');
@@ -2159,36 +2182,18 @@ describe('notification screens', () => {
   it('offers continue requesting permission while enabled intent has not started Android permission prompt and switches to system settings once started', async () => {
     const onOpenSystemSettings = jest.fn();
     const onRequestPermission = jest.fn();
-    const pendingState: NotificationState = {
-      ...notificationState(true),
-      androidPermissionRequestStarted: false
-    };
-    const startedState: NotificationState = {
-      ...notificationState(true),
-      androidPermissionRequestStarted: true
-    };
-    const props = settingsProps({ permission: 'denied', onOpenSystemSettings });
-
-    const view = await render(
-      <NotificationSettingsScreen
-        {...props}
-        state={pendingState}
-        {...({ onRequestPermission } as Record<string, unknown>)}
-      />
+    const props = settingsProps({ permission: 'denied', onOpenSystemSettings, onRequestPermission });
+    const settings = (androidPermissionRequestStarted: boolean) => (
+      <NotificationSettingsScreen {...props} state={{ ...notificationState(true), androidPermissionRequestStarted }} />
     );
+    const view = await render(settings(false));
     expectTexts(view, '系统通知权限未开启', '继续申请权限');
     expect(view.queryByText('打开系统设置')).toBeNull();
     await fireEvent.press(view.getByText('继续申请权限'));
     expect(onRequestPermission).toHaveBeenCalledTimes(1);
     expect(onOpenSystemSettings).not.toHaveBeenCalled();
 
-    await view.rerender(
-      <NotificationSettingsScreen
-        {...props}
-        state={startedState}
-        {...({ onRequestPermission } as Record<string, unknown>)}
-      />
-    );
+    await view.rerender(settings(true));
     expect(view.queryByText('继续申请权限')).toBeNull();
     expect(view.getByText('打开系统设置')).toBeTruthy();
     await fireEvent.press(view.getByText('打开系统设置'));

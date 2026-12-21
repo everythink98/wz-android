@@ -4,12 +4,12 @@ import {
   isStoreOrderNo,
   isStoreOrderStatus,
   isStoreQuantity,
+  sameStoreOrderIntent,
   storeOrderStatusLabel,
   type StoreOrder,
   type StoreOrderIntent,
   type StoreOrderPage,
-  type StoreQuote,
-  type StoreSubmission
+  type StoreQuote
 } from '@/domain/store/commerce';
 import { isStorePaymentUrl, normalizeStoreId, StoreError } from '@/domain/store/store';
 import {
@@ -22,6 +22,21 @@ import {
 import { readStoreSystemStatus } from './storeCatalog';
 import * as read from './storeFields';
 import type { StoreRequest } from './storeRequest';
+
+type UnresolvedSubmission = {
+  intent: Readonly<StoreOrderIntent>;
+  check: (signal?: AbortSignal) => Promise<StoreSubmission>;
+};
+
+// Only a negative lookup can grant these actions. Each is bound to the original buyer and submission.
+export type MissingStoreOrder = UnresolvedSubmission & {
+  state: 'missing';
+  retry: (signal?: AbortSignal) => Promise<StoreSubmission>;
+  remove: (signal?: AbortSignal) => Promise<StoreSubmission | undefined>;
+};
+
+export type StoreSubmission =
+  { state: 'created'; orderNo: string } | ({ state: 'unknown' } & UnresolvedSubmission) | MissingStoreOrder;
 
 function resourceId(id: string) {
   const normalized = read.id(id);
@@ -146,10 +161,6 @@ function createdNumber(value: unknown) {
   return row.orderNo;
 }
 
-function unresolved(intent: StoreOrderIntent): StoreSubmission {
-  return { state: 'unknown', intent };
-}
-
 function interrupted(error: unknown, signal?: AbortSignal) {
   return signal?.aborted || (error instanceof StoreError && (error.status === 401 || error.code === 'SESSION_CHANGED'));
 }
@@ -197,14 +208,32 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
 
   async function lookup(record: PendingStoreOrder, signal?: AbortSignal): Promise<StoreSubmission> {
     if (record.orderNo) return { state: 'created', orderNo: record.orderNo };
+    const intent = Object.freeze({ ...record.intent });
+    const check = (signal?: AbortSignal) => withOriginalOrder(record, signal);
     try {
       const result = await request('/order-submissions/' + record.submissionToken, { private: true, signal });
-      if (result.exists === false && result.order === null) return { state: 'missing', intent: record.intent };
+      if (result.exists === false && result.order === null) {
+        return {
+          state: 'missing',
+          intent,
+          check,
+          retry: (signal) =>
+            withOriginalOrder(record, signal, async (current) => {
+              await requireFeature('orderCreate', signal);
+              return send(current, true, signal);
+            }),
+          remove: (signal) =>
+            withOriginalOrder(record, signal, async (current) => {
+              await resolveStoreOrder(buyer(), current);
+              return undefined;
+            })
+        };
+      }
       if (result.exists === true) return created(record, createdNumber(result.order));
     } catch (error) {
       if (interrupted(error, signal)) throw error;
     }
-    return unresolved(record.intent);
+    return { state: 'unknown', intent, check };
   }
 
   async function send(record: PendingStoreOrder, retry: boolean, signal?: AbortSignal): Promise<StoreSubmission> {
@@ -266,40 +295,21 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
     });
   }
 
-  async function withMissingOrder<T>(
-    intent: StoreOrderIntent,
+  async function withOriginalOrder<T = never>(
+    expected: PendingStoreOrder,
     signal: AbortSignal | undefined,
-    onMissing: (record: PendingStoreOrder) => Promise<T>
-  ) {
-    if (!isStoreOrderIntent(intent)) return read.invalid();
-    const { productId, quantity, couponClaimId, expectedAmount } = intent;
-    return exclusive(checkoutKey(productId), async () => {
-      const record = (await pendingStoreOrders(buyer())).find((entry) => entry.intent.productId === productId);
-      if (
-        !record ||
-        record.intent.quantity !== quantity ||
-        record.intent.couponClaimId !== couponClaimId ||
-        record.intent.expectedAmount !== expectedAmount
-      )
+    onMissing?: (record: PendingStoreOrder) => Promise<T>
+  ): Promise<StoreSubmission | T> {
+    return exclusive(checkoutKey(expected.intent.productId), async () => {
+      const record = (await pendingStoreOrders(buyer())).find(
+        (entry) => entry.submissionToken === expected.submissionToken
+      );
+      if (!record || !sameStoreOrderIntent(record.intent, expected.intent))
         throw new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED');
       const result = await lookup(record, signal);
-      if (result.state !== 'missing') return result;
+      if (!onMissing || result.state !== 'missing') return result;
       if (signal?.aborted) throw new StoreError('当前页面或账号已变化，请重新确认', 'SESSION_CHANGED');
       return onMissing(record);
-    });
-  }
-
-  function retryOrder(intent: StoreOrderIntent, signal?: AbortSignal) {
-    return withMissingOrder(intent, signal, async (record) => {
-      await requireFeature('orderCreate', signal);
-      return send(record, true, signal);
-    });
-  }
-
-  function reopenCheckout(intent: StoreOrderIntent, signal?: AbortSignal) {
-    return withMissingOrder(intent, signal, async (record) => {
-      await resolveStoreOrder(buyer(), record);
-      return undefined;
     });
   }
 
@@ -354,8 +364,6 @@ export function createStoreOrders(request: StoreRequest, uid: string | undefined
     pendingOrders,
     submitOrder,
     recoverOrder,
-    retryOrder,
-    reopenCheckout,
     orders,
     order,
     paymentUrl(orderNo: string, signal?: AbortSignal, expectedAmount?: number) {

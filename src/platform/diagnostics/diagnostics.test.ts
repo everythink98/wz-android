@@ -26,18 +26,21 @@ import {
 
 it('exports reading recovery correlation and challenge evidence without raw credentials', () => {
   const events = captureDiagnosticEvents();
-  const fields = {
+  const evidence = {
     batchId: 7,
-    batchAgeMs: 1500,
     attempt: 2,
-    readingRecoveryState: 'resuming',
     isRecovery: true,
-    status: 429,
-    retryAfterMs: 2000,
     hasCfMitigatedChallenge: true,
     hasCfChallengeBody: true,
-    cfRay: '0123456789abcdef-HKG',
     userAgentHash: '0123abcd',
+    cfRay: '0123456789abcdef-HKG'
+  };
+  const fields = {
+    ...evidence,
+    batchAgeMs: 1500,
+    readingRecoveryState: 'resuming',
+    status: 429,
+    retryAfterMs: 2000,
     userAgentSource: 'unknown',
     cookie: 'PRIVATE_COOKIE',
     cookieHash: 'PRIVATE_HASH',
@@ -46,15 +49,7 @@ it('exports reading recovery correlation and challenge evidence without raw cred
   } as const;
   const trace = beginDiagnosticTrace('source', 'reading-recovery', fields);
   finishDiagnosticTrace(trace, 'success');
-  expect(events[0]).toMatchObject({
-    batchId: 7,
-    attempt: 2,
-    isRecovery: true,
-    hasCfMitigatedChallenge: true,
-    hasCfChallengeBody: true,
-    userAgentHash: '0123abcd',
-    cfRay: '0123456789abcdef-HKG'
-  });
+  expect(events[0]).toMatchObject(evidence);
   expect(JSON.stringify(events)).not.toContain('PRIVATE');
   expect(safeFields({ cfRay: 'PRIVATE', userAgentHash: 'PRIVATE' })).toEqual({
     cfRay: 'redacted',
@@ -334,7 +329,7 @@ describe('diagnostic traces', () => {
       topicRef: diagnosticRef('topic', 'nodeseek:863650')
     });
 
-    finishDiagnosticTrace(trace, 'success', {
+    const counters = {
       catalogReadyElapsedMs: 120,
       firstMediaElapsedMs: 180,
       firstRowElapsedMs: 250,
@@ -342,12 +337,18 @@ describe('diagnostic traces', () => {
       networkMediaCount: 2000,
       warmHighWater: 8,
       runningHighWater: 4,
+      displayedImageHighWater: 12,
+      offscreenImageHighWater: 5,
+      outsideWindowImageHighWater: 2,
       timerHighWater: 1,
       timeoutCount: 2,
       cancelCount: 3,
       errorCount: 4,
       displayCount: 5,
-      retryCount: 1,
+      retryCount: 1
+    };
+    finishDiagnosticTrace(trace, 'success', {
+      ...counters,
       requestIdentity: 'https://secret.example/image.jpg?token=private'
     } as never);
 
@@ -356,19 +357,7 @@ describe('diagnostic traces', () => {
       expect.objectContaining({
         operation: 'topic-body-media',
         phase: 'finish',
-        catalogReadyElapsedMs: 120,
-        firstMediaElapsedMs: 180,
-        firstRowElapsedMs: 250,
-        plannedRowCount: 500,
-        networkMediaCount: 2000,
-        warmHighWater: 8,
-        runningHighWater: 4,
-        timerHighWater: 1,
-        timeoutCount: 2,
-        cancelCount: 3,
-        errorCount: 4,
-        displayCount: 5,
-        retryCount: 1
+        ...counters
       })
     ]);
     expect(JSON.stringify(events)).not.toContain('secret.example');
@@ -431,6 +420,7 @@ describe('diagnostic traces', () => {
   });
 
   it('closes a trace before a writer can reenter its terminal transition', () => {
+    expectTypeOf<'finish'>().not.toExtend<Parameters<typeof markDiagnosticStage>[1]>();
     const trace = beginDiagnosticTrace('topic', 'open');
     const recordedEvents: DiagnosticEvent[] = [];
     setDiagnosticWriter((event) => {
@@ -570,13 +560,8 @@ describe('diagnostic traces', () => {
     const events = captureDiagnosticEvents();
     const privateUrl = 'https://secret.example/private.png?token=ULTRA_FAKE_SECRET_9';
     const mediaRef = diagnosticRef('media', privateUrl);
-    const trace = beginDiagnosticTrace('media', 'load', {
-      candidateKind: 'srcset',
-      mediaRef,
-      mediaRole: 'body'
-    });
-
-    finishDiagnosticTrace(trace, 'success', {
+    const request = { candidateKind: 'srcset', mediaRef, mediaRole: 'body' } as const;
+    const timing = {
       cacheType: 'memory',
       displayMs: 41,
       firstProgressMs: 7,
@@ -585,27 +570,11 @@ describe('diagnostic traces', () => {
       sourceHeight: 720,
       sourceWidth: 1280,
       totalBytes: 8192
-    });
-
-    expect(events[0]).toEqual(
-      expect.objectContaining({
-        candidateKind: 'srcset',
-        mediaRef,
-        mediaRole: 'body'
-      })
-    );
-    expect(events.at(-1)).toEqual(
-      expect.objectContaining({
-        cacheType: 'memory',
-        displayMs: 41,
-        firstProgressMs: 7,
-        loadedBytes: 8192,
-        loadMs: 35,
-        sourceHeight: 720,
-        sourceWidth: 1280,
-        totalBytes: 8192
-      })
-    );
+    } as const;
+    const trace = beginDiagnosticTrace('media', 'load', { ...request });
+    finishDiagnosticTrace(trace, 'success', { ...timing });
+    expect(events[0]).toEqual(expect.objectContaining(request));
+    expect(events.at(-1)).toEqual(expect.objectContaining(timing));
     expect(mediaRef).toMatch(/^media-\d+$/);
     expect(JSON.stringify(events)).not.toMatch(/secret\.example|ULTRA_FAKE_SECRET_9/);
   });
@@ -697,7 +666,7 @@ describe('diagnostic traces', () => {
 
     hintDiagnosticOutcome(trace, 'partial', { partialErrorCount: 1 });
     hintDiagnosticOutcome(trace, 'failure', { reason: 'parse_empty', candidateCount: 0 });
-    hintDiagnosticOutcome(trace, 'partial', { droppedCount: 2 });
+    hintDiagnosticOutcome(trace, 'partial', { droppedCount: 2, reason: 'unknown' });
     finishDiagnosticTrace(trace, 'success', { source: 'v2ex', state: 'applied' });
 
     expect(events.at(-1)).toEqual(

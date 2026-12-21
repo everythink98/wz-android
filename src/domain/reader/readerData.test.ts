@@ -35,6 +35,11 @@ const profile: UserProfile = {
   topics: []
 };
 
+function withStoredSettings(fields: Record<string, unknown>) {
+  const data = createEmptyReaderData();
+  return sanitizeReaderData({ ...data, settings: { ...data.settings, ...fields } });
+}
+
 function sanitizeSavedFavorites(...records: TopicRecord[]) {
   const favorites = Object.fromEntries(records.map((record) => [topicKey(record.topic), record]));
   return sanitizeReaderData({ ...createEmptyReaderData(), favorites });
@@ -226,59 +231,31 @@ describe('Android reader data helpers', () => {
     expect(data).toEqual(createEmptyReaderData());
   });
 
-  it('drops old inferred NodeSeek inside-category access markers from readable favorite summaries', () => {
-    const readableInsideTopic: Topic = {
-      ...topic,
-      id: '7202',
-      title: '新版块“内版”，以及试行版规',
+  function savedAccess(fields: Partial<Topic>) {
+    const saved = { ...topic, ...fields };
+    const data = sanitizeSavedFavorites({ topic: saved, savedAt: '2026-06-04T06:59:04.776Z' });
+    return data.favorites[topicKey(saved)].topic.accessRequirement;
+  }
+
+  it.each([
+    ['7202', '新版块“内版”，以及试行版规', '为什么会有这个版块，以及这里的试行版规。'],
+    ['760813', '求新闻类app分流域名合集', '']
+  ])('keeps the NodeSeek inside-category level only without a readable excerpt (%s)', (id, title, excerpt) => {
+    const level = { type: 'level', label: '需等级', detail: 'Lv2' } as const;
+    const access = savedAccess({
+      id,
+      title,
       categoryId: 'inside',
       category: '内版',
-      excerpt: '为什么会有这个版块，以及这里的试行版规。',
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: 'Lv2'
-      }
-    };
-
-    const data = sanitizeSavedFavorites({
-      topic: readableInsideTopic,
-      savedAt: '2026-06-04T06:59:04.776Z'
+      excerpt,
+      accessRequirement: { ...level }
     });
-
-    expect(data.favorites[topicKey(readableInsideTopic)].topic.accessRequirement).toBeUndefined();
-  });
-
-  it('keeps explicit NodeSeek inside Lv2 markers when no readable excerpt is known', () => {
-    const restrictedTopic: Topic = {
-      ...topic,
-      id: '760813',
-      title: '求新闻类app分流域名合集',
-      categoryId: 'inside',
-      category: '内版',
-      excerpt: '',
-      accessRequirement: {
-        type: 'level',
-        label: '需等级',
-        detail: 'Lv2'
-      }
-    };
-
-    const data = sanitizeSavedFavorites({
-      topic: restrictedTopic,
-      savedAt: '2026-06-04T06:59:04.776Z'
-    });
-
-    expect(data.favorites[topicKey(restrictedTopic)].topic.accessRequirement).toEqual({
-      type: 'level',
-      label: '需等级',
-      detail: 'Lv2'
-    });
+    if (excerpt) expect(access).toBeUndefined();
+    else expect(access).toEqual(level);
   });
 
   it('normalizes old favorite permission details that mention a required NodeSeek level', () => {
-    const restrictedTopic: Topic = {
-      ...topic,
+    const access = savedAccess({
       id: '760813',
       title: '求新闻类app分流域名合集',
       accessRequirement: {
@@ -286,17 +263,8 @@ describe('Android reader data helpers', () => {
         label: '需权限',
         detail: '查看本帖需要Lv2，您的权限不足😑，请赚取🍗升级您的用户等级'
       }
-    };
-
-    const data = sanitizeSavedFavorites({
-      topic: restrictedTopic,
-      savedAt: '2026-06-04T06:59:04.776Z'
     });
-
-    expect(data.favorites[topicKey(restrictedTopic)].topic.accessRequirement).toMatchObject({
-      type: 'level',
-      label: '需等级'
-    });
+    expect(access).toMatchObject({ type: 'level', label: '需等级' });
   });
 
   it('drops old reading progress records during sanitizing', () => {
@@ -330,6 +298,8 @@ describe('Android reader data helpers', () => {
   });
 
   it('drops polluted yaohuo followed user display names during sanitizing', () => {
+    const polluted = '369256小时前正在论坛查询标题:醒图7小时前查看更多动态人气值4,443空间人气6今日人气留言板';
+    const profileUrl = 'https://yaohuo.me/bbs/userinfo.aspx?touserid=36925';
     const data = sanitizeReaderData({
       version: 2,
       favorites: {},
@@ -340,8 +310,8 @@ describe('Android reader data helpers', () => {
             source: 'yaohuo',
             id: '36925',
             username: '李慕婉o',
-            displayName: '369256小时前正在论坛查询标题:醒图7小时前查看更多动态人气值4,443空间人气6今日人气留言板',
-            url: 'https://yaohuo.me/bbs/userinfo.aspx?touserid=36925',
+            displayName: polluted,
+            url: profileUrl,
             topicCount: 1659,
             replyCount: 3698222,
             postCount: 3699881,
@@ -350,9 +320,9 @@ describe('Android reader data helpers', () => {
                 ...topic,
                 source: 'yaohuo',
                 id: '1540797',
-                author: '369256小时前正在论坛查询标题:醒图7小时前查看更多动态人气值4,443空间人气6今日人气留言板',
+                author: polluted,
                 authorId: '36925',
-                authorUrl: 'https://yaohuo.me/bbs/userinfo.aspx?touserid=36925',
+                authorUrl: profileUrl,
                 url: 'https://yaohuo.me/bbs/book_view.aspx?siteid=1000&classid=201&id=1540797'
               }
             ]
@@ -413,19 +383,15 @@ describe('Android reader data helpers', () => {
   });
 
   it('keeps only current Android appearance settings', () => {
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      settings: {
-        ...createEmptyReaderData().settings,
-        theme: 'system',
-        palette: 'blue',
-        background: 'gray',
-        fontScale: 1.2,
-        lineHeight: 'loose',
-        contentWidth: 'wide',
-        fontFamily: 'serif',
-        nodeseekCookie: 'secret'
-      }
+    const data = withStoredSettings({
+      theme: 'system',
+      palette: 'blue',
+      background: 'gray',
+      fontScale: 1.2,
+      lineHeight: 'loose',
+      contentWidth: 'wide',
+      fontFamily: 'serif',
+      nodeseekCookie: 'secret'
     });
 
     expect(data.settings).toMatchObject({
@@ -435,9 +401,7 @@ describe('Android reader data helpers', () => {
       contentWidth: 'wide',
       fontFamily: 'system'
     });
-    expect(data.settings).not.toHaveProperty('palette');
-    expect(data.settings).not.toHaveProperty('background');
-    expect(data.settings).not.toHaveProperty('nodeseekCookie');
+    for (const field of ['palette', 'background', 'nodeseekCookie']) expect(data.settings).not.toHaveProperty(field);
   });
 
   it('adds default content sources to old v2 reader settings without changing the version', () => {
@@ -465,24 +429,13 @@ describe('Android reader data helpers', () => {
 
   it('sanitizes the NodeSeek read-channel recovery threshold for storage and backup data', () => {
     expect(createEmptyReaderData().settings.nodeSeekRecoveryThreshold).toBe(1);
-    expect(
-      sanitizeReaderData({
-        ...createEmptyReaderData(),
-        settings: { ...createEmptyReaderData().settings, nodeSeekRecoveryThreshold: 3.6 }
-      }).settings.nodeSeekRecoveryThreshold
-    ).toBe(4);
-    expect(
-      sanitizeReaderData({
-        ...createEmptyReaderData(),
-        settings: { ...createEmptyReaderData().settings, nodeSeekRecoveryThreshold: -10 }
-      }).settings.nodeSeekRecoveryThreshold
-    ).toBe(1);
-    expect(
-      sanitizeReaderData({
-        ...createEmptyReaderData(),
-        settings: { ...createEmptyReaderData().settings, nodeSeekRecoveryThreshold: 99 }
-      }).settings.nodeSeekRecoveryThreshold
-    ).toBe(5);
+    for (const [nodeSeekRecoveryThreshold, expected] of [
+      [3.6, 4],
+      [-10, 1],
+      [99, 5]
+    ]) {
+      expect(withStoredSettings({ nodeSeekRecoveryThreshold }).settings.nodeSeekRecoveryThreshold).toBe(expected);
+    }
   });
 
   it('keeps current-version data limited to active Android fields', () => {
@@ -506,10 +459,8 @@ describe('Android reader data helpers', () => {
 
     expect(data).not.toHaveProperty('subscriptions');
     expect(data.deletedRecords).not.toHaveProperty('subscriptions');
-    expect(data.settings).not.toHaveProperty('trackedKeywords');
-    expect(data.settings).not.toHaveProperty('blockedKeywords');
-    expect(data.settings).not.toHaveProperty('blockedUsers');
-    expect(data.settings).not.toHaveProperty('blockedCategories');
+    for (const field of ['trackedKeywords', 'blockedKeywords', 'blockedUsers', 'blockedCategories'])
+      expect(data.settings).not.toHaveProperty(field);
   });
 
   it('merges current reader data without overwriting newer local or remote records', () => {
@@ -729,13 +680,17 @@ describe('Android reader data helpers', () => {
 
     const clean = data.favorites['nodeseek:unsafe-fields'];
     expect(clean?.topic.author).toBe('');
-    expect(clean?.topic.authorId).toBeUndefined();
-    expect(clean?.topic.authorAvatar).toBeUndefined();
-    expect(clean?.topic.authorLevelLabel).toBeUndefined();
-    expect(clean?.topic.category).toBeUndefined();
-    expect(clean?.topic.replyCount).toBeUndefined();
-    expect(clean?.topic.viewCount).toBeUndefined();
-    expect(clean?.topic.excerpt).toBeUndefined();
+    for (const field of [
+      'authorId',
+      'authorAvatar',
+      'authorLevelLabel',
+      'category',
+      'replyCount',
+      'viewCount',
+      'excerpt'
+    ] as const) {
+      expect(clean?.topic[field], field).toBeUndefined();
+    }
     expect(clean?.visitCount).toBeUndefined();
   });
 
@@ -755,15 +710,11 @@ describe('Android reader data helpers', () => {
   });
 
   it('merges reader settings field by field and keeps local values for invalid remote fields', () => {
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      settings: {
-        ...createEmptyReaderData().settings,
-        theme: 'dark',
-        listDensity: 'compact',
-        fontScale: 1.1,
-        nodeSeekRecoveryThreshold: 1
-      }
+    const local = withStoredSettings({
+      theme: 'dark',
+      listDensity: 'compact',
+      fontScale: 1.1,
+      nodeSeekRecoveryThreshold: 1
     });
     const remote = {
       ...createEmptyReaderData(),
@@ -806,14 +757,7 @@ describe('Android reader data helpers', () => {
   });
 
   it('keeps local reader settings when remote settings is not an object', () => {
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      settings: {
-        ...createEmptyReaderData().settings,
-        theme: 'dark',
-        listDensity: 'compact'
-      }
-    });
+    const local = withStoredSettings({ theme: 'dark', listDensity: 'compact' });
     const remote = {
       ...createEmptyReaderData(),
       settings: null

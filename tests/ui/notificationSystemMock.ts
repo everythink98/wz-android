@@ -1,4 +1,7 @@
-import type { presentSourceNotification as presentNotification } from '@/platform/notifications/notificationSystem';
+import type {
+  presentSourceNotification as presentNotification,
+  syncNotificationBackgroundRegistration as syncRegistration
+} from '@/platform/notifications/notificationSystem';
 
 export function mockNotificationSystem(granted = false) {
   const notificationPermissionGranted = jest.fn(async () => granted);
@@ -17,7 +20,10 @@ export function mockNotificationSystem(granted = false) {
     presentSourceNotification,
     reconcileSourceNotificationSlots,
     requestNotificationPermission: jest.fn(async () => granted),
-    syncNotificationBackgroundRegistration: jest.fn(async () => granted),
+    syncNotificationBackgroundRegistration: jest.fn<
+      ReturnType<typeof syncRegistration>,
+      Parameters<typeof syncRegistration>
+    >(async ({ shouldRun }) => shouldRun),
     notificationWorkerSystem: {
       permissionGranted: notificationPermissionGranted,
       reconcileDigests: reconcileSourceNotificationSlots,

@@ -141,6 +141,13 @@ const DetailHtml = memo(function DetailHtml({
   );
   const bodyStyle = message ? styles.messageBody : styles.detailBody;
   const documentUrl = mediaContext.referrer?.documentUrl;
+  const openDestination = useCallback(
+    ({ topic, location }: { topic: Topic; location?: TopicLocationTarget }) => {
+      if (location) onOpenTopic(topic, location);
+      else onOpenTopic(topic);
+    },
+    [onOpenTopic]
+  );
   const onPressHtmlLink = useCallback(
     (event: { stopPropagation?: () => void }, href: string) => {
       if (isPreviewableImageUrl(href)) {
@@ -154,10 +161,9 @@ const DetailHtml = memo(function DetailHtml({
         return;
       }
       event.stopPropagation?.();
-      if (destination.location) onOpenTopic(destination.topic, destination.location);
-      else onOpenTopic(destination.topic);
+      openDestination(destination);
     },
-    [documentUrl, onOpenExternalUrl, onOpenImagePreview, onOpenTopic]
+    [documentUrl, onOpenExternalUrl, onOpenImagePreview, openDestination]
   );
   const renderers = useMemo(() => {
     const PreviewImageRenderer: CustomBlockRenderer = (props) => {
@@ -278,7 +284,11 @@ const DetailHtml = memo(function DetailHtml({
         tnode.children.length === 1 && content.type === 'phrasing' && content.tagName === null
           ? content.children
           : tnode.children;
-      const actions: { label: string; href: string; reply: boolean }[] = [];
+      const actions: {
+        label: string;
+        destination: { topic: Topic; location?: TopicLocationTarget };
+        reply: boolean;
+      }[] = [];
       for (const child of links) {
         if (child.type !== 'text') return <TDefaultRenderer {...props} />;
         const label = child.data.trim();
@@ -295,13 +305,13 @@ const DetailHtml = memo(function DetailHtml({
           actions.some((action) => action.label === label)
         )
           return <TDefaultRenderer {...props} />;
-        actions.push({ label, href, reply });
+        actions.push({ label, destination, reply });
       }
       if (!actions.length) return <TDefaultRenderer {...props} />;
 
       return (
         <View style={styles.noticeActions} testID="notification-notice-actions">
-          {actions.map(({ label, href, reply }) => {
+          {actions.map(({ label, destination, reply }) => {
             const Icon = reply ? MessageSquare : FileText;
             return (
               <Pressable
@@ -312,7 +322,8 @@ const DetailHtml = memo(function DetailHtml({
                 testID={reply ? 'notification-notice-action-reply' : 'notification-notice-action-post'}
                 onPress={(event) => {
                   recordUserInteraction();
-                  onPressHtmlLink(event, href);
+                  event.stopPropagation?.();
+                  openDestination(destination);
                 }}
               >
                 <View style={[styles.noticeAction, reply && styles.noticeReplyAction]}>
@@ -362,7 +373,7 @@ const DetailHtml = memo(function DetailHtml({
     mediaContext,
     message,
     onOpenImagePreview,
-    onPressHtmlLink,
+    openDestination,
     settings.fontScale,
     source,
     styles,
@@ -581,20 +592,11 @@ export function NotificationDetailScreen({
     () => projectImagePreviewCatalog(preparedImages, mediaContext),
     [preparedImages, mediaContext]
   );
-  const openImagePreview: OpenImagePreview = useLatestCallback<Parameters<OpenImagePreview>, void>(
-    (url, displaySize, _poster, referrerPolicy, original) => {
-      if (!routeActive || !detail) return;
-      const gallery = imagePreviewListFromCatalog(
-        imageCatalog,
-        url,
-        detail.notification.source,
-        displaySize,
-        referrerPolicy,
-        original
-      );
-      if (gallery.items.length) setImagePreview({ scope: previewScope, gallery });
-    }
-  );
+  const openImagePreview: OpenImagePreview = useLatestCallback<Parameters<OpenImagePreview>, void>((...tap) => {
+    if (!routeActive || !detail) return;
+    const gallery = imagePreviewListFromCatalog(imageCatalog, detail.notification.source, ...tap);
+    if (gallery.items.length) setImagePreview({ scope: previewScope, gallery });
+  });
   useEffect(() => {
     setImagePreview(null);
   }, [previewScope, routeActive]);
@@ -641,19 +643,22 @@ export function NotificationDetailScreen({
   useEffect(() => {
     if (routeActive && messageAnchorScope) requestAnimationFrame(positionMessageAnchor);
   }, [messageAnchorScope, positionMessageAnchor, routeActive]);
-  const measureMessage = useLatestCallback((id: string, layout: { y: number; height: number }) => {
-    if (onPrivateVisiblePosts) messageLayout(id, layout);
-    if (id === messageAnchorId && messageAnchorScope) {
-      messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
-      requestAnimationFrame(positionMessageAnchor);
-    }
-  });
+  const measureMessage = useCallback(
+    (id: string, layout: { y: number; height: number }) => {
+      if (onPrivateVisiblePosts) messageLayout(id, layout);
+      if (id === messageAnchorId && messageAnchorScope) {
+        messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
+        requestAnimationFrame(positionMessageAnchor);
+      }
+    },
+    [messageLayout, onPrivateVisiblePosts, messageAnchorId, messageAnchorScope, positionMessageAnchor]
+  );
   const messageRows = useMemo(
     () =>
       messageSource &&
       messages?.map((message) => (
         <ConversationMessage
-          key={message.id}
+          key={onPrivateVisiblePosts ? `${replySessionEpoch}:${message.id}` : message.id}
           message={message}
           anchored={message.id === messageAnchorId}
           onMeasure={onPrivateVisiblePosts || message.id === messageAnchorId ? measureMessage : undefined}
@@ -669,6 +674,7 @@ export function NotificationDetailScreen({
     [
       messages,
       messageAnchorId,
+      replySessionEpoch,
       onPrivateVisiblePosts,
       measureMessage,
       messageSource,

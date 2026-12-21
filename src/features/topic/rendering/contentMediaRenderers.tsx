@@ -75,7 +75,7 @@ function ForumVideoStickerPlayback({
   const [browserOnly, setBrowserOnly] = useState(false);
   const native = nativeSource && !browserOnly && supportsWebmSticker();
   const lease = useTopicBodyMediaLease({
-    kind: native ? 'nativeSticker' : hasPreview ? 'stickerAnimation' : 'video',
+    kind: native ? 'nativeSticker' : hasPreview ? 'stickerAnimation' : 'stickerWithoutPreview',
     requestIdentity
   });
   const currentAttempt = useCommittedRef(lease.admitted ? lease.attemptId : null);

@@ -17,7 +17,7 @@ import type {
   TopicDraftAttachment,
   TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
 import type { Fetcher } from '@/platform/network/request';
 import { beginTopicSubmissionAttempt, settleTopicSubmissionAttempt } from '@/platform/persistence/topicDrafts';
@@ -87,7 +87,7 @@ export function createComposerRuntime({
     ensureNetworkProxyReady: async () => undefined,
     ensureWritableSession: async (site) => ({
       source: site,
-      identityKey: siteSessionIdentityKey(runtime.sessions[site]),
+      identityKey: accountSessionIdentityKey(runtime.sessions[site]),
       sessionEpoch: runtime.sessionEpochs[site]
     }),
     isWritableSessionTicketCurrent: () => true,

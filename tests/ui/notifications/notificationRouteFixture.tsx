@@ -16,6 +16,9 @@ import {
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { defaultNotificationState } from '@/platform/notifications/notificationStore';
+import { createNotificationGateway } from '@/sources/notificationGateway';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+import { render } from '../render';
 
 afterEach(() => {
   setDiagnosticWriter(null);
@@ -174,26 +177,56 @@ export function notificationDetailTree(
   );
 }
 
-export function linuxDoDetailTree(
+export function renderWithQuery(element: React.ReactElement) {
+  return render(element, { wrapper: QueryTestWrapper });
+}
+
+export function renderNotificationDetail(...args: Parameters<typeof notificationDetailTree>) {
+  return renderWithQuery(notificationDetailTree(...args));
+}
+
+export function authorizedNotificationGateway(
+  options: Pick<Parameters<typeof createNotificationGateway>[0], 'readAccess'> &
+    Partial<Parameters<typeof createNotificationGateway>[0]>
+) {
+  return createNotificationGateway({
+    sourceAllowed: () => true,
+    privateAccessAllowed: () => true,
+    privateWriteAllowed: () => true,
+    requestSessionEpoch: () => 0,
+    onSessionExpired: jest.fn(),
+    requestAccountRecheck: () => undefined,
+    ...options
+  });
+}
+
+export function focusedDetailTree(
   runtime: NotificationRouteRuntimeValue,
   item: ForumNotification,
-  navigation: ReturnType<typeof createNavigationContainerRef<FocusTestStackParamList>>
+  navigation: ReturnType<typeof createNavigationContainerRef<FocusTestStackParamList>>,
+  identityKey: string,
+  other: React.ReactElement | null = null
 ) {
   return (
     <NotificationRouteRuntimeProvider value={runtime}>
       <NavigationContainer ref={navigation}>
         <FocusTestStack.Navigator initialRouteName="NotificationDetail">
-          <FocusTestStack.Screen
-            name="NotificationDetail"
-            initialParams={{ notification: item, identityKey: 'linuxdo:7' }}
-          >
+          <FocusTestStack.Screen name="NotificationDetail" initialParams={{ notification: item, identityKey }}>
             {(props) => <NotificationDetailRoute navigation={props.navigation as never} route={props.route} />}
           </FocusTestStack.Screen>
-          <FocusTestStack.Screen name="Other">{() => <Text>其他页面</Text>}</FocusTestStack.Screen>
+          <FocusTestStack.Screen name="Other">{() => other}</FocusTestStack.Screen>
         </FocusTestStack.Navigator>
       </NavigationContainer>
     </NotificationRouteRuntimeProvider>
   );
+}
+
+export function linuxDoDetailTree(
+  runtime: NotificationRouteRuntimeValue,
+  item: ForumNotification,
+  navigation: ReturnType<typeof createNavigationContainerRef<FocusTestStackParamList>>
+) {
+  return focusedDetailTree(runtime, item, navigation, 'linuxdo:7', <Text>其他页面</Text>);
 }
 
 export function MutableNotificationRuntime({
@@ -273,12 +306,11 @@ export function routeRuntime(gateway: Gateway = notificationGateway()): Notifica
       isWritableSessionTicketCurrent: jest.fn(() => true)
     },
     contentWidth: 360,
-    enabledNotificationSources: notificationSources,
+    visibleNotificationSources: notificationSources,
     gateway,
     identityKeys: { nodeseek: 'nodeseek:new-account' },
     identitySignature: 'nodeseek:new-account',
     notify: jest.fn(),
-    onNavigationReady: jest.fn(),
     openSystemSettings: jest.fn(),
     permission: 'denied',
     ready: true,
@@ -299,7 +331,6 @@ export function routeRuntime(gateway: Gateway = notificationGateway()): Notifica
     })),
     setSourceEnabled: jest.fn(async () => undefined),
     state: defaultNotificationState(),
-    unreadTotal: 0,
     initializationError: '',
     retryInitialization: jest.fn(async () => undefined)
   } as NotificationRouteRuntimeValue;

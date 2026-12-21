@@ -1,15 +1,6 @@
 import { replaceComposerSelection } from '@/ui/composer/plainTextSelection';
 import { useNotificationReplyOperation } from './useNotificationReplyOperation';
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentProps
-} from 'react';
+import { useCallback, useContext, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
@@ -24,20 +15,20 @@ import type {
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
+import { linuxDoComposerServices } from '@/ui/composer/linuxDoComposerServices';
+import { useOwnerSignal, useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
-import { isWriteRejected } from '@/platform/network/writeOutcome';
+import { isLinuxDoCloudflareError } from '@/sources/errors';
+import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
 import {
-  forumQueryKeys,
-  forumWriteReceiptKeys,
-  createUploadReceiptAttempt,
-  useUploadReceiptLock,
-  linuxDoPollCapabilitiesQuery,
-  linuxDoPrivateConversationTarget
-} from '@/platform/query/serverState';
-import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
+  linuxDoPrivateConversationTarget,
+  prepareForumReplySubmission,
+  deliverForumReply
+} from '@/platform/query/forumReplySubmission';
+import { createUploadReceiptAttempt, useUploadReceiptLock } from '@/platform/query/forumReplyUpload';
+import type { ForumWrites } from '@/platform/query/forumWrites';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
@@ -47,7 +38,7 @@ import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCr
 import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
 import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 import type { NotificationDetailScreen } from './NotificationDetailScreen';
-import { refreshAfterNotificationWrite, type NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
+import { refreshAfterNotificationWrite, type NotificationInboxRuntime } from './NotificationRouteRuntime';
 
 function MessageReplyRemovalGuard({ onRemove }: { onRemove: (action: NavigationAction) => void }) {
   usePreventRemove(true, ({ data }) => onRemove(data.action));
@@ -70,7 +61,8 @@ function notificationReplyTarget(item: ForumNotification, memberId: string | und
 }
 
 type ReplyOptions = NativeStackScreenProps<RootStackParamList, 'NotificationDetail'> & {
-  runtime: NotificationRouteRuntimeValue;
+  runtime: NotificationInboxRuntime;
+  writes: ForumWrites;
   canAccessSource: boolean;
   routeFocused: boolean;
   appFocused: boolean;
@@ -81,6 +73,7 @@ type ReplyOptions = NativeStackScreenProps<RootStackParamList, 'NotificationDeta
 };
 
 export function useNotificationConversationReply({
+  writes,
   navigation,
   route,
   runtime,
@@ -94,15 +87,12 @@ export function useNotificationConversationReply({
 }: ReplyOptions) {
   const queryClient = useQueryClient();
   const item = route.params.notification;
-  const identityKey = route.params.identityKey;
+  const { identityKey, sessionEpoch: replySessionEpoch } = writes.owner;
   const currentIdentityKey = runtime.identityKeys[item.source];
-  const replySessionEpoch = runtime.sessionEpochs[item.source];
   const currentEpoch = useCommittedRef(replySessionEpoch);
   const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
   const gateway = runtime.gateway;
   const refreshSnapshots = runtime.refreshSnapshots;
-
-  const [composerControllers] = useState(() => new Set<AbortController>());
 
   const [replyContent, setReplyContent] = useState('');
   const replyContentRef = useRef('');
@@ -147,18 +137,7 @@ export function useNotificationConversationReply({
       }),
     [reply]
   );
-  const uploadReceiptKey = useMemo(
-    () =>
-      replyTargetKey
-        ? forumWriteReceiptKeys.uploadUncertain(item.source, {
-            identityKey,
-            sessionEpoch: replySessionEpoch,
-            targetKey: replyTargetKey
-          })
-        : null,
-    [identityKey, item.source, replyTargetKey, replySessionEpoch]
-  );
-  const replyUploadUncertain = useUploadReceiptLock(uploadReceiptKey);
+  const replyUploadUncertain = useUploadReceiptLock(writes, replyTargetKey);
   const discourseEmojiSource =
     appFocused &&
     routeFocused &&
@@ -169,13 +148,6 @@ export function useNotificationConversationReply({
       : null;
   const emojiQuery = useQuery(discourseEmojiQuery(discourseEmojiSource, runtime.composer.getDiscourseEmojiUrls));
   const discourseEmojiUrls = (discourseEmojiSource && emojiQuery.data) ?? EMPTY_DISCOURSE_EMOJI_URLS;
-  useLayoutEffect(
-    () => () => {
-      composerControllers.forEach((controller) => controller.abort());
-      composerControllers.clear();
-    },
-    [composerControllers, editorVisit, visit]
-  );
   useEffect(() => {
     if (canAccessSource) return;
     if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
@@ -188,47 +160,29 @@ export function useNotificationConversationReply({
     setReplyStatus('');
     setOpenReplyFormat(null);
   }, [canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic]);
-  const runComposerRequest = useCallback(
-    async <T,>(operation: (signal: AbortSignal) => Promise<T>) => {
-      if (!ownsEditor()) throw new RequestCanceledError();
-      const controller = new AbortController();
-      composerControllers.add(controller);
-      try {
-        const result = await operation(controller.signal);
-        if (!ownsEditor()) throw new RequestCanceledError();
-        return result;
-      } catch (error) {
-        if (!controller.signal.aborted && ownsEditor()) showDetailVerification(error);
-        throw error;
-      } finally {
-        composerControllers.delete(controller);
-      }
-    },
-    [composerControllers, showDetailVerification, ownsEditor]
-  );
-  const resolveLinuxDoUpload = useCallback(
-    (shortUrl: string) => runComposerRequest((signal) => gateway.resolveLinuxDoUpload(shortUrl, identityKey, signal)),
-    [gateway, identityKey, runComposerRequest]
-  );
-  const loadLinuxDoPollCapabilities = useCallback(
-    () =>
-      runComposerRequest((signal) =>
-        queryClient.fetchQuery(
-          linuxDoPollCapabilitiesQuery(identityKey, replySessionEpoch, () =>
-            gateway.loadLinuxDoPollCapabilities(identityKey, signal)
-          )
-        )
-      ),
-    [gateway, identityKey, queryClient, replySessionEpoch, runComposerRequest]
-  );
-  const loadLinuxDoTemplates = useCallback(
-    () => runComposerRequest((signal) => gateway.loadLinuxDoTemplates(identityKey, signal)),
-    [gateway, identityKey, runComposerRequest]
-  );
-  const useLinuxDoTemplate = useCallback(
-    (id: string) => runComposerRequest((signal) => gateway.recordLinuxDoTemplateUse(id, identityKey, signal)),
-    [gateway, identityKey, runComposerRequest]
-  );
+  const editorSignal = useOwnerSignal(replyVisible && routeFocused ? editorVisit : null);
+  const editorServices =
+    item.source === 'linuxdo'
+      ? linuxDoComposerServices({
+          queryClient,
+          getSignal: editorSignal,
+          isCurrent: ownsEditor,
+          onError: showDetailVerification,
+          pollQuery: () =>
+            linuxDoPollCapabilitiesQuery(identityKey, replySessionEpoch, ({ signal }) =>
+              gateway.loadLinuxDoPollCapabilities(identityKey, signal)
+            ),
+          resolveUpload: (url, signal) => gateway.resolveLinuxDoUpload(url, identityKey, signal),
+          loadTemplates: (signal) => gateway.loadLinuxDoTemplates(identityKey, signal),
+          useTemplate: (id, signal) =>
+            gateway.recordLinuxDoTemplateUse(id, {
+              expectedIdentityKey: identityKey,
+              signal,
+              expectedSessionEpoch: replySessionEpoch,
+              dispatchState: { mayHaveSent: false }
+            })
+        })
+      : undefined;
   // A confirmed draft may close after the same participant signs in again. Read the current session then.
   const conversationVisit = useScopedVisit(routeFocused && canAccessSource ? identityKey : null);
   const runAfterReplyClose = useVisitCallback(conversationVisit, (action?: NavigationAction) => {
@@ -257,27 +211,42 @@ export function useNotificationConversationReply({
         setReplyError('无法核对当前私信会话，请刷新后重试。');
         return;
       }
-      const submission = prepareForumReplySubmission(
-        queryClient,
-        item.source,
-        { identityKey, sessionEpoch: replySessionEpoch, targetKey: replyTargetKey },
-        submittedContent.trim()
-      );
+      const submission = prepareForumReplySubmission(writes, replyTargetKey, submittedContent);
       if (submission.phase === 'sending') return;
-      const send = () => {
+      const send = (approval?: 'retry-confirmed') => {
         if (!ownsEditor() || navigation.isFocused?.() === false || !focusManager.isFocused()) return Promise.resolve();
-        const run = reply.beginSend(visit, submission);
+        const run = reply.beginSend(visit, submission, approval);
         if (!run) return Promise.resolve();
-        const { controller, dispatchState, settle } = run;
+        const { controller, dispatchState } = run;
         setReplyError('');
         setReplyStatus('');
-        return gateway
-          .replyToConversation(item, submittedContent, identityKey, controller.signal, dispatchState, replySessionEpoch)
-          .then(async (result) => {
-            settle(result.confirmed ? 'confirmed' : 'uncertain');
+        return deliverForumReply(
+          run,
+          () =>
+            gateway.replyToConversation(item, submittedContent, {
+              expectedIdentityKey: identityKey,
+              signal: controller.signal,
+              dispatchState,
+              expectedSessionEpoch: replySessionEpoch
+            }),
+          (error) => (isLinuxDoCloudflareError(error) ? 'verification-required' : undefined)
+        )
+          .then(async (decision) => {
             if (!reply.owns(controller)) return;
-            if (!result.confirmed) {
-              setReplyError(result.message || '原站未确认发送成功，请刷新会话后确认。');
+            if (!decision.accepted) {
+              if ('error' in decision) {
+                const { error, outcome } = decision;
+                if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+                  void detailQuery.refetch();
+                setReplyError(
+                  outcome === 'uncertain'
+                    ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}`
+                    : errorMessage(error)
+                );
+                showDetailVerification(error);
+                return;
+              }
+              setReplyError(decision.message);
               return;
             }
             reply.confirmed(controller);
@@ -297,28 +266,29 @@ export function useNotificationConversationReply({
               return true;
             };
             if (!reply.owns(controller)) return;
-            if (settleSubmission) await settleSubmission(complete);
-            else complete();
-            if (!reply.owns(controller)) return;
-            runtime.notify('回复已发送');
-            await refreshAfterNotificationWrite(
-              queryClient,
-              refreshSnapshots,
-              { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
-              detailQueryKey
-            );
-          })
-          .catch((error) => {
-            const uncertain =
-              dispatchState.mayHaveSent && !isWriteRejected(error, isRecord(error) ? error.status : undefined);
-            settle(uncertain ? 'uncertain' : 'failed');
-            if (!reply.owns(controller)) return;
-            if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
-              void detailQuery.refetch();
-            setReplyError(
-              uncertain ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}` : errorMessage(error)
-            );
-            showDetailVerification(error);
+            try {
+              if (settleSubmission) await settleSubmission(complete);
+              else complete();
+              if (!reply.owns(controller)) return;
+              if (decision.receipt.kind === 'enqueued') {
+                runtime.notify(decision.receipt.message);
+                return;
+              }
+              runtime.notify('回复已发送');
+              await refreshAfterNotificationWrite(
+                queryClient,
+                refreshSnapshots,
+                { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
+                detailQueryKey
+              );
+            } catch {
+              if (reply.owns(controller))
+                setReplyError(
+                  decision.receipt.kind === 'enqueued'
+                    ? '回复已提交审核，草稿暂未同步，请勿重复发送。'
+                    : '回复已发送，暂未同步，请刷新会话核对，勿重复发送。'
+                );
+            }
           })
           .finally(() => {
             reply.finish(controller);
@@ -355,7 +325,7 @@ export function useNotificationConversationReply({
             text: '仍要重发',
             style: 'destructive',
             onPress: () => {
-              if (confirmCurrent()) void send().then(confirmation.resolve, confirmation.reject);
+              if (confirmCurrent()) void send('retry-confirmed').then(confirmation.resolve, confirmation.reject);
             }
           }
         ],
@@ -376,6 +346,7 @@ export function useNotificationConversationReply({
       reply,
       replySessionEpoch,
       replyTargetKey,
+      writes,
       navigation,
       detailQuery,
       runtime,
@@ -428,14 +399,14 @@ export function useNotificationConversationReply({
       ) {
         return undefined;
       }
-      if (!uploadReceiptKey) {
+      if (!replyTargetKey) {
         setReplyError('无法核对当前私信会话，请刷新后重试。');
         return undefined;
       }
       const startedRevision = replyDraftRevisionRef.current;
       const controller = reply.beginUpload(visit);
       if (!controller) return undefined;
-      const receipt = createUploadReceiptAttempt(queryClient, uploadReceiptKey);
+      const receipt = createUploadReceiptAttempt(writes, replyTargetKey);
       const ownsReceipt = () => currentEpoch.current === replySessionEpoch;
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
       const stopPreparing = focusManager.subscribe((focused) => {
@@ -520,7 +491,6 @@ export function useNotificationConversationReply({
                   }
                   return applyYaohuoUploadedImage(result.markup, selection);
                 }
-                setReplyStatus('图片已插入草稿');
                 return result.markup;
               })
               .finally(stopSending);
@@ -555,9 +525,9 @@ export function useNotificationConversationReply({
       linuxDoPrivateTopic,
       runtime.composer,
       reply,
-      queryClient,
+      writes,
       pendingUploadedImage,
-      uploadReceiptKey,
+      replyTargetKey,
       ownsEditor,
       navigation,
       visit,
@@ -605,10 +575,10 @@ export function useNotificationConversationReply({
       if (editorVisit.isCurrent()) setReplyPendingNodeSeekPolls(snapshot.pendingNodeSeekPolls);
     },
     onSubmitReply: submitReply,
-    onLoadLinuxDoPollCapabilities: item.source === 'linuxdo' ? loadLinuxDoPollCapabilities : undefined,
-    onResolveLinuxDoUpload: item.source === 'linuxdo' ? resolveLinuxDoUpload : undefined,
-    onLoadLinuxDoTemplates: item.source === 'linuxdo' ? loadLinuxDoTemplates : undefined,
-    onUseLinuxDoTemplate: item.source === 'linuxdo' ? useLinuxDoTemplate : undefined,
+    ...editorServices,
+    onReplyImageInserted: () => {
+      if (editorVisit.isCurrent()) setReplyStatus('图片已插入草稿');
+    },
     onUploadReplyImage: uploadReplyImage,
     onInsertPendingReplyImage: item.source === 'yaohuo' ? insertPendingUploadedImage : undefined,
     onDismissPendingReplyImage: item.source === 'yaohuo' ? dismissPendingUploadedImage : undefined

@@ -82,7 +82,8 @@ class ForumContentSelectionView(
   private val highlightColor = resolveThemeColor(context, android.R.attr.textColorHighlight, 0x523376FF)
   private val localHighlights = IdentityHashMap<TextView, LocalHighlight>()
   private val markedRowAlignments = IdentityHashMap<View, CachedMarkedRowAlignment>()
-  private val scratchMarkerRoots = LinkedHashMap<String, Any>()
+  // A null value marks a recycled row with more than one mounted root.
+  private val scratchMarkerRoots = LinkedHashMap<String, View?>()
   private val scratchCandidates = ArrayList<TextView>()
   private val scratchWantedHighlights = IdentityHashMap<TextView, HighlightProjection>()
   private val hostScreenLocation = IntArray(2)
@@ -732,17 +733,12 @@ class ForumContentSelectionView(
     scratchMarkerRoots.clear()
     scratchCandidates.clear()
     try {
-      collectMarkedRows(root, scratchMarkerRoots)
       val owners = ArrayList<MountedOwner>()
       val deferredRoots = ArrayList<View>()
+      collectMarkedRows(root, deferredRoots)
+      deferredRoots.forEach { markedRowAlignments.remove(it) }
       for ((nativeId, entry) in scratchMarkerRoots) {
-        if (entry !is View) {
-          @Suppress("UNCHECKED_CAST")
-          val duplicates = entry as List<View>
-          duplicates.forEach(markedRowAlignments::remove)
-          deferredRoots += duplicates
-          continue
-        }
+        if (entry == null) continue
         val row = selectionDocument.rowForNativeId(nativeId) ?: continue
         scratchCandidates.clear()
         if (entry.isShown) collectTextCandidates(entry, scratchCandidates)
@@ -765,22 +761,19 @@ class ForumContentSelectionView(
     }
   }
 
-  private fun collectMarkedRows(view: View, output: MutableMap<String, Any>) {
+  private fun collectMarkedRows(view: View, duplicates: MutableList<View>) {
     val nativeId = view.getTag(R.id.view_tag_native_id) as? String
     val markedRow = nativeId?.let(selectionDocument::rowForNativeId)
     if (markedRow != null) {
-      when (val existing = output[markedRow.nativeId]) {
-        null -> output[markedRow.nativeId] = view
-        is View -> output[markedRow.nativeId] = arrayListOf(existing, view)
-        else -> {
-          @Suppress("UNCHECKED_CAST")
-          (existing as MutableList<View>).add(view)
-        }
-      }
+      val id = markedRow.nativeId
+      if (scratchMarkerRoots.containsKey(id)) {
+        scratchMarkerRoots.put(id, null)?.let { duplicates.add(it) }
+        duplicates.add(view)
+      } else scratchMarkerRoots[id] = view
       return
     }
     if (view is ViewGroup) {
-      for (index in 0 until view.childCount) collectMarkedRows(view.getChildAt(index), output)
+      for (index in 0 until view.childCount) collectMarkedRows(view.getChildAt(index), duplicates)
     }
   }
 

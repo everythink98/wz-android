@@ -88,7 +88,6 @@ module.exports = defineConfig([
     // Legacy state owners that intentionally pin refs and query objects to preserve
     // cancellation and screen-lifetime semantics. Keep frozen; new controllers must pass exhaustive-deps.
     files: [
-      'src/features/account/useAccountController.ts',
       'src/features/account/useAccountStatusController.ts',
       'src/features/account/useNodeSeekCheckInController.ts',
       'src/features/account/useSessionController.ts',

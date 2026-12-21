@@ -44,12 +44,34 @@ function forumSummary(trustLevel = 3) {
   return Response.json({ user_summary: { user: { username: 'alice', trust_level: trustLevel }, days_visited: 119 } });
 }
 
+function seedAliceSnapshot(values: Record<string, number>) {
+  const key = 'linuxdo-level-snapshot:alice';
+  const stored = JSON.stringify({ username: 'alice', values });
+  asyncStorage.__store.set(key, stored);
+  return { key, stored };
+}
+
+function seedConnectSession() {
+  const previous = JSON.stringify({
+    username: 'alice',
+    fingerprint: 'a'.repeat(64),
+    values: { 'connect:访问天数': 85 }
+  });
+  connectSession.snapshots.set('linuxdo-level-connect-session', previous);
+  return previous;
+}
+
+function readAliceLevel(connect: () => Response) {
+  return getLinuxDoLevelProfile({
+    fetcher: async (url) => (url === CONNECT_HOME ? connect() : forumSummary()),
+    expectedUsername: 'alice'
+  });
+}
+
 describe('linux.do level profile', () => {
   it('reads the twelve official requirements from the current Connect session alongside verified forum statistics', async () => {
     const fetcher = vi.fn<Fetcher>(async (url) => (url === CONNECT_HOME ? connectResponse() : forumSummary()));
-    const key = 'linuxdo-level-snapshot:alice';
-    const stored = JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 30 } });
-    asyncStorage.__store.set(key, stored);
+    const { key, stored } = seedAliceSnapshot({ 'connect:访问天数': 30 });
 
     const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
 
@@ -91,11 +113,8 @@ describe('linux.do level profile', () => {
   it('compares a Connect card with only a nickname across refreshes of the same login session', async () => {
     connectSession.fingerprint.mockResolvedValue('a'.repeat(64));
     let visits = 88;
-    const fetcher: Fetcher = async (url) =>
-      url === CONNECT_HOME
-        ? connectResponse(linuxDoConnectHtml.replace('>88</span>', `>${visits}</span>`))
-        : forumSummary();
-    const read = () => getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+    const read = () =>
+      readAliceLevel(() => connectResponse(linuxDoConnectHtml.replace('>88</span>', `>${visits}</span>`)));
 
     expect((await read()).requirements[0]).not.toHaveProperty('change');
     visits = 91;
@@ -184,9 +203,7 @@ describe('linux.do level profile', () => {
         )
     ]
   ])('keeps verified activity and leaves Connect history untouched after %s', async (_, reply) => {
-    const key = 'linuxdo-level-snapshot:alice';
-    const stored = JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 30 } });
-    asyncStorage.__store.set(key, stored);
+    const { key, stored } = seedAliceSnapshot({ 'connect:访问天数': 30 });
     const fetcher = vi.fn<Fetcher>(async (url) => (url === CONNECT_HOME ? reply() : forumSummary()));
 
     const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
@@ -203,6 +220,33 @@ describe('linux.do level profile', () => {
     expect(asyncStorage.__store.get(key)).toBe(stored);
   });
 
+  async function checkConnectOwner(html: string, owner: string) {
+    const { key, stored } = seedAliceSnapshot({ days_visited: 110, 'connect:访问天数': 80 });
+    const profile = await readAliceLevel(() => connectResponse(html));
+    if (owner.toLowerCase() === 'alice') {
+      expect(profile).toMatchObject({
+        source: 'connect',
+        connectAccountVerified: true,
+        achievedCount: 12,
+        totalCount: 12
+      });
+      expect(profile.requirements[0]).toMatchObject({ current: 88, change: 8, displayChange: '较上次 +8' });
+      expect(JSON.parse(asyncStorage.__store.get(key)!)).toMatchObject({
+        username: 'alice',
+        values: { days_visited: 110, 'connect:访问天数': 88 }
+      });
+    } else {
+      expect(profile).toMatchObject({
+        source: 'summary',
+        connectError: expect.stringContaining('账号资料不一致'),
+        activity: { daysVisited: 119 },
+        requirements: []
+      });
+      expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+      expect(asyncStorage.__store.get(key)).toBe(stored);
+    }
+  }
+
   it.each(['alice', 'bob'])(
     'uses an explicit sameAs proof only if the Connect card names the current forum account (%s)',
     async (owner) => {
@@ -210,29 +254,7 @@ describe('linux.do level profile', () => {
         '<div class="card">',
         `<div class="card" itemscope itemtype="https://schema.org/Person"><a itemprop="sameAs" href="https://linux.do/u/${owner}">论坛资料</a>`
       );
-      const key = 'linuxdo-level-snapshot:alice';
-      const stored = JSON.stringify({ username: 'alice', values: { days_visited: 110, 'connect:访问天数': 80 } });
-      asyncStorage.__store.set(key, stored);
-      const fetcher: Fetcher = async (url) => (url === CONNECT_HOME ? connectResponse(html) : forumSummary());
-
-      const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
-
-      if (owner === 'alice') {
-        expect(profile.requirements[0]).toMatchObject({ current: 88, change: 8, displayChange: '较上次 +8' });
-        expect(JSON.parse(asyncStorage.__store.get(key)!)).toMatchObject({
-          username: 'alice',
-          values: { days_visited: 110, 'connect:访问天数': 88 }
-        });
-      } else {
-        expect(profile).toMatchObject({
-          source: 'summary',
-          connectError: expect.stringContaining('账号资料不一致'),
-          activity: { daysVisited: 119 },
-          requirements: []
-        });
-        expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-        expect(asyncStorage.__store.get(key)).toBe(stored);
-      }
+      await checkConnectOwner(html, owner);
     }
   );
 
@@ -291,35 +313,7 @@ describe('linux.do level profile', () => {
     'verifies Connect account ownership from #userMenuDropdown .user-menu-info child[1] @username (%s) (#8)',
     async (menuUser) => {
       const html = linuxDoConnectHtml.replace('<div>信任级别 3</div>', `<div>@${menuUser} · 信任级别 3</div>`);
-      const key = 'linuxdo-level-snapshot:alice';
-      const stored = JSON.stringify({ username: 'alice', values: { days_visited: 110, 'connect:访问天数': 80 } });
-      asyncStorage.__store.set(key, stored);
-      const fetcher: Fetcher = async (url) => (url === CONNECT_HOME ? connectResponse(html) : forumSummary());
-
-      const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
-
-      if (menuUser.toLowerCase() === 'alice') {
-        expect(profile).toMatchObject({
-          source: 'connect',
-          connectAccountVerified: true,
-          achievedCount: 12,
-          totalCount: 12
-        });
-        expect(profile.requirements[0]).toMatchObject({ current: 88, change: 8, displayChange: '较上次 +8' });
-        expect(JSON.parse(asyncStorage.__store.get(key)!)).toMatchObject({
-          username: 'alice',
-          values: { days_visited: 110, 'connect:访问天数': 88 }
-        });
-      } else {
-        expect(profile).toMatchObject({
-          source: 'summary',
-          connectError: expect.stringContaining('账号资料不一致'),
-          activity: { daysVisited: 119 },
-          requirements: []
-        });
-        expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-        expect(asyncStorage.__store.get(key)).toBe(stored);
-      }
+      await checkConnectOwner(html, menuUser);
     }
   );
 
@@ -327,14 +321,10 @@ describe('linux.do level profile', () => {
     const tokenDigest = (token: string) => createHash('sha256').update(`connect-level\0${token}`).digest('hex');
 
     // 1) Verified @username Connect page rotating cookie mid-flight (even without Set-Cookie header exposed)
-    const verifiedKey = 'linuxdo-level-snapshot:alice';
-    asyncStorage.__store.set(verifiedKey, JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 80 } }));
+    seedAliceSnapshot({ 'connect:访问天数': 80 });
     const verifiedHtml = linuxDoConnectHtml.replace('<div>信任级别 3</div>', '<div>@alice · 信任级别 3</div>');
     connectSession.fingerprint.mockResolvedValueOnce('a'.repeat(64)).mockResolvedValueOnce('b'.repeat(64));
-    const verifiedProfile = await getLinuxDoLevelProfile({
-      fetcher: async (url) => (url === CONNECT_HOME ? connectResponse(verifiedHtml) : forumSummary()),
-      expectedUsername: 'alice'
-    });
+    const verifiedProfile = await readAliceLevel(() => connectResponse(verifiedHtml));
     expect(verifiedProfile).toMatchObject({ source: 'connect', connectAccountVerified: true });
     expect(verifiedProfile.requirements[0]).toMatchObject({ current: 88, change: 8, displayChange: '较上次 +8' });
 
@@ -348,10 +338,7 @@ describe('linux.do level profile', () => {
       .mockResolvedValueOnce(rotatedFp)
       .mockResolvedValueOnce(rotatedFp)
       .mockResolvedValueOnce(rotatedFp);
-    connectSession.snapshots.set(
-      'linuxdo-level-connect-session',
-      JSON.stringify({ username: 'alice', fingerprint: 'a'.repeat(64), values: { 'connect:访问天数': 85 } })
-    );
+    seedConnectSession();
     const rotatedResponse = new Response(linuxDoConnectHtml, {
       status: 200,
       headers: {
@@ -360,10 +347,7 @@ describe('linux.do level profile', () => {
       }
     });
     Object.defineProperty(rotatedResponse, 'url', { value: CONNECT_HOME });
-    const rotatedProfile = await getLinuxDoLevelProfile({
-      fetcher: async (url) => (url === CONNECT_HOME ? rotatedResponse : forumSummary()),
-      expectedUsername: 'alice'
-    });
+    const rotatedProfile = await readAliceLevel(() => rotatedResponse);
     expect(rotatedProfile).toMatchObject({ source: 'connect', connectAccountVerified: false });
     expect(rotatedProfile.requirements[0]).not.toHaveProperty('change');
     expect(JSON.parse(connectSession.snapshots.get('linuxdo-level-connect-session')!)).toMatchObject({
@@ -372,21 +356,14 @@ describe('linux.do level profile', () => {
       values: expect.objectContaining({ 'connect:访问天数': 88 })
     });
 
-    const nextProfile = await getLinuxDoLevelProfile({
-      fetcher: async (url) =>
-        url === CONNECT_HOME ? connectResponse(linuxDoConnectHtml.replace('>88</span>', '>90</span>')) : forumSummary(),
-      expectedUsername: 'alice'
-    });
+    const nextProfile = await readAliceLevel(() =>
+      connectResponse(linuxDoConnectHtml.replace('>88</span>', '>90</span>'))
+    );
     expect(nextProfile.requirements[0]).toMatchObject({ current: 90, change: 2, displayChange: '较上次 +2' });
   });
 
   it('rejects an unlinked Connect response whose Set-Cookie token digest does not match the current switched session (#20)', async () => {
-    const previous = JSON.stringify({
-      username: 'alice',
-      fingerprint: 'a'.repeat(64),
-      values: { 'connect:访问天数': 85 }
-    });
-    connectSession.snapshots.set('linuxdo-level-connect-session', previous);
+    const previous = seedConnectSession();
     // Request started on 'a'..., response tried to rotate to 'old-session-rotated',
     // while a concurrent switch changed CookieManager to 'c'...
     connectSession.fingerprint.mockResolvedValueOnce('a'.repeat(64)).mockResolvedValueOnce('c'.repeat(64));
@@ -399,20 +376,13 @@ describe('linux.do level profile', () => {
     });
     Object.defineProperty(mismatchedResponse, 'url', { value: CONNECT_HOME });
 
-    await expect(
-      getLinuxDoLevelProfile({
-        fetcher: async (url) => (url === CONNECT_HOME ? mismatchedResponse : forumSummary()),
-        expectedUsername: 'alice'
-      })
-    ).rejects.toThrow('请求已取消');
+    await expect(readAliceLevel(() => mismatchedResponse)).rejects.toThrow('请求已取消');
     expect(connectSession.snapshots.get('linuxdo-level-connect-session')).toBe(previous);
   });
 
   it('aborts a verified @username Connect refresh when the forum account switches mid-flight (#20)', async () => {
     const verifiedHtml = linuxDoConnectHtml.replace('<div>信任级别 3</div>', '<div>@alice · 信任级别 3</div>');
-    const key = 'linuxdo-level-snapshot:alice';
-    const stored = JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 80 } });
-    asyncStorage.__store.set(key, stored);
+    const { key, stored } = seedAliceSnapshot({ 'connect:访问天数': 80 });
     let current = true;
     const fetcher: Fetcher = async (url) => {
       if (url === CONNECT_HOME) {
@@ -434,20 +404,10 @@ describe('linux.do level profile', () => {
   ])(
     'aborts an unlinked Connect refresh after %s without overwriting the previous snapshot (#20)',
     async (_, nextFp) => {
-      const previous = JSON.stringify({
-        username: 'alice',
-        fingerprint: 'a'.repeat(64),
-        values: { 'connect:访问天数': 85 }
-      });
-      connectSession.snapshots.set('linuxdo-level-connect-session', previous);
+      const previous = seedConnectSession();
       connectSession.fingerprint.mockResolvedValueOnce('a'.repeat(64)).mockResolvedValueOnce(nextFp);
 
-      await expect(
-        getLinuxDoLevelProfile({
-          fetcher: async (url) => (url === CONNECT_HOME ? connectResponse() : forumSummary()),
-          expectedUsername: 'alice'
-        })
-      ).rejects.toThrow('请求已取消');
+      await expect(readAliceLevel(() => connectResponse())).rejects.toThrow('请求已取消');
       expect(connectSession.snapshots.get('linuxdo-level-connect-session')).toBe(previous);
     }
   );
@@ -721,11 +681,7 @@ describe('linux.do level profile', () => {
   });
 
   it('retains earlier Connect history when updating a local estimate', async () => {
-    const key = 'linuxdo-level-snapshot:alice';
-    asyncStorage.__store.set(
-      key,
-      JSON.stringify({ username: 'alice', values: { days_visited: 4, 'connect:访问': 8 } })
-    );
+    const { key } = seedAliceSnapshot({ days_visited: 4, 'connect:访问': 8 });
     const fetcher = async () =>
       Response.json({ user_summary: { user: { username: 'alice', trust_level: 1 }, days_visited: 7 } });
     const profile = await getLinuxDoLevelProfile({ fetcher });
@@ -734,17 +690,7 @@ describe('linux.do level profile', () => {
   });
 
   it('reads current account summary and records the previous snapshot delta', async () => {
-    asyncStorage.__store.set(
-      'linuxdo-level-snapshot:alice',
-      JSON.stringify({
-        username: 'alice',
-        values: {
-          days_visited: 13,
-          posts_read_count: 80,
-          time_read: 3467
-        }
-      })
-    );
+    seedAliceSnapshot({ days_visited: 13, posts_read_count: 80, time_read: 3467 });
     const fetcher = vi.fn(async (input: string) => {
       expect(input).toBe('https://linux.do/my/summary.json');
       return jsonResponse({

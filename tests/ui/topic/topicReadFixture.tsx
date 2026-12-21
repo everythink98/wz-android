@@ -1,3 +1,5 @@
+import { inactiveReading } from '../../helpers/reading';
+import { plansFor } from '../../helpers/readPlans';
 import { afterEach, beforeEach, expect, jest } from '@jest/globals';
 import { useMemo } from 'react';
 import { act, cleanup, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
@@ -70,6 +72,7 @@ export type ReplyRequest = Parameters<TestGetReplies>[0];
 
 export function createAliceReadingRuntime() {
   return createDiscourseReadingRuntime({
+    onVerificationRequired: () => undefined,
     queryClient: appQueryClient,
     scope: () => 'alice',
     send: async () => undefined
@@ -156,7 +159,7 @@ export function renderTopicController({
   getIdentityBarriers = () => [],
   getIdentityTrust,
   getSourceEnabled = () => true,
-  isSoleTopicRoute,
+  isSoleTopicRoute = () => true,
   getSessionEpochs = () => initialForumSessionEpochs,
   notify = jest.fn(),
   onRetryIdentityStatus = jest.fn(),
@@ -165,6 +168,7 @@ export function renderTopicController({
   onReplyLocationResolved = jest.fn(),
   readGateway,
   showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
+  requestYaohuoVerification = jest.fn(() => true),
   showYaohuoLogin = jest.fn<(message?: string) => void>(),
   location,
   getLocation = () => location,
@@ -189,6 +193,7 @@ export function renderTopicController({
   onReplyLocationResolved?: (location: TopicLocationTarget) => void;
   readGateway: TestReadGateway;
   showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification'];
+  requestYaohuoVerification?: Parameters<typeof useTopicController>[0]['requestYaohuoVerification'];
   showYaohuoLogin?: (message?: string) => void;
   location?: TopicLocationTarget;
   getLocation?: () => TopicLocationTarget | undefined;
@@ -201,21 +206,23 @@ export function renderTopicController({
     () => {
       const currentTopic = getTopicInput();
       const session = useTopicSessionController({ notify, topic: currentTopic });
-      const gateway = useMemo(
-        () =>
-          ({
-            ...readGateway,
-            getReadPlan:
-              readGateway.getReadPlan ??
-              createSessionReadPlan({
-                getIdentityBarriers,
-                getIdentityTrust,
-                getSessionEpochs,
-                getSourceEnabled
-              })
-          }) as ReadGateway,
-        [readGateway, getIdentityBarriers, getIdentityTrust, getSourceEnabled, getSessionEpochs]
-      );
+      const gateway = useMemo(() => {
+        const getReadPlan =
+          readGateway.getReadPlan ??
+          createSessionReadPlan({
+            getIdentityBarriers,
+            getIdentityTrust,
+            getSessionEpochs,
+            getSourceEnabled
+          });
+        return {
+          reading: inactiveReading(),
+          getTopicReading: async () => undefined,
+          ...readGateway,
+          getReadPlan,
+          getReadPlans: readGateway.getReadPlans ?? plansFor(getReadPlan)
+        } as ReadGateway;
+      }, [readGateway, getIdentityBarriers, getIdentityTrust, getSourceEnabled, getSessionEpochs]);
       const controller = useTopicController({
         entryPrefetch,
         routeKey,
@@ -223,7 +230,6 @@ export function renderTopicController({
         isSoleTopicRoute,
         appActive: getAppActive(),
         commitReaderData,
-        sessionEpochs: getSessionEpochs(),
         notify,
         onRetryIdentityStatus,
         onNodeSeekTopicVerificationRequired,
@@ -232,6 +238,7 @@ export function renderTopicController({
         readerData,
 
         showLinuxDoVerification,
+        requestYaohuoVerification,
         showYaohuoLogin,
         readGateway: gateway,
         location: getLocation(),

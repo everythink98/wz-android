@@ -2,7 +2,7 @@ import { preparedReply } from '../../../../tests/helpers/preparedReply';
 import { describe, expect, it } from 'vitest';
 import {
   buildReplyListItems,
-  buildVirtualizedReplyItems as buildVirtualizedReplyItemsFromPlan,
+  buildVirtualizedReplyItems,
   createReplyListProjector,
   getReplyKey,
   imagePreviewDescriptorsForReplies,
@@ -15,17 +15,17 @@ import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/top
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
-function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
+function preparedReplyRows(options: Parameters<typeof buildVirtualizedReplyItems>[0]) {
   const source = options.source;
-  if (!source) return buildVirtualizedReplyItemsFromPlan(options);
+  if (!source) return buildVirtualizedReplyItems(options);
   options.replies.forEach((reply) => preparedReply(reply, source));
   Object.entries(options.loadedQuotedReplies).forEach(([key, reply]) =>
     preparedReply(reply, key.split(':')[0] as Source)
   );
-  return buildVirtualizedReplyItemsFromPlan(options);
+  return buildVirtualizedReplyItems(options);
 }
 
-function unquotedReplyOptions(source: Source, topicId: string, replies: Reply[]) {
+function replyListOptions(source: Source, topicId: string, replies: Reply[]) {
   return {
     expandedQuotes: {},
     loadedQuotedReplies: {},
@@ -59,6 +59,40 @@ const listCases: [string, boolean, TopicReplyListItem[], boolean, TopicReplyList
   ['access notice', true, [replyItem], true, []]
 ];
 
+function nodeSeekReply(commentId: number, contentHtml: string, signatureHtml?: string) {
+  const input: Reply = { ...reply, commentId, contentHtml };
+  if (signatureHtml !== undefined) input.signatureHtml = signatureHtml;
+  return { input, items: preparedReplyRows(replyListOptions('nodeseek', String(commentId), [input])) };
+}
+
+function imageParagraph(count: number, prefix = '') {
+  const images = Array.from(
+    { length: count },
+    (_, index) => `<img src="https://img.example.com/${prefix}${index}.jpg">`
+  );
+  return `<p>${images.join('')}</p>`;
+}
+
+function expandedQuoteRows(markup: (label: string) => string, postNumber: number) {
+  const reference = { source: 'linuxdo' as const, topicId: 'quoted', postNumber };
+  const owner: Reply = {
+    ...reply,
+    commentId: 90,
+    contentHtml: markup('body'),
+    quotedPosts: [{ reference }],
+    signatureHtml: markup('signature')
+  };
+  const instanceKey = replyQuotedPostInstanceKey(getReplyKey(owner), reference);
+  return preparedReplyRows({
+    ...replyListOptions('linuxdo', 'owner', [owner]),
+    expandedQuotes: { [instanceKey]: true },
+    loadedQuotedReplies: {
+      [`linuxdo:quoted:${postNumber}`]: { ...reply, contentHtml: markup('quote'), floor: postNumber }
+    },
+    primedQuoteContentTokens: new Map([[instanceKey, 'unused']])
+  });
+}
+
 describe('topic reply list model', () => {
   it('indexes all body and signature images before filtering without materializing the reply rows', () => {
     const media = prepareReplyContent(
@@ -84,15 +118,7 @@ describe('topic reply list model', () => {
       'https://images.invalid/signature.webp'
     ]);
     expect(rowReads).toBe(0);
-    const items = buildVirtualizedReplyItemsFromPlan({
-      replies: [media],
-      source: 'linuxdo',
-      topicId: '42',
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      repliesByFloor: new Map()
-    });
+    const items = buildVirtualizedReplyItems(replyListOptions('linuxdo', '42', [media]));
     expect(items).toMatchObject([{ type: 'reply', networkMediaCount: 2, plannedRowCount: 2 }]);
     expect(rowReads).toBeGreaterThan(0);
   });
@@ -119,43 +145,15 @@ describe('topic reply list model', () => {
 
   it('rejects non-empty reply content without a gateway content plan', () => {
     const unprepared = { ...reply, preparedContent: undefined };
-    expect(() =>
-      buildVirtualizedReplyItemsFromPlan({
-        expandedQuotes: {},
-        loadedQuotedReplies: {},
-        loadingQuotedFloors: {},
-        replies: [unprepared],
-        repliesByFloor: new Map(),
-        source: 'nodeseek',
-        topicId: '42'
-      })
-    ).toThrow('论坛内容缺少匹配的预编译计划');
+    expect(() => buildVirtualizedReplyItems(replyListOptions('nodeseek', '42', [unprepared]))).toThrow(
+      '论坛内容缺少匹配的预编译计划'
+    );
   });
 
   it('preserves terminal rows in reply, signature, and expanded complete-quote consumers', () => {
     const report = (label: string) =>
       `<forum-terminal-report><forum-terminal-tab title="${label}"><div class="forum-terminal-code">${label} result</div></forum-terminal-tab></forum-terminal-report>`;
-    const reference = { source: 'linuxdo' as const, topicId: 'quoted', postNumber: 4 };
-    const owner: Reply = {
-      ...reply,
-      commentId: 90,
-      contentHtml: report('body'),
-      quotedPosts: [{ reference }],
-      signatureHtml: report('signature')
-    };
-    const instanceKey = replyQuotedPostInstanceKey(getReplyKey(owner), reference);
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: { [instanceKey]: true },
-      loadedQuotedReplies: {
-        'linuxdo:quoted:4': { ...reply, contentHtml: report('quote'), floor: 4 }
-      },
-      loadingQuotedFloors: {},
-      primedQuoteContentTokens: new Map([[instanceKey, 'unused']]),
-      replies: [owner],
-      repliesByFloor: new Map(),
-      source: 'linuxdo',
-      topicId: 'owner'
-    });
+    const items = expandedQuoteRows(report, 4);
     const types = (kind: 'replyContent' | 'replyQuoteContent' | 'replySignatureContent') =>
       items.flatMap((item) => (item.type === kind && 'content' in item ? [item.content.type] : []));
 
@@ -165,31 +163,22 @@ describe('topic reply list model', () => {
   });
 
   it('treats absent signature content as a neutral single-cell budget', () => {
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '42', [reply]));
+    const plain = { ...reply };
+    const items = preparedReplyRows(replyListOptions('nodeseek', '42', [plain]));
 
-    expect(items).toEqual([expect.objectContaining({ plannedRowCount: 1, reply, type: 'reply' })]);
+    expect(items).toEqual([expect.objectContaining({ plannedRowCount: 1, reply: plain, type: 'reply' })]);
   });
 
   it('promotes a poll-only reply into a parent-list content row', () => {
     const poll = { name: 'choice', options: [{ id: 'yes', label: 'Yes' }] };
-    const items = buildVirtualizedReplyItems(
-      unquotedReplyOptions('linuxdo', '42', [{ ...reply, contentHtml: '', polls: [poll] }])
-    );
+    const items = preparedReplyRows(replyListOptions('linuxdo', '42', [{ ...reply, contentHtml: '', polls: [poll] }]));
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replyEnd']);
     expect(items[1]).toMatchObject({ content: { poll, type: 'poll' }, type: 'replyContent' });
   });
 
   it('promotes a giant nested reply body into bounded parent-list rows', () => {
-    const imageReply: Reply = {
-      ...reply,
-      commentId: 863650,
-      contentHtml: `<p>${Array.from(
-        { length: 2000 },
-        (_, index) => `<img src="https://img.example.com/${index}.jpg">`
-      ).join('')}</p>`
-    };
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863650', [imageReply]));
+    const { items } = nodeSeekReply(863650, imageParagraph(2000));
 
     expect(items[0]?.type).toBe('replyStart');
     expect(topicListItemSpacing(items[0]!, items[1]!)).toBe(8);
@@ -214,16 +203,7 @@ describe('topic reply list model', () => {
   });
 
   it('never combines independently safe body and signature media into one oversized reply cell', () => {
-    const images = (prefix: string) =>
-      Array.from({ length: 4 }, (_, index) => `<img src="https://img.example.com/${prefix}-${index}.jpg">`).join('');
-    const mediaReply: Reply = {
-      ...reply,
-      commentId: 863652,
-      contentHtml: `<p>${images('body')}</p>`,
-      signatureHtml: `<p>${images('signature')}</p>`
-    };
-
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863652', [mediaReply]));
+    const { items } = nodeSeekReply(863652, imageParagraph(4, 'body-'), imageParagraph(4, 'signature-'));
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replySignatureContent', 'replyEnd']);
     expect(items.find((item) => item.type === 'replyContent')?.content).toMatchObject({
@@ -236,14 +216,11 @@ describe('topic reply list model', () => {
   });
 
   it('keeps a cheap body and short signature on the ordinary single-cell path', () => {
-    const cheapReply: Reply = {
-      ...reply,
-      commentId: 863653,
-      contentHtml: '<p>body <img src="https://img.example.com/body.jpg"></p>',
-      signatureHtml: '<p>short signature</p>'
-    };
-
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863653', [cheapReply]));
+    const { items, input: cheapReply } = nodeSeekReply(
+      863653,
+      '<p>body <img src="https://img.example.com/body.jpg"></p>',
+      '<p>short signature</p>'
+    );
 
     expect(items).toEqual([
       expect.objectContaining({ networkMediaCount: 1, plannedRowCount: 2, reply: cheapReply, type: 'reply' })
@@ -253,8 +230,8 @@ describe('topic reply list model', () => {
   it('keeps a short reply with inline emoji in one list item while counting each image request', () => {
     const emoji = '<img class="emoji" src="https://img.example.com/joy.png" alt=":joy:" width="20" height="20">';
     const contentHtml = `<p>正文${emoji.repeat(5)}</p>`;
-    const items = buildVirtualizedReplyItems(
-      unquotedReplyOptions('nodeseek', '42', [{ ...reply, contentHtml, signatureHtml: `<p>签名${emoji}</p>` }])
+    const items = preparedReplyRows(
+      replyListOptions('nodeseek', '42', [{ ...reply, contentHtml, signatureHtml: `<p>签名${emoji}</p>` }])
     );
 
     expect(items.map((item) => item.type)).toEqual(['reply']);
@@ -273,77 +250,31 @@ describe('topic reply list model', () => {
       signature: `<p data-note="${'s'.repeat(9_000)}">signature</p>`
     }
   ])('applies the combined $label budget before using one reply cell', ({ body, signature }) => {
-    const combinedReply: Reply = {
-      ...reply,
-      commentId: 863654,
-      contentHtml: body,
-      signatureHtml: signature
-    };
-
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863654', [combinedReply]));
+    const { items } = nodeSeekReply(863654, body, signature);
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replySignatureContent', 'replyEnd']);
   });
 
   it('combines sibling-region depth by maximum instead of summing independent trees', () => {
     const nested = (label: string) => `${'<span>'.repeat(38)}${label}${'</span>'.repeat(38)}`;
-    const deepReply: Reply = {
-      ...reply,
-      commentId: 863655,
-      contentHtml: nested('body'),
-      signatureHtml: nested('signature')
-    };
-
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863655', [deepReply]));
+    const { items, input: deepReply } = nodeSeekReply(863655, nested('body'), nested('signature'));
 
     expect(items).toEqual([expect.objectContaining({ reply: deepReply, type: 'reply' })]);
   });
 
   it('propagates planner groups through split reply body, signature, and quote rows', () => {
     const oversizedDetails = (prefix: string) =>
-      `<details><summary>${prefix}</summary><p>${Array.from(
-        { length: 9 },
-        (_, index) => `<img src="https://img.example.com/${prefix}-${index}.jpg">`
-      ).join('')}</p></details>`;
-    const reference = { source: 'linuxdo' as const, topicId: 'quoted', postNumber: 2 };
-    const owner: Reply = {
-      ...reply,
-      commentId: 90,
-      contentHtml: oversizedDetails('body'),
-      quotedPosts: [{ reference }],
-      signatureHtml: oversizedDetails('signature')
-    };
-    const instanceKey = replyQuotedPostInstanceKey(getReplyKey(owner), reference);
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: { [instanceKey]: true },
-      loadedQuotedReplies: {
-        'linuxdo:quoted:2': { ...reply, contentHtml: oversizedDetails('quote'), floor: 2 }
-      },
-      loadingQuotedFloors: {},
-      primedQuoteContentTokens: new Map([[instanceKey, 'unused']]),
-      replies: [owner],
-      repliesByFloor: new Map(),
-      source: 'linuxdo',
-      topicId: 'owner'
-    });
+      `<details><summary>${prefix}</summary>${imageParagraph(9, prefix + '-')}</details>`;
+    const items = expandedQuoteRows(oversizedDetails, 2);
 
-    const body = items.filter(
-      (item): item is Extract<TopicReplyListItem, { type: 'replyContent' }> => item.type === 'replyContent'
-    );
+    const body = items.filter((item) => item.type === 'replyContent');
     const signature = items.filter((item) => item.type === 'replySignatureContent');
-    const quote = items.filter(
-      (item): item is Extract<TopicReplyListItem, { type: 'replyQuoteContent' }> => item.type === 'replyQuoteContent'
-    );
+    const quote = items.filter((item) => item.type === 'replyQuoteContent');
 
-    expect(body).toHaveLength(4);
-    expect(body.map((item) => item.content.type)).toEqual(['disclosureHeader', 'richText', 'richText', 'richText']);
-    expect(signature).toHaveLength(4);
-    expect(signature.map((item) => item.content.type)).toEqual([
-      'disclosureHeader',
-      'richText',
-      'richText',
-      'richText'
-    ]);
+    for (const rows of [body, signature]) {
+      expect(rows).toHaveLength(4);
+      expect(rows.map((item) => item.content.type)).toEqual(['disclosureHeader', 'richText', 'richText', 'richText']);
+    }
     expect(quote.map((item) => item.content.type)).toEqual(['disclosureHeader', 'richText']);
     [body, signature, quote].forEach((contentRows) => {
       expect(contentRows[0]?.content.semanticId).toBe('node-0');
@@ -369,32 +300,21 @@ describe('topic reply list model', () => {
       signatureHtml: `<p data-oversized="${'x'.repeat(20_000)}">safe signature</p>`
     }
   ])('renders planner output when an oversized $label attribute is rewritten', ({ contentHtml, signatureHtml }) => {
-    const unsafeReply: Reply = {
-      ...reply,
-      commentId: 863651,
-      contentHtml,
-      signatureHtml
-    };
-
-    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863651', [unsafeReply]));
+    const { items } = nodeSeekReply(863651, contentHtml, signatureHtml);
 
     expect(items).toHaveLength(1);
     const rendered = items[0];
     expect(rendered).toMatchObject({ networkMediaCount: 0, plannedRowCount: 2, type: 'reply' });
     if (rendered?.type !== 'reply') throw new Error('Expected a coalesced reply item.');
     expect(rendered.bodyContent).toMatchObject({ type: 'richText', networkMediaCount: 0 });
-    expect(rendered.bodyContent && 'html' in rendered.bodyContent ? rendered.bodyContent.html : '').toContain(
-      'safe reply body'
-    );
-    expect(rendered.bodyContent && 'html' in rendered.bodyContent ? rendered.bodyContent.html : '').toContain(
-      'class="forum-reply-content"'
-    );
-    expect(
-      rendered.signatureContent && 'html' in rendered.signatureContent ? rendered.signatureContent.html : ''
-    ).toContain('safe signature');
-    expect(
-      rendered.signatureContent && 'html' in rendered.signatureContent ? rendered.signatureContent.html : ''
-    ).toContain('class="forum-reply-content"');
+    for (const [content, expected] of [
+      [rendered.bodyContent, 'safe reply body'],
+      [rendered.signatureContent, 'safe signature']
+    ] as const) {
+      const html = content && 'html' in content ? content.html : '';
+      expect(html).toContain(expected);
+      expect(html).toContain('class="forum-reply-content"');
+    }
   });
 
   it('keeps replies with the same display floor as distinct list items', () => {
@@ -462,14 +382,11 @@ describe('topic reply list model', () => {
     const localOpening = topicOpeningPostAsReply(topic);
     const loadedOpening = topicOpeningPostAsReply(topic);
     const instanceKey = replyQuotedPostInstanceKey(getReplyKey(quotingReply), reference);
-    const items = buildVirtualizedReplyItems({
+    const items = preparedReplyRows({
+      ...replyListOptions('linuxdo', topic.id, [quotingReply]),
       expandedQuotes: { [instanceKey]: true },
       loadedQuotedReplies: { 'linuxdo:42:1': loadedOpening },
-      loadingQuotedFloors: {},
-      replies: [quotingReply],
-      repliesByFloor: new Map([[1, localOpening]]),
-      source: 'linuxdo',
-      topicId: topic.id
+      repliesByFloor: new Map([[1, localOpening]])
     });
 
     expect(localOpening.preparedContent).toBeUndefined();
@@ -485,14 +402,11 @@ describe('topic reply list model', () => {
       reference
     });
 
-    const afterSessionChange = buildVirtualizedReplyItems({
+    const afterSessionChange = preparedReplyRows({
+      ...replyListOptions('linuxdo', topic.id, [quotingReply]),
       expandedQuotes: { [instanceKey]: true },
-      loadedQuotedReplies: {},
       loadingQuotedFloors: { [instanceKey]: true },
-      replies: [quotingReply],
-      repliesByFloor: new Map([[1, localOpening]]),
-      source: 'linuxdo',
-      topicId: topic.id
+      repliesByFloor: new Map([[1, localOpening]])
     });
     expect(afterSessionChange.find((item) => item.type === 'replyQuoteSummary')).toMatchObject({
       expanded: true,
@@ -517,13 +431,8 @@ describe('topic reply list model', () => {
       quotedPosts: parsed.quotedPosts
     };
     const options = {
-      replies: [quoting],
-      repliesByFloor: new Map<number, Reply>(),
-      source: 'linuxdo' as const,
-      topicId: '80',
-      loadedQuotedReplies: { 'linuxdo:80:5': preparedReply({ ...reply, floor: 5 }, 'linuxdo') },
-      expandedQuotes: {},
-      loadingQuotedFloors: {}
+      ...replyListOptions('linuxdo', '80', [quoting]),
+      loadedQuotedReplies: { 'linuxdo:80:5': preparedReply({ ...reply, floor: 5 }, 'linuxdo') }
     };
     const projectRows = createReplyListProjector();
     const rows = projectRows(options);
@@ -568,18 +477,12 @@ describe('topic reply list model', () => {
       floor: 2
     };
     const common = {
-      loadedQuotedReplies: { 'linuxdo:200:2': quotedReply },
-      loadingQuotedFloors: {},
-      replies: [quotingReply],
-      repliesByFloor: new Map<number, Reply>(),
-      source: 'linuxdo' as const,
-      topicId: '300'
+      ...replyListOptions('linuxdo', '300', [quotingReply]),
+      loadedQuotedReplies: { 'linuxdo:200:2': quotedReply }
     };
     const secondInstanceKey = replyQuotedPostInstanceKey(getReplyKey(quotingReply), secondReference);
-    const expanded = buildVirtualizedReplyItems({
-      ...common,
-      expandedQuotes: { [secondInstanceKey]: true }
-    });
+    const expandSecond = () => preparedReplyRows({ ...common, expandedQuotes: { [secondInstanceKey]: true } });
+    const expanded = expandSecond();
 
     expect(expanded.map((item) => item.type)).toEqual([
       'replyStart',
@@ -595,7 +498,7 @@ describe('topic reply list model', () => {
       8, 12, 0, 0, 8
     ]);
 
-    const collapsed = buildVirtualizedReplyItems({ ...common, expandedQuotes: {} });
+    const collapsed = preparedReplyRows({ ...common, expandedQuotes: {} });
     expect(collapsed.map((item) => item.type)).toEqual([
       'replyStart',
       'replyQuoteSummary',
@@ -606,10 +509,7 @@ describe('topic reply list model', () => {
     expect(collapsed[1].key).toBe(expanded[1].key);
     expect(collapsed[2].key).toBe(expanded[2].key);
 
-    const expandedAgain = buildVirtualizedReplyItems({
-      ...common,
-      expandedQuotes: { [secondInstanceKey]: true }
-    });
+    const expandedAgain = expandSecond();
     expect(expandedAgain.find((item) => item.type === 'replyQuoteContent')?.content).toBe(content?.content);
   });
 
@@ -618,14 +518,10 @@ describe('topic reply list model', () => {
     const first: Reply = { ...reply, commentId: 101, floor: 68, quotedPosts: [{ reference }] };
     const second: Reply = { ...reply, commentId: 202, floor: 68, quotedPosts: [{ reference }] };
     const firstInstanceKey = replyQuotedPostInstanceKey(getReplyKey(first), reference);
-    const items = buildVirtualizedReplyItems({
+    const items = preparedReplyRows({
+      ...replyListOptions('linuxdo', '300', [first, second]),
       expandedQuotes: { [firstInstanceKey]: true },
-      loadedQuotedReplies: { 'linuxdo:200:2': { ...reply, floor: 2 } },
-      loadingQuotedFloors: {},
-      replies: [first, second],
-      repliesByFloor: new Map<number, Reply>(),
-      source: 'linuxdo',
-      topicId: '300'
+      loadedQuotedReplies: { 'linuxdo:200:2': { ...reply, floor: 2 } }
     });
     const summaries = items.filter((item) => item.type === 'replyQuoteSummary');
 
@@ -649,15 +545,11 @@ describe('topic reply list model', () => {
     const firstInstanceKey = replyQuotedPostInstanceKey(getReplyKey(first), reference);
     const secondInstanceKey = replyQuotedPostInstanceKey(getReplyKey(second), reference);
     const common = {
+      ...replyListOptions('linuxdo', '2685882', [first, second]),
       expandedQuotes: { [firstInstanceKey]: true, [secondInstanceKey]: true },
-      loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply },
-      loadingQuotedFloors: {},
-      replies: [first, second],
-      repliesByFloor: new Map<number, Reply>(),
-      source: 'linuxdo' as const,
-      topicId: '2685882'
+      loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply }
     };
-    const cold = buildVirtualizedReplyItems({
+    const cold = preparedReplyRows({
       ...common,
       primedQuoteContentTokens: new Map<string, string>()
     });
@@ -670,7 +562,7 @@ describe('topic reply list model', () => {
     const contentToken = coldRows[0]?.contentToken;
     expect(contentToken).toBeTruthy();
 
-    const primed = buildVirtualizedReplyItems({
+    const primed = preparedReplyRows({
       ...common,
       primedQuoteContentTokens: new Map([[firstInstanceKey, contentToken!]])
     });
@@ -685,7 +577,7 @@ describe('topic reply list model', () => {
     );
     expect(secondRows).toHaveLength(2);
 
-    const changed = buildVirtualizedReplyItems({
+    const changed = preparedReplyRows({
       ...common,
       loadedQuotedReplies: {
         'linuxdo:342888:1': { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>changed</p>` }

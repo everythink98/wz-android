@@ -14,7 +14,7 @@ import {
 } from '@/domain/reader/readerData';
 import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
 import type { Topic, UserDetails } from '@/domain/forum/models';
-import type { ReaderCollection, ReaderCommand } from '@/domain/reader/readerRecordState';
+import type { ReaderCollection, ReaderSettingsUpdate, ReaderCommand } from '@/domain/reader/readerRecordState';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import { forumAccessRequirementText } from '@/domain/forum/presentation';
 import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
@@ -111,10 +111,22 @@ const seed = (data: ReaderData) => {
   harness.legacy.set('reader-data', JSON.stringify(data));
   harness.legacy.set('reader-settings', JSON.stringify(data.settings));
 };
+const readBackgroundSettings = (store: typeof import('./readerDataStore')) =>
+  store.withReaderSettings((read) => read());
 const reopen = async () => {
   vi.resetModules();
   return import('./readerDataStore');
 };
+async function openLoadedStore() {
+  const store = await reopen();
+  await store.loadReaderState();
+  return store;
+}
+
+async function exportedData(store: typeof import('./readerDataStore')): Promise<ReaderData> {
+  return JSON.parse(await store.exportReaderDataBackup());
+}
+
 function withReaderDatabase<T>(run: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
   try {
@@ -177,41 +189,29 @@ async function seedPrivateRecord(data = createEmptyReaderData()) {
 }
 
 it('keeps source edits scoped to their named sites after a previous settings transaction rolls back', async () => {
-  const store = await reopen();
-  await store.loadReaderState();
+  const store = await openLoadedStore();
   harness.fail.push('UPDATE reader_meta');
+  const update = (patch: ReaderSettingsUpdate) => store.commitReaderCommand({ type: 'settings', patch });
   const results = await Promise.allSettled([
-    store.commitReaderCommand({
-      type: 'settings',
-      patch: { kind: 'set-source-enabled', source: 'v2ex', enabled: false }
+    update({ kind: 'set-source-enabled', source: 'v2ex', enabled: false }),
+    update({ kind: 'set-source-enabled', source: 'linuxdo', enabled: false }),
+    update({ kind: 'move-source', source: 'linuxdo', offset: -1 }),
+    update({
+      kind: 'drop-source',
+      source: 'v2ex',
+      target: 'yaohuo',
+      fromOrder: ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo']
     }),
-    store.commitReaderCommand({
-      type: 'settings',
-      patch: { kind: 'set-source-enabled', source: 'linuxdo', enabled: false }
-    }),
-    store.commitReaderCommand({ type: 'settings', patch: { kind: 'move-source', source: 'linuxdo', offset: -1 } }),
-    store.commitReaderCommand({
-      type: 'settings',
-      patch: {
-        kind: 'drop-source',
-        source: 'v2ex',
-        target: 'yaohuo',
-        fromOrder: ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo']
-      }
-    }),
-    store.commitReaderCommand({
-      type: 'settings',
-      patch: {
-        kind: 'drop-source',
-        source: 'v2ex',
-        target: 'nodeseek',
-        fromOrder: ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo']
-      }
+    update({
+      kind: 'drop-source',
+      source: 'v2ex',
+      target: 'nodeseek',
+      fromOrder: ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo']
     })
   ]);
 
   expect(results.map(({ status }) => status)).toEqual(['rejected', 'fulfilled', 'fulfilled', 'fulfilled', 'fulfilled']);
-  expect((await (await reopen()).loadReaderSettings()).contentSources).toEqual([
+  expect((await readBackgroundSettings(await reopen())).contentSources).toEqual([
     { source: 'linuxdo', enabled: false },
     { source: 'nodeseek', enabled: true },
     { source: 'yaohuo', enabled: true },
@@ -270,8 +270,7 @@ describe('reader data storage authority', () => {
         lastReplyAt: '',
         replyCount: 0
       };
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       await store.commitReaderCommand({ type: 'visit', topic: untimed, at });
       await store.commitReaderCommand({ type: 'favorite', topic: untimed, enabled: true, at });
       await store.commitReaderCommand({ type: 'follow', user: { ...profile, topics: [untimed] }, enabled: true, at });
@@ -300,8 +299,7 @@ describe('reader data storage authority', () => {
   );
 
   it('distinguishes missing, zero and known reply baselines without inferring a floor from a count', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     expect(await store.readHistoryReplyBaseline(topicKey(topic))).toBeUndefined();
     await store.commitReaderCommand({ type: 'visit', topic: { ...topic, replyCount: 0 }, at });
     expect(await store.readHistoryReplyBaseline(topicKey(topic))).toEqual({ replyCount: 0 });
@@ -385,7 +383,7 @@ describe('reader data storage authority', () => {
     const loadingFailed = vi.fn();
     const settingsLoaded = vi.fn();
     const loading = store.loadReaderState().catch(loadingFailed);
-    const queued = store.loadReaderSettings().then(settingsLoaded);
+    const queued = readBackgroundSettings(store).then(settingsLoaded);
     try {
       await vi.advanceTimersByTimeAsync(3_000);
       expect(loadingFailed).toHaveBeenCalledWith(expect.objectContaining({ message: '旧资料存储读取超时' }));
@@ -481,8 +479,7 @@ describe('reader data storage authority', () => {
       const local = createEmptyReaderData();
       local.deletedRecords[collection][topicKey(topic)] = '2026-06-02T00:00:00Z';
       seed(local);
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       const incoming = createEmptyReaderData();
       if (collection === 'followedUsers')
         incoming.followedUsers[topicKey(topic)] = {
@@ -500,17 +497,15 @@ describe('reader data storage authority', () => {
         incoming.deletedRecords[collection][`nodeseek:other-${index}`] = '2026-07-01T00:00:00Z';
       }
       await store.importReaderDataBackup(JSON.stringify(incoming));
-      const restored = await reopen();
-      await restored.loadReaderState();
-      const backup = JSON.parse(await restored.exportReaderDataBackup()) as ReaderData;
+      const restored = await openLoadedStore();
+      const backup = await exportedData(restored);
       expect(backup[collection][topicKey(topic)]).toBeUndefined();
       expect(Object.keys(backup.deletedRecords[collection])).toHaveLength(1000);
     }
   );
 
   it('keeps only canonical summaries through favorite, follow, delete and refavorite commands', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const item = {
       ...topic,
       contentHtml: '<p>not stored</p>',
@@ -531,7 +526,7 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand({ type: 'favorite', topic: item, enabled: true, at });
     await store.commitReaderCommand({ type: 'follow', user, enabled: true, at });
     await store.commitReaderCommand({ type: 'visit', topic: item, at });
-    const first = JSON.parse(await store.exportReaderDataBackup());
+    const first = await exportedData(store);
     expect(first.favorites['nodeseek:1'].topic).not.toHaveProperty('contentHtml');
     expect(first.favorites['nodeseek:1'].topic.accessRequirement).toEqual(item.accessRequirement);
     expect(first.favorites['nodeseek:1'].topic.authorLevelLabel).toBe('Lv2');
@@ -545,15 +540,29 @@ describe('reader data storage authority', () => {
     const later = '2026-09-11T00:00:00.000Z';
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: false, at: later });
     await store.commitReaderCommand({ type: 'follow', user, enabled: false, at: later });
-    const deleted = JSON.parse(await store.exportReaderDataBackup());
+    const deleted = await exportedData(store);
     expect(deleted.deletedRecords.favorites['nodeseek:1']).toBe(later);
     expect(deleted.deletedRecords.followedUsers['linuxdo:alice']).toBe(later);
     expect(deleted.followedUsers).toEqual({});
     const newest = '2026-09-12T00:00:00.000Z';
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: true, at: newest });
-    const restored = JSON.parse(await store.exportReaderDataBackup());
+    const restored = await exportedData(store);
     expect(restored.favorites['nodeseek:1'].savedAt).toBe(newest);
     expect(restored.deletedRecords.favorites['nodeseek:1']).toBeUndefined();
+  });
+
+  it('keeps unconfirmed history when a queued deletion rolls back before clear (LIBRARY-03)', async () => {
+    const data = createEmptyReaderData();
+    data.history['nodeseek:1'] = { topic, savedAt: at };
+    data.history['nodeseek:2'] = { topic: createTestTopic('nodeseek', '2', {}), savedAt: at };
+    seed(data);
+    const store = await openLoadedStore();
+    harness.fail = ['INSERT INTO reader_deleted'];
+    const remove = store.commitReaderCommand({ type: 'delete', collection: 'history', keys: ['nodeseek:1'], at });
+    const clear = store.commitReaderCommand({ type: 'clear-history', confirmedHistory: { 'nodeseek:2': true }, at });
+    await expect(remove).rejects.toThrow('injected');
+    await expect(clear).rejects.toThrow('历史记录已变化');
+    expect(await exportedData(await reopen())).toEqual(data);
   });
 
   it('caps new history at the canonical limit and serializes import then clear without restoring deleted entries', async () => {
@@ -564,15 +573,18 @@ describe('reader data storage authority', () => {
         savedAt: new Date(Date.UTC(2020, 0, 1, 0, index)).toISOString()
       };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'visit', topic: { ...topic, id: 'newest' }, at });
-    const saved = JSON.parse(await store.exportReaderDataBackup());
+    const saved = await exportedData(store);
     expect(Object.keys(saved.history)).toHaveLength(MAX_HISTORY_RECORDS);
     expect(saved.history['nodeseek:0']).toBeUndefined();
     expect(saved.history['nodeseek:newest'].visitCount).toBe(1);
     const imported = store.importReaderDataBackup(JSON.stringify(saved));
-    const cleared = store.commitReaderCommand({ type: 'clear-history', at: '2026-09-13T00:00:00.000Z' });
+    const cleared = store.commitReaderCommand({
+      type: 'clear-history',
+      confirmedHistory: saved.history,
+      at: '2026-09-13T00:00:00.000Z'
+    });
     await Promise.all([imported, cleared]);
     expect((await store.loadReaderState()).counts.history).toBe(0);
   });
@@ -589,19 +601,18 @@ describe('reader data storage authority', () => {
       savedAt: at
     };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const db = harness.connections[0]!;
     const changes = () => Number(db.prepare('SELECT total_changes() AS n').get()!.n);
     const before = changes();
     harness.queries = [];
-    const change = await store.commitReaderCommand({ type: 'clear-history', at });
+    const change = await store.commitReaderCommand({ type: 'clear-history', confirmedHistory: data.history, at });
     const work = harness.queries.length;
     const writes = changes() - before;
     expect(change.membership).toHaveLength(MAX_HISTORY_RECORDS);
     expect(change.counts).toEqual({ history: 0 });
     const reopened = await reopen();
-    const saved: ReaderData = JSON.parse(await reopened.exportReaderDataBackup());
+    const saved = await exportedData(reopened);
     expect(saved.history).toEqual({});
     expect(saved.favorites).toEqual(data.favorites);
     const expectedKeys = Object.keys(data.history).sort().slice(0, MAX_DELETED_RECORDS);
@@ -630,15 +641,16 @@ describe('reader data storage authority', () => {
       const existing = keys.at(-1)!;
       data.deletedRecords.history = { 'v2ex:old': older, 'v2ex:recent': newer, [existing]: older, 'linuxdo:tie': at };
       seed(data);
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       harness.queries = [];
       const change = await store.commitReaderCommand(
-        type === 'delete' ? { type, collection: 'history', keys: ['missing', ...keys, keys[0]!], at } : { type, at }
+        type === 'delete'
+          ? { type, collection: 'history', keys: ['missing', ...keys, keys[0]!], at }
+          : { type, confirmedHistory: data.history, at }
       );
       expect(harness.queries.length).toBeLessThanOrEqual(30);
       expect(change.membership.map(({ key }) => key)).toEqual(keys);
-      const saved: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+      const saved = await exportedData(await reopen());
       const markers = saved.deletedRecords.history;
       expect(Object.keys(markers)).toEqual([
         'v2ex:recent',
@@ -664,18 +676,17 @@ describe('reader data storage authority', () => {
     data.deletedRecords.history['nodeseek:1'] = '2026-09-09T00:00:00.000Z';
     data.deletedRecords.history['nodeseek:2'] = at;
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const keys = ['nodeseek:missing', 'nodeseek:2', ...Object.keys(data.history).reverse(), 'nodeseek:2'];
     harness.fail = ['INSERT INTO reader_deleted'];
     await expect(store.commitReaderCommand({ type: 'delete', collection: 'history', keys, at })).rejects.toThrow(
       'injected'
     );
-    expect(JSON.parse(await (await reopen()).exportReaderDataBackup())).toEqual(data);
+    expect(await exportedData(await reopen())).toEqual(data);
     const current = await reopen();
     const change = await current.commitReaderCommand({ type: 'delete', collection: 'history', keys, at });
     expect(change.membership).toHaveLength(103);
-    const saved: ReaderData = JSON.parse(await current.exportReaderDataBackup());
+    const saved = await exportedData(current);
     expect(saved.history).toEqual({});
     expect(saved.deletedRecords.history).toEqual(Object.fromEntries(Object.keys(data.history).map((key) => [key, at])));
     expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(
@@ -683,8 +694,7 @@ describe('reader data storage authority', () => {
     );
   });
   it('completes a visited topic summary without changing its visit count or exporting account reading fields', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const item = { ...topic, source: 'linuxdo' as const };
     await store.commitReaderCommand({ type: 'visit', topic: item, at });
     await store.commitReaderCommand({
@@ -696,14 +706,13 @@ describe('reader data storage authority', () => {
         reading: { topicId: item.id, lastReadPostNumber: 8, highestPostNumber: 10 }
       }
     });
-    const saved = JSON.parse(await store.exportReaderDataBackup()).history['linuxdo:1'];
+    const saved = (await exportedData(store)).history['linuxdo:1'];
     expect(saved).toMatchObject({ savedAt: at, visitCount: 1, topic: { title: 'loaded', replyCount: 9 } });
     expect(saved.topic).not.toHaveProperty('reading');
   });
 
   it('counts an offline link visit without replacing known history or favorite details', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const known = { ...topic, source: 'linuxdo' as const, url: 'https://linux.do/t/1' };
     const placeholder = parseForumTopicLink(known.url)!;
     await store.commitReaderCommand({ type: 'favorite', topic: known, at, enabled: true });
@@ -712,7 +721,7 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand(visit);
     await store.commitReaderCommand(visit);
     await store.commitReaderCommand({ type: 'topic-summary', topic: placeholder });
-    const snapshot: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const snapshot = await exportedData(store);
     expect(snapshot.favorites['linuxdo:1']).toEqual({ topic: known, savedAt: at });
     expect(snapshot.history['linuxdo:1']).toEqual({ topic: known, savedAt: later, visitCount: 2 });
 
@@ -721,11 +730,11 @@ describe('reader data storage authority', () => {
     const favorite = { ...known, id: fresh.id, url: fresh.url, title: 'Saved from feed' };
     await store.commitReaderCommand({ type: 'favorite', topic: favorite, at, enabled: true });
     await store.commitReaderCommand({ ...visit, topic: fresh });
-    const revisited: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const revisited = await exportedData(store);
     expect(revisited.history['linuxdo:2']).toMatchObject({ topic: favorite, visitCount: 2 });
     expect(revisited.favorites['linuxdo:2']).toEqual({ topic: favorite, savedAt: at });
     await store.commitReaderCommand({ type: 'topic-summary', topic: { ...known, id: '2', title: 'Loaded' } });
-    const updated: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const updated = await exportedData(store);
     expect(updated.history['linuxdo:2']).toMatchObject({ topic: { title: 'Loaded' }, visitCount: 2, savedAt: later });
   });
 
@@ -741,7 +750,7 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand({ type: 'visit', topic: known, at });
     const sparse = { ...topic, title: 'Updated title', createdAt: '', replyCount: undefined, viewCount: 0 };
     await store.commitReaderCommand({ type: 'favorite', topic: sparse, enabled: true, at });
-    const backup: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    const backup = await exportedData(await reopen());
     expect(backup.favorites[topicKey(topic)].topic).toMatchObject({
       title: 'Updated title',
       createdAt: known.createdAt,
@@ -753,8 +762,7 @@ describe('reader data storage authority', () => {
   });
 
   it('discards unusable access labels on import and when reading existing records', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const labelValues = [{ text: 'Lv2' }, ['Lv2'], true, '   ', 'x'.repeat(33)];
     const records = Object.fromEntries(
       labelValues.map((label, index) => {
@@ -764,7 +772,7 @@ describe('reader data storage authority', () => {
     );
     const imported = await store.importReaderDataBackup(JSON.stringify({ version: 2, favorites: records }));
     expect(imported.counts.favorites).toBe(labelValues.length);
-    const exported: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const exported = await exportedData(store);
     for (const record of Object.values(exported.favorites)) expect(record.topic.accessRequirement).toBeUndefined();
 
     for (const [key, record] of Object.entries(records)) replaceStoredRecord(key, 'favorites', JSON.stringify(record));
@@ -779,23 +787,15 @@ describe('reader data storage authority', () => {
       })
     );
     const restarted = await reopen();
-    const page = await restarted.queryReaderPage({
-      collection: 'favorites',
-      sources: ['nodeseek'],
-      source: 'all',
-      category: 'all'
-    });
+    const pageFor = (collection: ReaderCollection) =>
+      restarted.queryReaderPage({ collection, sources: ['nodeseek'], source: 'all', category: 'all' });
+    const page = await pageFor('favorites');
     expect(page.records).toHaveLength(labelValues.length);
     for (const row of page.records) {
       if (!('topic' in row)) throw new Error('Expected a favorite');
       expect(forumAccessRequirementText(row.topic.accessRequirement)).toBe('');
     }
-    const followed = await restarted.queryReaderPage({
-      collection: 'followedUsers',
-      sources: ['nodeseek'],
-      source: 'all',
-      category: 'all'
-    });
+    const followed = await pageFor('followedUsers');
     const row = followed.records[0];
     if (!row || !('user' in row)) throw new Error('Expected a followed user');
     expect(row.user.topics).toHaveLength(labelValues.length);
@@ -817,10 +817,10 @@ describe('reader data storage authority', () => {
     replaceStoredRecord(key, 'history', { topic, savedAt: later, visitCount: Number.MAX_SAFE_INTEGER + 1 });
     const restarted = await reopen();
     expect((await restarted.queryReaderPage(request)).records).toMatchObject([expected]);
-    expect(JSON.parse(await restarted.exportReaderDataBackup()).history[key]).toMatchObject(expected);
+    expect((await exportedData(restarted)).history[key]).toMatchObject(expected);
     await restarted.importReaderDataBackup(backup);
     await restarted.commitReaderCommand({ type: 'visit', topic, at: later });
-    expect(JSON.parse(await restarted.exportReaderDataBackup()).history[key]).toMatchObject(expected);
+    expect((await exportedData(restarted)).history[key]).toMatchObject(expected);
     replaceStoredRecord(key, 'history', { topic, savedAt: later, visitCount: Number.MAX_SAFE_INTEGER + 3 });
     await expect(restarted.exportReaderDataBackup()).rejects.toThrow('本机主题记录无法完整迁移');
   });
@@ -847,7 +847,7 @@ describe('reader data storage authority', () => {
       savedAt: later
     };
     await (await reopen()).importReaderDataBackup(JSON.stringify(incoming), recovery);
-    const backup: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    const backup = await exportedData(await reopen());
     expect(backup.history[topicKey(topic)]).toMatchObject({
       savedAt: later,
       visitCount: 2,
@@ -878,12 +878,12 @@ describe('reader data storage authority', () => {
       const restarted = await reopen();
       const later = '2026-10-01T00:00:00.000Z';
       await restarted.commitReaderCommand({ type: 'visit', topic: stub, at: later });
-      const before: ReaderData = JSON.parse(await restarted.exportReaderDataBackup());
+      const before = await exportedData(restarted);
       expect(before.history[`${source}:1`]).toMatchObject({ visitCount: 2, savedAt: later, topic: { createdAt: '' } });
 
       const opening = { ...topic, source, url, title: 'Old topic loaded' };
       await restarted.commitReaderCommand({ type: 'topic-summary', topic: opening });
-      const after: ReaderData = JSON.parse(await restarted.exportReaderDataBackup());
+      const after = await exportedData(restarted);
       expect(after.history[`${source}:1`]).toMatchObject({
         visitCount: 2,
         savedAt: later,
@@ -896,13 +896,12 @@ describe('reader data storage authority', () => {
     const data = createEmptyReaderData();
     for (let i = 0; i < 1002; i++) data.deletedRecords.history[`nodeseek:${i}`] = at;
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     harness.queries = [];
     await store.commitReaderCommand({ type: 'delete', collection: 'history', keys: ['nodeseek:absent'], at });
-    await store.commitReaderCommand({ type: 'clear-history', at });
+    await store.commitReaderCommand({ type: 'clear-history', confirmedHistory: data.history, at });
     expect(harness.queries.some((sql) => /^(INSERT|UPDATE|DELETE)/.test(sql))).toBe(false);
-    expect(JSON.parse(await store.exportReaderDataBackup())).toEqual(data);
+    expect(await exportedData(store)).toEqual(data);
   });
 
   it.each(['2026-05-18T11:34:13.000Z', ''])(
@@ -918,7 +917,7 @@ describe('reader data storage authority', () => {
       const store = await reopen();
       const state = await store.loadReaderState();
       expect(state.history).toEqual({ 'nodeseek:1': true });
-      expect(JSON.parse(await store.exportReaderDataBackup())).toEqual(data);
+      expect(await exportedData(store)).toEqual(data);
       expect([...harness.legacy.keys()]).toEqual(['session-marker']);
       const storage = (await import('@react-native-async-storage/async-storage')).default;
       vi.mocked(storage.getItem).mockClear();
@@ -947,19 +946,22 @@ describe('reader data storage authority', () => {
       changeStoredValue('UPDATE reader_meta SET settings=? WHERE id=1', value);
 
       const restarted = await reopen();
-      await expect(restarted.loadReaderSettings()).rejects.toThrow('本机资料设置格式无效');
+      await expect(readBackgroundSettings(restarted)).rejects.toThrow('本机资料设置格式无效');
       await expect(restarted.loadReaderState()).rejects.toThrow('本机资料设置格式无效');
       expect(inspect('SELECT settings FROM reader_meta')).toEqual({ settings: value });
     }
   );
 
-  it('restores omitted fields from the reader defaults for an older SQLite settings object', async () => {
+  it('keeps missing sources disabled in background and restores reader defaults on foreground migration', async () => {
     await (await reopen()).loadReaderState();
     changeStoredValue('UPDATE reader_meta SET settings=? WHERE id=1', '{"fontScale":1.3}');
 
     const expected = { ...createEmptyReaderData().settings, fontFamily: 'system', fontScale: 1.3, uiFontScale: 1.3 };
     const restarted = await reopen();
-    await expect(restarted.loadReaderSettings()).resolves.toEqual(expected);
+    await expect(readBackgroundSettings(restarted)).resolves.toEqual({
+      ...expected,
+      contentSources: expected.contentSources.map(({ source }) => ({ source, enabled: false }))
+    });
     await expect(restarted.loadReaderState()).resolves.toMatchObject({ settings: expected });
   });
 
@@ -973,7 +975,7 @@ describe('reader data storage authority', () => {
       settings: { fontScale: 1.3, fontFamily: 'system', uiFontFamily: 'app', uiFontScale: 1.3 }
     });
     expect(harness.legacy.has('reader-data')).toBe(false);
-    await expect((await reopen()).loadReaderSettings()).resolves.toMatchObject({
+    await expect(readBackgroundSettings(await reopen())).resolves.toMatchObject({
       fontScale: 1.3,
       fontFamily: 'system',
       uiFontScale: 1.3
@@ -1065,7 +1067,7 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand({ type: 'favorite', topic: incomplete, enabled: true, at });
     await store.commitReaderCommand({ type: 'visit', topic: incomplete, at });
     await store.commitReaderCommand({ type: 'topic-summary', topic: incomplete });
-    const data: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const data = await exportedData(store);
     expect(data.favorites['v2ex:1']).toMatchObject({ savedAt: at, topic: { title: known.title, replyCount: 4 } });
     expect(data.history['v2ex:1']).toMatchObject({ savedAt: at, visitCount: 2, topic: { title: known.title } });
   });
@@ -1137,7 +1139,7 @@ describe('reader data storage authority', () => {
     const store = await reopen();
     if (recovery) await store.importReaderDataBackup(JSON.stringify({ version: 2, history: {} }), true);
     else await store.loadReaderState();
-    expect(JSON.parse(await (await reopen()).exportReaderDataBackup()).history['nodeseek:1']).toMatchObject({
+    expect((await exportedData(await reopen())).history['nodeseek:1']).toMatchObject({
       topic: { title: topic.title },
       visitCount: 8
     });
@@ -1283,7 +1285,7 @@ describe('reader data storage authority', () => {
       setStoredVersion(3);
       const store = await reopen();
       expect((await store.loadReaderState()).counts).toEqual({ history: 0, favorites: 0, followedUsers: 1 });
-      const saved = JSON.parse(await store.exportReaderDataBackup()) as ReaderData;
+      const saved = await exportedData(store);
       expect(saved.followedUsers['linuxdo:test']?.user.topics.map(({ id }) => id)).toEqual(['2']);
       expect(readFileSync(join(harness.directory, 'reader-data.db')).includes(entry.title)).toBe(false);
       expect((await (await reopen()).loadReaderState()).counts.followedUsers).toBe(1);
@@ -1311,7 +1313,7 @@ describe('reader data storage authority', () => {
     harness.queries = [];
     expect((await store.loadReaderState()).counts.followedUsers).toBe(ids.length);
     expect(harness.queries.filter((sql) => /UPDATE reader_records/.test(sql))).toHaveLength(2);
-    const saved: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const saved = await exportedData(store);
     const users = Object.values(saved.followedUsers).map((record) => record.user);
     expect(users.map((user) => user.id)).toEqual(ids);
     expect(users.every((user) => user.topics.length === 0)).toBe(true);
@@ -1323,7 +1325,7 @@ describe('reader data storage authority', () => {
     const marked = { ...entry, isPrivateMessage: true };
     const user = { source: 'linuxdo' as const, id: 'test', username: 'test', url: '/u/test', topics: [entry, marked] };
     await store.commitReaderCommand({ type: 'follow', user, enabled: true, at });
-    const current = JSON.parse(await store.exportReaderDataBackup()) as ReaderData;
+    const current = await exportedData(store);
     expect(current.followedUsers['linuxdo:test']?.user.topics).toEqual([]);
 
     await store.commitReaderCommand({ type: 'favorite', topic: entry, enabled: true, at });
@@ -1337,7 +1339,7 @@ describe('reader data storage authority', () => {
       history: 0,
       followedUsers: 2
     });
-    const restored = JSON.parse(await (await reopen()).exportReaderDataBackup()) as ReaderData;
+    const restored = await exportedData(await reopen());
     expect(restored.deletedRecords.favorites).toEqual({});
     expect(restored.favorites).toEqual({});
     expect(Object.values(restored.followedUsers).flatMap(({ user }) => user.topics)).toEqual([]);
@@ -1378,7 +1380,7 @@ describe('reader data storage authority', () => {
       const store = await reopen();
       const imported = await store.importReaderDataBackup(JSON.stringify(incoming), recovery);
       expect(imported.counts).toEqual({ favorites: 0, history: 0, followedUsers: 1 });
-      const result: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+      const result = await exportedData(store);
       expect(result.deletedRecords.favorites).toEqual({});
       expect(result.followedUsers['linuxdo:test']?.user.topics).toEqual([]);
     }
@@ -1424,7 +1426,7 @@ describe('reader data storage authority', () => {
       }
       if (entry === 'startup') await store.loadReaderState();
       else await store.importReaderDataBackup(JSON.stringify(incoming), entry !== 'import');
-      const restored: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+      const restored = await exportedData(store);
       expect(restored.followedUsers['linuxdo:test']?.user.topics.map(({ id }) => id)).toEqual(['2']);
       expect(restored.favorites).toEqual({});
       expect(Object.keys(restored.history)).toEqual(entry === 'startup' ? [] : ['nodeseek:1']);
@@ -1450,7 +1452,7 @@ describe('reader data storage authority', () => {
       const store = await reopen();
       if (entry === 'startup') await store.loadReaderState();
       else await store.importReaderDataBackup(JSON.stringify(createEmptyReaderData()), entry === 'recovery');
-      expect(JSON.parse(await store.exportReaderDataBackup()).history['linuxdo:1']).toBeDefined();
+      expect((await exportedData(store)).history['linuxdo:1']).toBeDefined();
       expect(storage.getItem).not.toHaveBeenCalledWith('reader-data');
       expect(harness.legacy.get('reader-data')).toBe(JSON.stringify(stale));
     }
@@ -1470,7 +1472,7 @@ describe('reader data storage authority', () => {
       expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
       const retried = await reopen();
       expect((await retried.importReaderDataBackup(JSON.stringify(incoming), recovery)).counts.history).toBe(1);
-      expect(Object.keys(JSON.parse(await retried.exportReaderDataBackup()).history)).toEqual(['nodeseek:1']);
+      expect(Object.keys((await exportedData(retried)).history)).toEqual(['nodeseek:1']);
     }
   );
 
@@ -1633,7 +1635,7 @@ describe('reader data storage authority', () => {
   it.each(['initialization', 'backup recovery'] as const)(
     'upgrades a schema-only v1 database during its first %s',
     async (entry) => {
-      await (await reopen()).loadReaderSettings();
+      await readBackgroundSettings(await reopen());
       withReaderDatabase((legacy) => {
         expect(legacy.prepare('SELECT COUNT(*) AS count FROM reader_meta').get()).toEqual({ count: 0 });
         legacy.exec('PRAGMA user_version = 1');
@@ -1785,8 +1787,7 @@ describe('reader data storage authority', () => {
     const other = { ...topic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/1' };
     original.history[topicKey(other)] = { topic: other, savedAt: at };
     seed(original);
-    const ready = await reopen();
-    await ready.loadReaderState();
+    const ready = await openLoadedStore();
     const change = "UPDATE reader_records SET value=? WHERE kind='history' AND key='nodeseek:51'";
     changeStoredValue(change, '{}');
     const request = { collection: 'history', sources: ['nodeseek'], source: 'all', category: 'all' } as const;
@@ -1821,8 +1822,7 @@ describe('reader data storage authority', () => {
       harness.legacy.delete('reader-data');
       throw new Error('cleanup failed');
     });
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'cleanup_pending' });
     await store.commitReaderCommand({ type: 'visit', topic, at });
     await store.loadReaderState();
@@ -1866,14 +1866,13 @@ describe('reader data storage authority', () => {
   });
 
   it('reads current database settings in a fresh background lifecycle after legacy cleanup', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({
       type: 'settings',
       patch: { fontScale: 1.2, contentSources: [{ source: 'nodeseek', enabled: false }] }
     });
     expect(
-      (await (await reopen()).loadReaderSettings()).contentSources.find((item) => item.source === 'nodeseek')?.enabled
+      (await readBackgroundSettings(await reopen())).contentSources.find((item) => item.source === 'nodeseek')?.enabled
     ).toBe(false);
     expect(harness.legacy.size).toBe(0);
   });
@@ -1903,14 +1902,14 @@ describe('reader data storage authority', () => {
     seed(data);
     const store = await reopen();
 
-    expect(await store.loadReaderSettings()).toEqual(data.settings);
+    expect(await readBackgroundSettings(store)).toEqual(data.settings);
     expect(harness.connections).toHaveLength(0);
     expect(harness.legacy.size).toBe(2);
     expect(inspect('SELECT count(*) AS count FROM reader_meta')).toEqual({ count: 0 });
 
     const [state, settings, page] = await Promise.all([
       store.loadReaderState(),
-      store.loadReaderSettings(),
+      readBackgroundSettings(store),
       store.queryReaderPage({ collection: 'history', sources: ['nodeseek'], source: 'all', category: 'all' })
     ]);
     expect(state.counts.history).toBe(1);
@@ -1945,11 +1944,10 @@ describe('reader data storage authority', () => {
       }));
       data.history[topicKey(topic)] = { topic: { ...topic, replyWatermark: 7 }, savedAt: at };
       seed(data);
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       const read = (owner: typeof store) =>
         kind === 'settings'
-          ? owner.loadReaderSettings().then((settings) => settings.contentSources)
+          ? readBackgroundSettings(owner).then((settings) => settings.contentSources)
           : owner.readHistoryReplyBaseline(topicKey(topic));
       const committed = await read(store);
       harness.fail = ['COMMIT', 'ROLLBACK'];
@@ -1972,7 +1970,7 @@ describe('reader data storage authority', () => {
       closeTestConnections();
       const next = await reopen();
       expect(await read(next)).toEqual(committed);
-      expect(JSON.parse(await next.exportReaderDataBackup())).toEqual(data);
+      expect(await exportedData(next)).toEqual(data);
     }
   );
 
@@ -1983,8 +1981,7 @@ describe('reader data storage authority', () => {
       data.settings.fontScale = 1.25;
       data.history[topicKey(topic)] = { topic: { ...topic, replyWatermark: 5 }, savedAt: at };
       seed(data);
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       const read = () =>
         entry === 'backup export'
           ? store.exportReaderDataBackup()
@@ -2020,7 +2017,7 @@ describe('reader data storage authority', () => {
       const nextListener = vi.fn();
       next.subscribeReaderStorageFreeze(nextListener)();
       expect(nextListener).not.toHaveBeenCalled();
-      expect(JSON.parse(await next.exportReaderDataBackup())).toEqual(data);
+      expect(await exportedData(next)).toEqual(data);
     }
   );
 
@@ -2042,21 +2039,20 @@ describe('reader data storage authority', () => {
       await expect(store.readHistoryReplyBaseline(topicKey(topic))).rejects.toThrow('事务');
       expect(harness.queries.slice(harness.queries.lastIndexOf('ROLLBACK') + 1)).toEqual([]);
       const queries = [...harness.queries];
-      await expect(store.loadReaderSettings()).rejects.toThrow('事务状态不明');
+      await expect(readBackgroundSettings(store)).rejects.toThrow('事务状态不明');
       await expect(store.readHistoryReplyBaseline(topicKey(topic))).rejects.toThrow('事务状态不明');
       await expect(store.importReaderDataBackup(JSON.stringify(data), true)).rejects.toThrow('事务状态不明');
       expect(harness.queries).toEqual(queries);
       closeTestConnections();
       const next = await reopen();
-      expect(await next.loadReaderSettings()).toEqual(data.settings);
+      expect(await readBackgroundSettings(next)).toEqual(data.settings);
       expect(await next.readHistoryReplyBaseline(topicKey(topic))).toEqual({ replyCount: topic.replyCount });
-      expect(JSON.parse(await next.exportReaderDataBackup())).toEqual(data);
+      expect(await exportedData(next)).toEqual(data);
     }
   );
 
   it('bootstraps a ready v2 database without inspecting history or favorite payloads', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const visited = { ...topic, source: 'v2ex' as const, id: '中文😀\0x\n2' };
     const favorite = { ...visited, id: 'a, " \\ 2' };
     await store.commitReaderCommand({ type: 'visit', topic: visited, at });
@@ -2121,8 +2117,7 @@ describe('reader data storage authority', () => {
   });
 
   it('reads the unfiltered first page in a single query without counting records', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'visit', topic, at });
     harness.queries = [];
     const page = await store.queryReaderPage({
@@ -2142,8 +2137,7 @@ describe('reader data storage authority', () => {
       data.history[topicKey(item)] = { topic: item, savedAt: at };
     }
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const request = {
       collection: 'history',
       sources: ['nodeseek', 'linuxdo', 'yaohuo', 'v2ex'],
@@ -2226,25 +2220,23 @@ describe('reader data storage authority', () => {
   });
 
   it('updates history and existing favorite summary atomically while preserving favorite time', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: true, at });
     await store.commitReaderCommand({ type: 'visit', topic: { ...topic, replyCount: 10 }, at: '2026-09-11T00:00:00Z' });
-    let snapshot = JSON.parse(await store.exportReaderDataBackup());
+    let snapshot = await exportedData(store);
     expect(snapshot.favorites['nodeseek:1'].savedAt).toBe(at);
     expect(snapshot.favorites['nodeseek:1'].topic.replyCount).toBe(10);
     harness.fail = ['COMMIT'];
     await expect(
       store.commitReaderCommand({ type: 'visit', topic: { ...topic, replyCount: 20 }, at: '2026-09-12T00:00:00Z' })
     ).rejects.toThrow();
-    snapshot = JSON.parse(await store.exportReaderDataBackup());
+    snapshot = await exportedData(store);
     expect(snapshot.history['nodeseek:1'].visitCount).toBe(1);
     expect(snapshot.favorites['nodeseek:1'].topic.replyCount).toBe(10);
   });
 
   it('reads prior records and deletion markers in one round trip per mutation, even when absent', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const user: UserDetails = testForumUser('nodeseek', '1', 'alice');
     const commands: ReaderCommand[] = [
       { type: 'favorite', topic, enabled: true, at },
@@ -2267,7 +2259,7 @@ describe('reader data storage authority', () => {
       const snapshot = await store.exportReaderDataBackup();
       expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(Buffer.byteLength(snapshot));
     }
-    const saved: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    const saved = await exportedData(await reopen());
     expect(saved.history[topicKey(topic)]).toMatchObject({ topic, savedAt: at, visitCount: 2 });
     expect(saved.favorites[topicKey(topic)]).toMatchObject({ topic, savedAt: at });
     expect(saved.followedUsers['nodeseek:1'].user.id).toBe('1');
@@ -2275,8 +2267,7 @@ describe('reader data storage authority', () => {
   });
 
   it('queues export and import among writes without overwriting later commands', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const first = store.commitReaderCommand({ type: 'visit', topic, at });
     const exported = store.exportReaderDataBackup();
     const second = store.commitReaderCommand({ type: 'visit', topic: { ...topic, id: '2' }, at });
@@ -2289,7 +2280,7 @@ describe('reader data storage authority', () => {
     const deleted = store.commitReaderCommand({ type: 'delete', collection: 'favorites', keys: ['nodeseek:3'], at });
     await imported;
     await deleted;
-    const final = JSON.parse(await store.exportReaderDataBackup());
+    const final = await exportedData(store);
     expect(Object.keys(final.history)).toHaveLength(2);
     expect(final.favorites).toEqual({});
     expect(final.deletedRecords.favorites['nodeseek:3']).toBe(at);
@@ -2306,8 +2297,7 @@ describe('reader data storage authority', () => {
       };
     }
     seed(local);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const unsafeTopic = {
       ...topic,
       id: '42',
@@ -2391,8 +2381,7 @@ describe('reader data storage authority', () => {
   });
 
   it.each(['{broken', '{"version":1}'])('rejects invalid backup %s without changing committed data', async (json) => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: true, at });
     const before = await store.exportReaderDataBackup();
     await expect(async () => store.importReaderDataBackup(json)).rejects.toThrow();
@@ -2400,8 +2389,7 @@ describe('reader data storage authority', () => {
   });
 
   it('rolls back a failed bulk backup import before applying later queued writes', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: true, at });
     const incoming = createEmptyReaderData();
     incoming.deletedRecords.favorites[topicKey(topic)] = at;
@@ -2411,7 +2399,7 @@ describe('reader data storage authority', () => {
     const later = store.commitReaderCommand({ type: 'visit', topic: { ...topic, id: '3' }, at });
     await expect(imported).rejects.toThrow('injected storage failure');
     await later;
-    const final = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    const final = await exportedData(await reopen());
     expect(Object.keys(final.favorites)).toEqual(['nodeseek:1']);
     expect(final.deletedRecords.favorites).toEqual({});
     expect(Object.keys(final.history)).toEqual(['nodeseek:3']);
@@ -2458,8 +2446,7 @@ describe('reader data storage authority', () => {
     const legacy = { ...topic, url: 'https://www.nodeseek.com/post-1-8', contentHtml: '<p>legacy body</p>' };
     data.history[topicKey(legacy)] = { topic: legacy, savedAt: at };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const stored = () => inspect<{ value: string }>("SELECT value FROM reader_records WHERE kind='history'").value;
     expect(JSON.parse(stored()).topic).toEqual(legacy);
     await store.importReaderDataBackup(JSON.stringify({ version: 2, history: {} }));
@@ -2490,7 +2477,7 @@ describe('reader data storage authority', () => {
       });
       await store.commitReaderCommand({ type: 'visit', topic: { ...topic, id: '2' }, at });
       expect((await store.loadReaderState()).counts.history).toBe(2);
-      expect(await store.loadReaderSettings()).toEqual(incoming.settings);
+      expect(await readBackgroundSettings(store)).toEqual(incoming.settings);
       const exported = await store.exportReaderDataBackup();
       expect(harness.connections).toHaveLength(1);
       expect(await (await reopen()).exportReaderDataBackup()).toBe(exported);
@@ -2515,14 +2502,14 @@ describe('reader data storage authority', () => {
     expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'cleanup_pending' });
     expect(harness.queries.slice(harness.queries.lastIndexOf('ROLLBACK') + 1)).toEqual([]);
     const queries = [...harness.queries];
-    await expect(store.loadReaderSettings()).rejects.toThrow('事务状态不明');
+    await expect(readBackgroundSettings(store)).rejects.toThrow('事务状态不明');
     await expect(store.readHistoryReplyBaseline(topicKey(topic))).rejects.toThrow('事务状态不明');
     await expect(store.importReaderDataBackup(JSON.stringify(incoming), true)).rejects.toThrow('事务状态不明');
     expect(harness.queries).toEqual(queries);
 
     const next = await reopen();
     expect((await next.loadReaderState()).settings.fontScale).toBe(1.3);
-    expect(JSON.parse(await next.exportReaderDataBackup())).toEqual(incoming);
+    expect(await exportedData(next)).toEqual(incoming);
     expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'ready' });
   });
 
@@ -2557,8 +2544,7 @@ describe('reader data storage authority', () => {
         savedAt: at
       };
       seed(data);
-      const store = await reopen();
-      await store.loadReaderState();
+      const store = await openLoadedStore();
       const request = { collection, sources: ['nodeseek'] as const, source: 'all' as const, category: 'all' };
       const first = await store.queryReaderPage(request);
       expect(first.records).toHaveLength(50);
@@ -2585,8 +2571,7 @@ describe('reader data storage authority', () => {
       savedAt: at
     };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const request = { collection: 'history' as const, sources: ['nodeseek', 'linuxdo'] as const };
 
     await expect(store.queryReaderCategories(request)).resolves.toEqual([
@@ -2614,8 +2599,7 @@ describe('reader data storage authority', () => {
       savedAt: at
     };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
 
     await expect(store.queryReaderCategories({ collection: 'history', sources: ['nodeseek'] })).resolves.toEqual([
       { source: 'nodeseek', id: 'dev', name: 'Dev' },
@@ -2625,8 +2609,7 @@ describe('reader data storage authority', () => {
   });
 
   it('does not query category metadata for followed users or when every source is disabled', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     await store.commitReaderCommand({ type: 'visit', topic, at });
     harness.queries = [];
 
@@ -2666,7 +2649,7 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand({ type: 'visit', topic: restricted, at });
     const detail = { ...topic, contentHtml: '<p>公开正文</p>', replies: [] };
     await store.commitReaderCommand({ type: 'topic-summary', topic: detail });
-    const saved: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const saved = await exportedData(store);
     for (const collection of ['favorites', 'history'] as const) {
       expect(saved[collection][topicKey(topic)]?.topic).not.toHaveProperty('accessRequirement');
     }
@@ -2676,8 +2659,7 @@ describe('reader data storage authority', () => {
     const data = createEmptyReaderData();
     for (let i = 0; i < 123; i++) data.history[`nodeseek:${i}`] = { topic: { ...topic, id: String(i) }, savedAt: at };
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const request = {
       collection: 'history' as const,
       sources: ['nodeseek'] as const,
@@ -2715,7 +2697,7 @@ describe('reader data storage authority', () => {
       const fresh = await reopen();
       expect((await fresh.loadReaderState()).counts.history).toBe(0);
       expect((await fresh.importReaderDataBackup(exported)).counts.history).toBe(5002);
-      expect(JSON.parse(await fresh.exportReaderDataBackup()).history).toEqual(JSON.parse(exported).history);
+      expect((await exportedData(fresh)).history).toEqual(JSON.parse(exported).history);
       await fresh.commitReaderCommand({ type: 'visit', topic: { ...topic, id: 'new' }, at });
       expect((await fresh.loadReaderState()).counts.history).toBe(5002);
       await fresh.commitReaderCommand({
@@ -2737,8 +2719,7 @@ describe('reader data storage authority', () => {
     data.history[topicKey(topic)] = { topic, savedAt: at, visitCount: 3 };
     data.deletedRecords.favorites['nodeseek:7'] = at;
     seed(data);
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     harness.queries = [];
     const result = await store.importReaderDataBackup(
       JSON.stringify({
@@ -2752,15 +2733,14 @@ describe('reader data storage authority', () => {
         /SELECT kind, key, value|(?:INSERT INTO|DELETE FROM|UPDATE) reader_(?:records|deleted)\b/i.test(sql)
       )
     ).toEqual([]);
-    const persisted = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    const persisted = await exportedData(await reopen());
     expect(persisted.history[topicKey(topic)].visitCount).toBe(3);
     expect(persisted.deletedRecords.favorites['nodeseek:7']).toBe(at);
     expect(persisted.settings).toEqual(result.settings);
   });
 
   it('maintains exact UTF-8 JSON bytes through a deterministic random operation sequence', async () => {
-    const store = await reopen();
-    await store.loadReaderState();
+    const store = await openLoadedStore();
     const { readReaderSnapshot } = await import('./readerDatabase');
     const { openDatabaseAsync } = await import('expo-sqlite');
     const readerDb = await openDatabaseAsync('reader-data.db');

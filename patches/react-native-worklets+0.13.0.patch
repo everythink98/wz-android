@@ -1,0 +1,435 @@
+diff --git a/node_modules/react-native-worklets/Common/cpp/worklets/Compat/StableApi.cpp b/node_modules/react-native-worklets/Common/cpp/worklets/Compat/StableApi.cpp
+index f75f4a5..f084aa9 100644
+--- a/node_modules/react-native-worklets/Common/cpp/worklets/Compat/StableApi.cpp
++++ b/node_modules/react-native-worklets/Common/cpp/worklets/Compat/StableApi.cpp
+@@ -117,14 +117,14 @@ std::shared_ptr<Serializable> extractSerializable(
+ void runSyncOnRuntime(
+     const std::shared_ptr<WorkletRuntime> &workletRuntime,
+     const std::shared_ptr<Serializable> &worklet) {
+-  workletRuntime->runSyncAndDiscard(std::static_pointer_cast<SerializableWorklet>(worklet));
++  workletRuntime->runSyncAndDiscardWithUICheckpoint(std::static_pointer_cast<SerializableWorklet>(worklet));
+ }
+ 
+ void runSyncOnRuntime(
+     const std::shared_ptr<WorkletRuntime> &workletRuntime,
+     const std::shared_ptr<Serializable> &worklet,
+     const facebook::jsi::Value &arg0) {
+-  workletRuntime->runSyncAndDiscard(std::static_pointer_cast<SerializableWorklet>(worklet), arg0);
++  workletRuntime->runSyncAndDiscardWithUICheckpoint(std::static_pointer_cast<SerializableWorklet>(worklet), arg0);
+ }
+ 
+ void runSyncOnRuntime(
+@@ -132,18 +132,19 @@ void runSyncOnRuntime(
+     const std::shared_ptr<Serializable> &worklet,
+     const facebook::jsi::Value &arg0,
+     const facebook::jsi::Value &arg1) {
+-  workletRuntime->runSyncAndDiscard(std::static_pointer_cast<SerializableWorklet>(worklet), arg0, arg1);
++  workletRuntime->runSyncAndDiscardWithUICheckpoint(
++      std::static_pointer_cast<SerializableWorklet>(worklet), arg0, arg1);
+ }
+ 
+ void runSyncOnRuntime(const std::shared_ptr<WorkletRuntime> &workletRuntime, const facebook::jsi::Function &function) {
+-  workletRuntime->runSyncAndDiscard(function);
++  workletRuntime->runSyncAndDiscardWithUICheckpoint(function);
+ }
+ 
+ void runSyncOnRuntime(
+     const std::shared_ptr<WorkletRuntime> &workletRuntime,
+     const facebook::jsi::Function &function,
+     const facebook::jsi::Value &arg0) {
+-  workletRuntime->runSyncAndDiscard(function, arg0);
++  workletRuntime->runSyncAndDiscardWithUICheckpoint(function, arg0);
+ }
+ 
+ std::shared_ptr<WorkletRuntime> getWorkletRuntimeFromHolder(
+diff --git a/node_modules/react-native-worklets/Common/cpp/worklets/WorkletRuntime/WorkletRuntime.h b/node_modules/react-native-worklets/Common/cpp/worklets/WorkletRuntime/WorkletRuntime.h
+index 6d2ac97..cb148e6 100644
+--- a/node_modules/react-native-worklets/Common/cpp/worklets/WorkletRuntime/WorkletRuntime.h
++++ b/node_modules/react-native-worklets/Common/cpp/worklets/WorkletRuntime/WorkletRuntime.h
+@@ -107,7 +107,7 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+   /**
+    * Runs a RuntimeJob synchronously and returns its result.
+    *
+-   * Does not run a microtask checkpoint.
++   * Does not request a microtask checkpoint.
+    */
+   template <RuntimeJob TJob>
+   auto runSync(TJob &&job) const -> std::invoke_result_t<TJob, jsi::Runtime &> {
+@@ -123,7 +123,7 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+    * another runtime unless it is a primitive value. Use runSyncSerialized to
+    * transfer the result to another runtime.
+    *
+-   * Does not run a microtask checkpoint.
++   * Does not request a microtask checkpoint.
+    */
+   template <RuntimeCallable TCallable, typename... TArgs>
+   [[nodiscard]] auto runSync(const TCallable &callable, TArgs &&...args) const -> jsi::Value {
+@@ -137,16 +137,24 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+     static_cast<void>(runSyncImpl(callable, std::forward<TArgs>(args)...));
+   }
+ 
++  // Reanimated's synchronous events can queue jobs without requesting a frame.
++  // Discard the result while the runtime lock is still held.
++  template <RuntimeCallable TCallable, typename... TArgs>
++  void runSyncAndDiscardWithUICheckpoint(const TCallable &callable, TArgs &&...args) const {
++    auto lock = acquireRuntimeLock();
++    static_cast<void>(runSyncImpl<MicrotaskCheckpoint::OnUI>(callable, std::forward<TArgs>(args)...));
++  }
++
+   /**
+    * Runs a jsi::Function or SerializableWorklet synchronously and returns its
+    * serialized result.
+    *
+-   * Does not run a microtask checkpoint.
++   * Requests a microtask checkpoint on the UI runtime.
+    */
+   template <RuntimeCallable TCallable, typename... TArgs>
+   auto runSyncSerialized(const TCallable &callable, TArgs &&...args) const -> std::shared_ptr<Serializable> {
+     auto lock = acquireRuntimeLock();
+-    return runSyncImpl<MicrotaskCheckpoint::Skip, std::shared_ptr<Serializable>>(
++    return runSyncImpl<MicrotaskCheckpoint::OnUI, std::shared_ptr<Serializable>>(
+         callable, std::forward<TArgs>(args)...);
+   }
+ 
+@@ -200,13 +208,13 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+    *
+    * TResult must be either jsi::Value or std::shared_ptr<Serializable>.
+    *
+-   * Does not run a microtask checkpoint.
++   * Requests a microtask checkpoint on the UI runtime.
+    */
+   template <SyncCallResult TResult, RuntimeCallable TCallable, typename... TArgs>
+   auto runSyncWithStack(const TCallable &callable, const std::optional<std::string> &scheduleStack, TArgs &&...args)
+       const -> TResult {
+     auto lock = acquireRuntimeLock();
+-    return runSyncImpl<MicrotaskCheckpoint::Skip, TResult, ScheduleStack::Requested>(
++    return runSyncImpl<MicrotaskCheckpoint::OnUI, TResult, ScheduleStack::Requested>(
+         callable, scheduleStack, std::forward<TArgs>(args)...);
+   }
+ 
+@@ -289,8 +297,11 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+   enum class MicrotaskCheckpoint : std::uint8_t {
+     Skip,
+     Run,
++    OnUI,
+   };
+ 
++  enum class UITask : std::uint8_t { Idle, Running, CheckpointRequested };
++
+   enum class ScheduleStack : std::uint8_t {
+     NotRequested,
+ #ifndef NDEBUG
+@@ -328,8 +339,11 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+   auto runSyncImpl(TCallable &&callable, TArgs &&...args) const -> decltype(auto) {
+     jsi::Runtime &rt = getJSIRuntime();
+     if constexpr (std::is_same_v<std::remove_cvref_t<TCallable>, std::shared_ptr<SerializableWorklet>>) {
+-      auto function = callable->toJSValue(rt).getObject(rt).getFunction(rt);
+-      return runSyncImpl<TCheckpoint, TResult, TScheduleStack>(function, std::forward<TArgs>(args)...);
++      // Unpacking a worklet can load a module that re-enters the runtime.
++      return invokeWithMicrotaskCheckpointPolicyImpl<MicrotaskCheckpoint::Skip>([&]() -> decltype(auto) {
++        auto function = callable->toJSValue(rt).getObject(rt).getFunction(rt);
++        return runSyncImpl<TCheckpoint, TResult, TScheduleStack>(function, std::forward<TArgs>(args)...);
++      });
+     } else {
+       auto stackPolicyInvocation = [&]<typename TScheduleStackContext, typename... TCallArgs>(
+                                        TScheduleStackContext &&scheduleStackContext,
+@@ -390,20 +404,55 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+   template <MicrotaskCheckpoint TCheckpoint, typename TInvoker>
+   auto invokeWithMicrotaskCheckpointPolicyImpl(TInvoker &&invoke) const -> std::invoke_result_t<TInvoker> {
+     using Result = std::invoke_result_t<TInvoker>;
++    // Worklets #11410. Only the outermost UI call may drain, including when
++    // nested calls request a checkpoint inside a batch or a microtask.
++    const bool onUI = runtimeKind_ == RuntimeData::RuntimeKind::UI;
++    if (onUI) {
++      const bool nested = uiTask_ != UITask::Idle;
++      if constexpr (TCheckpoint != MicrotaskCheckpoint::Skip) {
++        uiTask_ = UITask::CheckpointRequested;
++      } else if (!nested) {
++        uiTask_ = UITask::Running;
++      }
++      if (nested) {
++        return std::forward<TInvoker>(invoke)();
++      }
++    }
+     const auto checkpoint = [&]() {
+-      if constexpr (TCheckpoint == MicrotaskCheckpoint::Run) {
++      if (onUI) {
++        if (uiTask_ == UITask::CheckpointRequested) {
++          auto &rt = getJSIRuntime();
++#ifndef NDEBUG
++          try {
++            rt.drainMicrotasks();
++          } catch (jsi::JSError &e) {
++            JSLogger::handleJSError(jsScheduler_, rt, name_, e, std::nullopt);
++          }
++#else
++          rt.drainMicrotasks();
++#endif // NDEBUG
++        }
++        uiTask_ = UITask::Idle;
++      } else if constexpr (TCheckpoint == MicrotaskCheckpoint::Run) {
+         if (microtaskQueueEnabled_) {
+           getJSIRuntime().drainMicrotasks();
+         }
+       }
+     };
+-    if constexpr (std::is_void_v<Result>) {
+-      std::forward<TInvoker>(invoke)();
+-      checkpoint();
+-    } else {
+-      Result result = std::forward<TInvoker>(invoke)();
+-      checkpoint();
+-      return std::forward<Result>(result);
++    try {
++      if constexpr (std::is_void_v<Result>) {
++        std::forward<TInvoker>(invoke)();
++        checkpoint();
++      } else {
++        Result result = std::forward<TInvoker>(invoke)();
++        checkpoint();
++        return std::forward<Result>(result);
++      }
++    } catch (...) {
++      if (onUI) {
++        uiTask_ = UITask::Idle;
++      }
++      throw;
+     }
+   }
+ 
+@@ -463,6 +512,7 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
+   const std::string name_;
+   std::shared_ptr<AsyncQueue> queue_;
+   std::shared_ptr<EventLoop> eventLoop_;
++  mutable UITask uiTask_{UITask::Idle};
+ };
+ 
+ // This function needs to be non-inline to avoid problems with dynamic_cast on
+diff --git a/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js b/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
+index a96bbed..ab3b1d7 100644
+--- a/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
++++ b/node_modules/react-native-worklets/lib/module/runLoop/uiRuntime/requestAnimationFrame.js
+@@ -10,30 +10,45 @@ export function setupRequestAnimationFrame() {
+   let flushedCallbacksBegin = 0;
+   let flushedCallbacksEnd = 0;
+   let queuedFinalizers = [];
++  let frameRequested = false;
++  let isFlushing = false;
+   function executeQueue(timestamp) {
+     flushedCallbacks = queuedCallbacks;
+     queuedCallbacks = [];
+     flushedCallbacksBegin = queuedCallbacksBegin;
+     flushedCallbacksEnd = queuedCallbacksEnd;
+     queuedCallbacksBegin = queuedCallbacksEnd;
+-    if (flushedCallbacks.length > 0) {
+-      for (const callback of flushedCallbacks) {
+-        callback(timestamp);
++    try {
++      if (flushedCallbacks.length > 0) {
++        for (const callback of flushedCallbacks) {
++          callback(timestamp);
++          globalThis.__drainMicrotasks();
++        }
++      } else {
+         globalThis.__drainMicrotasks();
+       }
+-    } else {
+-      globalThis.__drainMicrotasks();
++    } finally {
++      flushedCallbacksBegin = flushedCallbacksEnd;
++      flushedCallbacks = [];
+     }
+-    flushedCallbacksBegin = flushedCallbacksEnd;
+     const finalizers = queuedFinalizers;
+     queuedFinalizers = [];
+-    for (const finalizer of finalizers) {
+-      finalizer();
++    let finalizerIndex = 0;
++    try {
++      for (; finalizerIndex < finalizers.length; finalizerIndex++) {
++        finalizers[finalizerIndex]();
++      }
++    } finally {
++      if (finalizerIndex < finalizers.length) {
++        queuedFinalizers = finalizers.slice(finalizerIndex + 1).concat(queuedFinalizers);
++      }
+     }
++    globalThis.__drainMicrotasks();
+   }
+   function requestAnimationFrame(callback) {
+     const handle = queuedCallbacksEnd++;
+     queuedCallbacks.push(callback);
++    requestFrame();
+     return handle;
+   }
+   function cancelAnimationFrame(handle) {
+@@ -46,25 +61,37 @@ export function setupRequestAnimationFrame() {
+       queuedCallbacks[handle - queuedCallbacksBegin] = () => {};
+     }
+   }
++  function requestAnimationFrameFinalizer(callback) {
++    queuedFinalizers.push(callback);
++    requestFrame();
++  }
++  function requestFrame() {
++    if (frameRequested || isFlushing) {
++      return;
++    }
++    frameRequested = true;
++    globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
++  }
+   function nativeFlushQueue(timestamp) {
++    frameRequested = false;
+     flushQueue(timestamp);
+-
+-    /* Schedule next frame */
+-    globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
+   }
+   function flushQueue(timestamp) {
++    isFlushing = true;
+     globalThis.__frameTimestamp = timestamp;
+-    executeQueue(timestamp);
+-    globalThis.__frameTimestamp = undefined;
++    try {
++      executeQueue(timestamp);
++    } finally {
++      globalThis.__frameTimestamp = undefined;
++      isFlushing = false;
++      if (queuedCallbacks.length > 0 || queuedFinalizers.length > 0) {
++        requestFrame();
++      }
++    }
+   }
+   globalThis.requestAnimationFrame = requestAnimationFrame;
+   globalThis.cancelAnimationFrame = cancelAnimationFrame;
+-  globalThis.requestAnimationFrameFinalizer = callback => {
+-    queuedFinalizers.push(callback);
+-  };
+-
+-  /* Start the loop */
+-  globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
++  globalThis.requestAnimationFrameFinalizer = requestAnimationFrameFinalizer;
+ 
+   // TODO: Remove it after support for Reanimated 4.3 is dropped.
+   globalThis.__flushAnimationFrame = eventTimestamp => {
+diff --git a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
+index f9a439a..3ab80aa 100644
+--- a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
++++ b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
+@@ -13,6 +13,9 @@ export function setupRequestAnimationFrame() {
+ 
+   let queuedFinalizers: (() => void)[] = [];
+ 
++  let frameRequested = false;
++  let isFlushing = false;
++
+   function executeQueue(timestamp: number) {
+     flushedCallbacks = queuedCallbacks;
+     queuedCallbacks = [];
+@@ -21,22 +24,35 @@ export function setupRequestAnimationFrame() {
+     flushedCallbacksEnd = queuedCallbacksEnd;
+     queuedCallbacksBegin = queuedCallbacksEnd;
+ 
+-    if (flushedCallbacks.length > 0) {
+-      for (const callback of flushedCallbacks) {
+-        callback(timestamp);
++    try {
++      if (flushedCallbacks.length > 0) {
++        for (const callback of flushedCallbacks) {
++          callback(timestamp);
++          globalThis.__drainMicrotasks();
++        }
++      } else {
+         globalThis.__drainMicrotasks();
+       }
+-    } else {
+-      globalThis.__drainMicrotasks();
++    } finally {
++      flushedCallbacksBegin = flushedCallbacksEnd;
++      flushedCallbacks = [];
+     }
+ 
+-    flushedCallbacksBegin = flushedCallbacksEnd;
+-
+     const finalizers = queuedFinalizers;
+     queuedFinalizers = [];
+-    for (const finalizer of finalizers) {
+-      finalizer();
++    let finalizerIndex = 0;
++    try {
++      for (; finalizerIndex < finalizers.length; finalizerIndex++) {
++        finalizers[finalizerIndex]();
++      }
++    } finally {
++      if (finalizerIndex < finalizers.length) {
++        queuedFinalizers = finalizers
++          .slice(finalizerIndex + 1)
++          .concat(queuedFinalizers);
++      }
+     }
++    globalThis.__drainMicrotasks();
+   }
+ 
+   function requestAnimationFrame(
+@@ -44,6 +60,7 @@ export function setupRequestAnimationFrame() {
+   ): number {
+     const handle = queuedCallbacksEnd++;
+     queuedCallbacks.push(callback);
++    requestFrame();
+     return handle;
+   }
+ 
+@@ -59,28 +76,42 @@ export function setupRequestAnimationFrame() {
+     }
+   }
+ 
+-  function nativeFlushQueue(timestamp: number) {
+-    flushQueue(timestamp);
++  function requestAnimationFrameFinalizer(callback: () => void) {
++    queuedFinalizers.push(callback);
++    requestFrame();
++  }
+ 
+-    /* Schedule next frame */
++  function requestFrame() {
++    if (frameRequested || isFlushing) {
++      return;
++    }
++    frameRequested = true;
+     globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
+   }
+ 
++  function nativeFlushQueue(timestamp: number) {
++    frameRequested = false;
++    flushQueue(timestamp);
++  }
++
+   function flushQueue(timestamp: number) {
++    isFlushing = true;
+     globalThis.__frameTimestamp = timestamp;
+-    executeQueue(timestamp);
+-    globalThis.__frameTimestamp = undefined;
++    try {
++      executeQueue(timestamp);
++    } finally {
++      globalThis.__frameTimestamp = undefined;
++      isFlushing = false;
++      if (queuedCallbacks.length > 0 || queuedFinalizers.length > 0) {
++        requestFrame();
++      }
++    }
+   }
+ 
+   globalThis.requestAnimationFrame = requestAnimationFrame;
+   globalThis.cancelAnimationFrame =
+     cancelAnimationFrame as typeof globalThis.cancelAnimationFrame;
+-  globalThis.requestAnimationFrameFinalizer = (callback: () => void) => {
+-    queuedFinalizers.push(callback);
+-  };
+-
+-  /* Start the loop */
+-  globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
++  globalThis.requestAnimationFrameFinalizer = requestAnimationFrameFinalizer;
+ 
+   // TODO: Remove it after support for Reanimated 4.3 is dropped.
+   globalThis.__flushAnimationFrame = (eventTimestamp: number) => {

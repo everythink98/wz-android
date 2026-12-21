@@ -63,8 +63,9 @@ import { linuxDoAccountRecheckError, LINUXDO_BASE_URL } from '@/sources/linuxdo/
 import { fetchLinuxDoCurrentUser } from '@/sources/linuxdo/account';
 import { getLinuxDoCsrfToken, runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
-import { buildDiscourseActionRequest, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
-import { discourseChatReplyReceipt, discourseReplyReceipt } from './replyReceipt';
+import type { DiscourseActionRequest } from '@/sources/discourse/actionRequest';
+import { discourseChatReplyReceipt } from './replyReceipt';
+import { submitLinuxDoReply } from '@/sources/linuxdo/reply';
 import { sourceErrorFromUnknown } from './sourceErrors';
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
@@ -1382,7 +1383,7 @@ export const linuxDoNotificationAdapter = {
     content: string,
     options: NotificationAdapterAccess
   ): Promise<NotificationReplyResult> {
-    if (item.target.type === 'chat-thread') return { confirmed: false, message: '请前往原站回复讨论串。' };
+    if (item.target.type === 'chat-thread') return { kind: 'unconfirmed', message: '请前往原站回复讨论串。' };
     if (item.target.type === 'chat-channel') {
       if (!content.trim()) throw new Error('请输入聊天回复');
       const result = await runNotificationAction(
@@ -1396,24 +1397,14 @@ export const linuxDoNotificationAdapter = {
       );
       const receipt = discourseChatReplyReceipt(result);
       if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
-      return receipt.kind === 'confirmed' ? { confirmed: true } : { confirmed: false, message: receipt.message };
+      return receipt;
     }
-    if (item.target.type !== 'private-conversation' || !/^\d+$/.test(item.target.conversationId)) {
-      throw new Error('私信会话标识不正确');
-    }
-    if (!content.trim()) throw new Error('请输入回复内容');
-    const request = buildDiscourseActionRequest({
-      type: 'reply',
-      topicId: item.target.conversationId,
-      content
+    if (item.target.type !== 'private-conversation') throw new Error('私信会话标识不正确');
+    const receipt = await submitLinuxDoReply({ type: 'reply', topicId: item.target.conversationId, content }, options, {
+      expectPrivateMessage: true
     });
-    await readLinuxDoReplyTarget(item.target.conversationId, { ...readOptions(options), expectPrivateMessage: true });
-    const result = await runNotificationAction(request, options);
-    const receipt = discourseReplyReceipt(result, item.target.conversationId);
     if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
-    return receipt.kind === 'confirmed' && receipt.postId
-      ? { confirmed: true }
-      : { confirmed: false, message: '原站未确认发送成功，请刷新会话后确认。' };
+    return receipt;
   },
 
   async markRead(

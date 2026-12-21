@@ -37,7 +37,7 @@ import {
 } from '@/platform/storage/nodeImageCredentials';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { accountSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
@@ -161,8 +161,8 @@ function isRuntimeMatchingOwner(
   requireNoAuthSurface = false
 ) {
   return (
-    runtime.sourceEnabled !== false &&
-    (!requireNoAuthSurface || !runtime.authSurfaceOpen) &&
+    runtime.sourceEnabled === true &&
+    (!requireNoAuthSurface || !runtime.sessionTransitionPending) &&
     runtime.identityTrust === 'confirmed' &&
     runtime.identityKey === owner.identityKey &&
     runtime.sessionEpoch === owner.sessionEpoch
@@ -173,8 +173,8 @@ function terminateActiveHost(host: NodeImageHostState) {
   if (host.phase === 'document' || host.phase === 'pending-mount') terminateNodeImageAuthFlow(host.flow);
 }
 
-function nodeImageSaveRejectionMessage(prefix: string, revokedReason: string | null, sourceEnabled?: boolean) {
-  return `${prefix}：${revokedReason === 'source-disabled' || sourceEnabled === false ? 'NodeSeek 来源已停用' : 'NodeSeek 身份或会话已变化'}`;
+function nodeImageSaveRejectionMessage(prefix: string, revokedReason: string | null, sourceEnabled: boolean) {
+  return `${prefix}：${revokedReason === 'source-disabled' || sourceEnabled !== true ? 'NodeSeek 来源已停用' : 'NodeSeek 身份或会话已变化'}`;
 }
 
 export function useNodeImageAuthController({
@@ -186,7 +186,7 @@ export function useNodeImageAuthController({
   readRuntime,
   reconcileAccountStatus,
   surfaceVisible,
-  webViewBlocked = false
+  webViewBlocked
 }: {
   access: SessionRuntimeSnapshot;
   beginSurface: () => { generation: number };
@@ -196,7 +196,7 @@ export function useNodeImageAuthController({
   readRuntime: () => SessionRuntimeSnapshot;
   reconcileAccountStatus: (surfaceGeneration: number) => Promise<AccountReconcileResult>;
   surfaceVisible: boolean;
-  webViewBlocked?: boolean;
+  webViewBlocked: boolean;
 }) {
   const webViewRef = useRef<WebView>(null);
   const openingRef = useRef<NodeImageAuthOpeningState>({ phase: 'idle' });
@@ -270,10 +270,14 @@ export function useNodeImageAuthController({
 
   useLayoutEffect(() => {
     const runtime = readRuntime();
-    const sourceDisabled = access.sourceEnabled === false || runtime.sourceEnabled === false;
+    const sourceDisabled = access.sourceEnabled !== true || runtime.sourceEnabled !== true;
     if (sourceDisabled) cancelNodeImageAuthOpening(openingRef);
     const operation = keyRef.current.operation;
-    if (operation.phase === 'saving' && !operation.revokedReason && (sourceDisabled || runtime.authSurfaceOpen)) {
+    if (
+      operation.phase === 'saving' &&
+      !operation.revokedReason &&
+      (sourceDisabled || runtime.sessionTransitionPending)
+    ) {
       operation.revokedReason = sourceDisabled ? 'source-disabled' : 'account-handoff';
       if (currentNodeImageApiKeyGeneration() === operation.generation) {
         invalidateNodeImageApiKeyAuthorization();
@@ -320,7 +324,7 @@ export function useNodeImageAuthController({
       });
     }
   }, [
-    access.authSurfaceOpen,
+    access.sessionTransitionPending,
     access.identityKey,
     access.identityTrust,
     access.sessionEpoch,
@@ -372,12 +376,12 @@ export function useNodeImageAuthController({
       const lifetime = hostLifetime(hostRef.current);
       if (!lifetime || keyRef.current.operation.phase !== 'idle') return false;
       const runtime = readRuntime();
-      if (runtime.sourceEnabled === false) {
+      if (runtime.sourceEnabled !== true) {
         notify('NodeImage API Key 未保存：NodeSeek 来源已停用');
         return false;
       }
       if (
-        runtime.authSurfaceOpen ||
+        runtime.sessionTransitionPending ||
         runtime.identityTrust !== 'confirmed' ||
         runtime.identityKey === 'nodeseek:anonymous'
       ) {
@@ -472,7 +476,7 @@ export function useNodeImageAuthController({
         const result = reconciliation ? await reconciliation : { status: 'stale' as const };
         if (conclusion.kind === 'success' && (result.status === 'same' || result.status === 'changed')) {
           const { owner } = conclusion;
-          const settledIdentityKey = siteSessionIdentityKey(result.session);
+          const settledIdentityKey = accountSessionIdentityKey(result.session);
           const canCommit = () => canCommitAuthorization(flow, owner, settledIdentityKey);
           const commitSaved = (apiKey: string) => {
             if (!canCommit()) return false;
@@ -551,7 +555,7 @@ export function useNodeImageAuthController({
   const open = useCallback(() => {
     const current = hostRef.current;
     const lifetime = hostLifetime(current);
-    if (!lifetime || readRuntime().sourceEnabled === false) return Promise.resolve(null);
+    if (!lifetime || readRuntime().sourceEnabled !== true) return Promise.resolve(null);
     if ('flow' in current) return current.flow.promise;
     return runNodeImageAuthOpening(openingRef, {
       createNonce: () => createNodeImageAuthNonce(nativeSecureRandomHex),
@@ -559,7 +563,7 @@ export function useNodeImageAuthController({
         if (hostLifetime(hostRef.current) === lifetime) notify(`NodeImage 授权无法启动：${errorMessage(openError)}`);
       },
       open: async (nonce) => {
-        if (hostLifetime(hostRef.current) !== lifetime || readRuntime().sourceEnabled === false) return null;
+        if (hostLifetime(hostRef.current) !== lifetime || readRuntime().sourceEnabled !== true) return null;
         if (prepareSurfaceOpen() === false) return null;
         const surfaceTicket = beginSurface();
         const credentialGeneration = beginNodeImageApiKeyAuthorization();
@@ -602,7 +606,7 @@ export function useNodeImageAuthController({
             const active: ActiveNodeImageAuthFlow = {
               ...flow,
               owner: {
-                identityKey: siteSessionIdentityKey(result.session),
+                identityKey: accountSessionIdentityKey(result.session),
                 sessionEpoch: runtime.sessionEpoch,
                 ...(ownerUsername ? { username: ownerUsername } : {})
               },
@@ -635,7 +639,7 @@ export function useNodeImageAuthController({
     const lifetime = hostLifetime(hostRef.current);
     const before = readRuntime();
     const generation = currentNodeImageApiKeyGeneration();
-    if (!lifetime || before.identityTrust !== 'confirmed' || before.sourceEnabled === false) return null;
+    if (!lifetime || before.identityTrust !== 'confirmed' || before.sourceEnabled !== true) return null;
     const credential = await loadNodeImageApiKeyCredential();
     const current = readRuntime();
     if (
@@ -750,8 +754,8 @@ export function useNodeImageAuthController({
   const apiKeyAuthorized =
     access.authenticated &&
     access.identityTrust === 'confirmed' &&
-    access.sourceEnabled !== false &&
-    !access.authSurfaceOpen &&
+    access.sourceEnabled === true &&
+    !access.sessionTransitionPending &&
     keyState.summary !== null &&
     nodeImageApiKeyUseStatus(keyState.summary, access.identityKey) === 'usable';
   const key = useMemo(

@@ -1,3 +1,4 @@
+import { queryPlan } from '../../helpers/readPlans';
 import { useState } from 'react';
 import { UserRoute } from '@/features/user/UserRoute';
 import { UserRouteRuntimeProvider } from '@/features/user/UserRouteRuntime';
@@ -30,11 +31,14 @@ const mockRuntime = {
       }
     }
   },
+  isWritableSessionTicketCurrent: (ticket: { sessionEpoch: number }): boolean =>
+    ticket.sessionEpoch === mockRuntime.sessionEpochs.linuxdo,
   getReadPlan: (): ForumReadPlan => ({
     source: 'linuxdo',
     operation: 'topic',
     state: 'ready',
     lane: 'authenticated',
+    sessionEpoch: mockRuntime.sessionEpochs.linuxdo,
     transport: 'managed-session',
     cacheScope: `authenticated:${mockRuntime.sessionEpochs.linuxdo}`
   }),
@@ -48,14 +52,19 @@ jest.mock('@/features/topic-composer/TopicComposerRouteRuntime', () => ({
 }));
 jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
   useTopicComposerController: ({
-    onEdited,
+    closeEditor,
+    refreshSavedTopic,
     intent
   }: {
-    onEdited: (source: string, id: string) => void;
+    refreshSavedTopic: (ticket: { source: string; sessionEpoch: number; identityKey: string }, id: string) => void;
+    closeEditor: () => void;
     intent: { topicId: string };
   }) => ({
     leave: mockLeave,
-    finish: () => onEdited('linuxdo', intent.topicId)
+    finish: () => {
+      refreshSavedTopic({ source: 'linuxdo', identityKey: 'linuxdo:alice', sessionEpoch: 0 }, intent.topicId);
+      closeEditor();
+    }
   })
 }));
 jest.mock('@/features/topic-composer/TopicComposerScreen', () => {
@@ -87,7 +96,7 @@ jest.mock('@/features/topic-composer/TopicComposerScreen', () => {
 });
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const topicKey = (topicId: string, readPlanScope = 'authenticated:0') =>
-  forumQueryKeys.topic({ source: 'linuxdo', topicId, scope: { linuxdo: 0, nodeseek: 0, yaohuo: 0 }, readPlanScope });
+  forumQueryKeys.topic(queryPlan('linuxdo', 'topic', readPlanScope), topicId);
 const key = topicKey('123');
 const previous: TopicDetail = {
   source: 'linuxdo',
@@ -261,12 +270,23 @@ it('honors a current request from the top route that must also remove a covered 
   expect(view.getByText('我的')).toBeTruthy();
 });
 
+async function submitEdit(view: Awaited<ReturnType<typeof renderEditableTopic>>, label = '编辑主帖') {
+  await fireEvent.press(await view.findByText(label));
+  await fireEvent.press(await view.findByText('完成模拟保存'));
+}
+
+function queueTwoReads() {
+  const first = Promise.withResolvers<typeof previous>();
+  const second = Promise.withResolvers<typeof previous>();
+  mockRuntime.getTopic.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+  return { first, second };
+}
 it.each([false, true])('保存后返回保留的主题；旧 epoch 的迟到回读不覆盖缓存（换号=%s）', async (changeAccount) => {
   appQueryClient.setQueryData(key, previous);
   const listKey = ['forum', 'all', 'feed', {}];
   appQueryClient.setQueryData(listKey, { pages: [] });
-  let finish!: (value: unknown) => void;
-  mockRuntime.getTopic.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+  const read = Promise.withResolvers<TopicDetail>();
+  mockRuntime.getTopic.mockReturnValue(read.promise);
   const view = await renderEditableTopic();
   await pressTexts(view, '保留阅读位置', '编辑主帖', '完成模拟保存');
   await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
@@ -275,7 +295,9 @@ it.each([false, true])('保存后返回保留的主题；旧 epoch 的迟到回�
     plan: expect.objectContaining({ cacheScope: 'authenticated:0' })
   });
   if (changeAccount) mockRuntime.sessionEpochs.linuxdo = 1;
-  await act(async () => finish({ ...previous, title: '新标题', contentHtml: '新正文', replies: [], replyNextPage: 1 }));
+  await act(async () =>
+    read.resolve({ ...previous, title: '新标题', contentHtml: '新正文', replies: [], replyNextPage: 1 })
+  );
   await waitFor(() =>
     expect(appQueryClient.getQueryData(key)).toEqual(
       changeAccount ? previous : { ...previous, title: '新标题', contentHtml: '新正文' }
@@ -288,19 +310,13 @@ it.each(['success', 'failure'] as const)(
   'keeps the second edit when the first post-save read finishes with %s',
   async (outcome) => {
     appQueryClient.setQueryData(key, previous);
-    const first = Promise.withResolvers<typeof previous>();
-    const second = Promise.withResolvers<typeof previous>();
-    mockRuntime.getTopic.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    const { first, second } = queueTwoReads();
     const view = await renderEditableTopic();
-    const submitEdit = async () => {
-      await fireEvent.press(await view.findByText('编辑主帖'));
-      await fireEvent.press(await view.findByText('完成模拟保存'));
-    };
     try {
-      await submitEdit();
-      await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
-      await submitEdit();
-      await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(2));
+      for (const count of [1, 2]) {
+        await submitEdit(view);
+        await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(count));
+      }
       const newest = { ...previous, title: '第二次保存的标题', contentHtml: '第二次保存的正文' };
       await act(async () => second.resolve({ ...newest, replies: [] }));
       expect(appQueryClient.getQueryData(key)).toEqual(newest);
@@ -322,16 +338,12 @@ it('keeps independent active refreshes for other topics and reports a current re
   const other = { ...previous, id: '456', title: '另一个主题' };
   appQueryClient.setQueryData(key, previous);
   appQueryClient.setQueryData(topicKey('456'), other);
-  const first = Promise.withResolvers<typeof previous>();
-  const second = Promise.withResolvers<typeof previous>();
-  mockRuntime.getTopic.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+  const { first, second } = queueTwoReads();
   const view = await renderEditableTopic();
   try {
-    await fireEvent.press(await view.findByText('编辑主帖'));
-    await fireEvent.press(await view.findByText('完成模拟保存'));
+    await submitEdit(view);
     await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
-    await fireEvent.press(await view.findByText('编辑另一主题'));
-    await fireEvent.press(await view.findByText('完成模拟保存'));
+    await submitEdit(view, '编辑另一主题');
     await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(2));
     await act(async () => second.reject(new Error('Current request failed')));
     const refreshed = { ...previous, title: '主帖修改后的标题' };
@@ -357,8 +369,7 @@ it('refreshes the opening without reverting a bookmark or the reply window updat
   const view = await renderEditableTopic();
   try {
     await fireEvent.press(await view.findByText('保留阅读位置'));
-    await fireEvent.press(await view.findByText('编辑主帖'));
-    await fireEvent.press(await view.findByText('完成模拟保存'));
+    await submitEdit(view);
     await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
     expect(view.getByText('第 3 页 · 只看楼主')).toBeTruthy();
 
@@ -403,8 +414,7 @@ it('does not put an authenticated opening into an existing public topic cache', 
   mockRuntime.getTopic.mockResolvedValueOnce(current);
   const view = await renderEditableTopic();
 
-  await fireEvent.press(await view.findByText('编辑主帖'));
-  await fireEvent.press(await view.findByText('完成模拟保存'));
+  await submitEdit(view);
   await waitFor(() => expect(appQueryClient.getQueryData(key)).toEqual(current));
   expect(appQueryClient.getQueryData(publicKey)).toEqual(publicDetail);
   expect(appQueryClient.getQueryState(publicKey)?.isInvalidated).toBe(false);
@@ -416,8 +426,7 @@ it('does not replace a topic cache recreated after the save read started', async
   mockRuntime.getTopic.mockReturnValueOnce(read.promise);
   const view = await renderEditableTopic();
   try {
-    await fireEvent.press(await view.findByText('编辑主帖'));
-    await fireEvent.press(await view.findByText('完成模拟保存'));
+    await submitEdit(view);
     await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
     const reopenedDetail = { ...previous, title: '从另一层重新载入的正文' };
     await act(() => {

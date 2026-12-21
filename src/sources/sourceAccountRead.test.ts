@@ -1,3 +1,4 @@
+import { guestPages, signedInHome, signedInPages } from '../../tests/helpers/yaohuoAccountPages';
 import { jsonResponse, jsonTextResponse } from '../../tests/helpers/jsonResponse';
 import { encodeNodeSeekPayload } from '../../tests/helpers/nodeSeekPayload';
 import type { Fetcher } from '@/platform/network/request';
@@ -8,12 +9,22 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 import { getCurrentUserIdentity } from './sourceRead';
 
-function nodeSeekAccountPages(home: string, settings: string, homeInit?: ResponseInit) {
+function currentUserPayload(name: string) {
+  return encodeNodeSeekPayload({
+    user: { member_id: 48872, member_name: name, avatar: '/avatar/48872.png' }
+  });
+}
+
+function nodeSeekAccountPages(home: string, settings = home, homeInit?: ResponseInit) {
   return vi.fn(async (input: string) => {
     if (input === 'https://www.nodeseek.com/') return new Response(home, homeInit);
     if (input === 'https://www.nodeseek.com/setting') return new Response(settings);
     throw new Error(`unexpected ${input}`);
   });
+}
+
+function readAuthenticatedLinuxDoIdentity(fetcher: Fetcher) {
+  return getCurrentUserIdentity({ source: 'linuxdo', fetcher, discourseAuth: { authenticated: true } });
 }
 
 function readNodeSeekIdentity(fetcher: Fetcher) {
@@ -22,13 +33,7 @@ function readNodeSeekIdentity(fetcher: Fetcher) {
 
 describe('source account read', () => {
   it('reads all three current identities only from their proven session seams', async () => {
-    const nodeSeekCurrentUserPayload = encodeNodeSeekPayload({
-      user: {
-        member_id: 48872,
-        member_name: '我是ikun',
-        avatar: '/avatar/48872.png'
-      }
-    });
+    const nodeSeekCurrentUserPayload = currentUserPayload('我是ikun');
     const fetcher = vi.fn(async (input: string, options?: RequestInit) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`<script id="temp-script">${nodeSeekCurrentUserPayload}</script>`);
@@ -106,13 +111,7 @@ describe('source account read', () => {
         })
     );
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'linuxdo',
-        fetcher,
-        discourseAuth: { authenticated: true }
-      })
-    ).rejects.toMatchObject({
+    await expect(readAuthenticatedLinuxDoIdentity(fetcher)).rejects.toMatchObject({
       source: 'linuxdo',
       kind: 'login-expired',
       loginRequired: true,
@@ -123,13 +122,7 @@ describe('source account read', () => {
   it('treats an explicit anonymous linux.do current-session body as logged out', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ current_user: null }));
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'linuxdo',
-        fetcher,
-        discourseAuth: { authenticated: true }
-      })
-    ).rejects.toMatchObject({
+    await expect(readAuthenticatedLinuxDoIdentity(fetcher)).rejects.toMatchObject({
       source: 'linuxdo',
       kind: 'login-expired',
       loginRequired: true,
@@ -178,17 +171,10 @@ describe('source account read', () => {
 
   it('keeps a malformed successful linux.do current-session body unknown', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ csrf: 'present-without-user' }));
-    const failure = await getCurrentUserIdentity({
-      source: 'linuxdo',
-      fetcher,
-      discourseAuth: { authenticated: true }
-    }).catch((error) => error);
-
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure).not.toMatchObject({
-      loginRequired: true,
-      verificationRequired: true
-    });
+    const check = readAuthenticatedLinuxDoIdentity(fetcher);
+    await expect(check).rejects.toBeInstanceOf(Error);
+    await expect(check).rejects.not.toHaveProperty('loginRequired', true);
+    await expect(check).rejects.not.toHaveProperty('verificationRequired', true);
   });
 
   it.each([401, 403, 429])('keeps non-contract linux.do current-session HTTP %s unknown', async (status) => {
@@ -199,23 +185,10 @@ describe('source account read', () => {
           headers: { 'content-type': 'text/html' }
         })
     );
-    let failure: unknown;
-
-    try {
-      await getCurrentUserIdentity({
-        source: 'linuxdo',
-        fetcher,
-        discourseAuth: { authenticated: true }
-      });
-    } catch (error) {
-      failure = error;
-    }
-
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure).not.toMatchObject({
-      loginRequired: true,
-      reason: 'expired'
-    });
+    const check = readAuthenticatedLinuxDoIdentity(fetcher);
+    await expect(check).rejects.toBeInstanceOf(Error);
+    await expect(check).rejects.not.toHaveProperty('loginRequired', true);
+    await expect(check).rejects.not.toHaveProperty('reason', 'expired');
   });
 
   it('does not use a public NodeSeek profile as current-session proof', async () => {
@@ -244,25 +217,15 @@ describe('source account read', () => {
         member_name: '公开资料用户'
       }
     });
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/' || input === 'https://www.nodeseek.com/setting') {
-        return new Response(`<script id="temp-script">${payload}</script>`);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages(`<script id="temp-script">${payload}</script>`);
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('classifies an explicit NodeSeek guest page as an expired login', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/' || input === 'https://www.nodeseek.com/setting') {
-        return new Response(
-          '<a class="Username" href="/space/48872">旧账号</a><a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>'
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages(
+      '<a class="Username" href="/space/48872">旧账号</a><a class="btn" href="/signIn.html">登录</a><a class="btn" href="/register.html">注册</a>'
+    );
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toMatchObject({
       source: 'nodeseek',
@@ -272,13 +235,7 @@ describe('source account read', () => {
   });
 
   it('reads the current NodeSeek identity from the current page without probing a user-id profile route', async () => {
-    const payload = encodeNodeSeekPayload({
-      user: {
-        member_id: 48872,
-        member_name: '当前账号',
-        avatar: '/avatar/48872.png'
-      }
-    });
+    const payload = currentUserPayload('当前账号');
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`<script id="temp-script">${payload}</script>`);
@@ -296,13 +253,7 @@ describe('source account read', () => {
   });
 
   it('keeps the proven NodeSeek current user when guest controls coexist in the document', async () => {
-    const payload = encodeNodeSeekPayload({
-      user: {
-        member_id: 48872,
-        member_name: '当前账号',
-        avatar: '/avatar/48872.png'
-      }
-    });
+    const payload = currentUserPayload('当前账号');
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`
@@ -323,12 +274,7 @@ describe('source account read', () => {
   });
 
   it('keeps ambiguous NodeSeek page text as an ordinary identity failure', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/' || input === 'https://www.nodeseek.com/setting') {
-        return new Response('<article>登录</article>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages('<article>登录</article>');
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
@@ -397,16 +343,9 @@ describe('source account read', () => {
         '<header><a href="/signIn.html">登录</a><a href="/register.html">注册</a></header>',
         { status }
       );
-      let failure: unknown;
-
-      try {
-        await readNodeSeekIdentity(fetcher);
-      } catch (error) {
-        failure = error;
-      }
-
-      expect(failure).toBeInstanceOf(Error);
-      expect(failure).not.toMatchObject({ loginRequired: true });
+      const check = readNodeSeekIdentity(fetcher);
+      await expect(check).rejects.toBeInstanceOf(Error);
+      await expect(check).rejects.not.toMatchObject({ loginRequired: true });
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
   );
@@ -427,9 +366,7 @@ describe('source account read', () => {
   it('keeps a proven Yaohuo identity without reading profile or activity pages', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=45245">空间</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
+        return signedInHome('45245', '空间');
       }
       if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=45245&siteid=1000') {
         return new Response(`
@@ -460,24 +397,9 @@ describe('source account read', () => {
   });
 
   it('does not depend on optional profile enrichment for a proven Yaohuo identity', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response(
-          '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-        );
-      }
-      if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
-        return new Response('temporarily unavailable', { status: 503 });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = signedInPages('火友', () => new Response('temporarily unavailable', { status: 503 }));
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'yaohuo',
-        fetcher
-      })
-    ).resolves.toMatchObject({
+    await expect(getCurrentUserIdentity({ source: 'yaohuo', fetcher })).resolves.toMatchObject({
       source: 'yaohuo',
       id: '7',
       username: '火友'
@@ -486,28 +408,8 @@ describe('source account read', () => {
   });
 
   it('uses the canonical Yaohuo login-form protocol for current-user reads', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
-        return new Response('<div class="listdata"><a href="/bbs-123.html">公开主题</a></div>');
-      }
-      if (input === 'https://www.yaohuo.me/waplogin.aspx?siteid=1000') {
-        return new Response(`
-          <script src="/NetCSS/CSS/Login/Gocaptcha/gocaptcha.global.js"></script>
-          <form name="login" method="post">
-            <input id="logname" name="logname" />
-            <input id="password" name="logpass" type="password" />
-          </form>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-
-    await expect(
-      getCurrentUserIdentity({
-        source: 'yaohuo',
-        fetcher
-      })
-    ).rejects.toMatchObject({
+    const fetcher = guestPages();
+    await expect(getCurrentUserIdentity({ source: 'yaohuo', fetcher })).rejects.toMatchObject({
       loginRequired: true,
       reason: 'expired'
     });

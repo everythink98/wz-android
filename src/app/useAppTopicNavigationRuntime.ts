@@ -1,9 +1,8 @@
 import { useLayoutEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { createTopicListItemStateStore, type TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { siteSessionIdentityKey, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import { confirmedAccountIdentityKey, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { createTopicEntryPrefetch } from '@/features/topic/model/topicEntryQuery';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { Source } from '@/domain/forum/models';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -15,7 +14,6 @@ export function useAppTopicNavigationRuntime({
   appActive,
   enabledSources,
   readGateway,
-  sessionEpochs,
   sessions,
   sessionsReady,
   publishNavigationScreen,
@@ -23,8 +21,7 @@ export function useAppTopicNavigationRuntime({
 }: {
   appActive: boolean;
   enabledSources: readonly Source[];
-  readGateway: ReadGateway;
-  sessionEpochs: ForumSessionEpochs;
+  readGateway: Pick<ReadGateway, 'getReadPlan' | 'getTopic'>;
   sessions: SiteSessionViewModels;
   sessionsReady: boolean;
   publishNavigationScreen: (screen: Screen, routeKey: string) => void;
@@ -43,14 +40,12 @@ export function useAppTopicNavigationRuntime({
     const destination = route.params;
     if (!destination || !enabledSources.includes(destination.topic.source)) return;
     const linuxDo = sessions.linuxdo;
-    const identityKey =
-      linuxDo.identityTrust === 'confirmed' && linuxDo.isLoggedIn ? siteSessionIdentityKey(linuxDo) : undefined;
+    const identityKey = confirmedAccountIdentityKey(linuxDo);
     entryPrefetch.start({
       routeKey: route.key,
       topic: destination.topic,
-      sessionEpochs,
       readGateway,
-      policyAccount: identityKey ? { identityKey, sessionEpoch: sessionEpochs.linuxdo } : undefined
+      linuxDoIdentityKey: identityKey
     });
   });
   useLayoutEffect(() => installTopicRouteDispatch(dispatchTopic), [dispatchTopic]);

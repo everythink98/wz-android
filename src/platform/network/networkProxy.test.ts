@@ -18,7 +18,7 @@ import {
   enabledNetworkProxyProfile,
   loadNetworkProxyState,
   networkProxySummary,
-  networkProxyWebViewBlockMessage,
+  networkProxyAdmission,
   normalizeNetworkProxyState,
   removeNetworkProxyProfile,
   releaseReadNetworkRuntimeGeneration,
@@ -39,6 +39,17 @@ const socksProfile: NetworkProxyProfile = {
   username: 'demo-user',
   password: 'demo-password'
 };
+
+function publishedGeneration(previousGeneration: number, canceledQueued: number, canceledRunning: number) {
+  return {
+    ok: true,
+    rotated: true,
+    previousGeneration,
+    generation: previousGeneration + 1,
+    canceledQueued,
+    canceledRunning
+  };
+}
 
 describe('network proxy settings', () => {
   beforeEach(() => {
@@ -69,29 +80,14 @@ describe('network proxy settings', () => {
     ).toHaveProperty('password', undefined);
   });
 
-  it('rejects invalid hosts and ports before saving', () => {
-    expect(
-      validateNetworkProxyProfile({
-        name: '',
-        protocol: 'socks5',
-        host: 'https://proxy.example.com/path',
-        port: 70000
-      })
-    ).toMatchObject({
-      name: '请填写名称',
-      host: '服务器只填 IP 或域名',
-      port: '端口必须是 1-65535'
-    });
-    expect(
-      validateNetworkProxyProfile({
-        name: 'Bad IP',
-        protocol: 'socks5',
-        host: '999.999.999.999',
-        port: 1080
-      })
-    ).toMatchObject({
-      host: '服务器 IP 格式不正确'
-    });
+  it.each([
+    [
+      { name: '', host: 'https://proxy.example.com/path', port: 70000 },
+      { name: '请填写名称', host: '服务器只填 IP 或域名', port: '端口必须是 1-65535' }
+    ],
+    [{ name: 'Bad IP', host: '999.999.999.999', port: 1080 }, { host: '服务器 IP 格式不正确' }]
+  ] as const)('rejects invalid hosts and ports before saving %j', (profile, errors) => {
+    expect(validateNetworkProxyProfile({ ...profile, protocol: 'socks5' })).toMatchObject(errors);
   });
 
   it('validates a host without its port and counts SOCKS5 authentication in UTF-8 bytes', () => {
@@ -220,31 +216,22 @@ describe('network proxy settings', () => {
     }
   });
 
-  it('keeps WebViews blocked throughout enabled and disabled proxy transitions', () => {
-    expect(
-      networkProxyWebViewBlockMessage({
-        applyError: '',
-        applyStatus: 'applying',
-        enabled: true,
-        loaded: true
-      })
-    ).not.toBe('');
-    expect(
-      networkProxyWebViewBlockMessage({
-        applyError: '',
-        applyStatus: 'applying',
-        enabled: false,
-        loaded: true
-      })
-    ).not.toBe('');
-    expect(
-      networkProxyWebViewBlockMessage({
-        applyError: '',
-        applyStatus: 'disabled',
-        enabled: false,
-        loaded: true
-      })
-    ).toBe('');
+  it('admits WebViews and requests only after native confirmation of the requested mode', () => {
+    const system = createEmptyNetworkProxyState();
+    const proxy = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile] };
+    for (const state of [system, proxy]) {
+      expect(networkProxyAdmission(state, 'loading').message).not.toBe('');
+      expect(networkProxyAdmission(state, 'applying').message).not.toBe('');
+      expect(networkProxyAdmission(state, 'failed', '切换失败')).toEqual({
+        reason: 'network_error',
+        message: '切换失败'
+      });
+    }
+    expect(networkProxyAdmission(system, 'disabled').message).toBe('');
+    expect(networkProxyAdmission(proxy, 'applied').message).toBe('');
+    expect(networkProxyAdmission(system, 'applied').reason).toBe('not_ready');
+    expect(networkProxyAdmission(proxy, 'disabled').reason).toBe('not_ready');
+    expect(networkProxyAdmission({ ...proxy, activeId: null }, 'applied').reason).toBe('missing_credential');
   });
 
   it('blocks enabled proxy mode when the native module is missing', async () => {
@@ -265,28 +252,17 @@ describe('network proxy settings', () => {
 
   it('keeps read-channel recovery single-flight across sources for one generation', async () => {
     const before = getReadNetworkRuntimeSnapshot();
-    const recover = vi.fn(async (_source: string, expectedGeneration: number) => ({
-      ok: true,
-      rotated: true,
-      previousGeneration: expectedGeneration,
-      generation: expectedGeneration + 1,
-      canceledQueued: 1,
-      canceledRunning: 1
-    }));
+    const recover = vi.fn(async (_source: string, expectedGeneration: number) =>
+      publishedGeneration(expectedGeneration, 1, 1)
+    );
     const acknowledgeReadNetworkRuntimeApply = vi.fn(async () => true);
     const module = { acknowledgeReadNetworkRuntimeApply, recoverForumReadChannel: recover };
 
-    await expect(
-      Promise.all([
-        recoverReadNetworkRuntime('nodeseek', before.generation, { module }),
-        recoverReadNetworkRuntime('nodeseek', before.generation, { module }),
-        recoverReadNetworkRuntime('linuxdo', before.generation, { module })
-      ])
-    ).resolves.toEqual([
-      expect.objectContaining({ generation: before.generation + 1 }),
-      expect.objectContaining({ generation: before.generation + 1 }),
-      expect.objectContaining({ generation: before.generation + 1 })
-    ]);
+    const sources = ['nodeseek', 'nodeseek', 'linuxdo'] as const;
+    const pending = sources.map((source) => recoverReadNetworkRuntime(source, before.generation, { module }));
+    await expect(Promise.all(pending)).resolves.toEqual(
+      Array.from({ length: 3 }, () => expect.objectContaining({ generation: before.generation + 1 }))
+    );
     expect(recover).toHaveBeenCalledTimes(1);
     expect(recover).toHaveBeenCalledWith('nodeseek', before.generation, expect.stringMatching(/^trace-/));
     expect(getReadNetworkRuntimeSnapshot()).toEqual({
@@ -326,14 +302,9 @@ describe('network proxy settings', () => {
       reason: 'timeout'
     });
     const before = getReadNetworkRuntimeSnapshot();
-    const recover = vi.fn(async (_source: string, expectedGeneration: number, _traceId: string) => ({
-      ok: true,
-      rotated: true,
-      previousGeneration: expectedGeneration,
-      generation: expectedGeneration + 1,
-      canceledQueued: 0,
-      canceledRunning: 1
-    }));
+    const recover = vi.fn(async (_source: string, expectedGeneration: number, _traceId: string) =>
+      publishedGeneration(expectedGeneration, 0, 1)
+    );
     const acknowledgeReadNetworkRuntimeApply = vi.fn(async () => {
       expect(events.at(-1)?.phase).toBe('apply');
       return true;
@@ -364,12 +335,7 @@ describe('network proxy settings', () => {
       .fn()
       .mockRejectedValueOnce(new Error('Glide publication failed'))
       .mockImplementationOnce(async (source: string, expectedGeneration: number) => ({
-        ok: true,
-        rotated: true,
-        previousGeneration: expectedGeneration,
-        generation: expectedGeneration + 1,
-        canceledQueued: 0,
-        canceledRunning: 0,
+        ...publishedGeneration(expectedGeneration, 0, 0),
         source
       }));
     const module = { acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true), recoverForumReadChannel: recover };
@@ -387,14 +353,7 @@ describe('network proxy settings', () => {
 
   it('keeps a published recovery successful when only the diagnostic apply ack fails', async () => {
     const before = getReadNetworkRuntimeSnapshot();
-    const result = {
-      ok: true,
-      rotated: true,
-      previousGeneration: before.generation,
-      generation: before.generation + 1,
-      canceledQueued: 0,
-      canceledRunning: 0
-    };
+    const result = publishedGeneration(before.generation, 0, 0);
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => {
         throw new Error('diagnostic bridge unavailable');
@@ -434,12 +393,9 @@ describe('network proxy settings', () => {
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true),
       recoverForumReadChannel: vi.fn(async () => ({
-        ok: true,
+        ...publishedGeneration(before.generation, 0, 0),
         rotated: false,
-        previousGeneration: before.generation,
-        generation: before.generation,
-        canceledQueued: 0,
-        canceledRunning: 0
+        generation: before.generation
       }))
     };
 

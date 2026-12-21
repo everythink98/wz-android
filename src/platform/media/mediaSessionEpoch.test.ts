@@ -16,7 +16,9 @@ describe('managed media session epoch', () => {
   });
 
   it('derives request provenance and cache generation from the content source', () => {
-    expect(mediaSessionIdentityForSource('linuxdo', epochs)).toMatch(/^linuxdo:[a-z0-9-]+:2:ready$/);
+    expect(mediaSessionIdentityForSource('linuxdo', epochs, 'ready', 'authenticated')).toMatch(
+      /^linuxdo:[a-z0-9-]+:2:ready:authenticated$/
+    );
     expect(mediaSessionIdentityForSource(null, epochs)).toBe('public:0:ready');
   });
   it('keeps public sources outside private media epochs', () => {
@@ -58,13 +60,13 @@ describe('managed media session epoch', () => {
     vi.spyOn(Math, 'random').mockReturnValueOnce(0.1).mockReturnValueOnce(0.2);
     vi.resetModules();
     const firstProcess = await import('./mediaSessionEpoch');
-    const firstIdentity = firstProcess.mediaSessionIdentityForSource('nodeseek', epochs);
+    const firstIdentity = firstProcess.mediaSessionIdentityForSource('nodeseek', epochs, 'ready', 'authenticated');
     vi.resetModules();
     const secondProcess = await import('./mediaSessionEpoch');
-    const secondIdentity = secondProcess.mediaSessionIdentityForSource('nodeseek', epochs);
+    const secondIdentity = secondProcess.mediaSessionIdentityForSource('nodeseek', epochs, 'ready', 'authenticated');
 
     expect(secondIdentity).not.toBe(firstIdentity);
-    expect(firstIdentity).toMatch(/^nodeseek:[a-z0-9-]+:4:ready$/);
-    expect(secondIdentity).toMatch(/^nodeseek:[a-z0-9-]+:4:ready$/);
+    expect(firstIdentity).toMatch(/^nodeseek:[a-z0-9-]+:4:ready:authenticated$/);
+    expect(secondIdentity).toMatch(/^nodeseek:[a-z0-9-]+:4:ready:authenticated$/);
   });
 });

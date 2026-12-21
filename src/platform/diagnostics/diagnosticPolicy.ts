@@ -71,7 +71,7 @@ const DIAGNOSTIC_REASONS = [
 
 export type DiagnosticReason = (typeof DIAGNOSTIC_REASONS)[number];
 
-export type DiagnosticScalar = string | number | boolean | null;
+type DiagnosticScalar = string | number | boolean | null;
 
 export type DiagnosticWriter = (event: DiagnosticEvent) => void | Promise<void>;
 
@@ -758,7 +758,6 @@ const categoricalFieldValues = {
     'cookie-loaded',
     'login-expired',
     'recovery-failed',
-    'session-updated',
     'verification-required',
     'verification-started'
   ),
@@ -960,6 +959,9 @@ const numberFieldKeys = closedValues(
   'networkMediaCount',
   'warmHighWater',
   'runningHighWater',
+  'displayedImageHighWater',
+  'offscreenImageHighWater',
+  'outsideWindowImageHighWater',
   'timerHighWater',
   'timeoutCount',
   'cancelCount',

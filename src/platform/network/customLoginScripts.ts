@@ -43,7 +43,7 @@ type Stage1BridgeMessage = Stage1CaptchaContext &
       }
   );
 
-type Stage2LegacyRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
+type Stage2SiteLoginRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
 
 type Stage2Submission = { writeSent: true } & (
   | {
@@ -74,8 +74,8 @@ type Stage2RedirectOrFailure = {
   status?: number;
 } & (
   | {
-      outcome: 'redirect-legacy';
-      reason: Stage2LegacyRedirectReason;
+      outcome: 'redirect-site-login';
+      reason: Stage2SiteLoginRedirectReason;
       captchaUnused?: true;
       targetUrl?: string;
       message?: string;
@@ -979,7 +979,7 @@ function linuxDoCsrfJs(step: keyof typeof csrfChallengeMessages) {
       if (!csrfRes.ok || !csrfToken) {
         if (isCloudflareChallengeBody(csrfRes, csrfText)) {
           return post({
-            outcome: 'redirect-legacy',
+            outcome: 'redirect-site-login',
             writeSent: false,
             reason: 'cf-challenge',
             status: csrfRes.status,
@@ -1051,7 +1051,7 @@ ${discourseSessionResponseParserJs()}
         Boolean(isObject(captchaJson) && (captchaJson.failed === 'FAILED' || trimStr(captchaJson.error)));
       if (isCloudflareChallengeBody(captchaRes, captchaText)) {
         return post({
-          outcome: 'redirect-legacy',
+          outcome: 'redirect-site-login',
           writeSent: false,
           reason: 'cf-challenge',
           status: captchaRes.status,
@@ -1176,11 +1176,11 @@ function nodeSeekSignInResponseHandlerJs() {
     persistSecurityToken(res, data);
     const bodyMessage = isObject(data) ? trimStr(data.message) : '';
     if (isCloudflareChallengeBody(res, rawText)) {
-      return post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: res.status });
+      return post({ outcome: 'redirect-site-login', writeSent: true, reason: 'cf-challenge', status: res.status });
     }
     if (/high risk action/i.test(bodyMessage) || /high risk action/i.test(rawText)) {
       return post({
-        outcome: 'redirect-legacy',
+        outcome: 'redirect-site-login',
         writeSent: true,
         reason: 'nodeseek-risk-403',
         status: res.status,
@@ -1194,7 +1194,7 @@ function nodeSeekSignInResponseHandlerJs() {
           const resolved = new URL(redirect, expectedOrigin + '/');
           if (resolved.origin === expectedOrigin && resolved.pathname.toLowerCase() === '/emailsignin.html') {
             return post({
-              outcome: 'redirect-legacy',
+              outcome: 'redirect-site-login',
               writeSent: true,
               reason: 'nodeseek-email-signin',
               targetUrl: resolved.href,
@@ -1365,7 +1365,7 @@ export function buildYaohuoCredentialSubmitScript(
       });
       const getHtml = await getRes.text().catch(() => '');
       if (isCloudflareChallengeBody(getRes, getHtml)) {
-        return post({ outcome: 'redirect-legacy', writeSent: false, reason: 'cf-challenge', captchaUnused: true, status: getRes.status });
+        return post({ outcome: 'redirect-site-login', writeSent: false, reason: 'cf-challenge', captchaUnused: true, status: getRes.status });
       }
       if (!getRes.ok) {
         return post({
@@ -1385,7 +1385,7 @@ export function buildYaohuoCredentialSubmitScript(
       if (!form) {
         if (isRiskPage(getHtml)) {
           return post({
-            outcome: 'redirect-legacy',
+            outcome: 'redirect-site-login',
             writeSent: false,
             reason: 'yaohuo-risk',
             status: getRes.status,
@@ -1434,7 +1434,7 @@ export function buildYaohuoCredentialSubmitScript(
       });
       const postHtml = await postRes.text().catch(() => '');
       if (isCloudflareChallengeBody(postRes, postHtml)) {
-        return post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: postRes.status });
+        return post({ outcome: 'redirect-site-login', writeSent: true, reason: 'cf-challenge', status: postRes.status });
       }
       if (!postRes.ok) {
         return post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: postRes.status });
@@ -1449,7 +1449,7 @@ export function buildYaohuoCredentialSubmitScript(
       );
       if (!hasLoginForm && isRiskPage(postHtml)) {
         return post({
-          outcome: 'redirect-legacy',
+          outcome: 'redirect-site-login',
           writeSent: true,
           reason: 'yaohuo-risk',
           status: postRes.status,
@@ -1587,7 +1587,7 @@ const STAGE1_ERROR_REASONS = new Set<Extract<Stage1BridgeMessage, { type: 'stage
   'verify-failed',
   'widget-error'
 ]);
-const STAGE2_LEGACY_REDIRECT_REASONS = new Set<Stage2LegacyRedirectReason>([
+const STAGE2_SITE_LOGIN_REDIRECT_REASONS = new Set<Stage2SiteLoginRedirectReason>([
   'nodeseek-email-signin',
   'nodeseek-risk-403',
   'yaohuo-risk',
@@ -1780,9 +1780,9 @@ export function parseStage2BridgeMessage(
       }
       return null;
     }
-    case 'redirect-legacy': {
-      if (typeof msg.reason !== 'string' || !STAGE2_LEGACY_REDIRECT_REASONS.has(msg.reason as never)) return null;
-      const reason = msg.reason as Stage2LegacyRedirectReason;
+    case 'redirect-site-login': {
+      if (typeof msg.reason !== 'string' || !STAGE2_SITE_LOGIN_REDIRECT_REASONS.has(msg.reason as never)) return null;
+      const reason = msg.reason as Stage2SiteLoginRedirectReason;
       const rawTargetUrl = nonEmptyString(msg.targetUrl);
       const targetUrl = rawTargetUrl
         ? (validateSameOriginRedirectUrl(
@@ -1795,7 +1795,7 @@ export function parseStage2BridgeMessage(
       const message = nonEmptyString(msg.message);
       return {
         ...base,
-        outcome: 'redirect-legacy',
+        outcome: 'redirect-site-login',
         reason,
         ...(!writeSent && reason === 'cf-challenge' && msg.captchaUnused === true
           ? { captchaUnused: true as const }

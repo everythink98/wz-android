@@ -14,8 +14,7 @@ import {
   pictureLinkOpensPreview,
   type OpenImagePreview
 } from '@/platform/media/imagePreviewCatalog';
-import { parseForumTopicDestination, parseForumUserLink } from '@/domain/forum/links';
-import { topicLocationForReply } from '@/domain/forum/topicLocation';
+import { resolveTopicBodyLink } from '@/domain/forum/links';
 import { fontFamilyValue, lineHeightMultiplier, type ReadingTypography, type ReaderTheme } from '@/ui/theme/tokens';
 import type {
   ReplyLocationTarget,
@@ -114,26 +113,14 @@ export function useHtmlRenderingController({
         openImagePreview(href);
         return;
       }
-      const baseUrl = selectedTopic?.url || topicDetail?.url;
-      const candidates = [
-        ...(selectedTopic ? [selectedTopic] : []),
-        ...(topicDetail ? [topicDetail, ...topicDetail.replies.slice(0, 32)] : [])
-      ];
-      const appUser = parseForumUserLink(href, baseUrl, candidates);
-      if (appUser) {
-        void onOpenUser(appUser);
+      const destination = resolveTopicBodyLink(href, selectedTopic, topicDetail, explicitTarget);
+      if (destination?.kind === 'user') {
+        void onOpenUser(destination.user);
         return;
       }
-      const destination = parseForumTopicDestination(href, baseUrl);
-      if (destination) {
-        const location =
-          destination.topic.source === 'v2ex' &&
-          selectedTopic?.source === 'v2ex' &&
-          destination.topic.id === selectedTopic.id &&
-          explicitTarget
-            ? topicLocationForReply('v2ex', explicitTarget)
-            : destination.location;
-        void (location ? onOpenTopic(destination.topic, location) : onOpenTopic(destination.topic));
+      if (destination?.kind === 'topic') {
+        const { topic, location } = destination;
+        void (location ? onOpenTopic(topic, location) : onOpenTopic(topic));
         return;
       }
       if (isHttpOrHttpsUrl(href)) {

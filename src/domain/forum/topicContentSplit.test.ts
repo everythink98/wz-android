@@ -12,6 +12,7 @@ import {
   requirePreparedForumContent,
   type CompiledForumContent,
   type CompiledForumContentRow,
+  type ForumContentLayout,
   type ForumContentAncestorFrame
 } from './topicContentSplit';
 import { topicOpeningPostAsReply } from './quotedPosts';
@@ -106,7 +107,7 @@ it('preserves an ordinary compact reply even when a dimension label or stray clo
   }
 });
 
-it.each(['1 &lt; 2', '<img src="https://example.org/image.png" alt="1 < 2">'])(
+it.each(['1 &lt; 2', 'plain < unsafe & text', '<img src="https://example.org/image.png" alt="1 < 2">'])(
   'recompiles sanitized text and images consistently: %s',
   (html) => {
     const options = { source: 'linuxdo', role: 'reply' } as const;
@@ -118,6 +119,39 @@ it.each(['1 &lt; 2', '<img src="https://example.org/image.png" alt="1 < 2">'])(
     );
   }
 );
+
+it('keeps code between top-level text inline and literal when recompiling an opening', () => {
+  const options = { source: 'linuxdo', role: 'opening' } as const;
+  const prepared = prepareSanitizedForumContent('before <code>@<a href="/u/alice">@alice</a></code> after', {
+    ...options,
+    baseUrl: 'https://linux.do/'
+  });
+  expect(prepared.contentPlan.rows.map((row) => row.type)).toEqual(['richText']);
+  expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['before @@alice after']);
+  expect(compileForumContent({ ...options, html: prepared.contentHtml }).rows).toEqual(prepared.contentPlan.rows);
+});
+
+it.each([
+  ['linuxdo', 'https://linux.do/u/alice', '@', 'forum-user-mention'],
+  ['yaohuo', 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=1', '@', 'forum-user-mention'],
+  ['v2ex', 'https://www.v2ex.com/member/alice', '@', 'forum-mention-link'],
+  ['nodeseek', 'https://www.nodeseek.com/member?t=alice', '', 'forum-mention-link']
+] as const)('keeps the %s user link and its copy text intact on recompilation', (source, href, prefix, className) => {
+  const options = { source, role: 'reply', topicId: '42' } as const;
+  const prepared = prepareSanitizedForumContent(
+    `<p>To ${prefix}<a href="${href}">@alice</a> / <a href="${href}"><em>@alice</em></a></p>`,
+    { ...options, baseUrl: href }
+  );
+  const restored = compileForumContent({ ...options, html: prepared.contentHtml });
+  expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['To @alice / @alice']);
+  const root = parseHtml(renderedContentRows(prepared.contentPlan)[0].html);
+  const link = root.querySelector('a')!;
+  expect(link.getAttribute('class')).toBe(className);
+  expect(link.getAttribute('href')).toBe(href);
+  expect(link.textContent).toBe('@alice');
+  expect(root.querySelector('em')?.textContent).toBe('@alice');
+  expect(restored.rows).toEqual(prepared.contentPlan.rows);
+});
 
 type PostInput = Parameters<typeof compileForumContent>[0];
 
@@ -138,7 +172,7 @@ function compileWithFallback(options: PostInput) {
   }
 }
 
-function renderedContentRows(compilation: Pick<CompiledForumContent, 'rows'>) {
+function renderedContentRows(compilation: Pick<CompiledForumContent | ForumContentLayout, 'rows'>) {
   return compilation.rows.filter((row): row is Extract<CompiledForumContentRow, { html: string }> => 'html' in row);
 }
 
@@ -495,7 +529,7 @@ it('binds reused V2EX reply plans to their owning topic', () => {
   expect(renderedContentRows(secondRows)[0].html).toContain('https://www.v2ex.com/t/202');
 });
 
-function selectionToken(row: CompiledForumContentRow) {
+function selectionToken(row: Pick<CompiledForumContentRow, 'selectionToken'>) {
   return JSON.parse(row.selectionToken) as {
     owners: {
       tape: { at: number; text: string }[];
@@ -507,7 +541,19 @@ function selectionToken(row: CompiledForumContentRow) {
   };
 }
 
-function selectedTexts(rows: readonly CompiledForumContentRow[]) {
+function textOwner(text: string, tape: { at: number; text: string }[] = [], separator = '\n') {
+  return { tape, text, trailing: [{ kind: 'separator', text: separator }] };
+}
+
+function mediaToken(...labels: string[]) {
+  return {
+    owners: [],
+    prefix: [...labels.map((text) => ({ kind: 'media', text })), { kind: 'separator', text: '\n' }],
+    version: 1
+  };
+}
+
+function selectedTexts(rows: readonly Pick<CompiledForumContentRow, 'selectionToken'>[]) {
   return rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text));
 }
 
@@ -534,7 +580,7 @@ function planForumContent(html: string | undefined, source: 'linuxdo' | 'nodesee
 }
 
 function logicalSliceForTag(
-  row: CompiledForumContentRow,
+  row: Pick<CompiledForumContentRow, 'ancestorFrames'>,
   kind: 'blockquote' | 'callout' | 'details' | 'list' | 'listItem'
 ) {
   return row.ancestorFrames.find((frame) => frame.kind === kind);
@@ -577,14 +623,14 @@ it.each([
     '<forum-discourse-poll name="choice"></forum-discourse-poll>' +
     '<img src="https://example.com/second.png" alt="second"><p>after</p>';
   const html = `${opening.repeat(256)}${body}${closing.repeat(256)}`;
-  const prepared = prepareSanitizedForumContent(html, {
-    baseUrl: 'https://linux.do/t/1',
+  const options = {
     polls: [{ name: 'choice', options: [{ id: 'yes', label: 'Yes' }] }],
-    role: 'opening',
-    source: 'linuxdo',
+    role: 'opening' as const,
+    source: 'linuxdo' as const,
     topicId: '1'
-  });
-  const plan = prepared.contentPlan;
+  };
+  const prepared = prepareSanitizedForumContent(html, { baseUrl: 'https://linux.do/t/1', ...options });
+  const plan = requirePreparedForumContent(prepared, prepared.contentHtml, options);
   expect(plan.rows.every((row) => row.ancestorFrames.length <= 64)).toBe(true);
   expect(plan.rows.reduce((count, row) => count + row.ancestorFrames.length, 0)).toBeLessThanOrEqual(16_384);
   expect(plan.rows.filter((row) => row.type === 'poll').map((row) => row.poll.name)).toEqual(['choice']);
@@ -1257,7 +1303,7 @@ describe('Android topic content splitting', () => {
       }
     });
     expect(selectionToken(compilation.rows[1])).toEqual({
-      owners: [{ tape: [], text: 'preview', trailing: [{ kind: 'separator', text: '\n' }] }],
+      owners: [textOwner('preview')],
       prefix: [],
       version: 1
     });
@@ -1649,51 +1695,24 @@ describe('Android topic content splitting', () => {
     expect(rows.map((row) => row.type)).toEqual(['richText', 'table', 'richText', 'codeBlock', 'richText']);
     expect(selectionToken(rows[0])).toEqual({
       owners: [
-        {
-          tape: [
-            { at: 5, text: '笑' },
-            { at: 6, text: '表情' }
-          ],
-          text: 'A\ud83d\ude00e\u0301B',
-          trailing: [{ kind: 'separator', text: '\n' }]
-        },
-        {
-          tape: [],
-          text: '配置',
-          trailing: [{ kind: 'separator', text: '\n' }]
-        }
+        textOwner('A\ud83d\ude00e\u0301B', [
+          { at: 5, text: '笑' },
+          { at: 6, text: '表情' }
+        ]),
+        textOwner('配置')
       ],
       prefix: [],
       version: 1
     });
     expect(selectionToken(rows[1]).owners).toEqual([
-      { tape: [], text: 'CPU', trailing: [{ kind: 'separator', text: '\t' }] },
-      { tape: [], text: '规格', trailing: [{ kind: 'separator', text: '\n' }] },
-      { tape: [], text: '核心', trailing: [{ kind: 'separator', text: '\t' }] },
-      {
-        tape: [{ at: 3, text: '芯片' }],
-        text: '1 核',
-        trailing: [{ kind: 'separator', text: '\n' }]
-      }
+      textOwner('CPU', [], '\t'),
+      textOwner('规格'),
+      textOwner('核心', [], '\t'),
+      textOwner('1 核', [{ at: 3, text: '芯片' }])
     ]);
-    expect(selectionToken(rows[2])).toEqual({
-      owners: [],
-      prefix: [
-        { kind: 'media', text: '贴纸' },
-        { kind: 'separator', text: '\n' }
-      ],
-      version: 1
-    });
-    expect(selectionToken(rows[3]).owners).toEqual([
-      {
-        tape: [],
-        text: 'const face = "\ud83d\ude00";\n',
-        trailing: [{ kind: 'separator', text: '\n' }]
-      }
-    ]);
-    expect(selectionToken(rows[4]).owners).toEqual([
-      { tape: [], text: '尾声', trailing: [{ kind: 'separator', text: '\n' }] }
-    ]);
+    expect(selectionToken(rows[2])).toEqual(mediaToken('贴纸'));
+    expect(selectionToken(rows[3]).owners).toEqual([textOwner('const face = "\ud83d\ude00";\n')]);
+    expect(selectionToken(rows[4]).owners).toEqual([textOwner('尾声')]);
   });
 
   it.each([
@@ -1739,24 +1758,11 @@ describe('Android topic content splitting', () => {
     ).rows;
 
     expect(selectionToken(rows[0])).toEqual({
-      owners: [
-        {
-          tape: [{ at: 'before '.length, text: '\\mathsf{A}' }],
-          text: 'before  after',
-          trailing: [{ kind: 'separator', text: '\n' }]
-        }
-      ],
+      owners: [textOwner('before  after', [{ at: 'before '.length, text: '\\mathsf{A}' }])],
       prefix: [],
       version: 1
     });
-    expect(selectionToken(rows[1])).toEqual({
-      owners: [],
-      prefix: [
-        { kind: 'media', text: 'x=1\\tag{1}' },
-        { kind: 'separator', text: '\n' }
-      ],
-      version: 1
-    });
+    expect(selectionToken(rows[1])).toEqual(mediaToken('x=1\\tag{1}'));
     expect(rows).toHaveLength(3);
     expect(selectionToken(rows[2])).toMatchObject({ owners: [{ text: 'end' }], version: 1 });
   });
@@ -1829,35 +1835,16 @@ describe('Android topic content splitting', () => {
             { kind: 'separator', text: '\n' }
           ]
         },
-        {
-          tape: [],
-          text: 'after',
-          trailing: [{ kind: 'separator', text: '\n' }]
-        }
+        textOwner('after')
       ],
       prefix: [],
       version: 1
     });
-    expect(selectionToken(stickerRows[0])).toEqual({
-      owners: [],
-      prefix: [
-        { kind: 'media', text: '贴纸' },
-        { kind: 'media', text: '本地表情' },
-        { kind: 'separator', text: '\n' }
-      ],
-      version: 1
-    });
+    expect(selectionToken(stickerRows[0])).toEqual(mediaToken('贴纸', '本地表情'));
     expect(audioRows.map(selectionToken)).toEqual([
-      { owners: [{ tape: [], text: 'before', trailing: [{ kind: 'separator', text: '\n' }] }], prefix: [], version: 1 },
-      {
-        owners: [],
-        prefix: [
-          { kind: 'media', text: '音频' },
-          { kind: 'separator', text: '\n' }
-        ],
-        version: 1
-      },
-      { owners: [{ tape: [], text: 'after', trailing: [{ kind: 'separator', text: '\n' }] }], prefix: [], version: 1 }
+      { owners: [textOwner('before')], prefix: [], version: 1 },
+      mediaToken('音频'),
+      { owners: [textOwner('after')], prefix: [], version: 1 }
     ]);
   });
 
@@ -2116,13 +2103,7 @@ describe('Android topic content splitting', () => {
 
     expect(row && 'html' in row ? row.html : '').toBe('<p>内容过于复杂，请在原站查看。</p>');
     expect(selectionToken(row)).toEqual({
-      owners: [
-        {
-          tape: [],
-          text: '内容过于复杂，请在原站查看。',
-          trailing: [{ kind: 'separator', text: '\n' }]
-        }
-      ],
+      owners: [textOwner('内容过于复杂，请在原站查看。')],
       prefix: [],
       version: 1
     });
@@ -2319,6 +2300,24 @@ describe('Android topic content splitting', () => {
     expect(rows.every((row) => parseHtml(row.html).querySelectorAll('img').length <= 4)).toBe(true);
     expect(rows.every((row) => maxElementDepth(row.html) <= 64)).toBe(true);
     expect(plannedUrls).toEqual(sourceUrls);
+  });
+
+  it('keeps matched polls in place and appends unplaced polls when the parser is unavailable', () => {
+    const { rows } = compileWithFallback({
+      html: '<p>before</p><forum-discourse-poll name="choice"></forum-discourse-poll><p>after</p>',
+      source: 'linuxdo',
+      role: 'opening',
+      polls: [
+        { name: 'unplaced', options: [{ id: '1', label: 'A' }] },
+        { name: 'choice', options: [{ id: '2', label: 'B' }] }
+      ]
+    });
+    expect(rows.map((row) => (row.type === 'poll' ? row.poll.name : 'html' in row && row.html))).toEqual([
+      '<p>before</p>',
+      'choice',
+      '<p>after</p>',
+      'unplaced'
+    ]);
   });
 
   it('keeps preview descriptors when parser fallback is used', async () => {

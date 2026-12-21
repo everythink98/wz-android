@@ -1,24 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { prepareDeviceEvidence, withAndroidGestures } from './agent-device-runtime.mjs';
 
-export function prepareScrollBoundarySession() {
-  const [session, output] = process.argv.slice(2);
+export function withScrollBoundarySession(action) {
+  const args = process.argv.slice(2);
+  const sessionName = args.length === 2 ? args[0] : undefined;
+  const output = args.at(-1);
   const serial = process.env.ANDROID_SERIAL;
   const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
-  assert(session && output && serial && sdk, 'Pass session/output and set ANDROID_SERIAL/ANDROID_HOME.');
+  assert(args.length <= 2 && output && serial && sdk, 'Pass [session] output and set ANDROID_SERIAL/ANDROID_HOME.');
   const evidence = path.resolve(output);
   prepareDeviceEvidence(evidence);
   const adb = (...args) =>
     execFileSync(path.join(sdk, 'platform-tools/adb'), ['-s', serial, ...args], { encoding: 'utf8' });
-  const device = (...args) =>
-    runAgentDevice([...args, '--session', session, '--platform', 'android', '--serial', serial], {
-      capture: true,
-      echoCapture: false,
-      timeout: 30000
-    });
-  return { sdk, serial, evidence, adb, device };
+  return withAndroidGestures(serial, ({ run: device }) => action({ sdk, serial, evidence, adb, device }), {
+    sessionName
+  });
 }
 
 export function compileTouchTrace(sdk, evidence) {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { StoreError } from '@/domain/store/store';
-import { createStoreOrders } from './storeOrders';
+import { createStoreOrders, type StoreSubmission } from './storeOrders';
 import type { StoreRequest } from './storeRequest';
 
 const storage = await vi.hoisted(async () =>
@@ -30,6 +30,11 @@ const detail = {
   paymentUrl: 'https://credit.linux.do/'
 };
 const detailPath = '/orders/E2E_ORDER_31?role=buyer';
+
+function missingOrder(result: StoreSubmission | undefined) {
+  if (result?.state !== 'missing') throw new Error('Expected an explicit negative lookup');
+  return result;
+}
 
 function setup(reply: StoreRequest, uid = '11') {
   const request = vi.fn<StoreRequest>(async (path, options) => {
@@ -156,17 +161,57 @@ describe('LD 士多报价和订单恢复', () => {
       }
       return missing;
     });
-    expect(await gateway.submitOrder(intent)).toEqual({ state: 'missing', intent });
+    expect(await gateway.submitOrder(intent)).toMatchObject({ state: 'missing', intent });
     const recovered = createStoreOrders(request, '11');
     expect(await createStoreOrders(request, '12').recoverOrder(uuid)).toBeUndefined();
-    expect(await recovered.recoverOrder(uuid)).toEqual({ state: 'missing', intent });
-    await expect(recovered.retryOrder({ ...intent, quantity: 1 })).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    const original = missingOrder(await recovered.recoverOrder(uuid));
+    expect(original.intent).toEqual(intent);
     expect(writes).toHaveLength(1);
-    expect(await recovered.retryOrder(intent)).toMatchObject({ state: 'created', orderNo: created.orderNo });
+    expect(await original.retry()).toMatchObject({ state: 'created', orderNo: created.orderNo });
     expect(writes).toHaveLength(2);
     expect(writes[1]).toEqual(writes[0]);
     expect(writes[1]).toMatchObject({ ...intent, couponClaimId: 4 });
   });
+
+  it.each(['check', 'retry', 'remove'] as const)(
+    'cannot %s a later identical submission from an older checkout',
+    async (action) => {
+      const { gateway, request } = setup(async (path) => {
+        if (path === '/orders') throw unconfirmed;
+        return missing;
+      });
+      const old = missingOrder(await gateway.submitOrder(input));
+      const otherPage = createStoreOrders(request, '11');
+      const recovered = missingOrder(await otherPage.recoverOrder(input.productId));
+      await recovered.remove();
+      const latest = missingOrder(await otherPage.submitOrder(input));
+      const writes = request.mock.calls.filter(([path]) => path === '/orders');
+      expect(writes).toHaveLength(2);
+      expect(writes[0][1]?.body?.submissionToken).not.toBe(writes[1][1]?.body?.submissionToken);
+      const calls = request.mock.calls.length;
+      await expect(old[action]()).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      expect(request).toHaveBeenCalledTimes(calls);
+      expect(await gateway.pendingOrders()).toEqual([input]);
+      expect(await latest.check()).toMatchObject({ state: 'missing', intent: input });
+    }
+  );
+
+  it.each([{ quantity: 1 }, { expectedAmount: 30 }, { couponClaimId: '6' }])(
+    'rejects a journal entry with a reused submission id but altered terms %j',
+    async (change) => {
+      const { gateway, request } = setup(async (path) => {
+        if (path === '/orders') throw unconfirmed;
+        return missing;
+      });
+      const original = missingOrder(await gateway.submitOrder(input));
+      const [record] = JSON.parse(storage.records.get('11')!);
+      storage.records.set('11', JSON.stringify([{ ...record, intent: { ...input, ...change } }]));
+      const calls = request.mock.calls.length;
+      await expect(original.retry()).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(original.remove()).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      expect(request).toHaveBeenCalledTimes(calls);
+    }
+  );
 
   it('allows reselecting only after a fresh negative lookup and never creates an order from that choice', async () => {
     let reply: typeof missing | typeof found | undefined = missing;
@@ -174,20 +219,17 @@ describe('LD 士多报价和订单恢复', () => {
       if (path === '/orders' || !reply) throw unconfirmed;
       return reply;
     });
-    expect(await gateway.submitOrder(input)).toMatchObject({ state: 'missing' });
+    const original = missingOrder(await gateway.submitOrder(input));
     reply = undefined;
-    expect(await gateway.reopenCheckout(input)).toMatchObject({ state: 'unknown' });
+    expect(await original.remove()).toMatchObject({ state: 'unknown' });
     expect(await gateway.pendingOrders()).toEqual([input]);
     reply = missing;
-    await expect(gateway.reopenCheckout({ ...input, expectedAmount: 30 })).rejects.toMatchObject({
-      code: 'ORDER_CHANGED'
-    });
-    expect(await gateway.reopenCheckout(input)).toBeUndefined();
+    expect(await original.remove()).toBeUndefined();
     expect(await gateway.pendingOrders()).toEqual([]);
     expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
-    await gateway.submitOrder(input);
+    const later = missingOrder(await gateway.submitOrder(input));
     reply = found;
-    expect(await gateway.reopenCheckout(input)).toEqual({ state: 'created', orderNo: created.orderNo });
+    expect(await later.remove()).toEqual({ state: 'created', orderNo: created.orderNo });
     expect(await gateway.pendingOrders()).toEqual([input]);
   });
 
@@ -196,9 +238,10 @@ describe('LD 士多报价和订单恢复', () => {
       if (path === '/orders') throw new StoreError('编号已变化', 'PUBLIC_ID_REQUIRED', 400);
       return missing;
     });
-    expect(await gateway.submitOrder(input)).toEqual({ state: 'missing', intent: input });
+    const original = missingOrder(await gateway.submitOrder(input));
+    expect(original.intent).toEqual(input);
     expect(await gateway.pendingOrders()).toEqual([input]);
-    expect(await gateway.reopenCheckout(input)).toBeUndefined();
+    expect(await original.remove()).toBeUndefined();
     expect(await gateway.pendingOrders()).toEqual([]);
     const paths = request.mock.calls.map(([path]) => path);
     expect(paths).toEqual(['/system-status', '/orders', expect.stringMatching(/^\/order-submissions\//), paths[2]]);
@@ -209,7 +252,7 @@ describe('LD 士多报价和订单恢复', () => {
       throw unconfirmed;
     });
     const intent = { ...input, couponClaimId: '4' };
-    expect(await first.gateway.submitOrder(intent)).toEqual({ state: 'unknown', intent });
+    expect(await first.gateway.submitOrder(intent)).toMatchObject({ state: 'unknown', intent });
     const posted = first.request.mock.calls.find(([path]) => path === '/orders')?.[1]?.body;
     expect(posted).toStrictEqual({
       productId: 7,
@@ -237,11 +280,15 @@ describe('LD 士多报价和订单恢复', () => {
         if (error) throw error;
         return { orderNo: created.orderNo };
       });
-      expect(await gateway.submitOrder(input)).toEqual({ state: 'unknown', intent: input });
+      const uncertain = await gateway.submitOrder(input);
+      if (uncertain.state !== 'unknown') throw new Error('Expected an uncertain receipt');
+      expect(uncertain.intent).toEqual(input);
+      expect(uncertain).not.toHaveProperty('retry');
+      expect(uncertain).not.toHaveProperty('remove');
       request.mockRejectedValueOnce(unconfirmed);
-      expect(await gateway.retryOrder(input)).toEqual({ state: 'unknown', intent: input });
+      expect(await uncertain.check()).toMatchObject({ state: 'unknown', intent: input });
       request.mockResolvedValueOnce(found);
-      expect(await gateway.retryOrder(input)).toMatchObject({ state: 'created' });
+      expect(await uncertain.check()).toMatchObject({ state: 'created' });
       expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
       storage.records.clear();
     }
@@ -327,14 +374,17 @@ describe('LD 士多报价和订单恢复', () => {
     const restored = createStoreOrders(request, '11');
     // A durable file alone does not grant a retry while the v1 handoff is incomplete.
     storage.read.mockRejectedValueOnce(new Error('order journal handoff failed'));
-    await expect(restored.retryOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    await expect(restored.recoverOrder(input.productId)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
     expect(request.mock.calls.some(([path]) => path === '/orders' || path.startsWith('/order-submissions/'))).toBe(
       false
     );
-    expect(await restored.recoverOrder(input.productId)).toEqual({ state: 'missing', intent: input });
+    const original = missingOrder(await restored.recoverOrder(input.productId));
+    expect(original.intent).toEqual(input);
+    storage.read.mockRejectedValueOnce(new Error('order journal unavailable'));
+    await expect(original.retry()).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
     await expect(restored.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
     expect(request.mock.calls.some(([path]) => path === '/orders')).toBe(false);
-    expect(await restored.retryOrder(input)).toEqual({ state: 'created', orderNo: created.orderNo });
+    expect(await original.retry()).toEqual({ state: 'created', orderNo: created.orderNo });
     const lookups = request.mock.calls.filter(([path]) => path.startsWith('/order-submissions/'));
     const posts = request.mock.calls.filter(([path]) => path === '/orders');
     expect(posts).toHaveLength(1);

@@ -17,13 +17,12 @@ export function NodeSeekCreditsRoute({
   const focused = useIsFocused();
   const session = runtime.account.read.sessions.nodeseek;
   const enabled = runtime.account.enabledSessionSources.includes('nodeseek');
-  const sameIdentity = session.canWrite && `nodeseek:${session.currentUser?.id}` === route.params.identityKey;
+  const sameIdentity = session.hasConfirmedAccount && session.currentUser?.id === route.params.userId;
   const currency = route.params.currency ?? 'coin';
   const controller = useNodeSeekCredits({
     active: focused && runtime.account.active && enabled && sameIdentity,
     gateway: runtime.account.read.gateway,
     userId: route.params.userId,
-    sessionEpoch: runtime.account.read.sessionEpochs.nodeseek,
     currency
   });
   const { busy, refreshing, refresh } = controller;

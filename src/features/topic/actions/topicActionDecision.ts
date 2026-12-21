@@ -1,7 +1,7 @@
 import type { Reply, Topic, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { InteractionType } from '@/domain/forum/topicActionState';
-import { sourceSupportsTopicAction, type TopicActionCapability } from '@/domain/forum/sourceCatalog';
-import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
+import { isSessionSource, sourceSupportsTopicAction, type TopicActionCapability } from '@/domain/forum/sourceCatalog';
+import type { SiteSessionViewModel, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { isTopicAccessNotice } from '../model/topicOpeningPresentation';
 
 type TopicActionDecisionReason =
@@ -24,7 +24,7 @@ export type TopicActionDecision = {
 };
 
 export type TopicActionDecisionRequest = {
-  action: TopicActionCapability | 'policy';
+  action: Exclude<TopicActionCapability, 'create-topic'> | 'policy';
   actionKey?: string;
   alreadyComplete?: boolean;
   interaction?: InteractionType;
@@ -67,6 +67,19 @@ export function topicActionDecisionMessage(decision: TopicActionDecision) {
   }
 }
 
+export function topicOwnerActions(topic: TopicDetail | null, sessions: SiteSessionViewModels) {
+  if (!topic || !isSessionSource(topic.source)) return {};
+  const account = sessions[topic.source];
+  return {
+    edit: decideTopicAction({ topic, account, action: 'edit-topic' }).allowed
+      ? { kind: 'edit' as const, source: topic.source, topicId: topic.id }
+      : undefined,
+    management: decideTopicAction({ topic, account, action: 'delete-topic' }).allowed
+      ? topic.yaohuoManagement
+      : undefined
+  };
+}
+
 export function decideTopicAction({
   account,
   action,
@@ -84,7 +97,7 @@ export function decideTopicAction({
   pending?: boolean;
   reply?: Reply;
   targetPresent?: boolean;
-  topic: Topic | null;
+  topic: Topic | TopicDetail | null;
 }): TopicActionDecision {
   if (!topic?.id) return { allowed: false, reason: 'missing-target' };
   if (action === 'policy' ? topic.source !== 'linuxdo' : !sourceSupportsTopicAction(topic.source, action)) {
@@ -95,7 +108,7 @@ export function decideTopicAction({
     topic.closed &&
     (topic.source !== 'linuxdo' || topic.canCreatePost !== true) &&
     (action === 'reply' ||
-      (topic.source === 'nodeseek' && action === 'edit' && reply?.canEdit !== true) ||
+      (topic.source === 'nodeseek' && action === 'edit-reply' && reply?.canEdit !== true) ||
       (action === 'upload' &&
         !(topic.source === 'linuxdo' && reply?.canEdit === true) &&
         !(topic.source === 'nodeseek' && reply?.canEdit === true)))
@@ -103,7 +116,18 @@ export function decideTopicAction({
     return { allowed: false, reason: topic.source === 'yaohuo' ? 'topic-ended' : 'topic-closed' };
   }
   if (account?.identityTrust === 'unknown') return { allowed: false, reason: 'identity-unavailable' };
-  if (!account?.canWrite) return { allowed: false, reason: 'login-required' };
+  if (!account?.hasConfirmedAccount) return { allowed: false, reason: 'login-required' };
+  if (action === 'edit-topic' || action === 'delete-topic') {
+    if (
+      !('replies' in topic) ||
+      !topic.authorId ||
+      account.currentUser?.id !== topic.authorId ||
+      (topic.source === 'linuxdo' && topic.isPrivateMessage) ||
+      !(action === 'edit-topic' ? topic.canEdit : topic.yaohuoManagement)
+    ) {
+      return { allowed: false, reason: 'object-forbidden' };
+    }
+  }
   if (topic.source === 'linuxdo' && action === 'reply' && topic.canCreatePost !== true)
     return { allowed: false, reason: 'object-forbidden' };
   if (!objectAllowed) return { allowed: false, reason: 'object-forbidden' };

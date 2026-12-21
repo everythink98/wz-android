@@ -10,7 +10,7 @@ import { KeyRound, LogOut, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import type { AccountHostStyles } from '../accountHostStyles';
 import type { LoginFormMessageHandler } from '../credentialFillSession';
-import type { LoginWebViewDiagnosticState } from '../useAccountController';
+import type { LoginTransportState } from '../loginPanelDiagnostics';
 import { useLoginFormProbe } from './useLoginFormProbe';
 import { useNodeSeekLoginWebView } from './useNodeSeekLoginWebView';
 
@@ -63,7 +63,7 @@ export function NodeSeekLoginHost({
   onNavigation: (request: LoginNavigationRequest) => boolean;
   onRequestCredentialFill: () => void;
   onSetLoading: (value: boolean) => void;
-  onWebViewState: (state: LoginWebViewDiagnosticState, attempt?: number) => void;
+  onWebViewState: (state: LoginTransportState, attempt?: number) => void;
 }) {
   const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
   const sourceUri = loginFormMode ? adapter.loginUrl : NODESEEK_URL;

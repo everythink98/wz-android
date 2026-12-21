@@ -236,7 +236,6 @@ function userActivityPage(candidateCount: number, validCount: number, total: num
     validCount > 0 &&
     (total === undefined ? candidateCount >= USER_ACTIVITY_PAGE_SIZE : page * USER_ACTIVITY_PAGE_SIZE < total);
   return {
-    hasMore,
     nextCursor: hasMore ? String(page + 1) : null,
     summary: {
       parserVariant: 'api-user' as const,
@@ -300,7 +299,7 @@ export function parseNodeSeekUserTopics(
   }
   const page = userActivityPage(discussions.length, topics.length, topicCount, cursorPage);
   return annotateSourceDiagnosticSummary(
-    { topics: sortTopicsByCreatedAt(topics), hasMoreTopics: page.hasMore, nextTopicsCursor: page.nextCursor },
+    { items: sortTopicsByCreatedAt(topics), nextCursor: page.nextCursor },
     page.summary
   );
 }
@@ -349,7 +348,7 @@ export function parseNodeSeekUserReplies(
   }
   const page = userActivityPage(comments.length, replies.length, replyCount, cursorPage);
   return annotateSourceDiagnosticSummary(
-    { replies, hasMoreReplies: page.hasMore, nextRepliesCursor: page.nextCursor },
+    { items: replies, nextCursor: page.nextCursor },
     { ...page.summary, missingFloorCount }
   );
 }

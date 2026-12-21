@@ -27,9 +27,22 @@ function orderNotifications(items: Iterable<ForumNotification>) {
   return { known, unknown, validTimes };
 }
 
-export function sortNotifications(items: Iterable<ForumNotification>) {
-  const { known, unknown } = orderNotifications(items);
-  return known.map(({ item }) => item).concat(unknown);
+// Equal times keep the older page's order. Missing dates always follow known times.
+function appendNotifications(
+  previous: ReturnType<typeof orderNotifications>,
+  incoming: ReturnType<typeof orderNotifications>
+) {
+  const { known, unknown } = previous;
+  const added = incoming.known;
+  for (const item of incoming.unknown) unknown.push(item);
+  // Fill from the end. Once the new page is exhausted the old prefix is already in place.
+  let i = known.length - 1;
+  let j = added.length - 1;
+  while (j >= 0) {
+    const at = i + j + 1;
+    if (i >= 0 && known[i]!.time < added[j]!.time) known[at] = known[i--]!;
+    else known[at] = added[j--]!;
+  }
 }
 
 export function createNotificationPageProjection() {
@@ -54,36 +67,9 @@ export function createNotificationPageProjection() {
     }
     pages = next;
     // Map replacement keeps the first position but can change the date and all other fields.
-    if (replaced || !sorted.validTimes) {
-      sorted = orderNotifications(unique.values());
-    } else {
-      const incoming = orderNotifications(added);
-      if (!incoming.validTimes) {
-        sorted = orderNotifications(unique.values());
-      } else if (
-        !sorted.known.length ||
-        !incoming.known.length ||
-        sorted.known.at(-1)!.time >= incoming.known[0]!.time
-      ) {
-        sorted = {
-          known: sorted.known.concat(incoming.known),
-          unknown: sorted.unknown.concat(incoming.unknown),
-          validTimes: true
-        };
-      } else {
-        let j = 0;
-        const known = [];
-        for (const entry of sorted.known) {
-          while (j < incoming.known.length && incoming.known[j]!.time > entry.time) known.push(incoming.known[j++]!);
-          known.push(entry);
-        }
-        sorted = {
-          known: known.concat(incoming.known.slice(j)),
-          unknown: sorted.unknown.concat(incoming.unknown),
-          validTimes: true
-        };
-      }
-    }
+    const incoming = !replaced && sorted.validTimes ? orderNotifications(added) : undefined;
+    if (incoming?.validTimes) appendNotifications(sorted, incoming);
+    else sorted = orderNotifications(unique.values());
     return sorted.known.map(({ item }) => item).concat(sorted.unknown);
   };
 }
@@ -91,7 +77,7 @@ export function createNotificationPageProjection() {
 export function notificationAccessibilityLabel(item: ForumNotification, title = notificationTitleText(item)) {
   return [
     sourceCatalog[item.source].label,
-    item.unread ? '未读' : '已读',
+    item.readStatusUnknown ? '已读状态未知' : item.unread ? '未读' : '已读',
     item.actor.name,
     notificationActionText(item.kind, item.target),
     title

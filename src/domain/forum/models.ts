@@ -1,3 +1,4 @@
+import type { PagePosition } from './pagination';
 import type { DiscourseSource, FeedFilterSource, Source } from './sourceCatalog';
 import type { MediaReferrerContext } from './mediaReferrer';
 import type { DiscoursePostPolicy } from './discoursePolicy';
@@ -37,7 +38,7 @@ type SiteExtension = {
   boostCount?: number;
   boosts?: DiscourseBoost[];
   canBoost?: boolean;
-  interactionUnconfirmed?: boolean;
+
   needsApproval?: boolean;
 };
 
@@ -187,12 +188,20 @@ export type ReplyWindowPosition =
   | { kind: 'cursor'; page: number; offset: number | null; endOffset?: number; requireComplete?: true }
   | { kind: 'target'; target: ReplyLocationTarget };
 
-interface ForumPost {
-  policy?: DiscoursePostPolicy;
+interface PostBody {
   contentHtml: string;
   preparedContent?: PreparedForumContent;
-  commentId?: number;
   polls?: TopicPoll[];
+}
+
+export interface ReplyBody extends PostBody {
+  contentMarkdown?: string;
+  quotedPosts?: QuotedPostMetadata[];
+}
+
+interface ForumPost {
+  policy?: DiscoursePostPolicy;
+  commentId?: number;
   canEdit?: boolean;
   upvoteCount?: number;
   likeCount?: number;
@@ -207,12 +216,11 @@ interface ForumPost {
   currentUserReaction?: CurrentUserReaction | null;
 }
 
-export interface Reply extends PostAuthor, ForumPost {
+export interface Reply extends PostAuthor, ForumPost, ReplyBody {
   postType?: 1 | 2 | 3 | 4;
   createdAt: string;
   floor?: number;
   serverRead?: boolean;
-  quotedPosts?: QuotedPostMetadata[];
   /** Source conflict remains readable; a floor conflict does not invalidate a unique comment ID. */
   replyLocationConflict?: 'identity' | 'floor';
   canDelete?: boolean;
@@ -224,7 +232,6 @@ export interface Reply extends PostAuthor, ForumPost {
   pinned?: boolean;
   signatureHtml?: string;
   preparedSignature?: PreparedForumContent;
-  contentMarkdown?: string;
   replyTarget?: ReplyTarget;
   thanksCount?: number;
   acceptedAnswer?: boolean;
@@ -313,7 +320,7 @@ export type YaohuoTopicPage = {
   page: string;
 };
 
-export interface TopicDetail extends Topic, ForumPost {
+export interface TopicDetail extends Topic, ForumPost, PostBody {
   yaohuoManagement?: YaohuoTopicPage;
   editHistory?: { author: string; authorId: string; time: string }[];
   postType?: Reply['postType'];
@@ -365,21 +372,37 @@ export interface UserDetails extends UserIdentity {
   likesReceived?: number;
 }
 
-export interface UserTopicsPage {
+export type UserActivityPage<Item> = { items: Item[]; nextCursor: string | null };
+export type UserTopicsPage = UserActivityPage<Topic>;
+export type UserRepliesPage = UserActivityPage<UserReplyActivity>;
+
+// Account and follow snapshots do not carry live pagination state.
+export interface UserProfile extends UserDetails {
   topics: Topic[];
-  hasMoreTopics?: boolean;
-  nextTopicsCursor?: string | null;
-}
-
-export interface UserRepliesPage {
   replies?: UserReplyActivity[];
-  hasMoreReplies?: boolean;
-  nextRepliesCursor?: string | null;
 }
 
-export interface UserProfile extends UserDetails, UserTopicsPage, UserRepliesPage {}
+export type FeedSourcePosition = {
+  source: Source;
+  buffer: Topic[];
+  continuation?: PagePosition;
+  manualContinuation?: true;
+};
 
-export interface FeedResponse {
+export type AggregateFeedCursor = {
+  kind: 'aggregate';
+  binding: string;
+  states: readonly FeedSourcePosition[];
+  pinnedKeys: readonly string[];
+};
+
+// Only provider cursors cross a transport boundary. Local feed positions retain the unread rows.
+export type FeedCursor =
+  | string
+  | AggregateFeedCursor
+  | { kind: 'remainder'; binding: string; page: number; items: Topic[]; next?: PagePosition };
+
+export interface FeedResponse<Cursor = FeedCursor> {
   items: Topic[];
   carouselTopics?: Topic[];
   topicUpdates?: Topic[];
@@ -388,7 +411,7 @@ export interface FeedResponse {
   hasMore?: boolean;
   manualContinuation?: true;
   nextPage?: number | null;
-  nextCursor?: string | null;
+  nextCursor?: Cursor | null;
 }
 
 export interface RepliesResponse {

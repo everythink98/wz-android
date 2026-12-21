@@ -1931,6 +1931,34 @@ class ForumContentSelectionViewTest {
   }
 
   @Test
+  fun recycledRowsWithDuplicateMarkersHideHandlesWithoutDiscardingTheSelection() {
+    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
+      val fixture = scenario.mountAndWaitForIdle { it.mountTogether(it.first, it.second, it.last) }
+      val target = holdLongPressSelection(scenario, fixture, utf16Offset = 5)
+      releaseLongPressSelection(scenario, fixture, target)
+      scenario.onActivity {
+        val surface = fixture.surface
+        val selected = requireNotNull(surface.selectionSnapshotForTest())
+        val before = requireNotNull(surface.overlayHandlesForTest().first)
+        fixture.second.root.setTag(R.id.view_tag_native_id, "native-first")
+        fixture.last.root.setTag(R.id.view_tag_native_id, "native-first")
+        surface.onPreDraw()
+        assertEquals(null to null, surface.overlayHandlesForTest())
+        fixture.second.root.setTag(R.id.view_tag_native_id, "native-second")
+        surface.onPreDraw()
+        assertEquals(null to null, surface.overlayHandlesForTest())
+        fixture.last.root.setTag(R.id.view_tag_native_id, "native-last")
+        surface.onPreDraw()
+        val after = requireNotNull(surface.overlayHandlesForTest().first)
+        assertEquals(before.x, after.x, 0.5f)
+        assertEquals(before.y, after.y, 0.5f)
+        assertEquals(selected, surface.selectionSnapshotForTest())
+        fixture.close()
+      }
+    }
+  }
+
+  @Test
   fun stablePreDrawReusesOwnerAlignmentUntilTheTextLayoutChanges() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
       lateinit var target: Pair<Float, Float>

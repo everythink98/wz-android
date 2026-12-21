@@ -8,7 +8,7 @@ import {
   type RouteProp
 } from '@react-navigation/native';
 import type { FlashListRef } from '@shopify/flash-list';
-import type { UserReference, FeedSource } from '@/domain/forum/models';
+import type { UserReference } from '@/domain/forum/models';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
 import type { LibraryTab } from '@/domain/forum/feed';
 
@@ -20,7 +20,7 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { LibraryListItem } from './libraryScreenItems';
 import { LibraryScreen } from './LibraryScreen';
 import { focusManager, hashKey, useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
+import { queryReaderCategories, type queryReaderPage } from '@/platform/storage/readerDataStore';
 import { readerLibraryQueryKeys } from '@/platform/query/serverState';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
@@ -28,7 +28,8 @@ import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
 import { useReaderDataActionsController } from './useReaderDataActionsController';
 import { useLibraryRouteRuntime } from './LibraryRouteRuntime';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { allLibraryFilters, resolveLibraryFilters, scopeLibraryFilters } from './model/libraryFilters';
+import { libraryPageOptions, useLibrarySelection } from './useLibrarySelection';
+import { resolveLibraryFilters, scopeLibraryFilters } from './model/libraryFilters';
 
 type LibraryRecord = TopicRecord | FollowedUserRecord;
 const isTopicRecord = (record: LibraryRecord): record is TopicRecord => 'topic' in record;
@@ -56,21 +57,12 @@ function useCollectionPages<RecordType extends LibraryRecord>(
   enabled: boolean,
   isRecord: (record: LibraryRecord) => record is RecordType
 ) {
-  const queryKey = readerLibraryQueryKeys.page(request);
-  const query = useInfiniteQuery({
-    queryKey,
-    enabled,
-    initialPageParam: undefined as ReaderPageRequest['after'],
-    queryFn: ({ pageParam }) => queryReaderPage({ ...request, after: pageParam }),
-    getNextPageParam: (last) => last.next,
-    refetchOnMount: true,
-    staleTime: Infinity,
-    retry: false
-  });
+  const options = libraryPageOptions(request);
+  const query = useInfiniteQuery({ ...options, enabled });
   const pages = query.data?.pages;
   const collect = useMemo(() => createRecordProjection(isRecord), [isRecord]);
   const records = useMemo(() => collect(pages ?? []), [collect, pages]);
-  return { query, queryKey, records };
+  return { query, queryKey: options.queryKey, records };
 }
 
 export function LibraryRoute() {
@@ -81,10 +73,15 @@ export function LibraryRoute() {
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const listRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
   useScrollToTop(listRef);
-  const [selection, setSelection] = useState(() => ({
-    tab: route.params?.initialTab ?? 'favorites',
-    ...allLibraryFilters
-  }));
+  const readingScope = runtime.readingGateway.reading.scope();
+  const { selection, switching, cancelSwitch, resetFilters, changeTab, changeSource, changeCategory } =
+    useLibrarySelection(
+      route.params?.initialTab ?? 'favorites',
+      runtime.enabledSources,
+      active && appFocused && runtime.reader.loaded,
+      readingScope,
+      runtime.notify
+    );
   const libraryTab = selection.tab;
   const collection = libraryTab === 'users' ? 'followedUsers' : libraryTab;
   const requestedFilters = scopeLibraryFilters(selection, runtime.enabledSources);
@@ -107,7 +104,7 @@ export function LibraryRoute() {
     queryKey,
     records
   } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
-  const visit = useScopedVisit(canRead && appFocused ? hashKey(queryKey) : null);
+  const visit = useScopedVisit(canRead && appFocused && !switching ? hashKey(queryKey) : null);
   const isCurrentVisit = useCallback(
     () => visit.isCurrent() && navigation.isFocused() && focusManager.isFocused(),
     [navigation, visit]
@@ -135,19 +132,8 @@ export function LibraryRoute() {
     [selection, runtime.enabledSources, categoryQuery.data, categoriesReady]
   );
   if (source !== selection.source || category !== selection.category) {
-    setSelection({ tab: libraryTab, source, category });
+    resetFilters({ source, category });
   }
-  const changeTab = useCallback((tab: LibraryTab) => {
-    setSelection((current) => (current.tab === tab ? current : { tab, ...allLibraryFilters }));
-  }, []);
-  const changeSource = useCallback((nextSource: FeedSource) => {
-    setSelection((current) =>
-      current.source === nextSource ? current : { ...current, source: nextSource, category: 'all' }
-    );
-  }, []);
-  const changeCategory = useCallback((nextCategory: string) => {
-    setSelection((current) => (current.category === nextCategory ? current : { ...current, category: nextCategory }));
-  }, []);
   const { refetch: refetchCategories } = categoryQuery;
   const retryCategories = useCallback(() => {
     if (visit.isCurrent()) void refetchCategories();
@@ -163,9 +149,8 @@ export function LibraryRoute() {
     return 0;
   }, [historyPageLoaded, counts.history, runtime.enabledSources, historyKeys]);
   const [readingAttempts] = useState(() => new Set<string>());
-  const readingScope = runtime.readingGateway?.reading?.scope();
   useEffect(() => {
-    if (!active || !readingScope || !runtime.readingGateway || collection === 'followedUsers') return;
+    if (!active || !readingScope || collection === 'followedUsers') return;
     const ids: string[] = [];
     for (const record of records) {
       if (!('topic' in record)) continue;
@@ -212,6 +197,8 @@ export function LibraryRoute() {
   return (
     <LibraryScreen
       active={active}
+      switching={switching}
+      onCancelSwitch={cancelSwitch}
       isCurrentVisit={isCurrentVisit}
       categoryItems={categoryItems}
       onRetryCategories={categoryQuery.isError ? retryCategories : undefined}

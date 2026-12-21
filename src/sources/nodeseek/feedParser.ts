@@ -35,12 +35,12 @@ function counterText(element: HTMLElement | null) {
 
 const secondaryLists = 'aside, nav, footer, #topic-carousel, .topic-carousel-wrapper, .topic-carousel-panel';
 
-function listLookups(root?: HTMLElement) {
-  const lists = root?.querySelectorAll('.post-list') ?? [];
+function listLookups(root: HTMLElement) {
+  const lists = root.querySelectorAll('.post-list');
   return {
     lists,
-    nearestList: createClosestElementLookup(root && !root.parentNode ? lists : '.post-list'),
-    secondary: root ? closestInPage(root, secondaryLists) : createClosestElementLookup(secondaryLists)
+    nearestList: createClosestElementLookup(!root.parentNode ? lists : '.post-list'),
+    secondary: closestInPage(root, secondaryLists)
   };
 }
 
@@ -149,10 +149,6 @@ function renderedTopicLink(row: HTMLElement, { nearestList, secondary }: ReturnT
   );
 }
 
-export function nodeSeekListRows({ root }: NodeSeekPageDocument) {
-  return collectRows(root, listLookups(root));
-}
-
 function collectRows(root: HTMLElement, { lists: allLists, nearestList, secondary }: ReturnType<typeof listLookups>) {
   const rows: HTMLElement[] = [];
   function appendChildRows(parent: HTMLElement) {
@@ -183,10 +179,6 @@ function collectRows(root: HTMLElement, { lists: allLists, nearestList, secondar
   if (!parents.size) return null;
   for (const parent of parents) appendChildRows(parent);
   return rows;
-}
-
-export function parseHtmlTopics(document: NodeSeekPageDocument, rows = nodeSeekListRows(document)) {
-  return renderTopics(document, rows, listLookups());
 }
 
 function renderTopics(
@@ -276,7 +268,7 @@ function parseUnstructuredTopics(root: HTMLElement, secondary: ReturnType<typeof
   return items;
 }
 
-export function mergeRenderedTopicsWithEmbedded(renderedItems: Topic[], upstreamItems: Topic[]): Topic[] {
+function mergeRenderedTopicsWithEmbedded(renderedItems: Topic[], upstreamItems: Topic[]): Topic[] {
   if (!renderedItems.length || !upstreamItems.length) {
     return renderedItems;
   }

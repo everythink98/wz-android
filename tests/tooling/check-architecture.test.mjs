@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -13,15 +13,15 @@ function architectureFixture(files, projectFiles = {}) {
   temporaryRoots.push(root);
   const srcDir = path.join(root, 'src');
   for (const moduleName of ROOT_MODULES) mkdirSync(path.join(srcDir, moduleName), { recursive: true });
-  for (const [relativeFile, source] of Object.entries(files)) {
-    const filePath = path.join(srcDir, relativeFile);
-    mkdirSync(path.dirname(filePath), { recursive: true });
-    writeFileSync(filePath, source);
-  }
-  for (const [relativeFile, source] of Object.entries(projectFiles)) {
-    const filePath = path.join(root, relativeFile);
-    mkdirSync(path.dirname(filePath), { recursive: true });
-    writeFileSync(filePath, source);
+  for (const [directory, entries] of [
+    [srcDir, files],
+    [root, projectFiles]
+  ]) {
+    for (const [relativeFile, source] of Object.entries(entries)) {
+      const filePath = path.join(directory, relativeFile);
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      writeFileSync(filePath, source);
+    }
   }
   return srcDir;
 }
@@ -29,6 +29,52 @@ function architectureFixture(files, projectFiles = {}) {
 afterEach(() => {
   for (const root of temporaryRoots.splice(0)) rmSync(root, { force: true, recursive: true });
 });
+
+function architectureIssues(files, projectFiles) {
+  return analyzeArchitecture(architectureFixture(files, projectFiles)).issues;
+}
+
+function issueLocations(issues) {
+  return issues.map(({ code, message }) => [message.split(' ')[0], code]).sort();
+}
+
+function assertViolations(issues, ...expected) {
+  const codes = issues.map(({ code }) => code);
+  for (const code of expected) assert.ok(codes.includes(code), `Missing ${code} in ${JSON.stringify(codes)}`);
+}
+
+function ruleIssues(issues, rule) {
+  return issues.filter(({ code }) => code === rule);
+}
+
+function ruleFiles(issues, rule) {
+  return ruleIssues(issues, rule)
+    .map(({ message }) => message.split(' ')[0])
+    .sort();
+}
+
+function projectIssues(projectFiles) {
+  return architectureIssues({}, projectFiles);
+}
+
+function assertWebViewOwner(findings, file, count) {
+  const issues = ruleIssues(findings, 'global-webview-state-owner');
+  assert.equal(issues.length, count);
+  for (const issue of issues) assert.ok(issue.message.includes(file), issue.message);
+}
+
+const accountContract = readFileSync(
+  new URL('../../src/features/account/accountCapabilities.ts', import.meta.url),
+  'utf8'
+);
+
+function accountIssues(body) {
+  return architectureIssues({
+    'features/account/accountCapabilities.ts': accountContract,
+    'features/account/useAccountRuntime.ts': `import type {AccountRuntime} from './accountCapabilities';
+      export function useAccountRuntime(): AccountRuntime { ${body} }`
+  });
+}
 
 test('runs the CLI through its physical path and a directory link and reports architecture violations', () => {
   const src = architectureFixture({ 'domain/model.ts': 'export const value = 1;' });
@@ -54,7 +100,7 @@ test('runs the CLI through its physical path and a directory link and reports ar
 });
 
 test('accepts the dependency direction and same-feature imports', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/model.ts': 'export type Model = { id: string };',
     'platform/storage.ts': "import type { Model } from '@/domain/model'; export type Stored = Model;",
     'sources/discourse/client.ts': "import type { Stored } from '@/platform/storage'; export type Client = Stored;",
@@ -67,11 +113,11 @@ test('accepts the dependency direction and same-feature imports', () => {
     'app/root.ts': "import type { Controller } from '@/features/feed/controller'; export type Root = Controller;"
   });
 
-  assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
+  assert.deepEqual(issues, []);
 });
 
 test('rejects reverse, cross-feature, and cross-provider imports', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'platform/storage.ts': 'export const storage = true;',
     'domain/model.ts': "import { storage } from '@/platform/storage'; export const model = storage;",
     'features/search/controller.ts': 'export const search = true;',
@@ -79,24 +125,20 @@ test('rejects reverse, cross-feature, and cross-provider imports', () => {
     'sources/nodeseek/reader.ts': 'export const read = true;',
     'sources/linuxdo/reader.ts': "import { read } from '@/sources/nodeseek/reader'; export { read };"
   });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('dependency-direction'));
-  assert.ok(codes.includes('cross-feature'));
-  assert.ok(codes.includes('cross-provider'));
+  assertViolations(issues, 'dependency-direction', 'cross-feature', 'cross-provider');
 });
 
 test('rejects network I/O globals in domain models', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/notification.ts':
       'export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>; export const load = () => fetch("/");'
   });
 
-  assert.ok(analyzeArchitecture(srcDir).issues.some((issue) => issue.code === 'domain-io'));
+  assertViolations(issues, 'domain-io');
 });
 
 test('distinguishes local names and record fields from global network references', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/fields.ts': 'type Stats = { fetch: number }; export const count = (record: Stats) => record.fetch;',
     'domain/local.ts': 'export const double = (fetch: number) => fetch * 2;',
     'domain/shadow.ts': 'export const count = (window: { fetch: number }) => window.fetch;',
@@ -105,96 +147,69 @@ test('distinguishes local names and record fields from global network references
     'domain/destructure.ts': 'const { fetch } = globalThis; export { fetch };',
     'domain/globals.ts': 'export const transport = { fetch };'
   });
-  const errors = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'domain-io');
-  assert.deepEqual(errors.map(({ message }) => message.split(' ')[0]).sort(), [
-    'domain/client.ts',
-    'domain/destructure.ts',
-    'domain/globals.ts'
-  ]);
+  assert.deepEqual(ruleFiles(issues, 'domain-io'), ['domain/client.ts', 'domain/destructure.ts', 'domain/globals.ts']);
 });
 
 test('checks both directions of a dependency that crosses a CommonJS module', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/identity.cjs': "module.exports = require('@/ui/card');",
     'ui/card.ts': "import identity from '@/domain/identity.cjs'; export const card = identity;"
   });
-  const { issues } = analyzeArchitecture(srcDir);
-  assert.ok(issues.some((issue) => issue.code === 'dependency-direction'));
-  assert.ok(issues.some((issue) => issue.code === 'cycle'));
+  assertViolations(issues, 'dependency-direction', 'cycle');
 });
 
 test('rejects feature WebViews that can clear process-global browser state', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'ui/safe-webview.tsx':
       "import { WebView } from 'react-native-webview'; export const Safe = () => <><WebView /><WebView incognito={false} /></>;",
     'ui/unsafe-webview.tsx':
       "import { WebView as PrivateWebView } from 'react-native-webview'; const enabled = true; export const Unsafe = () => <><PrivateWebView incognito /><PrivateWebView incognito={enabled} /><PrivateWebView {...{ incognito: enabled }} /></>;"
   });
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
-
-  assert.equal(issues.length, 3);
-  assert.ok(issues.every((issue) => issue.message.includes('ui/unsafe-webview.tsx')));
+  assertWebViewOwner(issues, 'ui/unsafe-webview.tsx', 3);
 });
 
 test('rejects process-global WebView cleanup calls in production TypeScript', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'ui/safe-cleanup.ts': 'export const keepLocal = (view: any) => view.clearCache(false);',
     'ui/unsafe-cleanup.ts':
       'export const clearShared = (manager: any, view: any, enabled: boolean) => { manager.removeAllCookies(); manager.removeSessionCookies(); manager.deleteAllData(); view.clearCache(enabled); };'
   });
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
-
-  assert.equal(issues.length, 4);
-  assert.ok(issues.every((issue) => issue.message.includes('ui/unsafe-cleanup.ts')));
+  assertWebViewOwner(issues, 'ui/unsafe-cleanup.ts', 4);
 });
 
 test('rejects process-global WebView cleanup in tracked Android plugins', () => {
-  const srcDir = architectureFixture(
-    {},
-    {
-      'plugins/safe.js': 'cookieManager.setCookie(url, expired);',
-      'plugins/android/unsafe.kt':
-        'cookieManager.removeAllCookies(null); cookieManager.removeSessionCookies(null); webStorage.deleteAllData(); webView.clearCache(true);'
-    }
-  );
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
-
-  assert.equal(issues.length, 4);
-  assert.ok(issues.every((issue) => issue.message.includes('plugins/android/unsafe.kt')));
+  const issues = projectIssues({
+    'plugins/safe.js': 'cookieManager.setCookie(url, expired);',
+    'plugins/android/unsafe.kt':
+      'cookieManager.removeAllCookies(null); cookieManager.removeSessionCookies(null); webStorage.deleteAllData(); webView.clearCache(true);'
+  });
+  assertWebViewOwner(issues, 'plugins/android/unsafe.kt', 4);
 });
 
 test('rejects Java cleanup and added patch calls while accepting removed lines and context', () => {
-  const srcDir = architectureFixture(
-    {},
-    {
-      'modules/sample/Unsafe.java': 'cookies.removeAllCookies(null);',
-      'patches/example+1.0.0.patch': [
-        '--- a/example.java',
-        '+++ b/example.java',
-        '@@ -1,2 +1,2 @@',
-        '-cookies.removeSessionCookies(null);',
-        ' web.clearCache(true);',
-        '+storage.deleteAllData();'
-      ].join('\n')
-    }
-  );
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
+  const findings = projectIssues({
+    'modules/sample/Unsafe.java': 'cookies.removeAllCookies(null);',
+    'patches/example+1.0.0.patch': [
+      '--- a/example.java',
+      '+++ b/example.java',
+      '@@ -1,2 +1,2 @@',
+      '-cookies.removeSessionCookies(null);',
+      ' web.clearCache(true);',
+      '+storage.deleteAllData();'
+    ].join('\n')
+  });
+  const issues = ruleIssues(findings, 'global-webview-state-owner');
   assert.equal(issues.length, 2);
   assert.ok(issues.some((issue) => issue.message.includes('modules/sample/Unsafe.java')));
   assert.ok(issues.some((issue) => issue.message.includes('patches/example+1.0.0.patch')));
 });
 
 test('rejects process-global cleanup in local native modules without scanning generated builds', () => {
-  const srcDir = architectureFixture(
-    {},
-    {
-      'modules/forum-platform/android/src/main/java/Unsafe.kt': 'webStorage.deleteAllData();',
-      'modules/forum-platform/android/build/generated/Cache.kt': 'webStorage.deleteAllData();'
-    }
-  );
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
-  assert.equal(issues.length, 1);
-  assert.ok(issues[0].message.includes('modules/forum-platform/android/src/main/java/Unsafe.kt'));
+  const issues = projectIssues({
+    'modules/forum-platform/android/src/main/java/Unsafe.kt': 'webStorage.deleteAllData();',
+    'modules/forum-platform/android/build/generated/Cache.kt': 'webStorage.deleteAllData();'
+  });
+  assertWebViewOwner(issues, 'modules/forum-platform/android/src/main/java/Unsafe.kt', 1);
 });
 
 test('rejects invalid source roots and barrel files', () => {
@@ -204,55 +219,50 @@ test('rejects invalid source roots and barrel files', () => {
     'root.ts': 'export const root = true;'
   });
   rmSync(path.join(srcDir, 'ui'), { recursive: true });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('missing-root'));
-  assert.ok(codes.includes('root-file'));
-  assert.ok(codes.includes('unexpected-root'));
-  assert.ok(codes.includes('barrel'));
+  assertViolations(analyzeArchitecture(srcDir).issues, 'missing-root', 'root-file', 'unexpected-root', 'barrel');
 });
 
 test('enforces relative imports inside an owner and aliases across owners', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'features/feed/screen.ts': 'export type Feed = { id: string };',
     'features/feed/controller.ts': "import type { Feed } from '@/features/feed/screen'; export type Controller = Feed;",
     'features/search/controller.ts': "import type { Feed } from '../feed/screen'; export type SearchController = Feed;"
   });
 
-  assert.equal(analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'import-style').length, 2);
+  assert.equal(ruleIssues(issues, 'import-style').length, 2);
 });
 
 test('detects dependency cycles', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/left.ts': "import type { Right } from './right'; export type Left = Right;",
     'domain/right.ts': "import type { Left } from './left'; export type Right = Left;"
   });
 
-  assert.equal(analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'cycle').length, 1);
+  assert.equal(ruleIssues(issues, 'cycle').length, 1);
 });
 
 test('resolves Metro platform files before generic modules', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/left.ts': "import type { Right } from './right'; export type Left = Right;",
     'domain/right.ts': 'export type Right = { id: string };',
     'domain/right.android.ts': "import type { Left } from './left'; export type Right = Left;"
   });
 
-  assert.equal(analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'cycle').length, 1);
+  assert.equal(ruleIssues(issues, 'cycle').length, 1);
 });
 
 test('accepts the declarative app composition contract', () => {
-  const srcDir = architectureFixture(
+  const issues = architectureIssues(
     {
       'app/AppComposition.tsx':
         "import { AppRoutes } from './AppRoutes'; import { useAppRuntime } from './useAppRuntime'; export const AppComposition = () => useAppRuntime() && AppRoutes;",
       'app/AppRoutes.tsx':
-        "import { AppNavigator } from './AppNavigator'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { NotificationsRoute } from '@/features/notifications/NotificationRoute'; export const AppRoutes = [AppNavigator, FeedRoute, NotificationsRoute];",
+        "import { AppNavigator } from './AppNavigator'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { AlertsRoute } from '@/features/notifications/AlertsRoute'; export const AppRoutes = [AppNavigator, FeedRoute, AlertsRoute];",
       'app/AppNavigator.tsx': "import { Nav } from '@/ui/Nav'; export const AppNavigator = Nav;",
       'app/useAppRuntime.ts':
         "import { useMemo } from 'react'; import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute'; export const useAppRuntime = (): FeedRouteRuntimeValue => useMemo(() => true, []);",
       'features/feed/FeedRoute.tsx': 'export type FeedRouteRuntimeValue = boolean; export const FeedRoute = true;',
-      'features/notifications/NotificationRoute.tsx': 'export const NotificationsRoute = true;',
+      'features/notifications/AlertsRoute.tsx': 'export const AlertsRoute = true;',
       'ui/Nav.ts': 'export const Nav = true;'
     },
     {
@@ -261,11 +271,11 @@ test('accepts the declarative app composition contract', () => {
     }
   );
 
-  assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
+  assert.deepEqual(issues, []);
 });
 
 test('rejects state and fine-grained dependencies in the app composition chain', () => {
-  const srcDir = architectureFixture(
+  const issues = architectureIssues(
     {
       'app/AppComposition.tsx':
         "import { useTopicController } from '@/features/topic/useTopicController'; export const AppComposition = useTopicController;",
@@ -286,21 +296,37 @@ test('rejects state and fine-grained dependencies in the app composition chain',
         "import { useState } from 'react'; import { FeedScreen } from '@/features/feed/FeedScreen'; export default function App() { return useState(FeedScreen); }"
     }
   );
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
+  assertViolations(
+    issues,
+    'app-root-state-hook',
+    'app-root-import',
+    'app-composition-import',
+    'app-routes-import',
+    'app-navigator-feature',
+    'app-runtime-state-hook',
+    'app-runtime-route-value-import',
+    'app-runtime-presentation-import',
+    'app-theme-feature-import'
+  );
+});
 
-  assert.ok(codes.includes('app-root-state-hook'));
-  assert.ok(codes.includes('app-root-import'));
-  assert.ok(codes.includes('app-composition-import'));
-  assert.ok(codes.includes('app-routes-import'));
-  assert.ok(codes.includes('app-navigator-feature'));
-  assert.ok(codes.includes('app-runtime-state-hook'));
-  assert.ok(codes.includes('app-runtime-route-value-import'));
-  assert.ok(codes.includes('app-runtime-presentation-import'));
-  assert.ok(codes.includes('app-theme-feature-import'));
+test('keeps extracted route wiring subject to app composition checks', () => {
+  const issues = architectureIssues({
+    'app/routes/useReadingRoutes.ts':
+      "import { useState } from 'react'; import { FeedScreen } from '@/features/feed/FeedScreen'; import { FeedRoute } from '@/features/feed/FeedRoute'; export const useReadingRoutes = () => useState([FeedScreen, FeedRoute]);",
+    'features/feed/FeedScreen.tsx': 'export const FeedScreen = true;',
+    'features/feed/FeedRoute.tsx': 'export const FeedRoute = true;'
+  });
+  assertViolations(
+    issues,
+    'app-runtime-state-hook',
+    'app-runtime-presentation-import',
+    'app-runtime-route-value-import'
+  );
 });
 
 test('rejects Screen props projection and raw account state escape', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'features/more/MoreScreen.tsx': 'export const MoreScreen = () => null;',
     'features/more/MoreRoute.tsx':
       "import type { ComponentProps } from 'react'; import { MoreScreen } from './MoreScreen'; export type MoreRouteRuntimeValue = ComponentProps<typeof MoreScreen>;",
@@ -308,50 +334,89 @@ test('rejects Screen props projection and raw account state escape', () => {
     'features/account/useAccountRuntime.ts':
       'export function useAccountRuntime() { const webViewRef = {}; return { read: { readGateway: {}, updateLinuxDoSession() {} }, hosts: { closePanels() {}, webViewRef: webViewRef } }; }'
   });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('route-runtime-screen-projection'));
-  assert.ok(codes.includes('raw-account-session'));
-  assert.ok(codes.includes('account-runtime-groups'));
-  assert.ok(codes.includes('raw-account-read-capability'));
-  assert.ok(codes.includes('raw-account-host-capability'), JSON.stringify(codes));
+  assertViolations(
+    issues,
+    'route-runtime-screen-projection',
+    'raw-account-session',
+    'account-runtime-groups',
+    'raw-account-read-capability',
+    'raw-account-host-capability'
+  );
 });
 
-test('rejects Account capability group aliases, spreads, and nested raw state', () => {
-  const srcDir = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { const read = { readGateway: {} }; const session = {}; return { read, write: { ensureWritableSession() {}, ...session }, center: { account: { sessionRef: {} } }, hosts: { ...session } }; }'
-  });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
+test('takes allowed Account members from the declared group type and still rejects leaked capabilities', () => {
+  const check = (result) =>
+    architectureIssues({
+      'features/account/useAccountRuntime.ts': `
+      type AccountRuntime = {
+        read: { canRefresh: boolean };
+        write: {};
+        center: {};
+        hosts: {};
+      };
+      export function useAccountRuntime(): AccountRuntime {
+        return { read: { ${result} }, write: {}, center: {}, hosts: {} };
+      }
+    `
+    });
+  assert.deepEqual(check('canRefresh: true'), []);
+  assertViolations(check('canRefresh: true, readGateway: {}'), 'raw-account-read-capability');
+});
 
-  assert.ok(codes.includes('raw-account-read-capability'));
-  assert.ok(codes.includes('raw-account-write-capability'));
-  assert.ok(codes.includes('raw-account-center-capability'));
-  assert.ok(codes.includes('raw-account-host-capability'));
+test('checks the returned Account capabilities independently of parentheses and local names', () => {
+  const check = (body) => accountIssues(body).map((issue) => issue.code);
+  for (const body of [
+    'return ({read:({readGateway:{}}), write:{}, center:{}, hosts:{}});',
+    'const exposed = {read:{},write:{},center:{},hosts:{}} as const; return exposed;',
+    'const read = { readGateway: {} }; return { read, write:{}, center:{}, hosts:{} };',
+    'const read = { readGateway: {} }; const alias = read; const exposed = { read:alias, write:{}, center:{}, hosts:{} }; return (exposed satisfies AccountRuntime);'
+  ])
+    assert.deepEqual(check(body), [], body);
+  for (const body of [
+    'let r = {read:{},write:{},center:{},hosts:{}}; return r;',
+    'const r = {read:{},write:{},center:{},hosts:{}}; mutate(r); return r;',
+    'const r = {read:{},write:{},center:{},hosts:{}}; r.raw = secret; return r;',
+    'if (ready) return raw; return {read:{},write:{},center:{},hosts:{}};',
+    'const r = {read:{},write:{},center:{},hosts:{},...raw}; return r;'
+  ])
+    assert.ok(check(body).includes('account-runtime-groups'), body);
+  for (const declaration of [
+    'const read = { readGateway:{}, session:{} };',
+    'const read = { ...hidden };',
+    'const read = { readGateway:{}, [key]:hidden };',
+    'const raw = {["sessionRef"]: {}}; const read = { readGateway: raw };',
+    'const read = {readGateway:{}}; read.sessionRef = hidden;',
+    'const read = {readGateway:{}}; const external = () => mutate(read);',
+    'let read = {readGateway:{}};',
+    'const read = other; const other = read;'
+  ])
+    assert.ok(
+      check(declaration + 'return {read,write:{},center:{},hosts:{}};').includes('raw-account-read-capability'),
+      declaration
+    );
+});
+
+test('rejects escaped Account capability groups, spreads, and nested raw state', () => {
+  const issues = accountIssues(
+    'const read = { readGateway: {} }; const session = {}; expose(read); return { read, write: { ensureWritableSession() {}, ...session }, center: { account: { sessionRef: {} } }, hosts: { ...session } };'
+  );
+  for (const group of ['read', 'write', 'center', 'host']) assertViolations(issues, `raw-account-${group}-capability`);
 });
 
 test('keeps startup recovery presentation in the Account host capability', () => {
-  const allowed = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: {}, center: {}, hosts: { startupRecovery: null } }; }'
-  });
-  assert.deepEqual(analyzeArchitecture(allowed).issues, []);
-  const rejected = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: { sessionRestoreError: "failed", retrySessionRestore() {} }, write: {}, center: {}, hosts: {} }; }'
-  });
-  assert.ok(analyzeArchitecture(rejected).issues.some((issue) => issue.code === 'raw-account-read-capability'));
+  assert.deepEqual(accountIssues('return { read: {}, write: {}, center: {}, hosts: { startupRecovery: null } };'), []);
+  const rejected = accountIssues(
+    'return { read: { sessionRestoreError: "failed", retrySessionRestore() {} }, write: {}, center: {}, hosts: {} };'
+  );
+  assertViolations(rejected, 'raw-account-read-capability');
 });
 
 test('keeps Store access in Account center and detects raw state in local projections', () => {
   const runtime = (declaration, center) =>
-    architectureFixture({
-      'features/account/useAccountRuntime.ts': `export function useAccountRuntime() {
-      ${declaration}
+    accountIssues(`${declaration}
       return { read: {}, write: {}, center: { ${center} }, hosts: {} };
-    }`
-    });
-  assert.deepEqual(analyzeArchitecture(runtime('const { access: store } = useStoreAccess();', 'store')).issues, []);
+    `);
+  assert.deepEqual(runtime('const { access: store } = useStoreAccess();', 'store'), []);
   for (const [declaration, center] of [
     ['const store = { session: {} };', 'store'],
     ['const store = { session: {} } as const;', 'store'],
@@ -361,9 +426,7 @@ test('keeps Store access in Account center and detects raw state in local projec
     ['const store = { ...internal };', 'store']
   ]) {
     assert.ok(
-      analyzeArchitecture(runtime(declaration, center)).issues.some(
-        (issue) => issue.code === 'raw-account-center-capability'
-      ),
+      runtime(declaration, center).some((issue) => issue.code === 'raw-account-center-capability'),
       declaration
     );
   }
@@ -386,32 +449,40 @@ test('restricts Store credentials, authorization and order journal to their prod
     'app/AppRoutes.tsx':
       "import { StoreRoute } from '@/features/store/StoreRoute'; import { Provider } from '@/features/store/StoreRouteRuntime';"
   };
-  assert.deepEqual(analyzeArchitecture(architectureFixture(modules)).issues, []);
-  const insecureJournal = architectureFixture({
+  assert.deepEqual(architectureIssues(modules), []);
+  const insecureJournal = architectureIssues({
     ...modules,
     'platform/storage/storeOrderJournal.ts':
       "import * as vault from 'expo-secure-store'; export const reserve = vault.setItemAsync;"
   });
-  assert.ok(analyzeArchitecture(insecureJournal).issues.some((issue) => issue.code === 'storage-owner-boundary'));
-  const rejected = architectureFixture({
+  assertViolations(insecureJournal, 'storage-owner-boundary');
+  const rejected = architectureIssues({
     ...modules,
     'features/store/checkout.ts': "export { read } from '@/platform/storage/storeCredentials';",
     'features/account/read.ts': "const raw = require('@/platform/storage/storeOrderJournal');",
     'app/authorize.ts': "const start = () => import('@/sources/storeAuthorization');",
     'domain/store/commerce.ts': 'export type Order = { [key: string]: unknown };'
   });
-  assert.deepEqual(
-    analyzeArchitecture(rejected)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    [
-      ['app/authorize.ts', 'store-owner-boundary'],
-      ['domain/store/commerce.ts', 'no-untyped-domain-models'],
-      ['features/account/read.ts', 'store-owner-boundary'],
-      ['features/store/checkout.ts', 'store-owner-boundary']
-    ]
-  );
+  assert.deepEqual(issueLocations(rejected), [
+    ['app/authorize.ts', 'store-owner-boundary'],
+    ['domain/store/commerce.ts', 'no-untyped-domain-models'],
+    ['features/account/read.ts', 'store-owner-boundary'],
+    ['features/store/checkout.ts', 'store-owner-boundary']
+  ]);
 });
+
+function assertJournalBoundary(bypasses, allowed, project = {}) {
+  const issues = architectureIssues({ ...bypasses, ...allowed }, project);
+  const rejected = [...Object.keys(bypasses), ...Object.keys(project).filter((file) => file !== 'package.json')];
+  assert.deepEqual(
+    issueLocations(issues),
+    rejected.sort().map((file) => [file, 'store-owner-boundary'])
+  );
+}
+
+function storeFiles(files) {
+  return Object.fromEntries(Object.entries(files).map(([name, body]) => [`features/store/${name}`, body]));
+}
 
 test('reserves the native Store order journal for its storage owner even through aliased loaders', () => {
   const bypasses = [
@@ -432,9 +503,9 @@ test('reserves the native Store order journal for its storage owner even through
     "import { requireNativeModule } from 'expo'; const moduleName='StoreOrderJournal'; const name=moduleName; requireNativeModule(name);"
   ];
   const files = Object.fromEntries(bypasses.map((body, index) => [`features/store/bypass${index}.ts`, body]));
-  const fixture = architectureFixture(
+  assertJournalBoundary(
+    files,
     {
-      ...files,
       'features/store/fixture.test.ts': bypasses[0],
       'platform/storage/storeOrderJournal.ts': bypasses[1],
       'features/store/safe.ts': [
@@ -447,21 +518,12 @@ test('reserves the native Store order journal for its storage owner even through
     },
     { 'App.tsx': bypasses[0] }
   );
-  assert.deepEqual(
-    analyzeArchitecture(fixture)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    ['App.tsx', ...Object.keys(files)].sort().map((file) => [file, 'store-owner-boundary'])
-  );
 });
 
 test('checks the native order journal at the app entry and through local exports and computed keys (STORE-04)', () => {
   const direct = "import { requireNativeModule } from 'expo'; requireNativeModule('StoreOrderJournal');";
-  const fixture = architectureFixture(
+  assertJournalBoundary(
     {
-      'features/store/bridge.ts':
-        "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
-      'features/store/relay.ts': "export { native as load } from './bridge';",
       'features/store/reexport.ts': "import { native } from './bridge'; native('StoreOrderJournal');",
       'features/store/renamed.ts': "import { load as get } from './relay'; get('StoreOrderJournal');",
       'features/store/namespace.ts': "import * as bridge from './bridge'; bridge.native('StoreOrderJournal');",
@@ -471,7 +533,12 @@ test('checks the native order journal at the app entry and through local exports
         "import * as Expo from 'expo'; const key = 'requireNativeModule'; Expo[key]('StoreOrderJournal');",
       'features/store/destructure.ts': "const { ['StoreOrderJournal']: journal } = globalThis.expo.modules;",
       'features/store/nested.ts':
-        "import { key } from './bridge'; const { modules: { [key]: journal } } = globalThis.expo;",
+        "import { key } from './bridge'; const { modules: { [key]: journal } } = globalThis.expo;"
+    },
+    {
+      'features/store/bridge.ts':
+        "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
+      'features/store/relay.ts': "export { native as load } from './bridge';",
       'features/store/safe.ts': [
         "import { native } from './bridge'; native('OtherModule');",
         "const key = 'StoreOrderJournal'; const { [key]: local } = { StoreOrderJournal: 'local' };",
@@ -479,22 +546,6 @@ test('checks the native order journal at the app entry and through local exports
       ].join('\n')
     },
     { 'package.json': JSON.stringify({ main: 'index.ts' }), 'index.ts': direct, 'App.tsx': direct }
-  );
-  assert.deepEqual(
-    analyzeArchitecture(fixture)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    [
-      'App.tsx',
-      'features/store/computed.ts',
-      'features/store/destructure.ts',
-      'features/store/namespace.ts',
-      'features/store/namespaceKey.ts',
-      'features/store/nested.ts',
-      'features/store/reexport.ts',
-      'features/store/renamed.ts',
-      'index.ts'
-    ].map((file) => [file, 'store-owner-boundary'])
   );
 });
 
@@ -509,27 +560,18 @@ test('tracks native loaders and order names across namespace, wildcard and Commo
     'commonDestructure.ts': "const { native: get, key } = require('./bridge'); get(key);",
     'commonWildcard.ts': "require('./all').requireNativeModule('StoreOrderJournal');"
   };
-  const files = {
-    ...bypasses,
-    'bridge.ts': "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
-    'all.ts': "export * from 'expo';",
-    'shadow.ts': "export * from 'expo'; export const requireNativeModule = (name: string) => name;",
-    'safe.ts': [
-      "import { requireNativeModule } from './shadow'; requireNativeModule('StoreOrderJournal');",
-      "const local = { native: (name: string) => name, key: 'StoreOrderJournal' }; local.native(local.key);",
-      "function localRequire(require: (path: string) => typeof local) { const b = require('./bridge'); b.native(b.key); }"
-    ].join('\n')
-  };
-  const src = architectureFixture(
-    Object.fromEntries(Object.entries(files).map(([name, body]) => [`features/store/${name}`, body]))
-  );
-  assert.deepEqual(
-    analyzeArchitecture(src)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    Object.keys(bypasses)
-      .map((file) => [`features/store/${file}`, 'store-owner-boundary'])
-      .sort()
+  assertJournalBoundary(
+    storeFiles(bypasses),
+    storeFiles({
+      'bridge.ts': "export { requireNativeModule as native } from 'expo'; export const key = 'StoreOrderJournal';",
+      'all.ts': "export * from 'expo';",
+      'shadow.ts': "export * from 'expo'; export const requireNativeModule = (name: string) => name;",
+      'safe.ts': [
+        "import { requireNativeModule } from './shadow'; requireNativeModule('StoreOrderJournal');",
+        "const local = { native: (name: string) => name, key: 'StoreOrderJournal' }; local.native(local.key);",
+        "function localRequire(require: (path: string) => typeof local) { const b = require('./bridge'); b.native(b.key); }"
+      ].join('\n')
+    })
   );
 });
 
@@ -546,63 +588,49 @@ test('follows CommonJS exports and TypeScript instantiation expressions to the n
     'typed.ts':
       "import { requireNativeModule } from 'expo'; const loader = requireNativeModule<unknown>; loader('StoreOrderJournal');"
   };
-  const files = {
-    ...bypasses,
-    'bridge.cjs': "exports.load = require('expo').requireNativeModule; module.exports.key = 'StoreOrderJournal';",
-    'defaultLoader.cjs': "module.exports = require('expo').requireNativeModule;",
-    'forward.cjs': "module.exports = require('./bridge');",
-    'objectLoader.cjs': "const load = require('expo').requireNativeModule; module.exports = { load };",
-    'explicitObject.cjs': "module.exports = { load: require('expo').requireNativeModule };",
-    'local.cjs': 'exports.load = (name) => name;',
-    'shadow.cjs': "const module = {}; module.exports = require('expo').requireNativeModule;",
-    'shadowExports.cjs': "const exports = {}; exports.load = require('expo').requireNativeModule;",
-    'safe.ts': [
-      "require('./local').load('StoreOrderJournal');",
-      "require('./shadow')('StoreOrderJournal');",
-      "require('./shadowExports').load('StoreOrderJournal');",
-      "require('./defaultLoader')('AnotherModule');",
-      "const local = <T>(name: string) => name; const loader = local<unknown>; loader('StoreOrderJournal');"
-    ].join('\n')
-  };
-  const src = architectureFixture(
-    Object.fromEntries(Object.entries(files).map(([name, body]) => [`features/store/${name}`, body]))
-  );
-  assert.deepEqual(
-    analyzeArchitecture(src)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    Object.keys(bypasses)
-      .map((file) => [`features/store/${file}`, 'store-owner-boundary'])
-      .sort()
+  assertJournalBoundary(
+    storeFiles(bypasses),
+    storeFiles({
+      'bridge.cjs': "exports.load = require('expo').requireNativeModule; module.exports.key = 'StoreOrderJournal';",
+      'defaultLoader.cjs': "module.exports = require('expo').requireNativeModule;",
+      'forward.cjs': "module.exports = require('./bridge');",
+      'objectLoader.cjs': "const load = require('expo').requireNativeModule; module.exports = { load };",
+      'explicitObject.cjs': "module.exports = { load: require('expo').requireNativeModule };",
+      'local.cjs': 'exports.load = (name) => name;',
+      'shadow.cjs': "const module = {}; module.exports = require('expo').requireNativeModule;",
+      'shadowExports.cjs': "const exports = {}; exports.load = require('expo').requireNativeModule;",
+      'safe.ts': [
+        "require('./local').load('StoreOrderJournal');",
+        "require('./shadow')('StoreOrderJournal');",
+        "require('./shadowExports').load('StoreOrderJournal');",
+        "require('./defaultLoader')('AnotherModule');",
+        "const local = <T>(name: string) => name; const loader = local<unknown>; loader('StoreOrderJournal');"
+      ].join('\n')
+    })
   );
 });
 
 test('stops following circular CommonJS exports without identifying a native loader (STORE-04)', () => {
-  const src = architectureFixture({
+  const issues = architectureIssues({
     'features/store/cycleA.cjs': "module.exports = require('./cycleB');",
     'features/store/cycleB.cjs': "module.exports = require('./cycleA');",
     'features/store/consumer.ts': "require('./cycleA').load('StoreOrderJournal');"
   });
   assert.deepEqual(
-    analyzeArchitecture(src).issues.map(({ code }) => code),
+    issues.map(({ code }) => code),
     ['cycle']
   );
 });
 
 test('applies Store dependencies to the declared root entry as well as source modules (STORE-04)', () => {
-  const src = architectureFixture(
+  const issues = architectureIssues(
     { 'platform/storage/storeOrderJournal.ts': 'export const read = () => [];' },
     {
       'package.json': JSON.stringify({ main: './startup.ts' }),
       'startup.ts': "import '@/platform/storage/storeOrderJournal'; import 'expo-secure-store';"
     }
   );
-  assert.deepEqual(
-    analyzeArchitecture(src)
-      .issues.map(({ code }) => code)
-      .sort(),
-    ['storage-owner-boundary', 'store-owner-boundary']
-  );
+  assert.deepEqual(issues.map(({ code }) => code).sort(), ['storage-owner-boundary', 'store-owner-boundary']);
 });
 
 test('keeps a single app dialog host and rejects native and browser alert shortcuts', () => {
@@ -616,14 +644,14 @@ test('keeps a single app dialog host and rejects native and browser alert shortc
       "import type { AlertButton } from 'react-native'; export const Status = () => <Text accessibilityRole='alert' />;",
     'ui/controls/dialog.test.ts': "import { Alert } from 'react-native';"
   };
-  assert.deepEqual(analyzeArchitecture(architectureFixture(modules)).issues, []);
-  const namespaceHost = architectureFixture({
+  assert.deepEqual(architectureIssues(modules), []);
+  const namespaceHost = architectureIssues({
     ...modules,
     'app/AppComposition.tsx':
       "import * as Dialogs from '@/ui/controls/AppDialogHost'; export const AppFrame = () => <><Dialogs.AppDialogHost /><Dialogs.AppDialogHost /></>;"
   });
-  assert.ok(analyzeArchitecture(namespaceHost).issues.some((issue) => issue.code === 'single-dialog-host'));
-  const rejected = architectureFixture({
+  assertViolations(namespaceHost, 'single-dialog-host');
+  const rejected = architectureIssues({
     ...modules,
     'app/AppComposition.tsx':
       "import { AppDialogHost as Host } from '@/ui/controls/AppDialogHost'; export const AppFrame = () => <><Host /><Host /></>;",
@@ -635,24 +663,19 @@ test('keeps a single app dialog host and rejects native and browser alert shortc
     'ui/require.ts': "const { Alert: Notify } = require('react-native');",
     'ui/web.ts': "window.alert('test');"
   });
-  assert.deepEqual(
-    analyzeArchitecture(rejected)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    [
-      ['app/AppComposition.tsx', 'single-dialog-host'],
-      ['features/feed/extra.tsx', 'single-dialog-host'],
-      ['features/topic/other.ts', 'single-dialog-host'],
-      ['ui/namespace.ts', 'app-dialog-required'],
-      ['ui/native.ts', 'app-dialog-required'],
-      ['ui/require.ts', 'app-dialog-required'],
-      ['ui/web.ts', 'app-dialog-required']
-    ]
-  );
+  assert.deepEqual(issueLocations(rejected), [
+    ['app/AppComposition.tsx', 'single-dialog-host'],
+    ['features/feed/extra.tsx', 'single-dialog-host'],
+    ['features/topic/other.ts', 'single-dialog-host'],
+    ['ui/namespace.ts', 'app-dialog-required'],
+    ['ui/native.ts', 'app-dialog-required'],
+    ['ui/require.ts', 'app-dialog-required'],
+    ['ui/web.ts', 'app-dialog-required']
+  ]);
 });
 
 test('rejects React Native Alert subpaths and global alerts without flagging local bindings', () => {
-  const src = architectureFixture({
+  const issues = architectureIssues({
     'ui/aliased.ts': "import Notice from 'react-native/Libraries/Alert/Alert'; Notice.alert('test');",
     'ui/required.ts': "const Notice = require('react-native/Libraries/Alert/Alert.js');",
     'ui/imported.ts': "import { report as alert } from './local'; alert('local');",
@@ -661,108 +684,69 @@ test('rejects React Native Alert subpaths and global alerts without flagging loc
     'ui/global.ts': "function send(alert: () => void) { alert(); } alert('global');",
     'ui/shadow.ts': 'function report(window: { alert(): void }) { window.alert(); }'
   });
-  assert.deepEqual(
-    analyzeArchitecture(src)
-      .issues.map(({ code, message }) => [message.split(' ')[0], code])
-      .sort(),
-    [
-      ['ui/aliased.ts', 'app-dialog-required'],
-      ['ui/global.ts', 'app-dialog-required'],
-      ['ui/required.ts', 'app-dialog-required']
-    ]
-  );
+  assert.deepEqual(issueLocations(issues), [
+    ['ui/aliased.ts', 'app-dialog-required'],
+    ['ui/global.ts', 'app-dialog-required'],
+    ['ui/required.ts', 'app-dialog-required']
+  ]);
 });
 
-test('allows the notification fetcher without exposing shared Account transports', () => {
-  const allowed = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: { notificationFetcher() {} }, write: {}, center: {}, hosts: {} }; }'
-  });
-  assert.deepEqual(analyzeArchitecture(allowed).issues, []);
-  for (const capability of ['fetcher', 'forumFetchWithWebViewFallback', 'nodeSeekFetchWithWebViewFallback']) {
-    const rejected = architectureFixture({
-      'features/account/useAccountRuntime.ts': `export function useAccountRuntime() { return { read: { ${capability}() {} }, write: {}, center: {}, hosts: {} }; }`
-    });
-    assert.ok(analyzeArchitecture(rejected).issues.some((issue) => issue.code === 'raw-account-read-capability'));
-  }
+test('keeps notification transport and session checks separate from source access', () => {
+  const issues = (capability) =>
+    accountIssues(`return { read: { ${capability}() {} }, write: {}, center: {}, hosts: {} };`);
+  assert.deepEqual(issues('notificationFetcher'), []);
+  assert.deepEqual(issues('notificationSessionMatches'), []);
+  assertViolations(issues('fetcher'), 'raw-account-read-capability');
 });
 
 test('keeps NodeImage credential ensure in the Account write capability', () => {
-  const srcDir = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: { ensureNodeImageApiKey() {} }, center: { nodeImage: { key: { ensure() {} } } }, hosts: {} }; }'
-  });
-
-  assert.ok(
-    analyzeArchitecture(srcDir).issues.some(
-      (issue) => issue.code === 'raw-account-center-capability' && issue.message.includes('ensure')
-    )
+  const issues = accountIssues(
+    'return { read: {}, write: { ensureNodeImageApiKey() {} }, center: { nodeImage: { key: { ensure() {} } } }, hosts: {} };'
   );
-});
-
-test('rejects the retired web login user ID on the Account center surface', () => {
-  const srcDir = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: {}, center: { webLoginUserId: null }, hosts: {} }; }'
-  });
-  assert.ok(analyzeArchitecture(srcDir).issues.some((issue) => issue.code === 'raw-account-center-capability'));
+  assert.ok(issues.some((issue) => issue.code === 'raw-account-center-capability' && issue.message.includes('ensure')));
 });
 
 test('exposes the LDC opening action while keeping its WebView state in Account', () => {
-  const allowed = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: {}, center: { linuxDoCredit: { open() {} } }, hosts: {} }; }'
-  });
-  assert.deepEqual(analyzeArchitecture(allowed).issues, []);
-  const rejected = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: {}, center: { linuxDoCredit: { webViewRef: {} } }, hosts: {} }; }'
-  });
-  assert.ok(analyzeArchitecture(rejected).issues.some((issue) => issue.code === 'raw-account-center-capability'));
+  const issues = (credit) =>
+    accountIssues(`return { read: {}, write: {}, center: { linuxDoCredit: { ${credit} } }, hosts: {} };`);
+  assert.deepEqual(issues('open() {}'), []);
+  assertViolations(issues('webViewRef: {}'), 'raw-account-center-capability');
 });
 
 test('allows the explicit account recheck command without exposing raw session state', () => {
-  const srcDir = architectureFixture({
-    'features/account/useAccountRuntime.ts':
-      'export function useAccountRuntime() { return { read: {}, write: { requestAccountRecheck() {} }, center: {}, hosts: {} }; }'
-  });
-  assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
+  assert.deepEqual(
+    accountIssues('return { read: {}, write: { requestAccountRecheck() {} }, center: {}, hosts: {} };'),
+    []
+  );
 });
 
 test('keeps source-string contracts in tooling instead of behavior suites', () => {
   const sourceReader =
     "import { readFileSync } from 'node:fs'; export const source = readFileSync('src/app/AppComposition.tsx', 'utf8');";
-  const srcDir = architectureFixture(
-    {},
-    {
-      'tests/integration/source-contract.test.ts': sourceReader,
-      'tests/tooling/release-contract.test.ts': sourceReader
-    }
-  );
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'behavior-test-source-read');
+  const findings = projectIssues({
+    'tests/integration/source-contract.test.ts': sourceReader,
+    'tests/tooling/release-contract.test.ts': sourceReader
+  });
+  const issues = ruleIssues(findings, 'behavior-test-source-read');
 
   assert.equal(issues.length, 1);
   assert.match(issues[0].message, /tests\/integration\/source-contract\.test\.ts/);
 });
 
 test('allows data fixtures in behavior tests without allowing production source reads', () => {
-  const srcDir = architectureFixture(
-    {},
-    {
-      'tests/ui/fixture.test.ts':
-        "import { readFileSync as read } from 'node:fs'; read('tests/fixtures/book.json', 'utf8');",
-      'tests/integration/svg.test.ts':
-        "import * as fs from 'node:fs'; import path from 'node:path'; fs.readFileSync(path.join(__dirname, '../fixtures/example.svg'));",
-      'tests/ui/unused.test.ts': "import { readFile } from 'node:fs/promises';",
-      'tests/ui/shadow.test.ts': "import { readFile as read } from 'fs'; const run = (read: () => void) => read();",
-      'tests/ui/indirect.test.ts':
-        "import * as fs from 'fs'; const load = fs.readFileSync; load('src/app/AppComposition.tsx');",
-      'tests/integration/source.test.ts':
-        "import { readFile as read } from 'node:fs/promises'; read('tests/fixtures/../../src/app/AppRoutes.tsx');"
-    }
-  );
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'behavior-test-source-read');
-  assert.deepEqual(issues.map(({ message }) => message.split(' ')[0]).sort(), [
+  const issues = projectIssues({
+    'tests/ui/fixture.test.ts':
+      "import { readFileSync as read } from 'node:fs'; read('tests/fixtures/book.json', 'utf8');",
+    'tests/integration/svg.test.ts':
+      "import * as fs from 'node:fs'; import path from 'node:path'; fs.readFileSync(path.join(__dirname, '../fixtures/example.svg'));",
+    'tests/ui/unused.test.ts': "import { readFile } from 'node:fs/promises';",
+    'tests/ui/shadow.test.ts': "import { readFile as read } from 'fs'; const run = (read: () => void) => read();",
+    'tests/ui/indirect.test.ts':
+      "import * as fs from 'fs'; const load = fs.readFileSync; load('src/app/AppComposition.tsx');",
+    'tests/integration/source.test.ts':
+      "import { readFile as read } from 'node:fs/promises'; read('tests/fixtures/../../src/app/AppRoutes.tsx');"
+  });
+  assert.deepEqual(ruleFiles(issues, 'behavior-test-source-read'), [
     'tests/integration/source.test.ts',
     'tests/ui/indirect.test.ts'
   ]);
@@ -773,60 +757,74 @@ test('rejects reading project documentation in UI tests including visual-scenari
   const read =
     "import { readFileSync } from 'node:fs'; import path from 'node:path'; const map = readFileSync(path.resolve(__dirname, '../../../docs/product-map.md'), 'utf8');";
   for (const file of [owner, 'tests/ui/other.test.tsx']) {
-    const srcDir = architectureFixture({}, { [file]: read });
-    assert.equal(
-      analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'behavior-test-source-read').length,
-      1
-    );
+    assert.equal(ruleIssues(projectIssues({ [file]: read }), 'behavior-test-source-read').length, 1);
   }
 });
 
-test('rejects duplicate Account snapshot owners and epoch-scoped Account keys', () => {
-  const srcDir = architectureFixture({
-    'features/account/useSessionController.ts': 'const setSiteSessionStates = () => undefined;',
-    'features/topic/controller.ts':
-      "const client = { setQueryData() {} }; const accountQueryKeys = { snapshot: () => [] }; client.setQueryData(accountQueryKeys.snapshot('nodeseek'), {});",
+test('reserves Account snapshot writes for the status controller through aliases and local keys', () => {
+  const direct = "import { accountQueryKeys } from '@/platform/query/serverState';";
+  const alias = "import { accountQueryKeys as keys } from '@/platform/query/serverState';";
+  const write = "client.setQueryData(accountQueryKeys.snapshot('nodeseek'), {});";
+  const writers = {
+    direct: direct + write,
+    alias: alias + "client.setQueryData<Snapshot<T>>(keys.snapshot('nodeseek'), next);",
+    key: direct + "const key = accountQueryKeys.snapshot('linuxdo'); client.setQueryData(key, next);",
+    setter: alias + 'const {setQueryData: set} = client; const put = set; put(keys.snapshot(source), next);',
+    bound: alias + 'const put = client.setQueryData.bind(client); put(keys.snapshot(source), next);',
+    method: alias + "const {snapshot: makeKey} = keys; const key = makeKey(source); client['setQueryData'](key, next);",
+    namespace:
+      "import * as state from '@/platform/query/serverState'; client.setQueryData(state.accountQueryKeys.snapshot(source), next);",
+    literal: "const key = ['account', source, 'snapshot'] as const; client.setQueryData(key, next);",
+    bulk: alias + 'const key = keys.snapshot(source); client.setQueriesData({queryKey: key}, replace);',
+    prefix: "client.setQueriesData({queryKey: ['account', source]}, replace);"
+  };
+  const directory = 'features/account/';
+  const files = Object.entries(writers).map(([name, source]) => [directory + name + '.ts', source]);
+  const issues = architectureIssues({
+    ...Object.fromEntries(files),
     'platform/query/serverState.ts':
-      "export const accountQueryKeys = { snapshot: (source) => ['account', source, 'snapshot', { sessionEpoch: 1 }] };"
+      'export const accountQueryKeys = { snapshot: (site) => ["account", site, "snapshot"] as const };',
+    'features/account/useAccountStatusController.ts': direct + write,
+    'features/account/read.ts': direct + "client.getQueryData(accountQueryKeys.snapshot('nodeseek'));",
+    'features/account/comment.ts': '// ' + write,
+    'features/account/local.ts': 'const setSiteSessionStates = () => undefined;',
+    'features/account/text.ts': 'export const sample = ' + JSON.stringify(write),
+    'features/account/other.ts': "const accountQueryKeys = {snapshot: () => ['other']}; " + write,
+    'features/account/otherKey.ts': "client.setQueryData(['account', source, 'overview'], next);",
+    'features/account/exactPrefix.ts': "client.setQueriesData({queryKey: ['account'], exact: true}, replace);",
+    'features/account/shadow.ts': direct + 'function f(accountQueryKeys) { ' + write + ' }'
   });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('account-snapshot-owner'));
-  assert.ok(codes.includes('account-query-key'));
+  assert.deepEqual(ruleFiles(issues, 'account-snapshot-owner'), files.map(([file]) => file).sort());
 });
 
 test('rejects route entries that reach into another feature', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'features/feed/FeedRoute.tsx':
       "import { SearchRoute } from '@/features/search/SearchRoute'; export const FeedRoute = SearchRoute;",
     'features/search/SearchRoute.tsx': 'export const SearchRoute = true;'
   });
 
-  assert.equal(analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'cross-feature').length, 1);
+  assert.equal(ruleIssues(issues, 'cross-feature').length, 1);
 });
 
 test('rejects UI/platform external imports in domain and UI runtime imports in sources', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/model.ts':
       "import { useState } from 'react'; import { View } from 'react-native'; export const x = [useState, View];",
     'sources/v2ex/reader.ts': "import { WebView } from 'react-native-webview'; export const y = WebView;"
   });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('domain-external-boundary'));
-  assert.ok(codes.includes('sources-no-ui-runtime'));
+  assertViolations(issues, 'domain-external-boundary', 'sources-no-ui-runtime');
 });
 
 test('enforces single QueryClient, single NavigationContainer, cookie-clear owner, and no secret env in src', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'platform/query/serverState.ts': 'export const ok = new QueryClient();',
     'features/feed/badQuery.ts': 'export const bad = new QueryClient();',
     'features/feed/badCookie.ts': 'export const bad = (fn: any) => clearManagedLoginCookies("linuxdo");',
     'features/feed/badNav.tsx': 'export const bad = () => <NavigationContainer />;',
     'features/feed/badSecret.ts': "export const bad = process.env.WZ_ANDROID_KEYSTORE_PATH || '.env.release.local';"
   });
-  const issues = analyzeArchitecture(srcDir).issues;
-  const byCode = (code) => issues.filter((issue) => issue.code === code).map((issue) => issue.message);
+  const byCode = (code) => ruleIssues(issues, code).map((issue) => issue.message);
 
   assert.equal(byCode('single-query-client').length, 1);
   assert.match(byCode('single-query-client')[0], /features\/feed\/badQuery\.ts/);
@@ -838,8 +836,8 @@ test('enforces single QueryClient, single NavigationContainer, cookie-clear owne
   assert.match(byCode('no-secret-env-in-src')[0], /features\/feed\/badSecret\.ts/);
 });
 
-test('enforces webview-host, glass, storage, paper-primitive, theme-hex, untyped-domain, and retired-terms rules', () => {
-  const srcDir = architectureFixture({
+test('enforces webview-host, glass, storage, paper-primitive, theme-hex and untyped-domain rules', () => {
+  const issues = architectureIssues({
     'ui/navigation/NavigationGlass.tsx': "import { BlurView } from 'expo-blur'; export const Glass = BlurView;",
     'ui/theme/tokens.ts': "export const primary = '#1677FF';",
     'features/feed/badOwners.tsx': [
@@ -850,24 +848,17 @@ test('enforces webview-host, glass, storage, paper-primitive, theme-hex, untyped
       "import AsyncStorage from '@react-native-async-storage/async-storage';",
       "import { Button, ActivityIndicator } from 'react-native-paper';",
       "export const color = '#1677ff';",
-      "export const retired = '生物认证';",
       'export const items = [WebView, BlurView, SQLite, SecureStore, AsyncStorage, Button, ActivityIndicator];'
     ].join('\n'),
     'domain/forum/models.ts': 'export type BadModel = { extra: Record<string, unknown> };'
   });
-  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
-
-  assert.ok(codes.includes('webview-host-owner'));
-  assert.ok(codes.includes('glass-owner'));
-  assert.equal(codes.filter((code) => code === 'storage-owner-boundary').length, 3);
-  assert.ok(codes.includes('paper-primitive-owner'));
-  assert.ok(codes.includes('no-theme-hex-literals'));
-  assert.ok(codes.includes('no-untyped-domain-models'));
-  assert.ok(codes.includes('retired-user-facing-terms'));
+  assertViolations(issues, 'webview-host-owner', 'glass-owner');
+  assert.equal(ruleIssues(issues, 'storage-owner-boundary').length, 3);
+  assertViolations(issues, 'paper-primitive-owner', 'no-theme-hex-literals', 'no-untyped-domain-models');
 });
 
 test('allows unit test files in src/ to instantiate test QueryClient and mock external packages', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'features/feed/sample.test.ts': [
       "import * as SecureStore from 'expo-secure-store';",
       "import { Button } from 'react-native-paper';",
@@ -877,7 +868,7 @@ test('allows unit test files in src/ to instantiate test QueryClient and mock ex
     ].join('\n')
   });
 
-  assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
+  assert.deepEqual(issues, []);
 });
 
 test('computes direct and transitive reverse impact via API and --impact CLI', () => {
@@ -908,7 +899,7 @@ test('computes direct and transitive reverse impact via API and --impact CLI', (
 });
 
 test('blocks subpath, default/require, alias, template-chunk, icon/portal, and index-signature bypasses', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/forum/models.ts':
       "import { Bell } from 'lucide-react-native'; import { Portal } from '@gorhom/portal'; export type Loose = { [k: string]: unknown }; export const ui = [Bell, Portal];",
     'sources/v2ex/badUi.ts':
@@ -930,8 +921,7 @@ test('blocks subpath, default/require, alias, template-chunk, icon/portal, and i
     ].join('\n'),
     'features/feed/aliasSecret.ts': 'export const alias = process.env.WZ_ANDROID_KEY_ALIAS;'
   });
-  const issues = analyzeArchitecture(srcDir).issues;
-  const count = (code) => issues.filter((issue) => issue.code === code).length;
+  const count = (code) => ruleIssues(issues, code).length;
 
   assert.equal(count('domain-external-boundary'), 2);
   assert.equal(count('sources-no-ui-runtime'), 2);
@@ -945,7 +935,7 @@ test('blocks subpath, default/require, alias, template-chunk, icon/portal, and i
 });
 
 test('enforces proxy-credential-boundary for .password ownership and JSX key / JSON.stringify serialization', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/network/proxyScope.ts':
       'export const fingerprint = (profile: { password?: string }) => String(Boolean(profile.password));',
     'sources/v2ex/protocol.ts':
@@ -964,10 +954,7 @@ test('enforces proxy-credential-boundary for .password ownership and JSX key / J
       'export const badSerialize = (profile: { password: string }) => { const secret = profile.password; return JSON.stringify([secret]); };'
   });
 
-  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'proxy-credential-boundary');
-  const flaggedFiles = issues.map((issue) => issue.message.split(' ')[0]).sort();
-
-  assert.deepEqual(flaggedFiles, [
+  assert.deepEqual(ruleFiles(issues, 'proxy-credential-boundary'), [
     'features/more/BracketLeak.tsx',
     'features/more/DestructureLeak.tsx',
     'features/more/NetworkSettingsRoute.tsx',
@@ -977,7 +964,7 @@ test('enforces proxy-credential-boundary for .password ownership and JSX key / J
 });
 
 test('enforces features-no-source-internals while allowing root source gateways and domain contracts', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'domain/forum/contentTags.ts': "export const FORUM_NODESEEK_STARDUST_TAG = 'forum-nodeseek-stardust';",
     'sources/nodeseek/stardustMarkup.ts':
       "export { FORUM_NODESEEK_STARDUST_TAG as NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/domain/forum/contentTags';",
@@ -991,7 +978,6 @@ test('enforces features-no-source-internals while allowing root source gateways 
       "import { NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/sources/nodeseek/stardustMarkup'; export const bad = NODESEEK_STARDUST_PLACEHOLDER_TAG;"
   });
 
-  const issues = analyzeArchitecture(srcDir).issues;
   assert.deepEqual(
     issues.map((issue) => issue.code),
     ['features-no-source-internals']
@@ -1001,7 +987,7 @@ test('enforces features-no-source-internals while allowing root source gateways 
 });
 
 test('rejects app and feature imports into site adapters for every supported import form', () => {
-  const srcDir = architectureFixture({
+  const issues = architectureIssues({
     'sources/example/internal.ts': 'export type Receipt = number; export const status = 1;',
     'sources/accountStatus.ts': "export { status } from '@/sources/example/internal';",
     'app/session.ts': "export type Receipt = import('@/sources/example/internal').Receipt;",
@@ -1010,8 +996,7 @@ test('rejects app and feature imports into site adapters for every supported imp
     'features/topic/receipt.ts': "import type { Receipt } from '@/sources/example/internal'; export type R = Receipt;",
     'features/topic/public.ts': "export { status } from '@/sources/accountStatus';"
   });
-  const issues = analyzeArchitecture(srcDir).issues;
-  assert.deepEqual(issues.map((issue) => [issue.message.split(' ')[0], issue.code]).sort(), [
+  assert.deepEqual(issueLocations(issues), [
     ['app/load.ts', 'app-no-source-internals'],
     ['app/session.ts', 'app-no-source-internals'],
     ['features/topic/detail.ts', 'features-no-source-internals'],

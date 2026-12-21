@@ -57,6 +57,31 @@ function privateTopicResponse(posts: Record<string, unknown>[], extra: Record<st
   });
 }
 
+function privateExchange(sender: string, first: string, reply: string, name?: string) {
+  return [
+    { id: 100, post_number: 1, username: sender, name, cooked: first, created_at: '2026-08-03T10:00:00Z' },
+    { id: 101, post_number: 2, username: 'alice', name, cooked: reply, created_at: '2026-08-03T10:01:00Z' }
+  ];
+}
+
+function aliceInbox(payload: Record<string, unknown>, categoryId = 'messages') {
+  return adapter.listPage(user7Access(async () => jsonResponse(payload), { categoryId, username: 'alice' }));
+}
+
+function chatMessages(messages: unknown[], more = false) {
+  return jsonResponse({ messages, meta: { can_load_more_past: more } });
+}
+
+function chatFetcher(messages: unknown[], unread_count: number) {
+  return vi.fn(async (input: string) =>
+    new URL(input).pathname === '/chat/api/me/channels'
+      ? chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }], {
+          tracking: { channel_tracking: { 71: { unread_count } } }
+        })
+      : chatMessages(messages)
+  );
+}
+
 function chatDirectoryResponse(direct_message_channels: unknown[], extra: Record<string, unknown> = {}) {
   return jsonResponse({ direct_message_channels, public_channels: [], ...extra });
 }
@@ -90,7 +115,7 @@ function chatDeliveryAccess(channel: Record<string, unknown>, messages: unknown[
       });
     }
     expect(path).toBe('/chat/api/channels/1/messages');
-    return jsonResponse({ messages, meta: { can_load_more_past: false } });
+    return chatMessages(messages);
   });
   return aliceAccess(fetcher);
 }
@@ -150,113 +175,73 @@ describe('Discourse notifications', () => {
     expect(page).not.toHaveProperty('responseDateMs');
   });
 
-  it('preserves inline words and separates blocks in fallback notification titles', async () => {
-    const page = await listWithNotifications(
-      [{ id: 42, fancy_title: '<p>Linux<em>DO</em></p><p>Boards &copycat;</p>' }],
-      { total: 1 }
-    );
+  type TitleSource = { title?: string; data?: { topic_title?: string; excerpt?: string } };
+  async function checkTitles(rows: [html: string, expected: string, extra?: TitleSource][], firstId = 1) {
+    const input = rows.map(([fancy_title, , extra], index) => ({ id: firstId + index, fancy_title, ...extra }));
+    const { items } = await listWithNotifications(input, { total: input.length });
+    expect(items.map((item) => item.title)).toEqual(rows.map(([, expected]) => expected));
+    return items;
+  }
 
-    expect(page.items.map((item) => item.title)).toEqual(['LinuxDO Boards &copycat;']);
+  it('preserves inline words and separates blocks in fallback notification titles', async () => {
+    await checkTitles([['<p>Linux<em>DO</em></p><p>Boards &copycat;</p>', 'LinuxDO Boards &copycat;']], 42);
   });
 
   it('preserves plain notification titles and reads the emoji labels of HTML-only titles', async () => {
-    const page = await listWithNotifications(
-      [
-        { id: 1, fancy_title: 'Old &amp; stale', data: { topic_title: 'Real <title>' } },
-        { id: 2, fancy_title: 'A &amp; <i>B</i>' },
-        { id: 3, fancy_title: '<img class="emoji" alt=":smile:" src="/smile.png">' }
-      ],
-      { total: 3 }
-    );
-    expect(page.items.map((item) => item.title)).toEqual(['Real <title>', 'A & B', ':smile:']);
+    await checkTitles([
+      ['Old &amp; stale', 'Real <title>', { data: { topic_title: 'Real <title>' } }],
+      ['A &amp; <i>B</i>', 'A & B'],
+      ['<img class="emoji" alt=":smile:" src="/smile.png">', ':smile:']
+    ]);
   });
 
   it('retains spaceless comparisons, comments, and emoji alt labels in HTML-only notification titles', async () => {
-    const page = await listWithNotifications(
-      [
-        { id: 1, fancy_title: "x<y, 'inline <b>keep</b>' <i>end</i>" },
-        { id: 2, fancy_title: "x<y 'inline <b>keep</b>' <i>end</i>" },
-        { id: 3, fancy_title: 'x<y <img class="emoji" alt=":smile:" src="/smile.png"> <i>end</i>' },
-        { id: 4, fancy_title: 'x<y \'quote\' <img class="emoji" alt=":smile:" src="/smile.png">' },
-        { id: 5, fancy_title: "<!-- don't --><b>keep</b>" },
-        { id: 6, fancy_title: '<!-- a > b --><b>keep</b>' },
-        { id: 7, fancy_title: '<img class="emoji" alt="1 > 0" src="/smile.png"> <a title="a > b">keep</a>' },
-        { id: 8, fancy_title: '<!-- don\'t --><img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' },
-        { id: 9, fancy_title: '<a '.repeat(200) + '<img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' }
-      ],
-      { total: 9 }
-    );
-    expect(page.items.map((item) => item.title)).toEqual([
-      "x<y, 'inline keep' end",
-      "x<y 'inline keep' end",
-      'x<y :smile: end',
-      "x<y 'quote' :smile:",
-      'keep',
-      'keep',
-      '1 > 0 keep',
-      ':smile:keep',
-      '<a '.repeat(200) + ':smile:keep'
+    const smile = '<img class="emoji" alt=":smile:" src="/smile.png">';
+    await checkTitles([
+      ["x<y, 'inline <b>keep</b>' <i>end</i>", "x<y, 'inline keep' end"],
+      ["x<y 'inline <b>keep</b>' <i>end</i>", "x<y 'inline keep' end"],
+      ['x<y ' + smile + ' <i>end</i>', 'x<y :smile: end'],
+      ["x<y 'quote' " + smile, "x<y 'quote' :smile:"],
+      ["<!-- don't --><b>keep</b>", 'keep'],
+      ['<!-- a > b --><b>keep</b>', 'keep'],
+      ['<img class="emoji" alt="1 > 0" src="/smile.png"> <a title="a > b">keep</a>', '1 > 0 keep'],
+      ["<!-- don't -->" + smile + '<b>keep</b>', ':smile:keep'],
+      ['<a '.repeat(200) + smile + '<b>keep</b>', '<a '.repeat(200) + ':smile:keep']
     ]);
   });
 
   it('strips tags with Unicode or unquoted URL attributes and decodes image alt entities once in HTML-only titles', async () => {
-    const page = await listWithNotifications(
+    const excerpt = '<script>var x = "<!--";</script><p>visible &copy; &amp;copy;</p><!-- real comment -->';
+    const items = await checkTitles([
+      ['<span data-分类="x">分类标题</span>', '分类标题'],
+      ['<div data-分类>标签标题</div>', '标签标题'],
+      ['<a href=/search?q=boards>boards</a>', 'boards'],
+      ['<img class="emoji" alt="&hearts;" src="/heart.png">', '♥'],
+      ['<img class="emoji" alt="&amp;hearts;" src="/heart.png">', '&hearts;'],
+      ['<img data-分类="x" src=/emoji?name=heart alt="&hearts;"> <span data-分类="1">标题</span>', '♥ 标题'],
+      ['a<b && c>d <img alt="&hearts;" src="/heart.png">', 'a<b && c>d ♥'],
       [
-        { id: 1, fancy_title: '<span data-分类="x">分类标题</span>' },
-        { id: 2, fancy_title: '<div data-分类>标签标题</div>' },
-        { id: 3, fancy_title: '<a href=/search?q=boards>boards</a>' },
-        { id: 4, fancy_title: '<img class="emoji" alt="&hearts;" src="/heart.png">' },
-        { id: 5, fancy_title: '<img class="emoji" alt="&amp;hearts;" src="/heart.png">' },
-        {
-          id: 6,
-          fancy_title: '<img data-分类="x" src=/emoji?name=heart alt="&hearts;"> <span data-分类="1">标题</span>'
-        },
-        { id: 7, fancy_title: 'a<b && c>d <img alt="&hearts;" src="/heart.png">' },
-        {
-          id: 8,
-          title: 'How to type &copy; in HTML',
-          fancy_title: 'How to type &amp;copy; in HTML',
-          data: { excerpt: '<script>var x = "<!--";</script><p>visible &copy; &amp;copy;</p><!-- real comment -->' }
-        },
-        { id: 9, fancy_title: '<script>var x = "<!--";</script><b>visible</b><!-- real comment -->' },
-        {
-          id: 10,
-          fancy_title: '<style>/* <!-- */</style><img alt="&hearts;" src="/heart.png"><b>visible</b><!-- real -->'
-        }
+        'How to type &amp;copy; in HTML',
+        'How to type &copy; in HTML',
+        { title: 'How to type &copy; in HTML', data: { excerpt } }
       ],
-      { total: 10 }
-    );
-    expect(page.items.map((item) => item.title)).toEqual([
-      '分类标题',
-      '标签标题',
-      'boards',
-      '♥',
-      '&hearts;',
-      '♥ 标题',
-      'a<b && c>d ♥',
-      'How to type &copy; in HTML',
-      'visible',
-      '♥visible'
+      ['<script>var x = "<!--";</script><b>visible</b><!-- real comment -->', 'visible'],
+      ['<style>/* <!-- */</style><img alt="&hearts;" src="/heart.png"><b>visible</b><!-- real -->', '♥visible']
     ]);
-    expect(page.items[7]?.preview).toBe('visible © &copy;');
+    expect(items[7]?.preview).toBe('visible © &copy;');
   });
 
   it('preserves plain notification titles verbatim and decodes fancy_title HTML entities once via entities@8.0.0', async () => {
-    const page = await listWithNotifications(
+    await checkTitles(
       [
-        { id: 101, title: 'Literal &copy; &amp; &#128; &#x1F600', fancy_title: 'Ignored &copy;' },
-        {
-          id: 102,
-          fancy_title:
-            '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&amp;copy; &Lt;" src="/e.png">'
-        }
+        ['Ignored &copy;', 'Literal &copy; &amp; &#128; &#x1F600', { title: 'Literal &copy; &amp; &#128; &#x1F600' }],
+        [
+          '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&amp;copy; &Lt;" src="/e.png">',
+          '€ \uFFFD 😀 ≪ ≫ &unknownref; &copy; &copy; ≪'
+        ]
       ],
-      { total: 2 }
+      101
     );
-    expect(page.items.map((item) => item.title)).toEqual([
-      'Literal &copy; &amp; &#128; &#x1F600',
-      '€ \uFFFD 😀 ≪ ≫ &unknownref; &copy; &copy; ≪'
-    ]);
   });
 
   it('advances by the server offset after inaccessible rows and stops at the actual total', async () => {
@@ -311,10 +296,11 @@ describe('Discourse notifications', () => {
       });
     });
     const item = privateMessageItem({ id: 'pm:201', actor: { id: 'bob', name: 'Bob' }, title: '长私信' });
+    const access = user7Access(fetcher, { username: 'alice' });
     return {
-      item,
       fetcher,
-      access: user7Access(fetcher, { username: 'alice' }),
+      load: () => adapter.loadDetail(item, access),
+      earlier: (cursor: string) => adapter.loadEarlierMessages(item, cursor, access),
       setSize(value: number) {
         size = value;
       },
@@ -332,7 +318,7 @@ describe('Discourse notifications', () => {
 
   it('opens a thousand-message conversation with only the latest thirty messages and a bounded request count', async () => {
     const owner = conversationHistory(1001);
-    const detail = await adapter.loadDetail(owner.item, owner.access);
+    const detail = await owner.load();
     expect(detail.messages?.map((message) => message.id)).toEqual(
       Array.from({ length: 30 }, (_, index) => String(1971 + index))
     );
@@ -346,25 +332,25 @@ describe('Discourse notifications', () => {
     'rejects duplicate or noncanonical history ID %s outside the requested window',
     async (first) => {
       const owner = conversationHistory(65, (id) => (id === 1000 ? first : id));
-      await expect(adapter.loadDetail(owner.item, owner.access)).rejects.toThrow('私信历史列表不完整');
+      await expect(owner.load()).rejects.toThrow('私信历史列表不完整');
       expect(owner.fetcher).toHaveBeenCalledTimes(1);
     }
   );
 
   it('loads one earlier batch from its stable post anchor even when newer messages arrive', async () => {
     const owner = conversationHistory(65);
-    const detail = await adapter.loadDetail(owner.item, owner.access);
+    const detail = await owner.load();
     expect(detail.messageHistory?.olderCursor).toBe('1035');
     owner.setSize(85);
     owner.fetcher.mockClear();
-    const earlier = await adapter.loadEarlierMessages(owner.item, '1035', owner.access);
+    const earlier = await owner.earlier('1035');
     expect(earlier.messages.map((message) => message.id)).toEqual(
       Array.from({ length: 30 }, (_, index) => String(1005 + index))
     );
     expect(earlier.olderCursor).toBe('1005');
     expect(owner.fetcher).toHaveBeenCalledTimes(2);
     owner.fetcher.mockClear();
-    const first = await adapter.loadEarlierMessages(owner.item, '1005', owner.access);
+    const first = await owner.earlier('1005');
     expect(first.messages.map((message) => message.id)).toEqual(['1000', '1001', '1002', '1003', '1004']);
     expect(first.olderCursor).toBeNull();
     expect(owner.fetcher).toHaveBeenCalledTimes(1);
@@ -373,13 +359,13 @@ describe('Discourse notifications', () => {
 
   it('keeps an earlier-message cursor retryable after transport failure without mutating the shown window', async () => {
     const owner = conversationHistory(65);
-    const detail = await adapter.loadDetail(owner.item, owner.access);
+    const detail = await owner.load();
     owner.failPosts(true);
-    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow('历史读取失败');
+    await expect(owner.earlier('1035')).rejects.toThrow('历史读取失败');
     expect(detail.messages).toHaveLength(30);
     expect(detail.messageHistory?.olderCursor).toBe('1035');
     owner.failPosts(false);
-    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).resolves.toMatchObject({
+    await expect(owner.earlier('1035')).resolves.toMatchObject({
       olderCursor: '1005'
     });
   });
@@ -389,7 +375,7 @@ describe('Discourse notifications', () => {
     async (kind) => {
       const owner = conversationHistory(kind === 'empty' ? 0 : 65);
       if (kind === 'removed') owner.removeAnchor('1035');
-      await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow(/历史|游标/);
+      await expect(owner.earlier('1035')).rejects.toThrow(/历史|游标/);
       expect(owner.fetcher).toHaveBeenCalledTimes(1);
     }
   );
@@ -397,7 +383,7 @@ describe('Discourse notifications', () => {
   it('rejects an incomplete history response without advancing its stable cursor', async () => {
     const owner = conversationHistory(65);
     owner.incompletePosts();
-    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow('私信历史内容不完整');
+    await expect(owner.earlier('1035')).rejects.toThrow('私信历史内容不完整');
     expect(owner.fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -405,7 +391,7 @@ describe('Discourse notifications', () => {
     'rejects invalid history cursor %s before transport',
     async (cursor) => {
       const owner = conversationHistory(65);
-      await expect(adapter.loadEarlierMessages(owner.item, cursor, owner.access)).rejects.toThrow('游标');
+      await expect(owner.earlier(cursor)).rejects.toThrow('游标');
       expect(owner.fetcher).not.toHaveBeenCalled();
     }
   );
@@ -617,13 +603,10 @@ describe('Discourse notifications', () => {
       if (url.searchParams.has('target_message_id')) {
         expect(url.searchParams.get('target_message_id')).toBe('12');
         expect(url.searchParams.get('direction')).toBe('past');
-        return jsonResponse({
-          messages: [{ id: 9, chat_channel_id: 71, message: '更早的聊天' }],
-          meta: { can_load_more_past: false }
-        });
+        return chatMessages([{ id: 9, chat_channel_id: 71, message: '更早的聊天' }]);
       }
-      return jsonResponse({
-        messages: [
+      return chatMessages(
+        [
           {
             id: 12,
             chat_channel_id: 71,
@@ -647,8 +630,8 @@ describe('Discourse notifications', () => {
             ]
           }
         ],
-        meta: { can_load_more_past: true }
-      });
+        true
+      );
     });
     const access = aliceAccess(fetcher, { username: 'alice' });
     const detail = await adapter.loadDetail(chatConversation, access);
@@ -678,10 +661,7 @@ describe('Discourse notifications', () => {
     [{ chat_channel_id: true }, '其他会话的消息']
   ])('rejects malformed chat detail message fields %o', async (fields, error) => {
     const fetcher = vi.fn(async () =>
-      jsonResponse({
-        messages: [{ id: 12, chat_channel_id: 71, user: { username: 'bob' }, ...fields }],
-        meta: { can_load_more_past: false }
-      })
+      chatMessages([{ id: 12, chat_channel_id: 71, user: { username: 'bob' }, ...fields }])
     );
 
     await expect(adapter.loadDetail(chatConversation, aliceAccess(fetcher))).rejects.toThrow(error);
@@ -693,13 +673,7 @@ describe('Discourse notifications', () => {
       { id: 13, user: { id: 7, username: username.toUpperCase() }, message: 'Mine' },
       { id: 14, user: { username: 'bob' }, message: 'Username only' }
     ];
-    const fetcher = vi.fn(async (input: string) =>
-      new URL(input).pathname === '/chat/api/me/channels'
-        ? chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }], {
-            tracking: { channel_tracking: { 71: { unread_count: 3 } } }
-          })
-        : jsonResponse({ messages, meta: { can_load_more_past: false } })
-    );
+    const fetcher = chatFetcher(messages, 3);
     const access = { identityKey: `linuxdo:${username}`, userId: username, username, fetcher };
     const detail = await adapter.loadDetail(chatConversation, access);
     expect(detail.messages?.map(({ id, mine }) => [id, mine])).toEqual([
@@ -735,7 +709,7 @@ describe('Discourse notifications', () => {
       const target = url.searchParams.get('target_message_id');
       if (target) expect(url.searchParams.get('direction')).toBe('past');
       const { messages, more } = pages[target ?? 'latest'];
-      return jsonResponse({ messages, meta: { can_load_more_past: more } });
+      return chatMessages(messages, more);
     });
     return aliceAccess(fetcher);
   }
@@ -1085,16 +1059,7 @@ describe('Discourse notifications', () => {
   ])(
     'leaves chat attribution unknown without both usernames ($sender, $current)',
     async ({ sender, current, author }) => {
-      const fetcher = vi.fn(async (input: string) =>
-        new URL(input).pathname === '/chat/api/me/channels'
-          ? chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }], {
-              tracking: { channel_tracking: { 71: { unread_count: 1 } } }
-            })
-          : jsonResponse({
-              messages: [{ id: 12, user: sender, message: 'Message' }],
-              meta: { can_load_more_past: false }
-            })
-      );
+      const fetcher = chatFetcher([{ id: 12, user: sender, message: 'Message' }], 1);
       const access = { identityKey: 'linuxdo:alice', userId: current, fetcher };
       const detail = await adapter.loadDetail(chatConversation, access);
       expect(detail.messages?.[0]).not.toHaveProperty('mine');
@@ -1120,7 +1085,7 @@ describe('Discourse notifications', () => {
       });
       await expect(
         adapter.replyToConversation(chatConversation, '收到，谢谢！', user7Access(fetcher))
-      ).resolves.toMatchObject({ confirmed });
+      ).resolves.toMatchObject({ kind: confirmed ? 'confirmed' : 'unconfirmed' });
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
   );
@@ -1169,7 +1134,7 @@ describe('Discourse notifications', () => {
         const direction = url.searchParams.get('direction');
         requests.push(direction || anchor || 'latest');
         if (history === 'deleted anchor' && anchor) return Response.json({ errors: ['Not found'] }, { status: 404 });
-        if (history !== 'anchored') return jsonResponse({ messages: [], meta: { can_load_more_past: false } });
+        if (history !== 'anchored') return chatMessages([]);
         if (direction === 'future') {
           expect(anchor).toBe('103');
           return jsonResponse({
@@ -1271,7 +1236,9 @@ describe('Discourse notifications', () => {
     expect(detail).toEqual({ notification: item, title: item.title, contentText: 'Thread preview' });
     await expect(adapter.loadEarlierMessages(item, '102', access)).rejects.toThrow();
     await expect(adapter.loadLaterMessages(item, '102', access)).rejects.toThrow();
-    await expect(adapter.replyToConversation(item, 'reply', access)).resolves.toMatchObject({ confirmed: false });
+    await expect(adapter.replyToConversation(item, 'reply', access)).resolves.toMatchObject({
+      kind: 'unconfirmed' as const
+    });
     await expect(adapter.markRead(item, detail, access)).resolves.toEqual({ confirmed: false });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
@@ -1456,42 +1423,36 @@ describe('Discourse notifications', () => {
   });
 
   it('uses last_poster display name and avatar on user-menu-private-messages topics when users/participants are absent (#17)', async () => {
-    const page = await adapter.listPage(
-      user7Access(
-        async () =>
-          jsonResponse({
-            read_notifications: [],
-            unread_notifications: [],
-            topics: [
-              {
-                id: 201,
-                title: '私信主题',
-                bumped_at: '2026-08-03T10:00:00Z',
-                unread_posts: 2,
-                last_poster: {
-                  id: 9,
-                  username: 'bob',
-                  name: 'Bob',
-                  avatar_template: '/user_avatar/linux.do/bob/{size}/1.png'
-                }
-              },
-              {
-                id: 202,
-                title: '自己回复的私信',
-                bumped_at: '2026-08-03T10:05:00Z',
-                unread_posts: 0,
-                last_poster: {
-                  id: 7,
-                  username: 'Alice',
-                  name: '本人',
-                  avatar_template: '/user_avatar/linux.do/alice/{size}/1.png'
-                }
-              }
-            ]
-          }),
-        { categoryId: 'messages', username: 'alice' }
-      )
-    );
+    const page = await aliceInbox({
+      read_notifications: [],
+      unread_notifications: [],
+      topics: [
+        {
+          id: 201,
+          title: '私信主题',
+          bumped_at: '2026-08-03T10:00:00Z',
+          unread_posts: 2,
+          last_poster: {
+            id: 9,
+            username: 'bob',
+            name: 'Bob',
+            avatar_template: '/user_avatar/linux.do/bob/{size}/1.png'
+          }
+        },
+        {
+          id: 202,
+          title: '自己回复的私信',
+          bumped_at: '2026-08-03T10:05:00Z',
+          unread_posts: 0,
+          last_poster: {
+            id: 7,
+            username: 'Alice',
+            name: '本人',
+            avatar_template: '/user_avatar/linux.do/alice/{size}/1.png'
+          }
+        }
+      ]
+    });
 
     expect(page.quality).toBe('complete');
     expect(page.items).toMatchObject([
@@ -1521,22 +1482,16 @@ describe('Discourse notifications', () => {
     'retains the private conversation and identifies its contact only when certain ($scenario)',
     async ({ peerIds, lastPoster, expectedId }) => {
       const participants = [7, ...peerIds].map((id) => ({ user_id: id }));
-      const page = await adapter.listPage(
-        user7Access(
-          async () =>
-            jsonResponse({
-              read_notifications: [],
-              unread_notifications: [],
-              topics: [{ id: 201, title: '私信主题', last_poster_username: lastPoster, participants }],
-              users: [
-                { id: 7, username: 'Alice', name: '本人' },
-                { id: 9, username: 'bob', display_username: 'Bob' },
-                { id: 10, username: 'carol', name: 'Carol' }
-              ]
-            }),
-          { categoryId: 'messages', username: 'alice' }
-        )
-      );
+      const page = await aliceInbox({
+        read_notifications: [],
+        unread_notifications: [],
+        topics: [{ id: 201, title: '私信主题', last_poster_username: lastPoster, participants }],
+        users: [
+          { id: 7, username: 'Alice', name: '本人' },
+          { id: 9, username: 'bob', display_username: 'Bob' },
+          { id: 10, username: 'carol', name: 'Carol' }
+        ]
+      });
       expect(page.quality).toBe('complete');
       expect(page.items).toMatchObject([
         {
@@ -1554,16 +1509,11 @@ describe('Discourse notifications', () => {
     'does not expose the current account as the private notification contact in %s',
     async (categoryId) => {
       const ownNotification = { id: 31, notification_type: 6, topic_id: 201, acting_user_name: 'Alice', data: {} };
-      const page = await adapter.listPage(
-        user7Access(
-          async () =>
-            jsonResponse(
-              categoryId === 'messages'
-                ? { topics: [], users: [], unread_notifications: [ownNotification], read_notifications: [] }
-                : { notifications: [ownNotification], total_rows_notifications: 1 }
-            ),
-          { categoryId, username: 'alice' }
-        )
+      const page = await aliceInbox(
+        categoryId === 'messages'
+          ? { topics: [], users: [], unread_notifications: [ownNotification], read_notifications: [] }
+          : { notifications: [ownNotification], total_rows_notifications: 1 },
+        categoryId
       );
       expect(page.items).toHaveLength(1);
       expect(page.items[0]?.actor.id).toBeUndefined();
@@ -1591,25 +1541,13 @@ describe('Discourse notifications', () => {
         return jsonResponse({ read_notifications: [notification], unread_notifications: [], topics: [], users: [] });
       }
       if (path === '/t/202.json') {
-        return privateTopicResponse(
-          [
-            {
-              id: 100,
-              post_number: 1,
-              username: 'discobot',
-              cooked: '<p>欢迎私信</p>',
-              created_at: '2026-08-03T10:00:00Z'
-            },
-            { id: 101, post_number: 2, username: 'alice', cooked: '<p>谢谢</p>', created_at: '2026-08-03T10:01:00Z' }
-          ],
-          {
-            id: 202,
-            title: '与 discobot 的私信',
-            slug: 'discobot-message',
-            details: { can_create_post: true },
-            bumped_at: '2026-08-03T10:01:00Z'
-          }
-        );
+        return privateTopicResponse(privateExchange('discobot', '<p>欢迎私信</p>', '<p>谢谢</p>'), {
+          id: 202,
+          title: '与 discobot 的私信',
+          slug: 'discobot-message',
+          details: { can_create_post: true },
+          bumped_at: '2026-08-03T10:01:00Z'
+        });
       }
       throw new Error(`Unexpected Discourse path: ${path}`);
     });
@@ -1900,7 +1838,7 @@ describe('Discourse notifications', () => {
         });
       }
       expect(path).toBe('/chat/api/channels/71/messages');
-      return jsonResponse({ messages: [{ id: 12, user: { username: 'bob' } }], meta: { can_load_more_past: false } });
+      return chatMessages([{ id: 12, user: { username: 'bob' } }]);
     });
     const access = aliceAccess(fetcher);
     await expect(readChannelHistory(access)).resolves.toMatchObject({ messages: [{ id: 12, status: 'unread' }] });
@@ -2062,27 +2000,11 @@ describe('Discourse notifications', () => {
 
   it('loads a Discourse private topic as an ordered replyable conversation', async () => {
     const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
-      privateTopicResponse(
-        [
-          {
-            id: 100,
-            post_number: 1,
-            username: 'bob',
-            name: '同名用户',
-            cooked: '<p>第一条</p>',
-            created_at: '2026-08-03T10:00:00Z'
-          },
-          {
-            id: 101,
-            post_number: 2,
-            username: 'alice',
-            name: '同名用户',
-            cooked: '<p>第二条</p>',
-            created_at: '2026-08-03T10:01:00Z'
-          }
-        ],
-        { slug: 'secret-topic', details: { can_create_post: true }, bumped_at: '2026-08-03T10:01:00Z' }
-      )
+      privateTopicResponse(privateExchange('bob', '<p>第一条</p>', '<p>第二条</p>', '同名用户'), {
+        slug: 'secret-topic',
+        details: { can_create_post: true },
+        bumped_at: '2026-08-03T10:01:00Z'
+      })
     );
     const item = privateMessageItem({
       actor: { id: '9', name: 'Bob' },
@@ -2114,60 +2036,46 @@ describe('Discourse notifications', () => {
     expect(ownActorDetail.notification.actor.id).toBeUndefined();
   });
 
-  it.each(['deleted', 'action', 'empty-action-markup', 'poll', 'math', 'blank'] as const)(
-    'handles a %s conversation row without losing required content',
-    async (kind) => {
-      const second = {
-        id: 101,
-        post_number: 2,
-        username: 'system',
-        cooked:
-          kind === 'poll'
-            ? '<div class="poll" data-poll-name="day"></div>'
-            : kind === 'math'
-              ? '<div class="math">x + 1</div>'
-              : kind === 'empty-action-markup'
-                ? '<p><br></p>'
-                : '',
-        ...(kind === 'poll'
-          ? {
-              polls: [
-                {
-                  name: 'day',
-                  title: 'Pick the day',
-                  options: [
-                    { id: 'a', html: 'Friday' },
-                    { id: 'b', html: 'Sunday' }
-                  ]
-                }
-              ]
-            }
-          : {}),
-        ...(kind === 'deleted'
-          ? { user_deleted: true }
-          : kind === 'action' || kind === 'empty-action-markup'
-            ? { post_type: 3, action_code: 'closed.enabled' }
-            : {})
-      };
-      const access = aliceAccess(
-        async () =>
-          privateTopicResponse([{ id: 100, post_number: 1, username: 'bob', cooked: '<p>你好</p>' }, second], {
-            title: '私信'
-          }),
-        { username: 'alice' }
-      );
-      const detail = adapter.loadDetail(privateMessageItem(), access);
-      if (kind === 'blank') await expect(detail).rejects.toThrow('私信历史内容不完整');
-      else {
-        const messages = (await detail).messages;
-        expect(messages).toHaveLength(kind === 'deleted' ? 1 : 2);
-        expect(messages?.[0]?.contentHtml).toContain('你好');
-        if (kind === 'poll') expect(messages?.[1]?.contentHtml).toMatch(/Pick the day[\s\S]*Friday[\s\S]*Sunday/);
-        else if (kind === 'math') expect(messages?.[1]?.contentHtml).toContain('x + 1');
-        else if (kind !== 'deleted') expect(messages?.[1]?.contentText).toBe('关闭了会话');
-      }
+  const closed = { post_type: 3, action_code: 'closed.enabled' };
+  const poll = {
+    name: 'day',
+    title: 'Pick the day',
+    options: [
+      { id: 'a', html: 'Friday' },
+      { id: 'b', html: 'Sunday' }
+    ]
+  };
+  it.each([
+    ['deleted', '', { user_deleted: true }],
+    ['action', '', closed],
+    ['empty-action-markup', '<p><br></p>', closed],
+    ['poll', '<div class="poll" data-poll-name="day"></div>', { polls: [poll] }],
+    ['math', '<div class="math">x + 1</div>', {}],
+    ['blank', '', {}]
+  ] as const)('handles a %s conversation row without losing required content', async (kind, cooked, fields) => {
+    const access = aliceAccess(
+      async () =>
+        privateTopicResponse(
+          [
+            { id: 100, post_number: 1, username: 'bob', cooked: '<p>你好</p>' },
+            { id: 101, post_number: 2, username: 'system', cooked, ...fields }
+          ],
+          { title: '私信' }
+        ),
+      { username: 'alice' }
+    );
+    const detail = adapter.loadDetail(privateMessageItem(), access);
+    if (kind === 'blank') {
+      await expect(detail).rejects.toThrow('私信历史内容不完整');
+      return;
     }
-  );
+    const { messages } = await detail;
+    expect(messages).toHaveLength(kind === 'deleted' ? 1 : 2);
+    expect(messages?.[0]?.contentHtml).toContain('你好');
+    if (kind === 'poll') expect(messages?.[1]?.contentHtml).toMatch(/Pick the day[\s\S]*Friday[\s\S]*Sunday/);
+    else if (kind === 'math') expect(messages?.[1]?.contentHtml).toContain('x + 1');
+    else if (kind !== 'deleted') expect(messages?.[1]?.contentText).toBe('关闭了会话');
+  });
 
   it('replies to a linux.do private topic with the original Markdown post request', async () => {
     const fetcher = vi.fn(async (input: string, _init?: RequestInit) =>
@@ -2180,7 +2088,10 @@ describe('Discourse notifications', () => {
     const item = privateMessageItem({ title: '私信主题' });
     const access = user7Access(fetcher, { username: 'alice' });
 
-    await expect(adapter.replyToConversation(item, '    **收到**  \n', access)).resolves.toEqual({ confirmed: true });
+    await expect(adapter.replyToConversation(item, '    **收到**  \n', access)).resolves.toMatchObject({
+      kind: 'confirmed',
+      postId: 102
+    });
 
     const [, init] = fetcher.mock.calls.find(([url]) => new URL(url).pathname === '/posts.json') || [];
     expect(init).toMatchObject({ method: 'POST', body: 'topic_id=201&raw=++++**%E6%94%B6%E5%88%B0**++%0A' });

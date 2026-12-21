@@ -10,7 +10,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
 import { isDiscourseSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
-import type { ReplyLocationTarget, TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
+import type { TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
 import { discourseEmojiQuery } from '@/sources/emojiCatalog';
@@ -85,14 +85,13 @@ export const TopicScreen = memo(function TopicScreen({
   const [viewportFloor, setViewportFloor] = useState<{ topicKey: string; floor: TopicViewportFloor }>();
   const jumpTrigger = useRef<ViewInstance>(null);
   const jumpRequest = useRef(0);
-  const replyLocationRef = useRef<((target: ReplyLocationTarget) => void) | null>(null);
   const [commentSearchFocused, setCommentSearchFocused] = useState(false);
   const replyComposerIntent = state.replyComposerIntent;
   const replyComposerOpen =
     !state.replyComposerClosing && (replyComposerIntent.kind !== 'closed' || state.replyEditRecovery != null);
-  const entryPositionReady = read.readingEntry?.ready !== false && read.readingEntry?.positionReady !== false;
-  const showReplyJump = active && entryPositionReady && canJumpToReply && jumpAnchor !== null && !replyComposerOpen;
-  const currentFloor = entryPositionReady && viewportFloor?.topicKey === topicKey ? viewportFloor.floor : undefined;
+  const canShowTopic = read.readingEntry?.canShowTopic !== false;
+  const showReplyJump = active && canShowTopic && canJumpToReply && jumpAnchor !== null && !replyComposerOpen;
+  const currentFloor = canShowTopic && viewportFloor?.topicKey === topicKey ? viewportFloor.floor : undefined;
   const floorLabel =
     currentFloor === 'opening' ? '主楼' : currentFloor === undefined ? '楼层' : `第 ${currentFloor} 楼`;
   const {
@@ -135,15 +134,7 @@ export const TopicScreen = memo(function TopicScreen({
     return () => {
       jumpRequest.current += 1;
     };
-  }, [
-    active,
-    canJumpToReply,
-    closeReplyJump,
-    entryPositionReady,
-    html.mediaSessionIdentity,
-    replyComposerOpen,
-    topicKey
-  ]);
+  }, [active, canJumpToReply, closeReplyJump, canShowTopic, html.mediaSessionIdentity, replyComposerOpen, topicKey]);
 
   const runTopicMenuAction = useCallback((action: () => void) => {
     setTopicMenuOpen(false);
@@ -275,7 +266,6 @@ export const TopicScreen = memo(function TopicScreen({
             onOpenUser={chrome.openUser}
             onScrollProgress={showReplyActions ? updateReplyActionForScroll : undefined}
             onViewportFloorChange={canJumpToReply ? onViewportFloorChange : undefined}
-            replyLocationRef={replyLocationRef}
           />
         </NavigationBackdropTarget>
       </KeyboardAvoidingView>
@@ -294,10 +284,10 @@ export const TopicScreen = memo(function TopicScreen({
                 accessibilityRole="button"
                 accessibilityLabel="跳到楼层"
                 accessibilityValue={{ text: floorLabel }}
-                accessibilityState={{ disabled: replyActionHidden || !entryPositionReady, expanded: showReplyJump }}
+                accessibilityState={{ disabled: replyActionHidden || !canShowTopic, expanded: showReplyJump }}
                 accessibilityElementsHidden={replyActionHidden}
                 importantForAccessibility={replyActionHidden ? 'no-hide-descendants' : 'auto'}
-                disabled={replyActionHidden || !entryPositionReady}
+                disabled={replyActionHidden || !canShowTopic}
                 style={[styles.replyAction, styles.replyJumpAction]}
                 onPress={openReplyJump}
               >
@@ -337,7 +327,7 @@ export const TopicScreen = memo(function TopicScreen({
           onClose={closeReplyJump}
           onJump={(floor) => {
             closeReplyJump();
-            replyLocationRef.current?.({ floor });
+            void read.requestReplyLocation({ floor });
           }}
         />
       ) : null}
@@ -391,16 +381,13 @@ export const TopicScreen = memo(function TopicScreen({
         onReplyNotifyAuthorChange={commands.composer.changeNotifyAuthor}
         onReplySnapshot={commands.composer.changeSnapshot}
         onSubmitReply={actions.submitReply}
-        onLoadLinuxDoPollCapabilities={item.source === 'linuxdo' ? actions.loadLinuxDoPollCapabilities : undefined}
-        onResolveLinuxDoUpload={item.source === 'linuxdo' ? actions.resolveLinuxDoUpload : undefined}
-        onLoadLinuxDoTemplates={item.source === 'linuxdo' ? actions.loadLinuxDoTemplates : undefined}
-        onUseLinuxDoTemplate={item.source === 'linuxdo' ? actions.useLinuxDoTemplate : undefined}
+        {...(item.source === 'linuxdo' ? actions.linuxDoEditor : undefined)}
         onUploadReplyImage={
           sourceSupportsTopicAction(topic?.source, 'upload') ? actions.uploadReplyImageMarkup : undefined
         }
+        onReplyMediaInserted={actions.onReplyMediaInserted}
         onUploadReplyVideo={topic?.source === 'yaohuo' ? actions.uploadReplyVideoMarkup : undefined}
-        onLoadYaohuoEmoji={topic?.source === 'yaohuo' ? actions.loadReplyEmoji : undefined}
-        onLoadYaohuoMentions={topic?.source === 'yaohuo' ? actions.searchReplyMentions : undefined}
+        {...(topic?.source === 'yaohuo' ? actions.yaohuoEditor : undefined)}
       />
     </View>
   );

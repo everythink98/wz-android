@@ -16,7 +16,8 @@ import { LinuxDoCreditAuthModal } from './components/LinuxDoCreditAuthModal';
 import { StoreWebViewModal } from './components/StoreWebViewModal';
 import { UnifiedLoginModal } from './components/UnifiedLoginModal';
 import { CleanAuthSubmitWebView, type CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
-import type { useAccountController } from './useAccountController';
+import type { useNodeSeekLoginPanel } from './useNodeSeekLoginPanel';
+import type { useLoginClearCommands } from './useLoginClearCommands';
 import type { useAccountCredentialController } from './useAccountCredentialController';
 import type { useAccountStatusController } from './useAccountStatusController';
 import type { CustomLoginController } from './useCustomLoginController';
@@ -32,7 +33,7 @@ const MemoizedNodeImageAuthModal = memo(NodeImageAuthModal);
 type AccountHostsView = {
   recoveryPanel: import('./useVerificationController').LinuxDoRecoveryPanel;
   inlineRecovery?: import('@/ui/navigation/LoginWebViewModal').InlineLoginWebView;
-  checking: boolean;
+  nodeSeekChecking: boolean;
   checkNodeSeekLoginAndRetry: () => unknown;
   hasPendingNodeSeekRecovery: boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
@@ -57,7 +58,11 @@ type AccountHostsView = {
 
 export type AccountHostsProps = {
   authSurfaceBlockMessages?: Partial<Record<'nodeseek' | 'linuxdo' | 'yaohuo', string>>;
-  account: ReturnType<typeof useAccountController>;
+  nodeSeekLogin: Pick<
+    ReturnType<typeof useNodeSeekLoginPanel>,
+    'handleLoginMessage' | 'recordNodeSeekLoginWebViewState'
+  >;
+  loginClear: ReturnType<typeof useLoginClearCommands>;
   blockedMessage: string;
   credentials: ReturnType<typeof useAccountCredentialController>;
   customLogin?: CustomLoginController;
@@ -83,7 +88,8 @@ export type AccountHostsProps = {
 };
 
 export function AccountHosts({
-  account,
+  nodeSeekLogin,
+  loginClear,
   authSurfaceBlockMessages = {},
   blockedMessage,
   credentials,
@@ -104,7 +110,7 @@ export function AccountHosts({
   const linuxDoBlock = blockedMessage || authSurfaceBlockMessages.linuxdo || '';
   const nodeSeekBlock = blockedMessage || authSurfaceBlockMessages.nodeseek || '';
 
-  const { clearLinuxDoCookie, clearLogin } = account;
+  const { clearLinuxDoCookie, clearLogin } = loginClear;
   const { openAccountLogin, retireCredentialFillDocument } = credentials;
   const { changeNodeSeekLoginPanel, checkNodeSeekLoginAndRetry } = view;
 
@@ -213,7 +219,7 @@ export function AccountHosts({
         recoveryPanel={view.recoveryPanel}
         inlineRecovery={view.inlineRecovery}
         onRetryRecovery={verification.retryLinuxDoRecovery}
-        checking={view.checking}
+        checking={verification.checking}
         credentialAttempt={
           credentials.credentialFillAttempt?.site === 'linuxdo' ? credentials.credentialFillAttempt.attempt : 0
         }
@@ -251,7 +257,7 @@ export function AccountHosts({
       <NodeSeekLoginHost
         userAgent={view.nodeSeekWebViewUserAgent}
         recoveryPending={view.hasPendingNodeSeekRecovery}
-        checking={view.checking}
+        checking={view.nodeSeekChecking}
         credentialAttempt={
           credentials.credentialFillAttempt?.site === 'nodeseek' ? credentials.credentialFillAttempt.attempt : 0
         }
@@ -267,13 +273,13 @@ export function AccountHosts({
         onCheck={handleCheckNodeSeekLogin}
         onClear={handleClearNodeSeekLogin}
         onClose={handleCloseNodeSeekLogin}
-        onHandleMessage={account.handleLoginMessage}
+        onHandleMessage={nodeSeekLogin.handleLoginMessage}
         onLoginFormDocumentRetired={handleNodeSeekLoginFormDocumentRetired}
         onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
         onNavigation={loginNavigation.nodeseek}
         onRequestCredentialFill={handleRequestNodeSeekCredentialFill}
         onSetLoading={view.setLoadingLoginPage}
-        onWebViewState={account.recordNodeSeekLoginWebViewState}
+        onWebViewState={nodeSeekLogin.recordNodeSeekLoginWebViewState}
       />
     </>
   );

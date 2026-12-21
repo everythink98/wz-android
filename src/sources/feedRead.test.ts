@@ -8,7 +8,7 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 import { getCategories, getFeed } from './feedRead';
 import { mergeTopics } from '@/domain/forum/feed';
-import type { FeedResponse, Source } from '@/domain/forum/models';
+import type { FeedCursor, FeedResponse, Source } from '@/domain/forum/models';
 import { accessRequirementLevelValue } from '@/domain/forum/presentation';
 import { getReplies, getTopic } from './sourceRead';
 import { searchTopics } from './searchRead';
@@ -29,6 +29,32 @@ import {
   pagedFeedFetcher
 } from '../../tests/helpers/linuxDoFeed';
 import { createTestTopic } from '../../tests/helpers/topicFixtures';
+
+type FeedOptions = Parameters<typeof getFeed>[0];
+
+function nextFeedPage(options: FeedOptions, previous: FeedResponse) {
+  return getFeed({ ...options, page: previous.nextPage!, cursor: previous.nextCursor ?? undefined });
+}
+
+async function readAggregatePair(fetcher: Fetcher, limit = 2) {
+  const options = { source: 'all' as const, limit, fetcher };
+  const first = await getFeed(options);
+  const second = await getFeed({ ...options, page: first.nextPage ?? 2, cursor: first.nextCursor ?? undefined });
+  return { first, second };
+}
+
+function aggregateCursor({ nextCursor }: FeedResponse) {
+  if (typeof nextCursor !== 'object' || nextCursor?.kind !== 'aggregate') throw new Error('Missing aggregate position');
+  return nextCursor;
+}
+
+function positions(response: FeedResponse) {
+  return Object.fromEntries(
+    aggregateCursor(response).states.flatMap((state) =>
+      state.continuation ? [[state.source, state.continuation]] : []
+    )
+  );
+}
 
 function publicFeedCursor(sourceList: readonly Source[], wire: object) {
   const bind = JSON.stringify([sourceList.map((source) => [source, 'public']), '', '']);
@@ -134,9 +160,7 @@ describe('feed read', () => {
                 .join('') + '<a href="/recent">更多新主题</a>'
         )
     );
-    const options = { source: 'all', includedSources: ['v2ex'], limit: 1, fetcher } satisfies Parameters<
-      typeof getFeed
-    >[0];
+    const options = { source: 'all', includedSources: ['v2ex'], limit: 1, fetcher } satisfies FeedOptions;
     const onProgress = vi.fn();
     const first = await getFeed({ ...options, onProgress });
     expect(first).toMatchObject({ items: [], errors: {}, hasMore: true, nextPage: 2 });
@@ -187,9 +211,7 @@ describe('feed read', () => {
                 '<a href="/page-2">下一页</a>'
         )
     );
-    const options = { source: 'all', includedSources: ['nodeseek'], limit: 2, fetcher } satisfies Parameters<
-      typeof getFeed
-    >[0];
+    const options = { source: 'all', includedSources: ['nodeseek'], limit: 2, fetcher } satisfies FeedOptions;
     const first = await getFeed(options);
     expect(first.items.map(({ id }) => id)).toEqual(['2']);
     expect(first.hasMore).toBe(true);
@@ -218,6 +240,30 @@ describe('feed read', () => {
     }
   });
 
+  it('retains the original rows while draining a direct provider page and discards them on a changed scope', async () => {
+    const rows = ['1', '2', '3'].map((id) => createTestTopic('v2ex', id, {}));
+    const adapter = vi
+      .spyOn(v2exReader, 'getV2exFeed')
+      .mockResolvedValueOnce({ items: rows, errors: {}, hasMore: true, nextPage: 8, nextCursor: 'provider' })
+      .mockResolvedValueOnce({ items: [], errors: {}, hasMore: false });
+    try {
+      const options = { source: 'v2ex' as const, limit: 1, page: 7, aggregateFeedScopes: { v2ex: 'initial' } };
+      const first = await getFeed(options);
+      expect(first.nextCursor).toMatchObject({ kind: 'remainder', page: 7 });
+      const second = await getFeed({ ...options, cursor: first.nextCursor! });
+      expect(second.items[0]).toBe(rows[1]);
+      const third = await getFeed({ ...options, cursor: second.nextCursor! });
+      expect(third.items[0]).toBe(rows[2]);
+      expect(third).toMatchObject({ nextPage: 8, nextCursor: 'provider' });
+      expect(adapter).toHaveBeenCalledTimes(1);
+      const fresh = await getFeed({ ...options, cursor: first.nextCursor!, aggregateFeedScopes: { v2ex: 'new' } });
+      expect(fresh.items).toEqual([]);
+      expect(adapter.mock.calls[1]?.[0]).toMatchObject({ page: 1, cursor: undefined });
+    } finally {
+      adapter.mockRestore();
+    }
+  });
+
   it('drains buffered rows and keeps a new opaque position on the same upstream page', async () => {
     const topic = (id: string) => createTestTopic('v2ex', id, { title: id, author: 'tester' });
     const adapter = vi
@@ -225,7 +271,7 @@ describe('feed read', () => {
       .mockResolvedValueOnce({ items: [topic('3')], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'new' })
       .mockResolvedValueOnce({ items: [], errors: {}, hasMore: false, nextPage: null });
     try {
-      let cursor = publicFeedCursor(['v2ex'], {
+      let cursor: FeedCursor = publicFeedCursor(['v2ex'], {
         buffers: { v2ex: [topic('1'), topic('2')] },
         nextPages: { v2ex: 2 },
         sourceCursors: { v2ex: 'old' }
@@ -353,12 +399,10 @@ describe('feed read', () => {
     );
     const options = { source: 'all' as const, includedSources: ['linuxdo', 'v2ex'] as const, limit: 2, fetcher };
     const first = await getFeed(options);
-    const wire = JSON.parse(decodeURIComponent(first.nextCursor || ''));
     expect(first.items.map((topic) => topic.id)).toEqual(['1', '2']);
-    expect(Object.keys(wire)).toEqual(['bind', 'buffers', 'nextPages', 'sourceCursors']);
-    expect(wire.buffers.linuxdo.map((topic: { id: string }) => topic.id)).toEqual(['3']);
-    expect(wire.nextPages).toEqual({});
-    expect(wire.sourceCursors).toEqual({});
+    const cursor = aggregateCursor(first);
+    expect(cursor.states.flatMap((state) => state.buffer.map((topic) => topic.id))).toEqual(['3']);
+    expect(positions(first)).toEqual({});
     const firstPageRequests = fetcher.mock.calls.length;
 
     const second = await getFeed({ ...options, page: first.nextPage ?? 2, cursor: first.nextCursor ?? undefined });
@@ -369,7 +413,7 @@ describe('feed read', () => {
   });
 
   it.each(['buffer-only', 'next-page', 'retry'] as const)(
-    'keeps the continuation wire and transport policy for %s pages',
+    'preserves the exact provider position and transport policy for %s pages',
     async (mode) => {
       const buffered = Array.from({ length: mode === 'retry' ? 1 : 2 }, (_, index) => ({
         source: 'linuxdo',
@@ -399,13 +443,11 @@ describe('feed read', () => {
       expect(response.items.map((topic) => topic.id)).toEqual(buffered.map((topic) => topic.id));
       expect(fetcher).toHaveBeenCalledTimes(mode === 'buffer-only' ? 0 : 1);
       if (mode === 'next-page') expect(response.hasMore).toBe(false);
-      else
-        expect(JSON.parse(decodeURIComponent(response.nextCursor || ''))).toEqual({
-          bind: JSON.parse(decodeURIComponent(cursor)).bind,
-          buffers: {},
-          nextPages: { linuxdo: 5 },
-          sourceCursors: { linuxdo: 'provider-cursor' }
-        });
+      else {
+        expect(positions(response)).toEqual({ linuxdo: { page: 5, cursor: 'provider-cursor' } });
+        expect(aggregateCursor(response).states[0]?.buffer).toEqual([]);
+        expect(aggregateCursor(response).binding).toBe(JSON.parse(decodeURIComponent(cursor)).bind);
+      }
     }
   );
 
@@ -648,14 +690,7 @@ describe('feed read', () => {
       return jsonResponse([]);
     });
 
-    const first = await getFeed({ source: 'all', limit: 2, fetcher });
-    const second = await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 2,
-      fetcher
-    });
+    const { first, second } = await readAggregatePair(fetcher);
 
     expect(first.items.map((item) => item.id)).toEqual(['103', '102']);
     expect(second.items.map((item) => item.id)).toEqual(['101', '100']);
@@ -688,14 +723,7 @@ describe('feed read', () => {
       return jsonResponse([]);
     });
 
-    const first = await getFeed({ source: 'all', limit: 2, fetcher });
-    const second = await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 2,
-      fetcher
-    });
+    const { first, second } = await readAggregatePair(fetcher);
 
     expect(first.items.map((item) => item.id)).toEqual(['201', '200']);
     expect(first.hasMore).toBe(true);
@@ -703,40 +731,41 @@ describe('feed read', () => {
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://www.nodeseek.com/page-2');
   });
 
-  it('keeps V2EX next pages available in the aggregated Android feed after the all tab', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com')) {
-        return new Response('<script></script>');
-      }
-      if (input.includes('linux.do')) {
-        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
-      }
-      if (input === 'https://www.v2ex.com/?tab=all') {
-        return new Response(`
-          <div class="cell item"><a class="topic-link" href="/t/301#reply0">V2EX all newer</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:01:00 +08:00"></span></div>
-          <div class="cell item"><a class="topic-link" href="/t/300#reply0">V2EX all older</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:00:00 +08:00"></span></div>
-          <a href="/recent">更多新主题</a>
-        `);
-      }
-      if (input.includes('/recent?p=1')) {
-        return new Response(`
-          <div class="cell"><a class="topic-link" href="/t/301#reply1">V2EX latest newer</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:01:00"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/300#reply1">V2EX latest older</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:00:00"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/299#reply1">V2EX html newer</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-19 00:01:00"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/298#reply1">V2EX html older</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-19 00:00:00"></span></div>
-        `);
-      }
+  function v2exAllRow(id: number, title: string, time: string) {
+    return `<div class="cell item"><a class="topic-link" href="/t/${id}#reply0">${title}</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="${time}"></span></div>`;
+  }
+
+  function v2exRecentRow(id: number, title: string, time: string) {
+    return `<div class="cell"><a class="topic-link" href="/t/${id}#reply1">${title}</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="${time}"></span></div>`;
+  }
+
+  function v2exPaginationFetcher(nodeSeek: string, all: string, recent: string) {
+    return vi.fn(async (input: string) => {
+      if (input.includes('nodeseek.com')) return new Response(`<script>${nodeSeek}</script>`);
+      if (input.includes('linux.do')) return jsonResponse({ topic_list: { topics: [] }, categories: [] });
+      if (input === 'https://www.v2ex.com/?tab=all') return new Response(all);
+      if (input.includes('/recent?p=1')) return new Response(recent);
       throw new Error(`unexpected ${input}`);
     });
+  }
 
-    const first = await getFeed({ source: 'all', limit: 2, fetcher });
-    const second = await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 2,
-      fetcher
-    });
+  it('keeps V2EX next pages available in the aggregated Android feed after the all tab', async () => {
+    const fetcher = v2exPaginationFetcher(
+      '',
+      `
+          ${v2exAllRow(301, 'V2EX all newer', '2026-05-20 00:01:00 +08:00')}
+          ${v2exAllRow(300, 'V2EX all older', '2026-05-20 00:00:00 +08:00')}
+          <a href="/recent">更多新主题</a>
+        `,
+      `
+          ${v2exRecentRow(301, 'V2EX latest newer', '2026-05-20 00:01:00')}
+          ${v2exRecentRow(300, 'V2EX latest older', '2026-05-20 00:00:00')}
+          ${v2exRecentRow(299, 'V2EX html newer', '2026-05-19 00:01:00')}
+          ${v2exRecentRow(298, 'V2EX html older', '2026-05-19 00:00:00')}
+        `
+    );
+
+    const { first, second } = await readAggregatePair(fetcher);
 
     expect(first.items.map((item) => item.id)).toEqual(['301', '300']);
     expect(first.hasMore).toBe(true);
@@ -744,17 +773,21 @@ describe('feed read', () => {
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://www.v2ex.com/recent?p=1');
   });
 
-  it('does not over-fetch linux.do pages for the first aggregated Android feed page', async () => {
-    const nodeSeekPage = encodeNodeSeekPayload({
+  function nodeSeekPageOfThirty(firstId: number, date: string) {
+    return encodeNodeSeekPayload({
       rotateTopics: Array.from({ length: 30 }, (_item, index) =>
         nodeSeekRotatingTopic(
-          600 - index,
+          firstId - index,
           `NodeSeek ${index}`,
           'alice',
-          `2026-05-20T00:${String(59 - index).padStart(2, '0')}:00.000Z`
+          `${date}T00:${String(59 - index).padStart(2, '0')}:00.000Z`
         )
       )
     });
+  }
+
+  it('does not over-fetch linux.do pages for the first aggregated Android feed page', async () => {
+    const nodeSeekPage = nodeSeekPageOfThirty(600, '2026-05-20');
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${nodeSeekPage}</script>`);
@@ -800,39 +833,22 @@ describe('feed read', () => {
         nodeSeekRotatingTopic(397, 'NodeSeek buffered oldest', 'alice', '2026-05-19T00:00:00.000Z')
       ]
     });
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com')) {
-        return new Response(`<script>${nodeSeekPage}</script>`);
-      }
-      if (input.includes('linux.do')) {
-        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
-      }
-      if (input === 'https://www.v2ex.com/?tab=all') {
-        return new Response(`
-          <div class="cell item"><a class="topic-link" href="/t/501#reply0">V2EX all newest</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:05:00 +08:00"></span></div>
-          <div class="cell item"><a class="topic-link" href="/t/500#reply0">V2EX all older</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:04:00 +08:00"></span></div>
+    const fetcher = v2exPaginationFetcher(
+      nodeSeekPage,
+      `
+          ${v2exAllRow(501, 'V2EX all newest', '2026-05-20 00:05:00 +08:00')}
+          ${v2exAllRow(500, 'V2EX all older', '2026-05-20 00:04:00 +08:00')}
           <a href="/recent">更多新主题</a>
-        `);
-      }
-      if (input.includes('/recent?p=1')) {
-        return new Response(`
-          <div class="cell"><a class="topic-link" href="/t/501#reply1">V2EX latest newest</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:05:00"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/500#reply1">V2EX latest older</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:04:00"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/499#reply1">V2EX html newer</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:03:30"></span></div>
-          <div class="cell"><a class="topic-link" href="/t/498#reply1">V2EX html older</a><a class="node" href="/go/create">分享创造</a><a href="/member/neo">neo</a><span title="2026-05-20 00:02:00"></span></div>
-        `);
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+        `,
+      `
+          ${v2exRecentRow(501, 'V2EX latest newest', '2026-05-20 00:05:00')}
+          ${v2exRecentRow(500, 'V2EX latest older', '2026-05-20 00:04:00')}
+          ${v2exRecentRow(499, 'V2EX html newer', '2026-05-20 00:03:30')}
+          ${v2exRecentRow(498, 'V2EX html older', '2026-05-20 00:02:00')}
+        `
+    );
 
-    const first = await getFeed({ source: 'all', limit: 2, fetcher });
-    const second = await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 2,
-      fetcher
-    });
+    const { first, second } = await readAggregatePair(fetcher);
 
     expect(first.items.map((item) => `${item.source}:${item.id}`)).toEqual(['v2ex:501', 'nodeseek:400']);
     expect(second.items.map((item) => `${item.source}:${item.id}`)).toEqual(['v2ex:500', 'nodeseek:399']);
@@ -840,16 +856,7 @@ describe('feed read', () => {
   });
 
   it('does not skip V2EX recent page one in the aggregated Android feed', async () => {
-    const nodeSeekPage = encodeNodeSeekPayload({
-      rotateTopics: Array.from({ length: 30 }, (_item, index) =>
-        nodeSeekRotatingTopic(
-          900 - index,
-          `NodeSeek ${index}`,
-          'alice',
-          `2026-05-19T00:${String(59 - index).padStart(2, '0')}:00.000Z`
-        )
-      )
-    });
+    const nodeSeekPage = nodeSeekPageOfThirty(900, '2026-05-19');
     const item = (id: number, title: string, time: string, className = 'cell') => `
       <div class="${className}">
         <a class="topic-link" href="/t/${id}#reply0">${title}</a>
@@ -894,14 +901,7 @@ describe('feed read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    const first = await getFeed({ source: 'all', limit: 30, fetcher });
-    await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 30,
-      fetcher
-    });
+    await readAggregatePair(fetcher, 30);
 
     const calls = fetcher.mock.calls.map((call) => call[0]);
     expect(calls.indexOf('https://www.v2ex.com/recent?p=1')).toBeGreaterThanOrEqual(0);
@@ -947,14 +947,7 @@ describe('feed read', () => {
       return jsonResponse([]);
     });
 
-    const first = await getFeed({ source: 'all', limit: 2, fetcher });
-    const second = await getFeed({
-      source: 'all',
-      page: first.nextPage ?? 2,
-      cursor: first.nextCursor ?? undefined,
-      limit: 2,
-      fetcher
-    });
+    const { first, second } = await readAggregatePair(fetcher);
 
     expect(JSON.stringify(first.errors?.nodeseek)).toContain('NodeSeek temporary failure');
     expect(first.nextCursor).toBeTruthy();
@@ -1044,14 +1037,13 @@ describe('feed read', () => {
     });
 
     const result = await getFeed({ source: 'all', page: 2, cursor, limit: 2, fetcher });
-    const retryCursor = JSON.parse(decodeURIComponent(result.nextCursor || '')) as {
-      nextPages: Record<string, number>;
-      sourceCursors: Record<string, string>;
-    };
-
     expect(result.items.map((item) => item.id)).toEqual(['buffered']);
-    expect(retryCursor.nextPages).toEqual({ nodeseek: 2, linuxdo: 2, v2ex: 2, yaohuo: 2 });
-    expect(retryCursor.sourceCursors.v2ex).toBe(sourceCursor);
+    expect(positions(result)).toEqual({
+      nodeseek: { page: 2 },
+      linuxdo: { page: 2 },
+      v2ex: { page: 2, cursor: sourceCursor },
+      yaohuo: { page: 2 }
+    });
   });
 
   it('bounds hanging feed sources without delaying completed posts and keeps the shorter catalog budget', async () => {
@@ -1260,7 +1252,7 @@ describe('feed read', () => {
         items: [],
         errors: { nodeseek: expect.anything() },
         hasMore: true,
-        nextCursor: expect.any(String)
+        nextCursor: expect.objectContaining({ kind: 'aggregate' })
       });
     } finally {
       vi.clearAllTimers();
@@ -1290,14 +1282,13 @@ describe('feed read', () => {
 
       await vi.advanceTimersByTimeAsync(15_000);
       const result = await request;
-      const retryCursor = JSON.parse(decodeURIComponent(result.nextCursor || '')) as {
-        nextPages: Record<string, number>;
-        sourceCursors: Record<string, string>;
-      };
-
       expect(result.hasMore).toBe(true);
-      expect(retryCursor.nextPages).toEqual({ nodeseek: 2, linuxdo: 2, v2ex: 2, yaohuo: 2 });
-      expect(retryCursor.sourceCursors.v2ex).toBe(sourceCursor);
+      expect(positions(result)).toEqual({
+        nodeseek: { page: 2 },
+        linuxdo: { page: 2 },
+        v2ex: { page: 2, cursor: sourceCursor },
+        yaohuo: { page: 2 }
+      });
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -1333,13 +1324,7 @@ describe('feed read', () => {
       includedSources: ['v2ex'],
       page: 2
     });
-    const retryCursor = JSON.parse(decodeURIComponent(retry.nextCursor || '')) as Record<
-      string,
-      Record<string, unknown>
-    >;
-
-    expect(retryCursor.nextPages).toEqual({ v2ex: 2 });
-    expect(retryCursor.sourceCursors).toEqual({ v2ex: 'current-v2ex-cursor' });
+    expect(positions(retry)).toEqual({ v2ex: { page: 2, cursor: 'current-v2ex-cursor' } });
   });
 
   it('discards blocked source buffers and cursors without consuming a transport or another page', async () => {
@@ -1413,6 +1398,10 @@ describe('feed read', () => {
 });
 
 describe('linux.do feed pagination through single-site and aggregate entries', () => {
+  function linuxDoFeed(fetcher: Fetcher, limit: number, source: 'all' | 'linuxdo' = 'all'): FeedOptions {
+    return { source, limit, fetcher, ...(source === 'all' && { includedSources: ['linuxdo'] as const }) };
+  }
+
   const linuxDoTopic = (id: number) => ({
     id,
     slug: `topic-${id}`,
@@ -1458,21 +1447,18 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       '/filter.json?q=in%3Apinned',
       '/latest.json?order=created&ascending=false&page=1'
     ]);
-    const second = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
+    const second = await nextFeedPage(options, first);
     expect(second.items.map(({ id }) => id)).toEqual(['4']);
     expect(second.hasMore).toBe(false);
   });
 
   it('bounds repeated single-topic linux.do pages in aggregate reads and emits no continuation cursor', async () => {
     const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      requestedPages.push(url.searchParams.get('page'));
-      return linuxDoListResponse([linuxDoTopic(1)], '/latest?order=created&page=1');
-    });
+    const fetcher = orderedFeedFetcher(requestedPages, () =>
+      linuxDoListResponse([linuxDoTopic(1)], '/latest?order=created&page=1')
+    );
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
+    const options = linuxDoFeed(fetcher, 30);
     const result = await getFeed(options);
     expect(requestedPages).toEqual([null]);
     expect(result.items.map((item) => item.id)).toEqual(['1']);
@@ -1486,37 +1472,21 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
   it('continues past replayed full linux.do pages in aggregate reads while the position advances', async () => {
     const requestedPages: (string | null)[] = [];
     const pageRows = [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3)];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      return linuxDoListResponse(
-        pageParam === '3' ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
-        pageParam === '3' ? null : `/latest?order=created&page=${Number(pageParam || 0) + 1}`
-      );
-    });
+    const fetcher = orderedFeedFetcher(requestedPages, (page) =>
+      linuxDoListResponse(
+        page === 3 ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
+        page === 3 ? null : `/latest?order=created&page=${page + 1}`
+      )
+    );
 
-    const first = await getFeed({ source: 'all', includedSources: ['linuxdo'], limit: 3, fetcher });
+    const first = await getFeed(linuxDoFeed(fetcher, 3));
     expect(requestedPages).toEqual([null]);
     expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3']);
     expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
-    const wire = JSON.parse(decodeURIComponent(first.nextCursor || '')) as {
-      nextPages?: Record<string, number>;
-      sourceCursors?: Record<string, string>;
-    };
-    expect(wire.nextPages?.linuxdo).toBe(2);
-    expect(wire.sourceCursors?.linuxdo).toBeTruthy();
+    expect(positions(first)).toEqual({ linuxdo: { page: 2, cursor: expect.any(String) } });
 
     requestedPages.length = 0;
-    const second = await getFeed({
-      source: 'all',
-      includedSources: ['linuxdo'],
-      page: first.nextPage!,
-      cursor: first.nextCursor ?? undefined,
-      limit: 3,
-      fetcher
-    });
+    const second = await nextFeedPage(linuxDoFeed(fetcher, 3), first);
     expect(requestedPages).toEqual(['1', '2', '3']);
     expect(second.items.map((item) => item.id)).toEqual(['4', '5', '6']);
     expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
@@ -1532,7 +1502,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       );
     });
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 3, fetcher };
+    const options = linuxDoFeed(fetcher, 3);
     const result = await getFeed(options);
     expect(requestedPages).toEqual([null]);
     expect(result.items.map((item) => item.id)).toEqual(['1']);
@@ -1543,23 +1513,29 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(next).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
   });
 
-  it.each(['linuxdo', 'all'] as const)(
-    'forwards linux.do cursors across short pages with overflow in %s feed reads',
-    async (feedSource) => {
+  it.each([
+    ['linuxdo', false],
+    ['linuxdo', true],
+    ['all', false]
+  ] as const)(
+    'forwards linux.do cursors across short pages with overflow in %s feed reads (tied dates: %s)',
+    async (feedSource, tied) => {
       const requestedPages: (string | null)[] = [];
-      const pages = new Map<number, ReturnType<typeof linuxDoTopic>[]>([
-        [0, [linuxDoTopic(1), linuxDoTopic(2)]],
-        [1, [linuxDoTopic(3), linuxDoTopic(4)]],
-        [2, [linuxDoTopic(5), linuxDoTopic(6)]]
-      ]);
+      const pages = [
+        [1, 2],
+        [3, 4],
+        [5, 6]
+      ].map((ids) =>
+        ids.map((id) => ({
+          ...linuxDoTopic(id),
+          ...(tied && { created_at: '2026-08-15T00:00:00.000Z' })
+        }))
+      );
       const fetcher = orderedFeedFetcher(requestedPages, (page) => {
-        return linuxDoListResponse(pages.get(page) ?? [], page < 2 ? '/latest?page=next' : null);
+        return linuxDoListResponse(pages[page] ?? [], page < 2 ? '/latest?page=next' : null);
       });
 
-      const baseOptions =
-        feedSource === 'all'
-          ? { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 3, fetcher }
-          : { source: 'linuxdo' as const, limit: 3, fetcher };
+      const baseOptions = linuxDoFeed(fetcher, 3, feedSource);
       const first = await getFeed(baseOptions);
       expect(requestedPages).toEqual(feedSource === 'all' ? [null] : [null, '1']);
       expect(first.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['1', '2'] : ['1', '2', '3']);
@@ -1567,11 +1543,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       expect(first.nextCursor).toBeTruthy();
 
       requestedPages.length = 0;
-      const second = await getFeed({
-        ...baseOptions,
-        page: first.nextPage!,
-        cursor: first.nextCursor ?? undefined
-      });
+      const second = await nextFeedPage(baseOptions, first);
       expect(requestedPages).toEqual(['1', '2']);
       expect(second.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['3', '4', '5'] : ['4', '5', '6']);
       if (feedSource === 'all') {
@@ -1580,9 +1552,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         expect(third.items.map((item) => item.id)).toEqual(['6']);
         expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
       } else {
-        expect(second.hasMore).toBe(false);
-        expect(second.nextPage).toBeNull();
-        expect(second.nextCursor ?? null).toBeNull();
+        expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: null });
       }
     }
   );
@@ -1596,7 +1566,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       );
     });
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 5, fetcher };
+    const options = linuxDoFeed(fetcher, 5);
     const result = await getFeed(options);
     expect(requestedPages).toEqual([null]);
     expect(result.items.map((item) => item.id)).toEqual(['1', '2']);
@@ -1607,7 +1577,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(next).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
   });
 
-  it('reads an old plain page-number linux.do aggregate cursor and transitions it to sourceCursors', async () => {
+  it('reads an old plain page-number linux.do aggregate cursor and continues with the provider position', async () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
@@ -1653,22 +1623,10 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(requestedPages).toEqual(['1']);
     expectFeedPageIds(first.items, 31);
     expect(first).toMatchObject({ hasMore: true, nextPage: 3 });
-    const wire = JSON.parse(decodeURIComponent(first.nextCursor || '')) as {
-      nextPages?: Record<string, number>;
-      sourceCursors?: Record<string, string>;
-    };
-    expect(wire.nextPages?.linuxdo).toBe(3);
-    expect(wire.sourceCursors?.linuxdo).toBeTruthy();
+    expect(positions(first)).toEqual({ linuxdo: { page: 3, cursor: expect.any(String) } });
 
     requestedPages.length = 0;
-    const second = await getFeed({
-      source: 'all',
-      includedSources: ['linuxdo'],
-      page: first.nextPage!,
-      cursor: first.nextCursor ?? undefined,
-      limit: 30,
-      fetcher
-    });
+    const second = await nextFeedPage(linuxDoFeed(fetcher, 30), first);
     expect(requestedPages).toEqual(['2']);
     expect(second.items.map((item) => item.id)).toEqual(['61', '62']);
     expect(second).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
@@ -1844,11 +1802,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     let current = await getFeed(options);
     seenLinuxDoIds.push(...current.items.filter((item) => item.source === 'linuxdo').map((item) => item.id));
     for (let guard = 0; guard < 6 && current.hasMore; guard++) {
-      current = await getFeed({
-        ...options,
-        page: current.nextPage!,
-        cursor: current.nextCursor ?? undefined
-      });
+      current = await nextFeedPage(options, current);
       seenLinuxDoIds.push(...current.items.filter((item) => item.source === 'linuxdo').map((item) => item.id));
     }
 
@@ -1871,45 +1825,24 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page0Regular = Array.from({ length: 30 }, (_, index) => linuxDoTopic(101 + index));
       const page3Regular = Array.from({ length: 5 }, (_, index) => linuxDoTopic(131 + index));
       const requestedPages: (string | null)[] = [];
+      const feedPages = [page0Regular, pinnedFirst30, pinnedSecond30, page3Regular];
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/filter.json') {
-          const filterPage = Number(url.searchParams.get('page') || 0);
-          return jsonResponse({
-            categories: [{ id: 2, name: '公告', slug: 'announcements' }],
-            topic_list: {
-              topics: filterPage === 0 ? pinnedFirst30 : pinnedSecond30,
-              more_topics_url: filterPage === 0 ? '/filter?q=in%3Apinned&page=1' : null
-            }
-          });
-        }
         const pageParam = url.searchParams.get('page');
-        requestedPages.push(pageParam);
-        const upstreamPage = Number(pageParam || 0);
-        const topics =
-          upstreamPage === 0
-            ? page0Regular
-            : upstreamPage === 1
-              ? pinnedFirst30
-              : upstreamPage === 2
-                ? pinnedSecond30
-                : upstreamPage === 3
-                  ? page3Regular
-                  : [];
+        const page = Number(pageParam || 0);
+        const pinned = url.pathname === '/filter.json';
+        if (!pinned) requestedPages.push(pageParam);
+        const topics = pinned ? (page === 0 ? pinnedFirst30 : pinnedSecond30) : (feedPages[page] ?? []);
+        const nextPinPage = page === 0 ? '/filter?q=in%3Apinned&page=1' : null;
+        const nextFeedUrl = page < 3 ? `/latest?order=created&page=${page + 1}` : null;
         return jsonResponse({
           categories: [{ id: 2, name: '公告', slug: 'announcements' }],
-          topic_list: {
-            topics,
-            more_topics_url: upstreamPage < 3 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-          }
+          topic_list: { topics, more_topics_url: pinned ? nextPinPage : nextFeedUrl }
         });
       });
 
       const discourseAuth = { authenticated: true, userAgent: 'fixture' };
-      const baseOptions =
-        feedSource === 'all'
-          ? { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, discourseAuth, fetcher }
-          : { source: 'linuxdo' as const, limit: 30, discourseAuth, fetcher };
+      const baseOptions = { ...linuxDoFeed(fetcher, 30, feedSource), discourseAuth };
       const first = await getFeed(baseOptions);
       expect(requestedPages).toEqual([null]);
       expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
@@ -1922,11 +1855,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       }
 
       requestedPages.length = 0;
-      const second = await getFeed({
-        ...baseOptions,
-        page: first.nextPage!,
-        cursor: first.nextCursor ?? undefined
-      });
+      const second = await nextFeedPage(baseOptions, first);
       expect(requestedPages).toEqual(['1', '2', '3']);
       expect(second.items.map((item) => item.id)).toEqual(['131', '132', '133', '134', '135']);
       expect(second.items.some((item) => item.pinned)).toBe(false);
@@ -1978,11 +1907,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(first.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(['1', '2']);
     expect(first).toMatchObject({ hasMore: true, nextPage: 2 });
 
-    const second = await getFeed({
-      ...options,
-      page: first.nextPage!,
-      cursor: first.nextCursor ?? undefined
-    });
+    const second = await nextFeedPage(options, first);
     const secondLinuxDo = second.items.filter((item) => item.source === 'linuxdo');
     expect(secondLinuxDo.map((item) => item.id)).not.toContain('3');
     const updatedLevelTopic = secondLinuxDo.find((item) => item.id === '4');
@@ -1992,11 +1917,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const allSubsequentIds: string[] = [];
     let current = second;
     for (let guard = 0; guard < 4 && current.hasMore; guard++) {
-      current = await getFeed({
-        ...options,
-        page: current.nextPage!,
-        cursor: current.nextCursor ?? undefined
-      });
+      current = await nextFeedPage(options, current);
       allSubsequentIds.push(...current.items.filter((item) => item.source === 'linuxdo').map((item) => item.id));
     }
     expect(allSubsequentIds).not.toContain('3');
@@ -2029,27 +1950,16 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         return linuxDoListResponse(topics, upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null);
       });
 
-      const baseOptions =
-        feedSource === 'all'
-          ? { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 3, fetcher }
-          : { source: 'linuxdo' as const, limit: 3, fetcher };
+      const baseOptions = linuxDoFeed(fetcher, 3, feedSource);
       const first = await getFeed(baseOptions);
       expect(first.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['1', '2'] : ['1', '2', '3']);
       expect(first.hasMore).toBe(true);
 
-      const second = await getFeed({
-        ...baseOptions,
-        page: first.nextPage!,
-        cursor: first.nextCursor ?? undefined
-      });
+      const second = await nextFeedPage(baseOptions, first);
       expect(second.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['3', '4', '5'] : ['5', '4', '6']);
       expect(second.hasMore).toBe(true);
 
-      const third = await getFeed({
-        ...baseOptions,
-        page: second.nextPage!,
-        cursor: second.nextCursor ?? undefined
-      });
+      const third = await nextFeedPage(baseOptions, second);
       expect(third.items.map((item) => item.id)).toEqual(feedSource === 'all' ? ['6', '7'] : ['7']);
       expect(third.hasMore).toBe(false);
     }
@@ -2104,11 +2014,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect(first.items.filter((item) => item.source === 'linuxdo').map((item) => item.id)).toEqual(['1', '2']);
     expect(first.hasMore).toBe(true);
 
-    const second = await getFeed({
-      ...options,
-      page: first.nextPage!,
-      cursor: first.nextCursor ?? undefined
-    });
+    const second = await nextFeedPage(options, first);
     const secondLinuxDo = second.items.filter((item) => item.source === 'linuxdo');
     expect(secondLinuxDo.map((item) => item.id)).toEqual(hasUpdates ? ['30', '31', '32'] : ['30', '31']);
     expect(secondLinuxDo.map((topic) => topic.reading)).toEqual(
@@ -2129,18 +2035,18 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = pagedFeedFetcher(requestedPages, overlappingFeedPages(linuxDoTopic));
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
+    const options = linuxDoFeed(fetcher, 30);
     const first = await getFeed(options);
     expect(requestedPages).toEqual([null]);
     expectFeedPageIds(first.items, 1);
 
     requestedPages.length = 0;
-    const second = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
+    const second = await nextFeedPage(options, first);
     expect(requestedPages).toEqual(['1']);
     expectFeedPageIds(second.items, 31);
 
     requestedPages.length = 0;
-    const third = await getFeed({ ...options, page: second.nextPage!, cursor: second.nextCursor ?? undefined });
+    const third = await nextFeedPage(options, second);
     expect(requestedPages).toEqual(['2', '3', '4']);
     expectFeedPageIds(third.items, 61);
     expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
@@ -2153,12 +2059,12 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = loopingFeedFetcher(requestedPages, linuxDoTopic, 'advancing-url');
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
+    const options = linuxDoFeed(fetcher, 30);
     const collected: string[] = [];
     let current = await getFeed(options);
     collected.push(...current.items.map((item) => item.id));
     for (let guard = 0; guard < 10 && current.hasMore && !current.manualContinuation; guard++) {
-      current = await getFeed({ ...options, page: current.nextPage!, cursor: current.nextCursor ?? undefined });
+      current = await nextFeedPage(options, current);
       collected.push(...current.items.map((item) => item.id));
     }
 
@@ -2214,7 +2120,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
 
     // Drain the 10 buffered linux.do topics on page 2 (8 items) so page 3 has 2 buffered (< limit 8) and triggers refill.
     linuxDoPages.length = 0;
-    const drain = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
+    const drain = await nextFeedPage(options, first);
     expect(linuxDoPages).toEqual([]);
     expect(drain.items.map((item) => `${item.source}:${item.id}`)).toEqual([
       'linuxdo:7',
@@ -2228,14 +2134,14 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     ]);
 
     linuxDoPages.length = 0;
-    const second = await getFeed({ ...options, page: drain.nextPage!, cursor: drain.nextCursor ?? undefined });
+    const second = await nextFeedPage(options, drain);
     expect(linuxDoPages).toEqual(['1', '2', '3', '4', '5', '6']);
     expect(second.items.map((item) => `${item.source}:${item.id}`)).toEqual(['linuxdo:14', 'linuxdo:15', 'linuxdo:16']);
     expect(second).toMatchObject({ hasMore: true, manualContinuation: true, nextPage: 4 });
     expect(second.nextCursor).toBeTruthy();
 
     linuxDoPages.length = 0;
-    const third = await getFeed({ ...options, page: second.nextPage!, cursor: second.nextCursor ?? undefined });
+    const third = await nextFeedPage(options, second);
     expect(linuxDoPages).toEqual(['7']);
     expect(third.items.map((item) => `${item.source}:${item.id}`)).toEqual(['linuxdo:17', 'linuxdo:18']);
     expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
@@ -2260,13 +2166,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       );
     });
 
-    const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
+    const options = linuxDoFeed(fetcher, 30);
     const first = await getFeed(options);
     expect(requestedPages).toEqual([null]);
     expect(first.items).toHaveLength(30);
 
     requestedPages.length = 0;
-    const second = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
+    const second = await nextFeedPage(options, first);
     expect(requestedPages).toEqual(['1']);
     expectFeedPageIds(second.items, 31);
     const updates = (second as { topicUpdates?: { id: string; pinned?: boolean; accessRequirement?: unknown }[] })
@@ -2298,9 +2204,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const p1 = await getFeed(opts);
     expect({ v: p1.validSources, n: p1.items.length }).toEqual({ v: ['linuxdo', 'v2ex'], n: 6 });
     fetcher.mockClear();
-    const p2 = await getFeed({ ...opts, page: p1.nextPage!, cursor: p1.nextCursor ?? undefined });
+    const p2 = await nextFeedPage(opts, p1);
     expect({ v: p2.validSources, n: p2.items.length, c: fetcher.mock.calls.length }).toEqual({ v: [], n: 6, c: 0 });
-    const p3 = await getFeed({ ...opts, page: p2.nextPage!, cursor: p2.nextCursor ?? undefined });
+    const p3 = await nextFeedPage(opts, p2);
     expect(p3.validSources).toContain('linuxdo');
     expect(fetcher.mock.calls.some(([url]) => url.includes('linux.do'))).toBe(true);
     emptySite = 'linuxdo';

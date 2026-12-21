@@ -243,7 +243,7 @@ export function useNodeSeekCheckInController({
       reason
     };
   };
-  const authenticatedFetcher = rejectUnauthorizedResponse('nodeseek', fetcher);
+  const reject401Fetcher = rejectUnauthorizedResponse('nodeseek', fetcher);
   const mutation = useMutation<AttendanceResult, unknown, AttendanceVariables>({
     mutationKey: forumMutationKeys.topic('nodeseek', 'global'),
     mutationFn: async ({ random, ticket, trace, signal }) => {
@@ -261,7 +261,7 @@ export function useNodeSeekCheckInController({
       try {
         result = await submitNodeSeekAttendance({
           fetcher: withRequestBeforeSend(
-            withDiagnosticFetcher(trace, authenticatedFetcher),
+            withDiagnosticFetcher(trace, reject401Fetcher),
             () => assertCurrent(ticket, signal),
             dispatchState
           ),
