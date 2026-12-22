@@ -3,7 +3,13 @@ import type { QuotedPostMetadata, QuotedPostReference, Reply, Source, Topic, Top
 import { isDiscourseSource, sourceCatalog, type DiscourseSource } from './sourceCatalog';
 import { parseForumTopicLink, parseForumUserLink } from './links';
 import { stripDiscourseCalloutMarkersFromExcerpt } from './callouts';
-import { absoluteUrl, forumNodeText, textContentFromHtml, usernameFromForumAvatarUrl } from './html';
+import {
+  absoluteUrl,
+  createClosestElementLookup,
+  forumNodeText,
+  textContentFromHtml,
+  usernameFromForumAvatarUrl
+} from './html';
 
 export interface ToggleTopicBodyQuoteOptions {
   instanceKey: string;
@@ -68,7 +74,8 @@ function quotedAuthorLabelFromTitle(title: HTMLElement | null, topicLink: HTMLEl
 export function discourseQuotedPostMetadataFromNode(
   node: HTMLElement,
   source: DiscourseSource,
-  topicId?: string
+  topicId?: string,
+  closestAside = createClosestElementLookup('aside')
 ): QuotedPostMetadata | null {
   if (!/\bquote\b/i.test(discourseQuoteNodeAttribute(node, 'class'))) return null;
   const reference = discourseQuotedPostReferenceFromAttributes(
@@ -80,13 +87,13 @@ export function discourseQuotedPostMetadataFromNode(
     topicId
   );
   if (!reference) return null;
-  const title = node.querySelectorAll('.title').find((item) => item.closest('aside') === node) ?? null;
+  const title = node.querySelectorAll('.title').find((item) => closestAside(item) === node) ?? null;
   const topicLink = [
     ...(title?.querySelectorAll('.quote-title__text-content a') || []),
     ...(title?.querySelectorAll('a') || [])
   ].find(
     (link) =>
-      link.closest('aside') === node &&
+      closestAside(link) === node &&
       !parseForumUserLink(discourseQuoteNodeAttribute(link, 'href'), sourceCatalog[source].baseUrl)
   );
   const username = discourseQuoteNodeAttribute(node, 'data-username');

@@ -32,6 +32,45 @@ function nativePlayer(status = 'readyToPlay') {
 afterEach(() => vi.useRealTimers());
 
 describe('route media playback', () => {
+  it('pauses an offscreen row before recycling and rejects late playback without touching a visible sibling', () => {
+    const session = new MediaPlaybackSession();
+    const first = nativePlayer();
+    const second = nativePlayer();
+    const onIntent = vi.fn();
+    session.updateGate(true, true, ['a', 'b']);
+    session.attach(first.player, 'a', 'video', { rowKey: 'a', onIntent, onTimeout: vi.fn() });
+    session.attach(second.player, 'b', 'video', { rowKey: 'b', onTimeout: vi.fn() });
+    first.emit('playingChange', { isPlaying: true });
+    session.updateGate(true, true, ['b']);
+    expect(first.player.pause).toHaveBeenCalledOnce();
+    second.emit('playingChange', { isPlaying: true });
+    vi.mocked(second.player.pause).mockClear();
+    first.emit('playingChange', { isPlaying: true });
+    session.updateGate(true, true, ['a', 'b']);
+    expect(second.player.pause).not.toHaveBeenCalled();
+    expect(onIntent.mock.calls).toEqual([[true], [false]]);
+    session.dispose();
+  });
+
+  it('renews a video on replay and evicts the older sibling after the three visible rows recycle', () => {
+    const session = new MediaPlaybackSession();
+    const rows = ['a', 'b', 'c'].map((id) => {
+      const native = nativePlayer();
+      const handle = session.attach(native.player, id, 'video', { onTimeout: vi.fn() });
+      return { play: () => native.emit('playingChange', { isPlaying: true }), handle, release: vi.fn() };
+    });
+    const [a, b, c] = rows;
+    a.play();
+    b.play();
+    a.play();
+    c.play();
+    for (const row of rows) row.handle.detach(row.release);
+    expect(b.release).toHaveBeenCalledOnce();
+    expectNoCalls({ a: a.release, c: c.release });
+    session.dispose();
+    expectCalledOnce({ a: a.release, b: b.release, c: c.release });
+  });
+
   it('starts the loading budget when fullscreen opens over an inactive route', () => {
     vi.useFakeTimers();
     const session = new MediaPlaybackSession();

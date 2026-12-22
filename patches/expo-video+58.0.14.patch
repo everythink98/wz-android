@@ -35,7 +35,7 @@ index bc475ac..91fcd41 100644
    </application>
  </manifest>
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
-index d37251b..e12113f 100644
+index d37251b5..7764d5c4 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 @@ -6,14 +6,20 @@ import android.content.res.Configuration
@@ -171,13 +171,14 @@ index d37251b..e12113f 100644
      hideStatusBar()
      setupFullscreenButton()
      val requiresLinearPlayback = videoPlayer?.requiresLinearPlayback ?: false
-@@ -122,16 +146,22 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -122,16 +146,23 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun finish() {
 -    super.finish()
 +    if (didFinish) return
      didFinish = true
++    if (::playerView.isInitialized) videoPlayer?.rememberEndFrame(playerView)
      videoViewId?.let {
        try {
 -        VideoManager.getVideoView(it).attachPlayer()
@@ -196,7 +197,7 @@ index d37251b..e12113f 100644
      // Disable the exit transition
      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
-@@ -142,6 +172,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -142,6 +173,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onResume() {
@@ -208,7 +209,7 @@ index d37251b..e12113f 100644
      orientationHelper?.startOrientationEventListener()
      playerView.useController = true
      // Reconfigure subtitles when resuming (handles returning from settings)
-@@ -150,8 +185,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -150,8 +186,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onPause() {
@@ -223,7 +224,7 @@ index d37251b..e12113f 100644
        if (wasAutoPaused) {
          playerView.useController = false
          videoPlayer?.player?.pause()
-@@ -172,6 +212,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -172,6 +213,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onDestroy() {
@@ -232,18 +233,19 @@ index d37251b..e12113f 100644
      super.onDestroy()
  
      // Clean up captioning change listener
-@@ -182,8 +224,9 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -182,8 +225,10 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      }
  
      if (::videoView.isInitialized) {
 -      videoView.exitFullscreen()
 +      videoView.exitFullscreen(restorePlayer = ::playerView.isInitialized && videoView.videoPlayer === videoPlayer)
      }
++    if (::playerView.isInitialized) playerView.player = null
 +    videoPlayer?.sendEvent(expo.modules.video.player.PlayerEvent.FullscreenChanged(false))
      VideoManager.unregisterListener(this)
      videoViewId?.let { VideoManager.unregisterFullscreenPlayerActivity(it) }
      orientationHelper?.stopOrientationEventListener()
-@@ -201,12 +244,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -201,12 +246,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
  
    private fun setupFullscreenButton() {
      playerView.setFullscreenButtonClickListener { finish() }
@@ -261,7 +263,7 @@ index d37251b..e12113f 100644
      if (!isInPictureInPictureMode) {
        playerView.useController = videoView.useNativeControls
      } else {
-@@ -257,3 +302,147 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -257,3 +304,151 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      const val INTENT_FULLSCREEN_OPTIONS_KEY = "fullscreen_options"
    }
  }
@@ -276,23 +278,27 @@ index d37251b..e12113f 100644
 +  if (isAttachedToWindow && (still || player.isPlaying) && fullscreen.player === player && player.videoSize.width > 0) {
 +    val target = videoSurfaceView as? TextureView
 +    if (target != null && target.width > 0 && target.height > 0) {
-+      fullscreen.displayedVideoFrame(target)?.let { showHandoffFrame(player, it) }
++      fullscreen.displayedVideoFrame(target.width, target.height)?.let { showHandoffFrame(player, it) }
 +    }
 +  }
 +  PlayerView.switchTargetView(player, fullscreen, this)
 +}
 +
 +@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+internal fun PlayerView.displayedVideoFrame(target: TextureView? = null): Bitmap? {
++internal fun PlayerView.displayedVideoFrame(maxWidth: Int = Int.MAX_VALUE, maxHeight: Int = Int.MAX_VALUE): Bitmap? {
 +  val retained = getTag(R.id.wz_video_handoff_frame) as? FullscreenTransitionFrame
-+  retained?.bitmap?.let { return it }
++  retained?.bitmap?.let {
++    val scale = minOf(1f, maxWidth.toFloat() / it.width, maxHeight.toFloat() / it.height)
++    if (scale == 1f) return it
++    return Bitmap.createScaledBitmap(it, (it.width * scale).toInt().coerceAtLeast(1), (it.height * scale).toInt().coerceAtLeast(1), true)
++  }
 +  val texture = videoSurfaceView as? TextureView ?: return null
 +  if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0) return null
 +  return try {
-+    if (target == null) {
++    val scale = minOf(1f, maxWidth.toFloat() / texture.width, maxHeight.toFloat() / texture.height)
++    if (scale == 1f) {
 +      texture.bitmap
 +    } else {
-+      val scale = minOf(1f, target.width.toFloat() / texture.width, target.height.toFloat() / texture.height)
 +      texture.getBitmap((texture.width * scale).toInt().coerceAtLeast(1), (texture.height * scale).toInt().coerceAtLeast(1))
 +    }
 +  } catch (_: IllegalStateException) {
@@ -302,7 +308,7 @@ index d37251b..e12113f 100644
 +}
 +
 +@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+private fun PlayerView.showHandoffFrame(player: Player?, bitmap: Bitmap): FullscreenTransitionFrame {
++internal fun PlayerView.showHandoffFrame(player: Player?, bitmap: Bitmap): FullscreenTransitionFrame {
 +  clearVideoHandoffFrame()
 +  val frame = ImageView(context).apply {
 +    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -319,7 +325,7 @@ index d37251b..e12113f 100644
 +
 +/** Owns the captured overlay and decoder callback through the two composition frames. */
 +@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-+private class FullscreenTransitionFrame(
++internal class FullscreenTransitionFrame(
 +  private val target: PlayerView,
 +  private val player: Player?,
 +  frame: ImageView
@@ -750,7 +756,7 @@ index 5f9ad2a..e431ddd 100644
      pictureInPicture.release()
      listeners.clear()
    }
-@@ -60,88 +81,153 @@ object VideoManager {
+@@ -60,88 +81,158 @@ object VideoManager {
    }
  
    fun unregisterListener(listener: VideoManagerListener) {
@@ -825,6 +831,11 @@ index 5f9ad2a..e431ddd 100644
 +  }
  
 +  fun unregisterVideoView(videoView: VideoView) {
++    // A retained player must not keep the recycled view (or detach its next surface).
++    videoView.videoPlayer?.let { player ->
++      onVideoPlayerDetachedFromView(player, videoView)
++      if (!videoView.isInFullscreen && player.currentVideoView === videoView) player.changeVideoView(null)
++    }
 +    val allViews = synchronized(this) {
 +      videoViews.remove(videoView.videoViewId)
 +      videoViews.values.toList()
@@ -924,7 +935,7 @@ index 5f9ad2a..e431ddd 100644
    fun hasRegisteredPlayers(): Boolean {
      return videoPlayersToVideoViews.isNotEmpty()
    }
-@@ -153,7 +239,7 @@ object VideoManager {
+@@ -153,7 +244,7 @@ object VideoManager {
    }
  
    fun onAppBackgrounded() {
@@ -933,7 +944,7 @@ index 5f9ad2a..e431ddd 100644
        if (shouldPauseVideo(videoView)) {
          handleVideoPause(videoView)
        } else {
-@@ -171,9 +257,12 @@ object VideoManager {
+@@ -171,9 +262,12 @@ object VideoManager {
      // We can't be sure that it won't disable expo-keep-awake enabled when playersRequestingKeepAwake.size >= 1
      // once playersRequestingKeepAwake.size goes down to 0
      // It is safest to only set the flag to the video view.
@@ -981,18 +992,37 @@ index 5fcf3e5..b84ef26 100644
      override val name = "volumeChange"
      override val jsEventPayload = VolumeChangedEventPayload(volume, oldVolume)
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
-index 7ccce96..c4a1661 100644
+index 7ccce968..6c556038 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
-@@ -2,6 +2,7 @@
+@@ -1,7 +1,9 @@
+ package expo.modules.video.player
  
  import android.content.Context
++import android.graphics.Bitmap
  import android.media.MediaMetadataRetriever
 +import android.view.TextureView
  import androidx.media3.common.C
  import android.webkit.URLUtil
  import androidx.annotation.OptIn
-@@ -202,9 +203,6 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -30,6 +32,8 @@ import expo.modules.kotlin.sharedobjects.SharedObject
+ import expo.modules.video.IntervalUpdateClock
+ import expo.modules.video.IntervalUpdateEmitter
+ import expo.modules.video.VideoView
++import expo.modules.video.displayedVideoFrame
++import expo.modules.video.showHandoffFrame
+ import expo.modules.video.managers.VideoManager
+ import expo.modules.video.delegates.IgnoreSameSet
+ import expo.modules.video.enums.AudioMixingMode
+@@ -69,6 +73,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+     sendEvent(PlayerEvent.TargetViewChanged(new, old))
+   }
+   var currentVideoView by currentVideoViewRef
++  private var endFrame: Bitmap? = null
+   val loadControl: VideoPlayerLoadControl = VideoPlayerLoadControl()
+   val subtitles: VideoPlayerSubtitles = VideoPlayerSubtitles(this)
+   val audioTracks: VideoPlayerAudioTracks = VideoPlayerAudioTracks(this)
+@@ -202,9 +207,6 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
        if (player.currentMediaItem == null) {
          return -1.0
        }
@@ -1002,7 +1032,7 @@ index 7ccce96..c4a1661 100644
        return player.bufferedPosition / 1000.0
      }
  
-@@ -265,6 +263,23 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -265,6 +267,23 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
    var keepScreenOnWhilePlaying by VideoPlayerKeepAwake(this, appContext)
  
    private val playerListener = object : Player.Listener {
@@ -1026,9 +1056,53 @@ index 7ccce96..c4a1661 100644
      override fun onIsPlayingChanged(isPlaying: Boolean) {
        this@VideoPlayer.playing = isPlaying
      }
-@@ -438,8 +453,26 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -327,6 +346,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+     }
+ 
+     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
++      endFrame = null
+       if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+         sendEvent(PlayerEvent.PlayedToEnd())
+       } else {
+@@ -340,6 +360,11 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+     }
+ 
+     override fun onPlaybackStateChanged(@Player.State playbackState: Int) {
++      if (playbackState == Player.STATE_ENDED) {
++        currentVideoView?.playerView?.let { rememberEndFrame(it) }
++      } else {
++        endFrame = null
++      }
+       if (playbackState == Player.STATE_IDLE && player.playerError != null) {
+         return
+       }
+@@ -363,6 +388,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+ 
+     override fun onPlayerErrorChanged(error: PlaybackException?) {
+       error?.let {
++        endFrame = null
+         resetPlaybackInfo()
+         setStatus(ERROR, error)
+       } ?: run {
+@@ -413,6 +439,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+     // Run on global scope (not appContext.mainQueue) so that reloading doesn't cancel the release process
+     // https://github.com/expo/expo/blob/cdf592a7fea56fc01b0149e9b2e5dbd294bcdc4c/packages/expo-modules-core/android/src/main/java/expo/modules/kotlin/AppContext.kt#L277-L279
+     GlobalScope.launch(Dispatchers.Main) {
++      endFrame = null
+       firstFrameEventGenerator.release()
+       player.removeListener(playerListener)
+       player.removeAnalyticsListener(analyticsListener)
+@@ -437,9 +464,37 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+     currentVideoView = null
    }
  
++  // An ended decoder won't produce another frame when a recycled row supplies a new texture.
++  internal fun rememberEndFrame(view: PlayerView) {
++    if (endFrame != null || view.player !== player || player.playbackState != Player.STATE_ENDED ||
++      player.playerError != null || player.videoSize.width <= 0) return
++    endFrame = view.displayedVideoFrame(640, 640)
++  }
++
    fun changeVideoView(videoView: VideoView?) {
 -    PlayerView.switchTargetView(player, currentVideoView?.playerView, videoView?.playerView)
 -    currentVideoView = videoView
@@ -1042,6 +1116,9 @@ index 7ccce96..c4a1661 100644
 +        PlayerView.switchTargetView(player, previousView?.playerView, target)
 +      }
 +      currentVideoView = videoView
++      if (target != null && player.playbackState == Player.STATE_ENDED) {
++        endFrame?.let { target.showHandoffFrame(player, it) }
++      }
 +    }
 +    // The surface may already be ready, with no further size callback after binding.
 +    notifyVideoSurfaceReady()
@@ -1055,7 +1132,7 @@ index 7ccce96..c4a1661 100644
    }
  
    fun prepare() {
-@@ -554,7 +587,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -554,7 +609,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
      }
    }
  
@@ -1098,10 +1175,10 @@ index 2cbc397..a0d80f1 100644
  class StatusChangedEventPayload(
    @Field val status: PlayerStatus,
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-index 0f1207c..7911981 100644
+index 0f1207c..8076e44 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-@@ -3,25 +3,37 @@ package expo.modules.video
+@@ -3,25 +3,38 @@ package expo.modules.video
  import android.content.Context
  import android.content.pm.ApplicationInfo
  import androidx.annotation.OptIn
@@ -1128,6 +1205,7 @@ index 0f1207c..7911981 100644
  import expo.modules.video.cache.CachePolicy
  import expo.modules.video.cache.CacheVariantIndex
  import expo.modules.video.cache.ExpoVideoCacheKeyFactory
++import expo.modules.video.enums.ContentType
  import expo.modules.video.records.VideoSource
  import expo.modules.video.managers.VideoManager
  import okhttp3.Interceptor
@@ -1140,7 +1218,7 @@ index 0f1207c..7911981 100644
  import java.util.concurrent.ConcurrentHashMap
  
  @OptIn(UnstableApi::class)
-@@ -43,11 +55,13 @@ fun buildOkHttpDataSourceFactory(
+@@ -43,11 +56,13 @@ fun buildOkHttpDataSourceFactory(
    videoSource: VideoSource,
    cacheStorageKey: String? = null
  ): OkHttpDataSource.Factory {
@@ -1158,7 +1236,7 @@ index 0f1207c..7911981 100644
  
    // If the application name has ANY non-ASCII characters, we need to strip them out. This is because using non-ASCII characters
    // in the User-Agent header can cause issues with getting the media to play.
-@@ -56,7 +70,7 @@ fun buildOkHttpDataSourceFactory(
+@@ -56,7 +71,7 @@ fun buildOkHttpDataSourceFactory(
    val defaultUserAgent = Util.getUserAgent(context, applicationName)
  
    return OkHttpDataSource.Factory(client).apply {
@@ -1167,7 +1245,7 @@ index 0f1207c..7911981 100644
      headers?.takeIf { it.isNotEmpty() }?.let {
        setDefaultRequestProperties(it)
      }
-@@ -70,6 +84,9 @@ fun buildCacheDataSourceFactory(
+@@ -70,6 +85,9 @@ fun buildCacheDataSourceFactory(
    context: Context,
    videoSource: VideoSource
  ): DataSource.Factory {
@@ -1177,7 +1255,7 @@ index 0f1207c..7911981 100644
    val requestHeaders = videoSource.headers ?: emptyMap()
    val sourceUrl = videoSource.uri?.toString()
    val storageKeyResult = sourceUrl?.let { CacheVariantIndex.storageKeyResult(context, it, requestHeaders) }
-@@ -95,6 +112,94 @@ fun buildCacheDataSourceFactory(
+@@ -95,6 +113,94 @@ fun buildCacheDataSourceFactory(
    }
  }
  
@@ -1272,7 +1350,7 @@ index 0f1207c..7911981 100644
  @OptIn(UnstableApi::class)
  private fun buildCacheVariantRecorder(
    context: Context,
-@@ -177,9 +282,11 @@ private fun evictCacheEntry(url: String, storageKey: String) {
+@@ -177,9 +283,11 @@ private fun evictCacheEntry(url: String, storageKey: String) {
  fun buildMediaSourceFactory(
    context: Context,
    dataSourceFactory: DataSource.Factory,
@@ -1285,7 +1363,7 @@ index 0f1207c..7911981 100644
    if (fallbackOnTransportError) {
      factory.setLoadErrorHandlingPolicy(TransportFallbackLoadErrorHandlingPolicy())
    }
-@@ -198,12 +305,13 @@ fun buildExpoVideoMediaSource(
+@@ -198,12 +306,18 @@ fun buildExpoVideoMediaSource(
    }
    // With caching on, some renditions may be servable from the cache while the network is gone.
    // Let a rendition that cannot be reached fall back to another one instead of failing playback.
@@ -1297,9 +1375,107 @@ index 0f1207c..7911981 100644
      fallbackOnTransportError = videoSource.useCaching
    )
 -  val mediaItem = videoSource.toMediaItem(context)
++  if (dataSourceFactory is ForumVideoDataSourceFactory && videoSource.contentType == ContentType.HLS &&
++    mediaSourceFactory is HlsMediaSource.Factory
++  ) {
++    return DeclaredHlsMediaSource(mediaItem, mediaSourceFactory, dataSourceFactory)
++  }
    return mediaSourceFactory.createMediaSource(mediaItem)
  }
  
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt
+new file mode 100644
+index 0000000..629ef83
+--- /dev/null
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DeclaredHlsMediaSource.kt
+@@ -0,0 +1,87 @@
++package expo.modules.video
++
++import androidx.annotation.OptIn
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MimeTypes
++import androidx.media3.common.ParserException
++import androidx.media3.common.Timeline
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.TransferListener
++import androidx.media3.exoplayer.hls.HlsMediaSource
++import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
++import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
++import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
++import androidx.media3.exoplayer.source.CompositeMediaSource
++import androidx.media3.exoplayer.source.MediaPeriod
++import androidx.media3.exoplayer.source.MediaSource
++import androidx.media3.exoplayer.source.ProgressiveMediaSource
++import androidx.media3.exoplayer.upstream.Allocator
++import androidx.media3.exoplayer.upstream.ParsingLoadable
++import androidx.media3.extractor.DefaultExtractorInput
++import androidx.media3.extractor.mp4.Sniffer
++import okio.ByteString.Companion.encodeUtf8
++import okio.buffer
++import okio.source
++
++// Only the initial parser can select a different container. Variant playlists, refreshes,
++// keys and segments stay with the HLS implementation.
++@OptIn(UnstableApi::class)
++private class Mp4InsteadOfPlaylist : ParserException("Expected HLS, received MP4", null, true, C.DATA_TYPE_MANIFEST)
++
++@OptIn(UnstableApi::class)
++private object InitialPlaylistParser : HlsPlaylistParserFactory by DefaultHlsPlaylistParserFactory() {
++  private val fileType = "ftyp".encodeUtf8()
++
++  override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> {
++    val parser = DefaultHlsPlaylistParserFactory().createPlaylistParser()
++    return ParsingLoadable.Parser { uri, stream ->
++      val body = stream.source().buffer()
++      if (body.rangeEquals(4, fileType)) {
++        val probe = body.peek()
++        val input = DefaultExtractorInput(probe::read, 0, C.LENGTH_UNSET.toLong())
++        if (Sniffer.sniffUnfragmented(input, false) == null) throw Mp4InsteadOfPlaylist()
++      }
++      parser.parse(uri, body.inputStream())
++    }
++  }
++}
++
++@OptIn(UnstableApi::class)
++internal class DeclaredHlsMediaSource(
++  private val item: MediaItem,
++  factory: HlsMediaSource.Factory,
++  private val dataSources: DataSource.Factory
++) : CompositeMediaSource<Unit>() {
++  private val hls = factory.setPlaylistParserFactory(InitialPlaylistParser).createMediaSource(item)
++  private var active: MediaSource = hls
++
++  override fun getMediaItem() = item
++
++  override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
++    super.prepareSourceInternal(mediaTransferListener)
++    active = hls
++    prepareChildSource(Unit, active)
++  }
++
++  // This happens on the playback thread before any timeline or period has been published.
++  override fun maybeThrowSourceInfoRefreshError() {
++    try {
++      super.maybeThrowSourceInfoRefreshError()
++    } catch (_: Mp4InsteadOfPlaylist) {
++      releaseChildSource(Unit)
++      active = ProgressiveMediaSource.Factory(dataSources)
++        .createMediaSource(item.buildUpon().setMimeType(MimeTypes.VIDEO_MP4).build())
++      prepareChildSource(Unit, active)
++    }
++  }
++
++  override fun onChildSourceInfoRefreshed(id: Unit, source: MediaSource, timeline: Timeline) =
++    refreshSourceInfo(timeline)
++
++  override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long) =
++    active.createPeriod(id, allocator, startPositionUs)
++
++  override fun releasePeriod(mediaPeriod: MediaPeriod) = active.releasePeriod(mediaPeriod)
++}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt
 new file mode 100644
 index 0000000..6910017

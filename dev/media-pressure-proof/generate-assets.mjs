@@ -63,6 +63,35 @@ const files = inputs.map(({ name, args }) => {
   if (!data.length) throw new Error(`Generated empty media: ${name}`);
   return { name, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), args };
 });
+// Remux the same synthetic source as a real range-based HLS VOD and a shorter third clip.
+const remux = [...common, '-i', path.join(output, 'video.mp4'), '-c', 'copy'];
+const playlistFile = path.join(output, 'hls-video.m3u8');
+execFileSync(
+  ffmpeg,
+  [
+    ...remux,
+    '-hls_time',
+    '5',
+    '-hls_segment_type',
+    'fmp4',
+    '-hls_flags',
+    'single_file',
+    '-hls_playlist_type',
+    'vod',
+    '-hls_segment_filename',
+    path.join(output, 'hls-video.mp4'),
+    '-f',
+    'hls',
+    playlistFile
+  ],
+  { windowsHide: true }
+);
+writeFileSync(path.join(output, 'hls-video.json'), JSON.stringify({ playlist: readFileSync(playlistFile, 'utf8') }));
+execFileSync(ffmpeg, [...remux, '-t', '18', path.join(output, 'other.mp4')], { windowsHide: true });
+for (const name of ['hls-video.json', 'hls-video.mp4', 'other.mp4']) {
+  const data = readFileSync(path.join(output, name));
+  files.push({ name, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') });
+}
 const version = execFileSync(ffmpeg, ['-version'], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/, 1)[0];
 writeFileSync(
   path.join(output, 'manifest.json'),

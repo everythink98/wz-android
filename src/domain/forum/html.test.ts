@@ -52,7 +52,12 @@ describe('scoped HTML queries', () => {
     for (const selector of ['aside', '.row, #outer', 'a, .row', '.missing']) {
       for (const order of [nodes, [...nodes].reverse()]) {
         const nearest = createClosestElementLookup(selector);
-        for (const node of order) expect(nearest(node)).toBe(node.closest(selector));
+        const nearestByPredicate = createClosestElementLookup((node) => node.matches(selector));
+        for (const node of order) {
+          const expected = node.closest(selector);
+          expect(nearest(node)).toBe(expected);
+          expect(nearestByPredicate(node)).toBe(expected);
+        }
       }
     }
     const section = root.querySelector('#outer')!;

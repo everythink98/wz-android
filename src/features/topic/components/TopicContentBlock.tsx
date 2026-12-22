@@ -25,8 +25,10 @@ import { fontFamilyValue, lineHeightMultiplier, readerRadii, textSizeStyle } fro
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTopicStyles } from '../styles';
 import { TopicContentPresentationProvider } from '../rendering/TopicContentPresentation';
+import { TerminalImagePanel } from '../rendering/TerminalImagePanel';
 import {
   useTerminalReportPresentation,
+  useTopicSplitDisclosureScopeKey,
   useTopicSplitDisclosure,
   useTopicTerminalReport
 } from '../rendering/TopicSplitDisclosure';
@@ -40,7 +42,7 @@ import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/Fo
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { TopicImageGallery } from './TopicImageGallery';
 import { highlightedCodeRuns, NativeTerminalReportHeader, TerminalText } from '../rendering/TerminalText';
-import { isMediaGroupRow } from '../model/topicListModel';
+import { isMediaGroupRow, terminalImagePanelFrame } from '../model/topicListModel';
 import type { TopicRenderableContentRow } from '../model/topicOpeningPresentation';
 
 type TopicContentBlockProps = {
@@ -463,7 +465,10 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
 function wrapAncestorFrames(children: ReactNode, frames: readonly ForumContentAncestorFrame[]) {
   return frames.reduceRight<ReactNode>(
     (content, frame) => (
-      <AncestorFrame key={`${frame.kind}:${frame.semanticId}`} frame={frame}>
+      <AncestorFrame
+        key={`${frame.kind}:${frame.kind === 'terminalTab' && frame.imagePanel ? frame.reportSemanticId : frame.semanticId}`}
+        frame={frame}
+      >
         {content}
       </AncestorFrame>
     ),
@@ -509,10 +514,23 @@ function ContentLeaf({
   );
 }
 
+const MemoizedPanelLeaf = memo(ContentLeaf);
+
 export function TopicContentBlock({ contentWidth, ...props }: TopicContentBlockProps) {
+  const scope = useTopicSplitDisclosureScopeKey();
+  const frame = terminalImagePanelFrame(props.row);
+  const leaf = frame ? (
+    <TerminalImagePanel
+      key={`${scope}:${frame.reportSemanticId}`}
+      row={props.row}
+      render={(row) => <MemoizedPanelLeaf {...props} row={row} />}
+    />
+  ) : (
+    <ContentLeaf {...props} />
+  );
   return (
     <ForumContentWidthBoundary width={contentWidth}>
-      {wrapAncestorFrames(<ContentLeaf {...props} />, props.row.ancestorFrames)}
+      {wrapAncestorFrames(leaf, props.row.ancestorFrames)}
     </ForumContentWidthBoundary>
   );
 }

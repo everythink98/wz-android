@@ -2,6 +2,7 @@ import { HTMLElement, type Node } from 'node-html-parser';
 import type { RepliesResponse, TopicDetail, TopicPoll, TopicPollOption } from '@/domain/forum/models';
 import {
   absoluteUrl,
+  createClosestElementLookup,
   createForumTextIndex,
   elementText,
   forumNodeText,
@@ -936,14 +937,14 @@ function explicitReplyFloor(row: HTMLElement, floorNumber0: HTMLElement | undefi
   return parseFloor(elementText(row).match(/^\s*\[(沙发|椅子|板凳|\d+楼?)\]/)?.[1] || '');
 }
 
-function yaohuoReplyContentHtml(
-  row: HTMLElement,
-  authorLink: HTMLElement | null | undefined,
-  remoney: HTMLElement | undefined,
-  retext: HTMLElement | undefined
-) {
+function yaohuoReplyContentHtml({ row, authorLink, remoney, retext }: YaohuoReplyHeader, targetLabel?: HTMLElement) {
   const rewardHtml = remoney?.toString() || '';
   const body = row.children.find((child) => hasHtmlClass(child, 'post-content'));
+  if (body && targetLabel?.parentNode === body) {
+    const next = targetLabel.nextElementSibling;
+    const colon = next && hasHtmlClass(next, 'recolon') ? next : undefined;
+    return rewardHtml + body.childNodes.filter((node) => node !== targetLabel && node !== colon).join('');
+  }
   const replyTextHtml = body?.innerHTML ?? retext?.innerHTML;
   if (rewardHtml || replyTextHtml !== undefined) {
     return `${rewardHtml}${replyTextHtml || ''}`;
@@ -1057,10 +1058,16 @@ function yaohuoReplyHeader(row: HTMLElement) {
   const commentId =
     value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
   const header = row.children.find((child) => hasHtmlClass(child, 'post-header'));
+  const closestReplyLabel = createClosestElementLookup(
+    (node) => hasHtmlClass(node, 'reother') || hasHtmlClass(node, 'replay-other')
+  );
+  const excludedTargetContainer = createClosestElementLookup(
+    (node) => nodeTagName(node) === 'blockquote' || hasHtmlClass(node, 'retext')
+  );
   const fields: Record<string, HTMLElement | undefined> = {};
   let hasReplyContent = false,
     hasDeleteAnchor = false,
-    toFloorHref: string | undefined;
+    targetLink: { href: string; label: HTMLElement } | undefined;
   const inHeader = (node: HTMLElement) => Boolean(header && hasHtmlAncestor(node.parentNode, (a) => a === header));
   walkHtmlElements(row, (node, tag) => {
     const classes = htmlClassTokens(node);
@@ -1092,13 +1099,10 @@ function yaohuoReplyHeader(row: HTMLElement) {
         if (node.parentNode === row) fields.directUserLink = node;
       }
     }
-    if (
-      !toFloorHref &&
-      href.includes('tofloor=') &&
-      hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'reother') || hasHtmlClass(a, 'replay-other')) &&
-      !hasHtmlAncestor(node, (a) => nodeTagName(a) === 'blockquote' || hasHtmlClass(a, 'retext'))
-    )
-      toFloorHref = href;
+    if (!targetLink && href.includes('tofloor=') && node.parentNode && !excludedTargetContainer(node)) {
+      const label = closestReplyLabel(node.parentNode);
+      if (label) targetLink = { href, label };
+    }
   });
   const floor = explicitReplyFloor(row, fields.floornumber0);
   const authorLink =
@@ -1120,7 +1124,7 @@ function yaohuoReplyHeader(row: HTMLElement) {
     retext: fields.retext,
     hasReplyContent,
     hasDeleteAnchor,
-    toFloorHref
+    targetLink
   };
 }
 
@@ -1227,7 +1231,7 @@ export function parseYaohuoRepliesDocument(
   const items = headers.slice(0, limit).map((slot) => {
     // Preserve unnumbered slots while sorting confirmed floors.
     const entry = slot.floor === undefined ? slot : ordered[nextFloor++];
-    const { row, floor, commentId, header, authorLink, author, authorId } = entry;
+    const { row, floor, commentId, header, targetLink, author, authorId } = entry;
     const own = Boolean(viewer && header && authorId === viewer.userId && commentId);
     const serverDeletePath = entry.hasDeleteAnchor ? yaohuoReplyDeletePath(row, floor, url) : '';
     const deletePath =
@@ -1248,7 +1252,8 @@ export function parseYaohuoRepliesDocument(
           ? ''
           : yaohuoTrailingTimeText(elementText(row))
     );
-    const contentOnly = yaohuoReplyContentHtml(row, authorLink, entry.remoney, entry.retext);
+    const replyTarget = targetLink && yaohuoReplyTarget(targetLink.href, byFloor, url);
+    const contentOnly = yaohuoReplyContentHtml(entry, replyTarget && targetLink?.label);
     const preparedContent = prepareSanitizedForumContent(contentOnly, {
       baseUrl: url || `${BASE_URL}/bbs/book_re.aspx`,
       role: 'reply',
@@ -1256,7 +1261,6 @@ export function parseYaohuoRepliesDocument(
       transformRoot: normalizeYaohuoStreams,
       afterSanitizeRoot: markYaohuoFaceImages
     });
-    const replyTarget = entry.toFloorHref ? yaohuoReplyTarget(entry.toFloorHref, byFloor, url) : undefined;
     return {
       author,
       ...(commentId ? { commentId } : {}),

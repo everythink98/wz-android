@@ -1,6 +1,6 @@
 import type { QuotedPostReference, Reply, Source } from '@/domain/forum/models';
 import type { CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
-import type { TopicContentItem } from './topicOpeningPresentation';
+import type { TopicContentItem, TopicRenderableContentRow } from './topicOpeningPresentation';
 import { getReplyKey, type TopicReplyListItem } from './replyListModel';
 import type { TopicSelectionItem } from '../selection/TopicSelectionSurface';
 import { stableTextHash } from './contentIdentity';
@@ -169,6 +169,7 @@ export function topicListCompiledRow(item: TopicListItem): CompiledForumContentR
 }
 
 export function topicListItemType(item: TopicListItem) {
+  if (terminalImagePanelFrame(topicListCompiledRow(item))) return `${item.type}:terminalPanel`;
   if (item.type === 'reply') {
     const body = item.bodyContent?.type;
     const signature = item.signatureContent?.type;
@@ -184,6 +185,48 @@ export function topicListItemType(item: TopicListItem) {
   return item.type;
 }
 
+export function terminalImagePanelFrame(row?: CompiledForumContentRow | null) {
+  const frame = row?.ancestorFrames.at(-1);
+  return frame?.kind === 'terminalTab' && frame.imagePanel ? frame : undefined;
+}
+
+function terminalImageKey(item: TopicListItem) {
+  const frame = terminalImagePanelFrame(topicListCompiledRow(item));
+  return frame ? `terminal-image:${topicListContentScope(item)}:${frame.reportSemanticId}` : undefined;
+}
+
+// Prepare the next photo only in a report with exactly two single-image pages.
+// A code page immediately before the pair may prepare the first one on selection.
+export function terminalImagePairs(...lists: readonly TopicListItem[][]) {
+  type Row = TopicRenderableContentRow;
+  const groups = new Map<string, { photos: Row[]; preceding?: Row }>();
+  for (const items of lists) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const key = terminalImageKey(item);
+      if (!key) continue;
+      const row = topicListCompiledRow(item);
+      if (row?.type !== 'richText') continue;
+      const group = groups.get(key);
+      if (group) {
+        group.photos.push(row);
+        continue;
+      }
+      const previous = items[i - 1];
+      const prior = previous && terminalImageKey(previous) === key ? topicListCompiledRow(previous) : null;
+      groups.set(key, { photos: [row], preceding: prior?.type === 'codeBlock' ? prior : undefined });
+    }
+  }
+  const pairs = new Map<Row, Row>();
+  for (const { photos, preceding } of groups.values()) {
+    if (photos.length !== 2) continue;
+    pairs.set(photos[0], photos[1]);
+    pairs.set(photos[1], photos[0]);
+    if (preceding) pairs.set(preceding, photos[0]);
+  }
+  return pairs;
+}
+
 export function projectTopicListItems(items: readonly TopicListItem[], isVisible: (item: TopicListItem) => boolean) {
   const visibleItems: TopicListItem[] = [];
   const selectionItems: TopicSelectionItem[] = [];
@@ -192,8 +235,11 @@ export function projectTopicListItems(items: readonly TopicListItem[], isVisible
   };
   let networkMediaCount = 0;
   let plannedRowCount = 0;
-  for (const item of items) {
-    if (!isVisible(item)) continue;
+  for (const candidate of items) {
+    if (!isVisible(candidate)) continue;
+    // One mounted cell and viewport registration, separate compiled rows and image requests.
+    const panelKey = terminalImageKey(candidate);
+    const item = panelKey ? { ...candidate, key: panelKey } : candidate;
     visibleItems.push(item);
     if (item.type === 'reply') {
       networkMediaCount += item.networkMediaCount || 0;

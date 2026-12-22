@@ -263,6 +263,7 @@ class TopicBodyMediaCoordinator {
 
   updateGate({ active, paused, photoPrefetch, visibleRowKeys, viewportRowKeys }: CoordinatorGate) {
     this.waiting = undefined;
+    const visibilityChanged = active !== this.active || paused !== this.paused;
     this.active = active;
     this.paused = paused;
     this.photoPrefetch = photoPrefetch;
@@ -283,7 +284,9 @@ class TopicBodyMediaCoordinator {
         if (!current.has(key)) this.viewportListeners.get(key)?.forEach((listener) => listener());
       }
       for (const key of current.keys()) {
-        if (!previous.has(key)) this.viewportListeners.get(key)?.forEach((listener) => listener());
+        if (!previous.has(key) || visibilityChanged || priorVisible.has(key) !== this.visibleRows.has(key)) {
+          this.viewportListeners.get(key)?.forEach((listener) => listener());
+        }
       }
     }
     this.recompute();
@@ -291,6 +294,10 @@ class TopicBodyMediaCoordinator {
 
   inViewport(key: string) {
     return this.viewportRowOrder.has(key);
+  }
+
+  isVisible(key: string) {
+    return this.active && !this.paused && this.visibleRows.has(key);
   }
 
   observeScroll() {
@@ -944,7 +951,10 @@ function TopicBodyMediaCoordinatorSessionProvider({
     }
     return () => coordinator.dispose();
   }, [coordinator, createResources]);
-  useLayoutEffect(() => playback.updateGate(active && !paused, !paused), [active, paused, playback]);
+  useLayoutEffect(
+    () => playback.updateGate(active && !paused, !paused, visibleRowKeys),
+    [active, paused, playback, visibleRowKeys]
+  );
   useLayoutEffect(() => () => playback.dispose(), [playback]);
   useLayoutEffect(() => {
     coordinator.updateGate({ active, paused, photoPrefetch, visibleRowKeys, viewportRowKeys });
@@ -973,15 +983,23 @@ export function TopicBodyMediaRowBoundary({ children, rowKey }: { children: Reac
   return <TopicBodyMediaRowContext.Provider value={rowKey}>{children}</TopicBodyMediaRowContext.Provider>;
 }
 
-export function TopicViewportOriginalImageBoundary({ children }: { children: ReactNode }) {
+export function useTopicMediaRowVisible(region: 'visible' | 'viewport' = 'visible') {
   const coordinator = useContext(TopicBodyMediaCoordinatorContext);
   const rowKey = useContext(TopicBodyMediaRowContext);
   const subscribe = useCallback(
     (listener: () => void) => coordinator?.subscribeViewport(rowKey, listener) ?? (() => {}),
     [coordinator, rowKey]
   );
-  const getSnapshot = useCallback(() => coordinator?.inViewport(rowKey) ?? false, [coordinator, rowKey]);
-  const enabled = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const getSnapshot = useCallback(
+    () =>
+      region === 'visible' ? (coordinator?.isVisible(rowKey) ?? true) : (coordinator?.inViewport(rowKey) ?? false),
+    [coordinator, region, rowKey]
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function TopicViewportOriginalImageBoundary({ children }: { children: ReactNode }) {
+  const enabled = useTopicMediaRowVisible('viewport');
   return <OriginalImageUpgradeBoundary enabled={enabled}>{children}</OriginalImageUpgradeBoundary>;
 }
 
@@ -1076,7 +1094,7 @@ export function useTopicBodyMediaLease({
     [coordinator, key, attemptId]
   );
   return useMemo(
-    () => (coordinator || !enabled ? { ...snapshot, ...actions } : UNMANAGED_MEDIA_LEASE),
-    [actions, coordinator, enabled, snapshot]
+    () => (coordinator || !enabled ? { ...snapshot, ...actions, rowKey } : UNMANAGED_MEDIA_LEASE),
+    [actions, coordinator, enabled, rowKey, snapshot]
   );
 }

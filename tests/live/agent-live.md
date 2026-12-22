@@ -87,7 +87,8 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 
 ### LIVE-INLINE-01 行内附件像素边界
 
-- **能力与自动化脚本**：`TOPIC-01/02/03`（共享 `NAV-02/03`）。先运行 Native 尺寸单测（`TextLayoutManagerInlineViewSizeTest`、`CustomLineHeightSpanTest`）与独立 Fabric 布局入口 `dev/inline-layout-proof/index.tsx`（在 `1264×2780 / 560dpi`、`1265×2780 / 560dpi` 及原设备参数下覆盖 `font_scale=0.9/1.0`，五项全 PASS）。
+- **能力与自动化脚本**：`TOPIC-01/02/03`（共享 `NAV-02/03`）。先运行 Native 排版单测（`TextLayoutManagerInlineViewSizeTest`、`CustomLineHeightSpanTest`、`InlineEmojiLayoutTest`）与独立 Fabric 布局入口 `dev/inline-layout-proof/index.tsx`（在 `1264×2780 / 560dpi`、`1265×2780 / 560dpi` 及原设备参数下覆盖 `font_scale=0.9/1.0`，五项全 PASS）。
+- **句尾表情**。从 App 打开 [linux.do 第 17 楼](https://linux.do/t/topic/2835903/17) 和原站网页，对照末尾三个“哈”紧跟大笑表情。核对最后一个字与前两个字的笔画完整度，表情不得遮字。前文含 Unicode 表情且兼容字体改变字宽的情况由 `InlineEmojiLayoutTest` 构造。
 - **官方 App Live 步骤与 oracle**：用匹配 APK 直达 V2EX `https://www.v2ex.com/t/1229472`，在 `1264×2780 / 560dpi / font_scale=0.9、1.0` 下等待主楼两图自然加载，核对文字→图→后文顺序、比例及行首偏移/右侧越界均 `<=1px`；打开预览返回与下滚回收再回主楼后重测不回退。共享入口另核对真实回复/展开引用及小图/Emoji/GIF（妖火用 `https://www.yaohuo.me/bbs-1577052.html`），小图跟字且不受小字体错缩放。结束恢复 `wm size`/`wm density`/`font_scale`。
 
 ### LIVE-READ-02 搜索、筛选与投票目标
@@ -120,6 +121,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
   3. **linux.do 长代码与长图稳定**：`https://linux.do/t/topic/2556285` App 内「更多」对照原站第 9 层，52 行连续代码框慢/快/反向横拖与纵拖分离、静止长按可选；停在「对比一下5.5」与各长图边界无触摸 60 s 可见性翻转 0，滚过长图无「显→白→显」或请求波，预览/离返及 `adb shell am force-stop com.wz.reader` 冷启重进后复核一致。
   4. **linux.do 删帖占位与公式**：`https://linux.do/t/topic/2835903` 与 `/2` 首条回复显「帖子已被作者删除」且首屏/目标窗/单条楼序一致（空作者删除与真 `deleted_at` 不伪造）；`https://linux.do/t/topic/2833212/4` 两公式排版为 SVG 无溢出、基线随正文、失败保原 TeX 且零网络/WebView 重试、普通 `$...$` 不转换。
   5. **NodeSeek 终端四 Tab 与代码慢横拖**：`https://www.nodeseek.com/post-812712-1` 切换「💻基本信息 / 🎬IP质量 / 🌐网络质量 / 📍回程路由」核对首末行/全文/ANSI 与评论 Markdown 一致（复制提示不代剪贴板全文对照），长图↔code Tab 两轮切换不滞留 `topic-image-idle`；在 `post-812712-1` 与 `https://www.nodeseek.com/post-899272-1` 代码区录屏执行 `240px / 5s` 慢横拖及快/反/斜/纵拖/途中加指，代码横移且无放大镜、选择手柄、ActionMode 或 `LONG_PRESS` 触感，静止长按可选且拖动合法手柄无放大镜，选区首次 Back 只取消选区、干净横拖后首次 Back 正常返回；查找隐藏恢复与子页 Back 保 active tab，换帖回首 Tab。
+     在同一帖分别录下「IP质量 ↔ 网络质量」（第 2、3 个 Tab）和「网络质量 ↔ 回程路由」（第 3、4 个 Tab），每组至少 4 次往返，包含快速点回。逐帧检查从代码到图片的首次切换与回访。新图就绪前保留原内容，不能露出空白、灰底或转圈。目标图已就绪时，所选 Tab 与图片应同帧切换。分别点两张图核对预览，滚出再返回确认当前内容正确。连续切换时分段采样同一进程的内存，检查是否随轮次持续增长。
   6. **NodeSeek 千图有界挂载**。在 `https://www.nodeseek.com/post-863650-1` 用同一 PID 重复两轮相同的下滑与回滑。
      - 每行挂载 `<=4` 个媒体。自动原图跟随可见和预取范围。行仍在绘制范围内时，离开预取范围保留底图、比例和行高，回窗 150 ms 恢复，保留已成功的加载租约（lease）。整行退出绘制范围后，闲置行释放原图和底图视图。回滑时保持已知比例和行高。
      - 核对 `warm <=8`、`running <=4`、`original <=1`。另计已经成功显示、仍挂在窗口上的图片，区分可见和屏外。每轮滑动中与停下后都检查画面，挂载数与 PSS 不持续增长，无空白、比例错位、ANR、OOM、Fatal 或 PID 重启。

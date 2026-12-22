@@ -43,7 +43,12 @@ export function mediaPatternFrame(name, { width, height, data }) {
   return { name, width, height, blackPixels, colorPixels, digest: hash(data.subarray(start, end)) };
 }
 
-export function assertMediaPressureFrames(frames, fullscreenEntries) {
+export function assertMediaPressureFrames(frames, fullscreenEntries, endedFrame) {
+  check(endedFrame?.name === 'video-sample-ended', 'Missing ended video sample');
+  check(
+    endedFrame.colorPixels >= endedFrame.width * endedFrame.height * 0.01,
+    'No video pattern after reattaching an ended player'
+  );
   check(frames.length === 2 * (1 + fullscreenEntries), 'Missing inline or fullscreen samples');
   const sampledRounds = new Set();
   for (let i = 0; i < frames.length; i += 2) {
@@ -112,23 +117,29 @@ export function assertMediaPressureReceipt(receipt, expected, complete = false) 
   let externalRounds = 0;
   for (const [index, round] of receipt.roundResults.entries()) {
     const external = index % receipt.externalEvery === 0 || index === receipt.rounds - 1;
-    // Each route creates its shared audio, initial video and recycled video. Fullscreen exit remounts another video.
+    // One shared audio, A, HLS B, C and the new A after eviction. Reattachment must not allocate.
     check(
       round.index === index &&
         Number.isSafeInteger(round.created) &&
-        round.created - previousCreated >= (external ? 4 : 3) &&
+        round.created - previousCreated === 5 &&
         round.created === round.released,
       `Missing native player creation or release in round ${index}`
+    );
+    const [a, b, back, c, hlsReturn, restored] = round.videoSerials ?? [];
+    check(
+      round.videoSerials?.length === 6 &&
+        (a === previousCreated + 1 || a === previousCreated + 2) &&
+        b === previousCreated + 3 &&
+        back === a &&
+        c === previousCreated + 4 &&
+        hlsReturn === b &&
+        restored === round.created,
+      `Unexpected video reuse or eviction in round ${index}`
     );
     const retained = round.fullscreenRetention;
     if (external) {
       externalRounds++;
-      check(
-        Number.isSafeInteger(retained?.serial) &&
-          retained.serial >= previousCreated + 3 &&
-          retained.serial < round.created,
-        `Fullscreen retention does not belong to the recycled player in round ${index}`
-      );
+      check(retained?.serial === a, `Fullscreen retention does not belong to the recycled player in round ${index}`);
       check(
         retained.retainedMs >= 600,
         'Fullscreen did not retain the player after committed inline removal for 600ms'
@@ -147,7 +158,7 @@ export function assertMediaPressureReceipt(receipt, expected, complete = false) 
     receipt.created > 0 &&
       receipt.created === receipt.released &&
       receipt.roundResults.at(-1)?.created === receipt.created &&
-      receipt.peakPlayers === 2 &&
+      receipt.peakPlayers === 4 &&
       receipt.livePlayers === 0 &&
       receipt.players?.length === 0 &&
       receipt.observerSubscriptions === 0,
@@ -464,6 +475,11 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
             wait: delay
           });
           if (captureEntry) check(recordings.length > previousRecordings, `Missing fullscreen recording for ${name}`);
+        } else if (receipt.phase === 'ended-rebound') {
+          await delay(350);
+          const bytes = adb(['exec-out', 'screencap', '-p'], true);
+          writeFileSync(path.join(output, 'video-sample-ended.png'), bytes);
+          result.endedFrame = mediaPatternFrame('video-sample-ended', pngjs.PNG.sync.read(bytes));
         } else if (receipt.phase === 'await-background') {
           shell('input', 'keyevent', 'KEYCODE_HOME');
         } else if (receipt.phase === 'await-foreground') {
@@ -482,7 +498,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
           result.screenshotEvidence = samples.map((name) =>
             mediaPatternFrame(name, pngjs.PNG.sync.read(readFileSync(path.join(output, `${name}.png`))))
           );
-          assertMediaPressureFrames(result.screenshotEvidence, receipt.fullscreenEntries);
+          assertMediaPressureFrames(result.screenshotEvidence, receipt.fullscreenEntries, result.endedFrame);
           result.passed = true;
           break;
         }

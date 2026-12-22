@@ -447,6 +447,7 @@ jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resol
 jest.mock('react-native-render-html', () =>
   require('../renderHtmlMock').createRenderHtmlMock({
     contentWidth: 720,
+    includeSourceRenderer: true,
     onConfigMount: (selectable?: boolean) => mockHtmlConfigMounted(selectable)
   })
 );
@@ -557,7 +558,12 @@ jest.mock('@/features/topic/components/TopicContentBlock', () => {
       const originalImageUpgradeEnabled = (
         require('@/platform/media/originalImageLoading') as typeof import('@/platform/media/originalImageLoading')
       ).useOriginalImageUpgradeEnabled();
-      if (row.type === 'codeBlock' || row.type === 'disclosureHeader' || row.type === 'terminalReportHeader') {
+      if (
+        row.type === 'codeBlock' ||
+        row.type === 'disclosureHeader' ||
+        row.type === 'terminalReportHeader' ||
+        row.ancestorFrames.some((frame) => frame.kind === 'terminalTab')
+      ) {
         return ReactModule.createElement(actual.TopicContentBlock, props);
       }
       const continuation = row.ancestorFrames[0]?.part || row.part;
@@ -3477,7 +3483,7 @@ describe('topic screen and reply list', () => {
     expect(lastFlashListItemTypes.indexOf('replyControls')).toBe(contentItemCount + 1);
   });
 
-  it('admits a newly selected terminal-tab long image without waiting for a scroll', async () => {
+  it('admits the terminal-tab image without scrolling and keeps code visible until the photo is displayed', async () => {
     const terminalTopic: TopicDetail = {
       ...topicAt('nodeseek', 'terminal-tab-long-image', 'https://www.nodeseek.com/post-812712-1'),
       contentHtml:
@@ -3514,9 +3520,14 @@ describe('topic screen and reply list', () => {
     if (!codeHeaderItem || !codeItem) throw new Error('selected code body missing');
     await showRows(codeItems, codeHeaderItem, codeItem);
     expect(mockBodyMediaViewportRowKeys).toContain(codeItem.key);
+    expect(view.getByTestId('topic-code-frame')).toBeTruthy();
 
     await fireEvent.press(view.getByRole('tab', { name: 'Long image' }));
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
+    // This renderer has not reported a displayed photo yet. Replacing any ancestor
+    // of the panel here would drop the previous page while the new one is loading.
+    expect(view.queryByTestId('topic-code-frame')).toBeTruthy();
+    expect(view.getByTestId('html-source', { includeHiddenElements: true })).toBeTruthy();
   });
 
   async function expectExpandedReplyImage(

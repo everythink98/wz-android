@@ -479,6 +479,27 @@ describe('yaohuo reply parsing', () => {
     expect(reply).not.toHaveProperty('deletePath');
   });
 
+  it('bounds ancestor lookups for nested floor links and keeps the real reply target', () => {
+    const depth = 128;
+    const link = '<a href="/bbs/book_re.aspx?id=42&amp;tofloor=1">1楼</a>';
+    const links = '<span>'.repeat(depth) + link.repeat(depth) + '</span>'.repeat(depth);
+    const root = parseHtml(
+      `<div class="recontent"><div class="forum-container"><div class="forum-post" data-floor="13">
+        <div class="post-content">
+          ${links}
+          <blockquote><span class="reother">${link}</span></blockquote>
+          <span class="retext"><span class="replay-other">${link}</span></span>
+          <span class="reother">回复<a href="/bbs/book_re.aspx?id=42&amp;tofloor=12">12楼</a></span>
+          <span class="recolon">:</span>正文
+        </div>
+      </div></div></div>`
+    );
+    const { result } = withHtmlWorkBudget(depth * 512, () => parseYaohuoRepliesDocument(root), root);
+    expect(result.items[0]).toMatchObject({ floor: 13, replyTarget: { floor: 12 } });
+    expectIncludes(result.items[0].contentHtml, '1楼', '正文');
+    expectExcludes(result.items[0].contentHtml, '12楼');
+  });
+
   it('sorts Yaohuo windows by floor and preserves reply targets', () => {
     const replies = parseReplies(
       `
