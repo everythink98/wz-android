@@ -591,15 +591,19 @@ it('requires the same played A after recycling and fullscreen and the same HLS B
   }
 });
 
-it.runIf(process.platform === 'win32')('bounds a stalled local agent CLI without contacting a device', () => {
+it('bounds a stalled local agent CLI without contacting a device', () => {
   const directory = temporaryDirectory('media-proof-timeout-');
   const originalPath = process.env.PATH;
   try {
-    const bin = path.join(directory, 'node_modules/agent-device/bin');
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(path.join(directory, 'agent-device.ps1'), "throw 'Must use local Node fixture'");
-    writeFileSync(path.join(bin, 'agent-device.mjs'), 'setInterval(() => {}, 1000);');
-    process.env.PATH = directory;
+    let cli = path.join(directory, 'agent-device');
+    if (process.platform === 'win32') {
+      const bin = path.join(directory, 'node_modules/agent-device/bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(path.join(directory, 'agent-device.ps1'), "throw 'Must use local Node fixture'");
+      cli = path.join(bin, 'agent-device.mjs');
+    }
+    writeFileSync(cli, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n', { mode: 0o755 });
+    process.env.PATH = [directory, path.dirname(process.execPath)].join(path.delimiter);
     expect(() => runAgentDevice([], { capture: true, echoCapture: false, timeout: 200 })).toThrow('ETIMEDOUT');
   } finally {
     process.env.PATH = originalPath;
