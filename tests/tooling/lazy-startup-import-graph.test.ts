@@ -1,232 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import packageConfig from '../../package.json';
+import { analyzeArchitecture, ROOT_MODULES } from '../../scripts/check-architecture.mjs';
+import { collectStaticStartupViolations, diagnosticProofImports } from '../../scripts/startup-imports.mjs';
 import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
-const RESOLUTION_EXTENSIONS = ['.android', '.native', ''].flatMap((platform) =>
-  ['.ts', '.tsx', '.cjs', '.js'].map((extension) => platform + extension)
-);
-
-function resolveStartupModule(projectRoot: string, fromFile: string, specifier: string) {
-  let basePath: string;
-  if (specifier.startsWith('@/')) {
-    basePath = path.join(projectRoot, 'src', specifier.slice(2));
-  } else if (specifier.startsWith('.')) {
-    basePath = path.resolve(path.dirname(fromFile), specifier);
-  } else {
-    return { external: specifier };
-  }
-  const isFile = (file: string) => existsSync(file) && statSync(file).isFile();
-  if (isFile(basePath)) return { file: basePath };
-  for (const prefix of [basePath, path.join(basePath, 'index')]) {
-    for (const extension of RESOLUTION_EXTENSIONS) {
-      const file = prefix + extension;
-      if (isFile(file)) return { file };
-    }
-  }
-  return { missing: specifier };
-}
-
-function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
-  if (!ts.canHaveModifiers(node)) return false;
-  return ts.getModifiers(node)?.some((modifier) => modifier.kind === kind) ?? false;
-}
-
-function unwrapParenthesizedExpression(expression: ts.Expression): ts.Expression {
-  let current = expression;
-  while (ts.isParenthesizedExpression(current)) {
-    current = current.expression;
-  }
-  return current;
-}
-
-function extractRequireSpecifier(node: ts.CallExpression): string | undefined {
-  const callee = unwrapParenthesizedExpression(node.expression);
-  if (!ts.isIdentifier(callee) || callee.text !== 'require') return undefined;
-  const firstArgument = node.arguments[0];
-  if (!firstArgument || !ts.isStringLiteralLike(firstArgument)) return undefined;
-  return firstArgument.text;
-}
-
-function collectEagerTopLevelRequires(node: ts.Node, specifiers: string[]): void {
-  if (
-    ts.isTypeNode(node) ||
-    ts.isInterfaceDeclaration(node) ||
-    ts.isTypeAliasDeclaration(node) ||
-    ts.isTypeParameterDeclaration(node) ||
-    hasModifier(node, ts.SyntaxKind.DeclareKeyword)
-  ) {
-    return;
-  }
-
-  if (
-    ts.isFunctionDeclaration(node) ||
-    ts.isFunctionExpression(node) ||
-    ts.isArrowFunction(node) ||
-    ts.isConstructorDeclaration(node)
-  ) {
-    return;
-  }
-
-  if (
-    ts.isMethodDeclaration(node) ||
-    ts.isGetAccessorDeclaration(node) ||
-    ts.isSetAccessorDeclaration(node) ||
-    ts.isPropertyDeclaration(node)
-  ) {
-    if (ts.canHaveDecorators(node)) {
-      for (const decorator of ts.getDecorators(node) ?? []) {
-        collectEagerTopLevelRequires(decorator, specifiers);
-      }
-    }
-    if (ts.isComputedPropertyName(node.name)) {
-      collectEagerTopLevelRequires(node.name.expression, specifiers);
-    }
-    if (ts.isPropertyDeclaration(node) && hasModifier(node, ts.SyntaxKind.StaticKeyword) && node.initializer) {
-      collectEagerTopLevelRequires(node.initializer, specifiers);
-    }
-    return;
-  }
-
-  if (ts.isCallExpression(node)) {
-    const requiredSpecifier = extractRequireSpecifier(node);
-    if (requiredSpecifier) {
-      specifiers.push(requiredSpecifier);
-    }
-    const callee = unwrapParenthesizedExpression(node.expression);
-    if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
-      for (const parameter of callee.parameters) {
-        if (parameter.initializer) {
-          collectEagerTopLevelRequires(parameter.initializer, specifiers);
-        }
-      }
-      collectEagerTopLevelRequires(callee.body, specifiers);
-      for (const argument of node.arguments) {
-        collectEagerTopLevelRequires(argument, specifiers);
-      }
-      return;
-    }
-  }
-
-  ts.forEachChild(node, (child) => collectEagerTopLevelRequires(child, specifiers));
-}
-
-function collectBundledCalls(node: ts.Node, specifiers: string[]): void {
-  if (ts.isTypeNode(node) || hasModifier(node, ts.SyntaxKind.DeclareKeyword)) return;
-  if (ts.isCallExpression(node)) {
-    const arg = node.arguments[0];
-    const specifier =
-      node.expression.kind === ts.SyntaxKind.ImportKeyword && arg && ts.isStringLiteralLike(arg)
-        ? arg.text
-        : extractRequireSpecifier(node);
-    if (specifier) specifiers.push(specifier);
-  }
-  ts.forEachChild(node, (child) => collectBundledCalls(child, specifiers));
-}
-
-function valueImportSpecifiers(filePath: string, collectCalls: typeof collectEagerTopLevelRequires): string[] {
-  const sourceText = readFileSync(filePath, 'utf8');
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  );
-  const specifiers: string[] = [];
-  for (const statement of sourceFile.statements) {
-    if (ts.isImportDeclaration(statement)) {
-      if (!ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
-      const clause = statement.importClause;
-      if (clause?.isTypeOnly) continue;
-      if (
-        clause &&
-        !clause.name &&
-        clause.namedBindings &&
-        ts.isNamedImports(clause.namedBindings) &&
-        clause.namedBindings.elements.length > 0 &&
-        clause.namedBindings.elements.every((element) => element.isTypeOnly)
-      ) {
-        continue;
-      }
-      specifiers.push(statement.moduleSpecifier.text);
-    } else if (ts.isExportDeclaration(statement)) {
-      if (statement.isTypeOnly || !statement.moduleSpecifier || !ts.isStringLiteralLike(statement.moduleSpecifier)) {
-        continue;
-      }
-      if (
-        statement.exportClause &&
-        ts.isNamedExports(statement.exportClause) &&
-        statement.exportClause.elements.length > 0 &&
-        statement.exportClause.elements.every((element) => element.isTypeOnly)
-      ) {
-        continue;
-      }
-      specifiers.push(statement.moduleSpecifier.text);
-    } else if (ts.isImportEqualsDeclaration(statement)) {
-      if (
-        !statement.isTypeOnly &&
-        ts.isExternalModuleReference(statement.moduleReference) &&
-        ts.isStringLiteralLike(statement.moduleReference.expression)
-      ) {
-        specifiers.push(statement.moduleReference.expression.text);
-      }
-    } else {
-      collectCalls(statement, specifiers);
-    }
-  }
-  return specifiers;
-}
-
-function traceImports(
-  projectRoot: string,
-  entryRelativeFile: string,
-  collectCalls: typeof collectEagerTopLevelRequires
-) {
-  const visited = new Map<string, string>();
-  const externals = new Set<string>();
-  const queue = new Set([path.join(projectRoot, entryRelativeFile)]);
-
-  for (const filePath of queue) {
-    const key = path.resolve(filePath).toLowerCase();
-    if (visited.has(key)) continue;
-    visited.set(key, path.relative(projectRoot, filePath).replaceAll('\\', '/'));
-
-    for (const specifier of valueImportSpecifiers(filePath, collectCalls)) {
-      const resolved = resolveStartupModule(projectRoot, filePath, specifier);
-      if ('external' in resolved && resolved.external) {
-        externals.add(resolved.external);
-      } else if ('file' in resolved && resolved.file) {
-        queue.add(resolved.file);
-      }
-    }
-  }
-
-  return { files: [...visited.values()].sort(), externals: [...externals].sort() };
-}
-
-function collectStaticStartupViolations(projectRoot: string, entryRelativeFile = 'index.ts'): string[] {
-  const { files, externals } = traceImports(projectRoot, entryRelativeFile, collectEagerTopLevelRequires);
-  const violations: string[] = [];
-  for (const external of externals) {
-    if (external.startsWith('@mathjax/') || external === 'expo-sharing') {
-      violations.push(`eager startup external import: ${external}`);
-    }
-  }
-  for (const relativeFile of files) {
-    if (relativeFile.startsWith('src/ui/composer/generated/')) {
-      violations.push(`eager startup generated composer import: ${relativeFile}`);
-    }
-    if (/Screen\.tsx?$/u.test(relativeFile) && relativeFile !== 'src/features/feed/FeedScreen.tsx') {
-      violations.push(`eager startup non-Feed screen import: ${relativeFile}`);
-    }
-  }
-  return violations;
-}
 
 function startupFixture(prefix: string) {
   const fixtureRoot = temporaryDirectory(prefix);
@@ -239,13 +19,20 @@ function startupFixture(prefix: string) {
 }
 
 describe('production imports', () => {
-  function diagnosticProofImports(root: string, entry: string) {
-    const { files } = traceImports(root, entry, collectBundledCalls);
-    return files.filter((file) => file.startsWith('dev/diagnostics-proof/'));
-  }
-
-  it('keeps the diagnostic proof out of both eager and deferred dependencies', () => {
-    expect(diagnosticProofImports(rootDir, packageConfig.main)).toEqual([]);
+  it('checks the configured entry through Android modules and deferred imports during the architecture check', () => {
+    const { fixtureRoot, write } = startupFixture('wz-production-entry-');
+    write('package.json', JSON.stringify({ main: './start.ts' }));
+    write('start.ts', "export const open = () => require('@/app/panel');");
+    write('src/app/panel.ts', 'export const open = () => null;');
+    write('dev/diagnostics-proof/index.tsx', 'export type Proof = string;');
+    const srcDir = path.join(fixtureRoot, 'src');
+    for (const name of ROOT_MODULES) mkdirSync(path.join(srcDir, name), { recursive: true });
+    write('src/app/panel.android.ts', "import type { Proof } from '../../dev/diagnostics-proof';");
+    expect(analyzeArchitecture(srcDir).issues).toEqual([]);
+    write('src/app/panel.android.ts', "export const open = () => import('../../dev/diagnostics-proof');");
+    expect(analyzeArchitecture(srcDir).issues).toEqual([
+      { code: 'diagnostic-proof-import', message: expect.stringContaining('dev/diagnostics-proof/index.tsx') }
+    ]);
   });
 
   it('follows deferred imports through local modules but ignores comments and type references', () => {

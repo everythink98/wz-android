@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { diagnosticProofImports } from './startup-imports.mjs';
 
 export const ROOT_MODULES = ['app', 'domain', 'features', 'platform', 'sources', 'ui'];
 
@@ -1389,9 +1390,10 @@ export function analyzeArchitecture(srcDir) {
   const projectRoot = path.dirname(resolvedSrcDir);
   const packagePath = path.join(projectRoot, 'package.json');
   const main = existsSync(packagePath) ? JSON.parse(readFileSync(packagePath, 'utf8')).main : undefined;
-  const bootstrapFiles = [
-    ...new Set(['App.tsx', main || 'index.ts'].map((file) => path.resolve(projectRoot, file)))
-  ].filter((file) => path.dirname(file) === projectRoot && existsSync(file));
+  const entry = main || 'index.ts';
+  const bootstrapFiles = [...new Set(['App.tsx', entry].map((file) => path.resolve(projectRoot, file)))].filter(
+    (file) => path.dirname(file) === projectRoot && existsSync(file)
+  );
   const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
   const behaviorReaders = ['tests/integration', 'tests/ui']
     .flatMap((directory) => listCodeFiles(path.join(projectRoot, directory)))
@@ -1413,6 +1415,11 @@ export function analyzeArchitecture(srcDir) {
     });
   const program = ts.createProgram([...files, ...behaviorReaders, ...bootstrapFiles], options, host);
   const checker = program.getTypeChecker();
+  if (main || existsSync(path.resolve(projectRoot, entry))) {
+    for (const file of diagnosticProofImports(projectRoot, entry, program)) {
+      issues.push(violation('diagnostic-proof-import', `${entry} 不得直接或延迟引入诊断验证代码 ${file}`));
+    }
+  }
   const ownerChecks = createOwnershipChecks(
     checker,
     (file, specifier) => {
