@@ -25,6 +25,9 @@ jest.mock('../../../dev/reader-storage-proof/bindings', () => ({ assertProofStor
 
 jest.mock('expo-dev-client', () => ({}));
 jest.mock('../../../.codex-tmp/media-pressure-assets/video.mp4', () => 1, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/hls-video.mp4', () => 4, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/other.mp4', () => 5, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/hls-video.json', () => ({ playlist: '' }), { virtual: true });
 jest.mock('../../../.codex-tmp/media-pressure-assets/audio-0.wav', () => 2, { virtual: true });
 jest.mock('../../../.codex-tmp/media-pressure-assets/audio-1.wav', () => 3, { virtual: true });
 jest.mock('../../../.codex-tmp/media-pressure-assets/manifest.json', () => ({ files: [], generator: 'test' }), {

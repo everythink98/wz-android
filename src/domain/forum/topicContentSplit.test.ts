@@ -58,6 +58,20 @@ it('extracts only visible quote previews through invalid wrappers and deep repli
   ]);
 });
 
+it('skips nested quote titles in linear work and keeps the outer author', () => {
+  const depth = 384;
+  const html =
+    '<aside class="quote" data-topic="42" data-post="3" data-username="alice"><blockquote>' +
+    '<aside class="quote" data-topic="84" data-post="7"><div class="title">Bob:</div><blockquote>'.repeat(depth) +
+    '正文' +
+    '</blockquote></aside>'.repeat(depth + 1);
+  const { result, reads } = withHtmlWorkBudget(5_000_000, () => compilePost('linuxdo', 'opening', html));
+  expect(reads).toBeLessThan(depth * 320);
+  expect(result.rows.filter((row) => row.type === 'quote')).toMatchObject([
+    { quote: { reference: { topicId: '42', postNumber: 3 }, author: { label: 'alice' } } }
+  ]);
+});
+
 it('keeps a childless quote exposed when the depth limit unwraps its parent', () => {
   const html =
     '<aside>' +

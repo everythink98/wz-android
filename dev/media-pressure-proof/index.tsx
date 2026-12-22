@@ -22,8 +22,11 @@ import { waitForMediaProofChange } from './wait-for-change';
 const assets = [
   require('../../.codex-tmp/media-pressure-assets/video.mp4'),
   require('../../.codex-tmp/media-pressure-assets/audio-0.wav'),
-  require('../../.codex-tmp/media-pressure-assets/audio-1.wav')
+  require('../../.codex-tmp/media-pressure-assets/audio-1.wav'),
+  require('../../.codex-tmp/media-pressure-assets/hls-video.mp4'),
+  require('../../.codex-tmp/media-pressure-assets/other.mp4')
 ];
+const hls = require('../../.codex-tmp/media-pressure-assets/hls-video.json') as { playlist: string };
 const manifest = require('../../.codex-tmp/media-pressure-assets/manifest.json') as {
   generator: string;
   files: { name: string; bytes: number; sha256: string }[];
@@ -46,6 +49,7 @@ type Record = {
   serial: number;
   timeEvents: number;
   seeks: number;
+  loads: number;
   fullscreen: boolean;
   fullscreenActive: boolean;
   detachedAt: number | null;
@@ -107,6 +111,16 @@ function observations() {
       note('route', 'gate', this.gates);
     },
     observe(session: MediaPlaybackSession) {
+      const reattach = session.reattachVideo.bind(session);
+      session.reattachVideo = (id, callbacks) => {
+        const binding = reattach(id, callbacks);
+        if (binding) {
+          const record = live.get(binding.player)!;
+          record.detachedAt = null;
+          note('video', 'reattached', record.serial);
+        }
+        return binding;
+      };
       const attach = session.attach.bind(session);
       session.attach = (player, id, kind, callbacks) => {
         if (!live.has(player)) {
@@ -117,6 +131,7 @@ function observations() {
             serial: ++counts.created,
             timeEvents: 0,
             seeks: 0,
+            loads: 0,
             fullscreen: false,
             fullscreenActive: false,
             detachedAt: null,
@@ -128,6 +143,11 @@ function observations() {
           live.set(player, record);
           counts.peakPlayers = Math.max(counts.peakPlayers, live.size);
           player.volume = 0.02;
+          const replace = player.replaceAsync.bind(player);
+          player.replaceAsync = (source) => {
+            record.loads++;
+            return replace(source);
+          };
           const play = player.play.bind(player);
           const pause = player.pause.bind(player);
           player.play = () => {
@@ -230,12 +250,14 @@ function Route({
   observation,
   audioVisible,
   videoVisible,
+  clip,
   foreground
 }: {
   uris: string[];
   observation: Observation;
   audioVisible: boolean;
   videoVisible: boolean;
+  clip: 0 | 3 | 4;
   foreground: boolean;
 }) {
   const [session] = useState(() => {
@@ -262,7 +284,15 @@ function Route({
       >
         <Audio id="audio-a" uri={uris[1]!} observation={observation} />
         {audioVisible && <Audio id="audio-b" uri={uris[2]!} observation={observation} />}
-        {videoVisible && <ForumContentVideo mediaContext={context} src={uris[0]!} theme={theme} />}
+        {videoVisible && (
+          <ForumContentVideo
+            key={clip}
+            mediaContext={context}
+            src={uris[clip]!}
+            contentType={clip === 3 ? 'hls' : undefined}
+            theme={theme}
+          />
+        )}
       </TopicAudioSessionProvider>
     </MediaPlaybackSessionContext.Provider>
   );
@@ -275,6 +305,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
   const [mounted, setMounted] = useState(false);
   const [audioVisible, setAudioVisible] = useState(true);
   const [videoVisible, setVideoVisible] = useState(true);
+  const [clip, setClip] = useState<0 | 3 | 4>(0);
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
   const [label, setLabel] = useState('initializing');
   const phase = useRef('initializing');
@@ -373,7 +404,8 @@ function Proof({ scenario }: { scenario: Scenario }) {
         await waitForMediaProofChange(observation.changes);
       }
     };
-    const video = () => [...observation.live.values()].find((record) => record.kind === 'video');
+    const video = () =>
+      [...observation.live.values()].find((record) => record.kind === 'video' && record.detachedAt === null);
     const audio = () => [...observation.live.values()].find((record) => record.kind === 'audio');
     const control = (id: string) => {
       const value = observation.controls.get(id);
@@ -392,6 +424,9 @@ function Proof({ scenario }: { scenario: Scenario }) {
           })
         )
       );
+      const playlist = new File(Paths.cache, 'media-proof.m3u8');
+      playlist.writeSync(hls.playlist.replaceAll('hls-video.mp4', local[3]!));
+      local[3] = playlist.uri;
       setUris(local);
       current(await hideAsync());
       for (
@@ -412,6 +447,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
             }
           | undefined;
         setRound(index);
+        setClip(0);
         setAudioVisible(true);
         setVideoVisible(true);
         setMounted(true);
@@ -491,11 +527,14 @@ function Proof({ scenario }: { scenario: Scenario }) {
 
         write.current('video-recycle', { round: index });
         setVideoVisible(false);
-        current(await until('recycled video releases native player', () => !observation.live.has(initialVideo.player)));
+        current(await until('inline video detached', () => initialVideo.detachedAt !== null));
+        check(observation.live.has(initialVideo.player), 'Played video released on recycle');
         setVideoVisible(true);
         current(
           await until('video remount restores pause and position', () =>
             Boolean(
+              video() === initialVideo &&
+              initialVideo.loads === 1 &&
               video()?.player.status === 'readyToPlay' &&
               Math.abs(video()!.player.currentTime - pausedPosition) < 0.75 &&
               !video()!.player.playing
@@ -536,8 +575,8 @@ function Proof({ scenario }: { scenario: Scenario }) {
           write.current('await-fullscreen-exit', { round: index, fullscreenRetention });
           current(
             await until(
-              'real native fullscreen exited and detached player released',
-              () => !observation.live.has(full.player),
+              'real native fullscreen exited with the same parked player',
+              () => !full.fullscreen && observation.live.has(full.player) && !full.player.playing,
               120_000
             )
           );
@@ -561,7 +600,12 @@ function Proof({ scenario }: { scenario: Scenario }) {
           );
           write.current('fullscreen-exited', { round: index, fullscreenRetention });
           setVideoVisible(true);
-          current(await until('inline video returned', () => Boolean(video()?.player.status === 'readyToPlay')));
+          current(
+            await until(
+              'inline video returned',
+              () => video() === full && full.loads === 1 && full.player.status === 'readyToPlay'
+            )
+          );
           const backgroundKind = Math.floor(index / scenario.externalEvery) % 2 === 0 ? 'video' : 'audio';
           const background = backgroundKind === 'video' ? video()! : audio()!;
           background.player.currentTime = 8;
@@ -599,6 +643,76 @@ function Proof({ scenario }: { scenario: Scenario }) {
           );
         }
 
+        write.current('multiple-videos', { round: index });
+        const switchTo = async (next: 0 | 3 | 4) => {
+          const previous = video();
+          setClip(next);
+          current(
+            await until('new video ready', () => video() !== previous && video()?.player.status === 'readyToPlay')
+          );
+          const record = video()!;
+          check(!record.player.playing && record.loads === 1, 'Rebound video auto-played or reloaded');
+          return record;
+        };
+        const originalTime = initialVideo.player.currentTime;
+        const b = await switchTo(3);
+        check(b.player.duration > 25, 'Missing HLS duration');
+        b.player.currentTime = 16;
+        b.player.play();
+        current(await until('HLS crosses fragment boundary', () => b.player.playing && b.player.currentTime >= 17.1));
+        const back = await switchTo(0);
+        check(
+          back === initialVideo && Math.abs(back.player.currentTime - originalTime) < 0.75,
+          'A lost its player or progress'
+        );
+        current(await until('HLS parked', () => !b.player.playing));
+        const hlsPosition = b.player.currentTime;
+        const c = await switchTo(4);
+        check(
+          observation.live.has(back.player) && observation.live.has(b.player),
+          'Unplayed C evicted a watched video'
+        );
+        c.player.play();
+        current(await until('C evicts only A', () => c.player.playing && !observation.live.has(back.player)));
+        if (index === 0) {
+          c.player.currentTime = c.player.duration - 0.8;
+          current(
+            await until(
+              'C plays to the end',
+              () => c.player.status === 'idle' && c.player.currentTime >= c.player.duration - 0.1
+            )
+          );
+        }
+        const hlsReturn = await switchTo(3);
+        check(
+          hlsReturn === b && Math.abs(b.player.currentTime - hlsPosition) < 0.75,
+          'HLS lost its player or progress'
+        );
+        b.player.play();
+        current(await until('HLS resumes', () => b.player.playing && b.player.currentTime > hlsPosition + 0.3));
+        const restored = await switchTo(0);
+        current(
+          await until(
+            'evicted video restored paused',
+            () => !restored.player.playing && Math.abs(restored.player.currentTime - originalTime) < 0.75
+          )
+        );
+        check(
+          restored !== initialVideo && observation.live.has(b.player) && observation.live.has(c.player),
+          'Expected both recent players and one foreground preview'
+        );
+        const videoSerials = [initialVideo.serial, b.serial, back.serial, c.serial, hlsReturn.serial, restored.serial];
+        if (index === 0) {
+          setClip(4);
+          current(await until('ended C reattaches', () => video() === c));
+          check(
+            !c.player.playing && c.loads === 1 && c.player.currentTime >= c.player.duration - 0.1,
+            'C lost the end position'
+          );
+          write.current('ended-rebound', { round: index });
+          // Hold the paused frame for the host to check the displayed pattern.
+          current(await delay(2_000));
+        }
         setMounted(false);
         current(
           await until(
@@ -610,12 +724,13 @@ function Proof({ scenario }: { scenario: Scenario }) {
           )
         );
         check(observation.counts.created === observation.counts.released, 'Native player release imbalance');
-        check(observation.counts.peakPlayers <= 2, 'The fixture owns one video and one shared audio player');
+        check(observation.counts.peakPlayers <= 4, 'Too many retained or preview players');
         summary.current.push({
           index,
           elapsedMs: performance.now() - roundStarted,
           created: observation.counts.created,
           released: observation.counts.released,
+          videoSerials,
           ...(fullscreenRetention ? { fullscreenRetention } : {})
         });
         write.current('round-complete', { round: index });
@@ -646,13 +761,14 @@ function Proof({ scenario }: { scenario: Scenario }) {
       <Text testID="media-pressure-phase" accessibilityLabel={`media-pressure:${label}`} style={{ color: theme.ink }}>
         {label} / round {round + 1}
       </Text>
-      {mounted && uris.length === 3 && (
+      {mounted && uris.length === assets.length && (
         <Route
           key={round}
           uris={uris}
           observation={observation}
           audioVisible={audioVisible}
           videoVisible={videoVisible}
+          clip={clip}
           foreground={foreground}
         />
       )}

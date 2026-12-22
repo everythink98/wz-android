@@ -99,6 +99,18 @@ index a97c6a7..8db3c20 100644
    ...UIManagerImpl,
    /**
     * Determines the location on screen, width, and height of the given view and
+diff --git a/node_modules/react-native/ReactAndroid/build.gradle.kts b/node_modules/react-native/ReactAndroid/build.gradle.kts
+index 8942123..0bed867 100644
+--- a/node_modules/react-native/ReactAndroid/build.gradle.kts
++++ b/node_modules/react-native/ReactAndroid/build.gradle.kts
+@@ -741,6 +741,7 @@ dependencies {
+   compileOnly(project(":packages:react-native:ReactAndroid:hermes-engine"))
+ 
+   implementation(libs.androidx.collection)
++  implementation("androidx.emoji2:emoji2:1.3.0")
+ 
+   testImplementation(libs.junit)
+   testImplementation(libs.assertj)
 diff --git a/node_modules/react-native/ReactAndroid/hermes-engine/AndroidTarget.cmake b/node_modules/react-native/ReactAndroid/hermes-engine/AndroidTarget.cmake
 new file mode 100644
 index 0000000..c1e7c95
@@ -1489,11 +1501,82 @@ index d2c6fc8..37a7d1d 100644
    }
  
    /**
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/ReactTextView.java b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/ReactTextView.java
+index c20f271..55721c3 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/ReactTextView.java
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/ReactTextView.java
+@@ -337,6 +337,12 @@ public class ReactTextView extends AppCompatTextView implements ReactCompoundVie
+         Linkify.addLinks((Spannable) spanned, mLinkifyMaskType);
+         setMovementMethod(LinkMovementMethod.getInstance());
+       }
++      // A late EmojiCompat filter would change glyph widths after Fabric placed inline views.
++      // TextLayoutManager handles these paragraphs. Restore AppCompat for ordinary text on reuse.
++      boolean useViewEmojiCompat = !TextLayoutManager.hasInlineViews(spanned);
++      if (isEmojiCompatEnabled() != useViewEmojiCompat) {
++        setEmojiCompatEnabled(useViewEmojiCompat);
++      }
+       setText(spanned);
+ 
+       int nextTextAlign = update.getTextAlign();
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
-index 66e6f24..35207a0 100644
+index 66e6f24..c1c80c7 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
-@@ -662,7 +662,7 @@ internal object TextLayoutManager {
+@@ -25,6 +25,7 @@ import android.util.LayoutDirection
+ import android.view.Gravity
+ import android.view.View
+ import androidx.annotation.VisibleForTesting
++import androidx.emoji2.text.EmojiCompat
+ import com.facebook.common.logging.FLog
+ import com.facebook.infer.annotation.Assertions
+ import com.facebook.react.bridge.JavaOnlyArray
+@@ -285,7 +286,7 @@ internal object TextLayoutManager {
+                 (textAttributes.accessibilityRole ==
+                     ReactAccessibilityDelegate.AccessibilityRole.LINK)
+         if (roleIsLink) {
+-          if (ReactNativeFeatureFlags.enablePreparedTextLayout()) {
++          if (outputReactTags != null) {
+             ops.add(SetSpanOperation(start, end, ReactLinkSpan(i)))
+           } else {
+             ops.add(SetSpanOperation(start, end, ReactClickableSpan(reactTag)))
+@@ -381,11 +382,9 @@ internal object TextLayoutManager {
+           ops.add(SetSpanOperation(start, end, CustomLineHeightSpan(textAttributes.lineHeight)))
+         }
+ 
+-        if (ReactNativeFeatureFlags.enablePreparedTextLayout()) {
++        if (outputReactTags != null) {
+           ops.add(SetSpanOperation(start, end, ReactFragmentIndexSpan(i)))
+-          if (outputReactTags != null) {
+-            outputReactTags[i] = reactTag
+-          }
++          outputReactTags[i] = reactTag
+         } else {
+           ops.add(SetSpanOperation(start, end, ReactTagSpan(reactTag)))
+         }
+@@ -508,7 +507,7 @@ internal object TextLayoutManager {
+                     ReactAccessibilityDelegate.AccessibilityRole.LINK)
+ 
+         if (roleIsLink) {
+-          if (ReactNativeFeatureFlags.enablePreparedTextLayout()) {
++          if (outputReactTags != null) {
+             spannable.setSpan(ReactLinkSpan(i), start, end, spanFlags)
+           } else {
+             spannable.setSpan(ReactClickableSpan(fragment.reactTag), start, end, spanFlags)
+@@ -617,11 +616,9 @@ internal object TextLayoutManager {
+           spannable.setSpan(CustomLineHeightSpan(fragment.props.lineHeight), start, end, spanFlags)
+         }
+ 
+-        if (ReactNativeFeatureFlags.enablePreparedTextLayout()) {
++        if (outputReactTags != null) {
+           spannable.setSpan(ReactFragmentIndexSpan(i), start, end, spanFlags)
+-          if (outputReactTags != null) {
+-            outputReactTags[i] = fragment.reactTag
+-          }
++          outputReactTags[i] = fragment.reactTag
+         } else {
+           spannable.setSpan(ReactTagSpan(fragment.reactTag), start, end, spanFlags)
+         }
+@@ -662,7 +659,7 @@ internal object TextLayoutManager {
  
    @VisibleForTesting
    internal fun inlineViewSizeToPixels(size: Double): Int =
@@ -1502,8 +1585,56 @@ index 66e6f24..35207a0 100644
  
    @OptIn(UnstableReactNativeAPI::class)
    fun getOrCreateSpannableForText(
+@@ -736,17 +733,14 @@ internal object TextLayoutManager {
+       outputReactTags: IntArray?,
+       textEffectRegistry: TextEffectRegistry? = null,
+   ): Spannable {
+-    if (ReactNativeFeatureFlags.enableAndroidTextMeasurementOptimizations()) {
+-      val spannable = buildSpannableFromFragmentsOptimized(
++    val text = if (ReactNativeFeatureFlags.enableAndroidTextMeasurementOptimizations()) {
++      buildSpannableFromFragmentsOptimized(
+           assets,
+           fontWeightAdjustment,
+           fragments,
+           outputReactTags,
+           textEffectRegistry,
+       )
+-
+-      reactTextViewManagerCallback?.onPostProcessSpannable(spannable)
+-      return spannable
+     } else {
+       val sb = SpannableStringBuilder()
+ 
+@@ -775,11 +769,25 @@ internal object TextLayoutManager {
+         op.execute(sb, priorityIndex)
+       }
+ 
+-      reactTextViewManagerCallback?.onPostProcessSpannable(sb)
+-      return sb
++      sb
+     }
++
++    reactTextViewManagerCallback?.onPostProcessSpannable(text)
++    // Fabric positions inline views from this text before AppCompat sees it. Include emoji
++    // advances in both measurement and mounting, including line breaks before an attachment.
++    if (hasInlineViews(text) && EmojiCompat.isConfigured()) {
++      val compat = EmojiCompat.get()
++      if (compat.loadState == EmojiCompat.LOAD_STATE_SUCCEEDED) {
++        compat.process(text, 0, text.length)
++      }
++    }
++    return text
+   }
+ 
++  @JvmStatic
++  fun hasInlineViews(text: Spanned): Boolean =
++      text.nextSpanTransition(-1, text.length, TextInlineViewPlaceholderSpan::class.java) < text.length
++
+   private fun createLayout(
+       text: Spannable,
+       boring: BoringLayout.Metrics?,
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
-index 5d30f85..533d3ef 100644
+index 5d30f85..4b91598 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
 @@ -8,7 +8,12 @@
@@ -1519,7 +1650,7 @@ index 5d30f85..533d3ef 100644
  import kotlin.math.ceil
  import kotlin.math.floor
  
-@@ -17,8 +22,63 @@ import kotlin.math.floor
+@@ -17,8 +22,74 @@ import kotlin.math.floor
   * LineHeightSpan.Standard which only effects space between the baselines of adjacent line boxes
   * (does not impact space before the first line or after the last).
   */
@@ -1527,16 +1658,13 @@ index 5d30f85..533d3ef 100644
 +internal class CustomLineHeightSpan(height: Float) : LineHeightSpan.WithDensity, ReactSpan {
    val lineHeight: Int = ceil(height.toDouble()).toInt()
 +
-+  private fun followsInlineView(text: Spanned, start: Int): Boolean {
-+    val inline = TextInlineViewPlaceholderSpan::class.java
-+    val recent = maxOf(0, start - 128)
-+    val newline = if (text[start - 1] == '\n') start - 1 else TextUtils.lastIndexOf(text, '\n', recent, start - 1)
-+    val paragraphStart = when {
-+      newline >= 0 || recent == 0 -> newline + 1
-+      text.nextSpanTransition(-1, start, inline) >= start -> return false
-+      else -> TextUtils.lastIndexOf(text, '\n', recent - 1) + 1
-+    }
-+    return text.getSpans(paragraphStart, start, inline).any { text.getSpanStart(it) < start }
++  private fun followsReplacement(text: Spanned, start: Int): Boolean {
++    if (start == 0 || text[start - 1] == '\n') return false
++    val type = ReplacementSpan::class.java
++    val first = text.nextSpanTransition(-1, start, type)
++    if (first == start) return false
++    val newline = TextUtils.lastIndexOf(text, '\n', first, start - 1)
++    return newline < 0 || text.nextSpanTransition(newline, start, type) < start
 +  }
 +
 +  override fun chooseHeight(
@@ -1548,23 +1676,37 @@ index 5d30f85..533d3ef 100644
 +      fm: FontMetricsInt,
 +      paint: TextPaint,
 +  ) {
-+    if (text is Spanned && start > 0 && start < end && followsInlineView(text, start) &&
-+        text.getSpans(start, end, ReplacementSpan::class.java)
-+            .none { text.getSpanStart(it) < end && text.getSpanEnd(it) > start }) {
-+      // StaticLayout can carry the attachment's ascent into later lines of the same
-+      // metric run. Recover this line's styled font metrics before applying leading.
++    if (text is Spanned && start < end && followsReplacement(text, start)) {
++      // StaticLayout can carry a tall attachment's ascent across a soft wrap.
++      // Follow MeasuredParagraph's run order for both inline views and emoji.
 +      val runPaint = TextPaint()
 +      val runMetrics = FontMetricsInt()
 +      var runStart = start
 +      while (runStart < end) {
 +        val runEnd = text.nextSpanTransition(runStart, end, MetricAffectingSpan::class.java)
 +        runPaint.set(paint)
++        runPaint.baselineShift = 0
++        var replacement: ReplacementSpan? = null
 +        for (span in text.getSpans(runStart, runEnd, MetricAffectingSpan::class.java)) {
 +          if (text.getSpanStart(span) < runEnd && text.getSpanEnd(span) > runStart) {
-+            span.updateMeasureState(runPaint)
++            if (span is ReplacementSpan) {
++              replacement = span
++            } else {
++              span.updateMeasureState(runPaint)
++            }
 +          }
 +        }
++        // getSize may leave some or all of the styled font metrics unchanged.
 +        runPaint.getFontMetricsInt(runMetrics)
++        replacement?.getSize(runPaint, text, runStart, runEnd, runMetrics)
++        val shift = runPaint.baselineShift
++        if (shift < 0) {
++          runMetrics.top += shift
++          runMetrics.ascent += shift
++        } else {
++          runMetrics.descent += shift
++          runMetrics.bottom += shift
++        }
 +        if (runStart == start) {
 +          fm.top = runMetrics.top
 +          fm.ascent = runMetrics.ascent
@@ -1584,18 +1726,18 @@ index 5d30f85..533d3ef 100644
  
    override fun chooseHeight(
        text: CharSequence,
-@@ -38,7 +98,19 @@ internal class CustomLineHeightSpan(height: Float) : LineHeightSpan, ReactSpan {
+@@ -38,7 +109,19 @@ internal class CustomLineHeightSpan(height: Float) : LineHeightSpan, ReactSpan {
      // if line-fit-edge is not leading and this is not the root inline box, if the half-leading is
      // positive, treat it as zero. The layout bounds exactly encloses this effective A′ and D′.
  
 -    val leading = lineHeight - ((-fm.ascent) + fm.descent)
 +    val currentHeight = (-fm.ascent) + fm.descent
-+    val containsInlineView =
++    val containsReplacement =
 +        text is Spanned &&
 +            text
-+                .getSpans(start, end, TextInlineViewPlaceholderSpan::class.java)
-+                .any { text.getSpanStart(it) in start until end }
-+    if (containsInlineView && currentHeight >= lineHeight) {
++                .getSpans(start, end, ReplacementSpan::class.java)
++                .any { text.getSpanStart(it) < end && text.getSpanEnd(it) > start }
++    if (containsReplacement && currentHeight >= lineHeight) {
 +      if (start == 0) fm.top = fm.ascent
 +      if (end == text.length) fm.bottom = fm.descent
 +      return
@@ -1724,10 +1866,28 @@ index 39bf7e4..0a078ea 100644
  
    bool redBoxV2Android() override {
 diff --git a/node_modules/react-native/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp b/node_modules/react-native/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
-index 17b14c4..7688127 100644
+index 17b14c4..a23ca03 100644
 --- a/node_modules/react-native/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
 +++ b/node_modules/react-native/ReactCommon/react/renderer/components/text/ParagraphShadowNode.cpp
-@@ -124,6 +124,8 @@ Content ParagraphShadowNode::getContentWithMeasuredAttachments(
+@@ -35,6 +35,17 @@
+ namespace facebook::react {
+ using Content = ParagraphShadowNode::Content;
+ 
++static bool shouldPrepareLayout(const Content& content) {
++#ifdef ANDROID
++  // Keep the measured text and its inline view coordinates together. Rebuilding
++  // spans at mount can see a different EmojiCompat font than at measurement.
++  if (!content.attachments.empty()) {
++    return true;
++  }
++#endif
++  return ReactNativeFeatureFlags::enablePreparedTextLayout();
++}
++
+ // NOLINTNEXTLINE(facebook-hte-CArray, modernize-avoid-c-arrays)
+ const char ParagraphComponentName[] = "Paragraph";
+ 
+@@ -124,6 +135,8 @@ Content ParagraphShadowNode::getContentWithMeasuredAttachments(
      size.width += 0.01f;
      size.height += 0.01f;
      size = roundToPixel<&ceil>(size, layoutContext.pointScaleFactor);
@@ -1736,6 +1896,52 @@ index 17b14c4..7688127 100644
  
      auto fragmentLayoutMetrics = LayoutMetrics{};
      fragmentLayoutMetrics.pointScaleFactor = layoutContext.pointScaleFactor;
+@@ -154,7 +167,17 @@ void ParagraphShadowNode::updateStateIfNeeded(
+   if (state.measuredLayout.measurement.size == layout.measurement.size &&
+       state.attributedString == content.attributedString &&
+       state.paragraphAttributes == content.paragraphAttributes) {
++#ifdef ANDROID
++    // Identical paragraph bounds can still have different attachment positions.
++    if (content.attachments.empty() ||
++        jni::Environment::current()->IsSameObject(
++            state.measuredLayout.preparedTextLayout.get(),
++            layout.preparedTextLayout.get())) {
++      return;
++    }
++#else
+     return;
++#endif
+   }
+ 
+   setStateData(
+@@ -239,7 +262,7 @@ Size ParagraphShadowNode::measureContent(
+   };
+ 
+   if constexpr (TextLayoutManagerExtended::supportsPreparedTextLayout()) {
+-    if (ReactNativeFeatureFlags::enablePreparedTextLayout()) {
++    if (shouldPrepareLayout(content)) {
+       TextLayoutManagerExtended tme(*textLayoutManager_);
+ 
+       auto preparedLayout = tme.prepareLayout(
+@@ -302,7 +325,8 @@ void ParagraphShadowNode::layout(LayoutContext layoutContext) {
+ 
+   auto layoutMetrics = getLayoutMetrics();
+ 
+-  auto size = ReactNativeFeatureFlags::enablePreparedTextLayout()
++  const auto prepareLayout = shouldPrepareLayout(getContent(layoutContext));
++  auto size = prepareLayout
+       ? rawContentSize()
+       : layoutMetrics.getContentFrame().size;
+ 
+@@ -323,7 +347,7 @@ void ParagraphShadowNode::layout(LayoutContext layoutContext) {
+           decltype(content.paragraphAttributes),
+           decltype(textLayoutManager_),
+           decltype(*measuredLayout)>) {
+-    if (ReactNativeFeatureFlags::enablePreparedTextLayout()) {
++    if (prepareLayout) {
+       // We may not have a reusable layout, like if Yoga knew exact dimensions
+       // for the paragraph. Measure now, if this is the case.
+       // T223634461: This would ideally happen lazily, in case the view may be
 diff --git a/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts b/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts
 index 2b6a58c..f063306 100644
 --- a/node_modules/react-native/types_generated/Libraries/Components/ScrollView/ScrollView.d.ts

@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, useCallback, use, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CompiledForumContentRow, ForumContentAncestorFrame } from '@/domain/forum/topicContentSplit';
 import { createListenerSet } from '@/domain/shared/listenerSet';
+import type { TopicRenderableContentRow } from '../model/topicOpeningPresentation';
 import {
   createTerminalReportPresentation,
   type TerminalDocument,
@@ -18,6 +19,7 @@ type ConfirmTab = () => Promise<boolean>;
 type SelectTabOptions = { defaultTabId?: string; ready?: Promise<unknown>; confirm?: ConfirmTab };
 
 type TopicSplitDisclosureStoreValue = {
+  imagePairs?: ReadonlyMap<TopicRenderableContentRow, TopicRenderableContentRow>;
   activeTabByKey: Readonly<Record<string, string>>;
   expandedByKey: Readonly<Record<string, boolean>>;
   galleries: Map<string, ReturnType<typeof createGalleryPosition>>;
@@ -63,7 +65,11 @@ function initialDisclosureState(identity?: string): TopicSplitDisclosureState {
   };
 }
 
-export function useTopicSplitDisclosureStore(identity?: string, prepareTab?: PrepareTab) {
+export function useTopicSplitDisclosureStore(
+  identity?: string,
+  prepareTab?: PrepareTab,
+  imagePairs?: TopicSplitDisclosureStoreValue['imagePairs']
+) {
   const [state, setState] = useState(() => initialDisclosureState(identity));
   const { activeTabByKey, expandedByKey, scope } = state;
   if (scope.identity !== identity) setState(initialDisclosureState(identity));
@@ -112,12 +118,13 @@ export function useTopicSplitDisclosureStore(identity?: string, prepareTab?: Pre
       activeTabByKey,
       expandedByKey,
       galleries: scope.galleries,
+      imagePairs,
       reports: scope.reports,
       prepareTab,
       selectTab,
       toggle
     }),
-    [activeTabByKey, expandedByKey, scope, prepareTab, selectTab, toggle]
+    [activeTabByKey, expandedByKey, scope, imagePairs, prepareTab, selectTab, toggle]
   );
 }
 
@@ -141,6 +148,10 @@ export function TopicSplitDisclosureScope({ children, scopeKey }: { children: Re
 
 export function useTopicSplitDisclosureScopeKey() {
   return use(TopicSplitDisclosureScopeContext);
+}
+
+export function useTerminalImagePeer(row: TopicRenderableContentRow) {
+  return use(TopicSplitDisclosureStoreContext)?.imagePairs?.get(row);
 }
 
 export function useTopicImageGallery(semanticId: string) {

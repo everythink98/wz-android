@@ -123,16 +123,29 @@
       "title": "主题图片加载、千图预览、引用、附件与评论视频",
       "actions": [
         {
-          "aliases": ["评论视频", "视频播放", "视频播放不了", "评论区视频", "播放按钮"],
+          "aliases": [
+            "评论视频",
+            "视频播放",
+            "视频播放不了",
+            "评论区视频",
+            "播放按钮",
+            "视频回滑",
+            "视频进度",
+            "多视频"
+          ],
           "owners": [
             "src/ui/content/ForumContentVideo.tsx",
             "src/features/topic/media/ManagedTopicContentVideo.tsx",
+            "src/features/topic/media/TopicBodyMediaCoordinator.tsx",
             "src/platform/media/mediaPlaybackSession.tsx",
             "patches/expo-video+58.0.14.patch"
           ],
           "tests": [
             "scripts/check-reply-video-gestures.mjs",
+            "scripts/run-media-pressure-device-proof.mjs",
+            "tests/tooling/media-pressure-device-proof.test.ts",
             "src/platform/media/mediaPlaybackSession.test.ts",
+            "modules/forum-platform/android/src/test/java/com/wz/reader/media/ForumPlayerCacheTest.kt",
             "tests/androidTest/expo-video/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt",
             "tests/ui/topic/topic-image-loading.test.tsx"
           ]

@@ -1,5 +1,19 @@
 import { AuthenticatedMedia } from '../../helpers/media';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { render as renderReader } from '../render';
+import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
+import {
+  projectTopicListItems,
+  terminalImagePairs,
+  topicListItemType,
+  type TopicListItem
+} from '@/features/topic/model/topicListModel';
+import {
+  TopicSplitDisclosureProvider,
+  TopicSplitDisclosureScope,
+  topicSemanticRowVisible,
+  useTopicSplitDisclosureStore
+} from '@/features/topic/rendering/TopicSplitDisclosure';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createRoot } from 'test-renderer';
 import { TopicAudioSessionProvider, useTopicAudioControl } from '@/features/topic/media/TopicAudioSession';
@@ -115,6 +129,7 @@ function createMockManualVideoPlayer() {
       currentTime = value;
     },
     duration: mockVideoDuration,
+    playbackRate: 1,
     playing: false,
     source: null as unknown,
     status: 'idle',
@@ -405,6 +420,7 @@ jest.mock('expo-image', () => {
     Image: (props: MockExpoImageProps) => {
       mockExpoImageProps(props);
       return ReactModule.createElement(View, {
+        nativeID: props.source?.uri,
         testID: typeof props.testID === 'string' ? props.testID : 'expo-image'
       });
     },
@@ -472,6 +488,7 @@ jest.mock('@/platform/network/managedCookies', () => ({
 }));
 
 jest.mock('react-native-render-html', () => ({
+  RenderHTMLSource: mockReportImage,
   getNativePropsForTNode: jest.fn(() => ({})),
   useInternalRenderer: () => ({ rendererProps: {} }),
   TChildrenRenderer: () => null,
@@ -599,6 +616,81 @@ function renderMediaRow(
     </MediaViewportRow>,
     { wrapper: AuthenticatedMedia }
   );
+}
+
+const reportImages = ['network', 'route', 'third'].map((name) => `https://img.example.com/${name}.png`);
+
+function mockReportImage({ source }: { source: { html: string } }) {
+  const src = reportImages.find((url) => source.html.includes(url));
+  if (!src) throw new Error('Missing report photo');
+  return <TopicImageHarness topicSource="nodeseek" attributes={{ src, alt: src }} />;
+}
+
+async function imageReport(count = 3, caption = '', withCode = false) {
+  const rows = compileForumContent({
+    source: 'nodeseek',
+    role: 'opening',
+    html:
+      '<forum-terminal-report>' +
+      (withCode
+        ? '<forum-terminal-tab title="Tab C"><div class="forum-terminal-code">Basic</div></forum-terminal-tab>' +
+          '<forum-terminal-tab title="Tab I"><div class="forum-terminal-code">IP</div></forum-terminal-tab>'
+        : '') +
+      reportImages
+        .slice(0, count)
+        .map(
+          (src, i) =>
+            `<forum-terminal-tab title="Tab ${i}"><p><img src="${src}">${i === 1 ? caption : ''}</p></forum-terminal-tab>`
+        )
+        .join('') +
+      '</forum-terminal-report>'
+  }).rows;
+  const items: TopicListItem[] = rows.map((row) => {
+    if (row.type !== 'terminalReportHeader' && row.type !== 'richText' && row.type !== 'codeBlock')
+      throw new Error('Unexpected report body');
+    return { type: 'topicContent', key: row.keySuffix, content: { type: 'content', key: row.keySuffix, row } };
+  });
+  const pairs = terminalImagePairs(items);
+  function Report({ visible = true, paused = false }: { visible?: boolean; paused?: boolean }) {
+    const store = useTopicSplitDisclosureStore('report', undefined, pairs);
+    const projected = projectTopicListItems(
+      items,
+      (item) =>
+        item.type === 'topicContent' &&
+        item.content.type === 'content' &&
+        topicSemanticRowVisible(item.content.row, 'opening', store)
+    );
+    return (
+      <TopicSplitDisclosureProvider value={store}>
+        <TopicSplitDisclosureScope scopeKey="opening">
+          {projected.items.map(
+            (item) =>
+              item.type === 'topicContent' &&
+              item.content.type === 'content' && (
+                <MediaViewportRow
+                  key={`${topicListItemType(item)}:${item.key}`}
+                  rowKey={item.key}
+                  paused={paused}
+                  visibleRowKeys={visible ? [item.key] : []}
+                >
+                  <TopicContentBlock row={item.content.row} contentWidth={320} />
+                </MediaViewportRow>
+              )
+          )}
+        </TopicSplitDisclosureScope>
+      </TopicSplitDisclosureProvider>
+    );
+  }
+  const view = await renderReader(<Report />, { wrapper: AuthenticatedMedia });
+  return {
+    view,
+    select: (index: 'C' | 'I' | number) => fireEvent.press(view.getByRole('tab', { name: `Tab ${index}` })),
+    visible: () => view.getByTestId('expo-image').props.nativeID,
+    mounted: () =>
+      view.queryAllByTestId('expo-image', { includeHiddenElements: true }).map((node) => node.props.nativeID),
+    setVisible: (visible: boolean) => view.rerender(<Report visible={visible} />),
+    setPaused: (paused: boolean) => view.rerender(<Report paused={paused} />)
+  };
 }
 
 function renderImageHarness(props?: React.ComponentProps<typeof TopicImageHarness>) {
@@ -2709,6 +2801,218 @@ describe('topic media', () => {
     }
   );
 
+  it('prepares one adjacent report image on entering the second tab without fetching on the default page', async () => {
+    const { view, select, visible, mounted } = await imageReport(2, '', true);
+    const [network, route] = reportImages;
+    expect(mounted()).toEqual([]);
+    await select('I');
+    expect(mounted()).toEqual([network]);
+    expect(progressBarCount(view)).toBe(0);
+    await loadAndDisplayImage(latestImageProps(network));
+    expect(mounted()).toEqual([network]);
+    await select(0);
+    expect(visible()).toBe(network);
+    expect(mounted()).toEqual([network, route]);
+    await select('I');
+    await select(0);
+    expect(mounted()).toEqual([network]);
+  });
+
+  it('finishes the same report image request after reversing to code before the first frame', async () => {
+    const { select, visible, mounted } = await imageReport(2, '', true);
+    await select('I');
+    await select(0);
+    const pending = latestImageProps(reportImages[0]);
+    await select('I');
+    expect(mounted()).toEqual([reportImages[0]]);
+    await loadAndDisplayImage(pending);
+    await select(0);
+    expect(visible()).toBe(reportImages[0]);
+  });
+
+  it('does not request a known oversized report image again when switching back to code', async () => {
+    const { select, mounted } = await imageReport(2, '', true);
+    await select('I');
+    await select(0);
+    await loadAndDisplayImage(latestImageProps(reportImages[0]), { width: 320, height: 24000 });
+    await select('I');
+    expect(mounted()).toEqual([]);
+  });
+
+  it('keeps the second tab visible until the third tab report image is actually on screen', async () => {
+    const { view, select, visible } = await imageReport(2, '', true);
+    await select('I');
+    expect(view.getByTestId('topic-code-frame')).toBeTruthy();
+    await select(0);
+    expect(view.queryByTestId('topic-code-frame')).toBeTruthy();
+    expect(progressBarCount(view)).toBe(0);
+    const photo = latestImageProps(reportImages[0]);
+    await act(() => photo.onLoad?.(pngLoadEvent(reportImages[0], 'disk', { width: 1312, height: 3350 })));
+    expect(view.queryByTestId('topic-code-frame')).toBeTruthy();
+    await displayImage(photo);
+    expect(visible()).toBe(reportImages[0]);
+    expect(view.queryByTestId('topic-code-frame')).toBeNull();
+  });
+
+  it('returns directly from IP code to the already displayed network report image and frees it offscreen', async () => {
+    const { view, select, visible, mounted, setVisible } = await imageReport(2, '', true);
+    const [network, route] = reportImages;
+    await select('I');
+    await select(0);
+    await loadAndDisplayImage(latestImageProps(network));
+    await loadAndDisplayImage(latestImageProps(route));
+    for (let i = 0; i < 4; i++) {
+      await select('I');
+      expect(view.queryByTestId('expo-image')).toBeNull();
+      expect(mounted()).toEqual([network]);
+      await select(0);
+      expect(visible()).toBe(network);
+      expect(progressBarCount(view)).toBe(0);
+    }
+    await select('I');
+    await setVisible(false);
+    expect(mounted()).toEqual([]);
+  });
+
+  it('prepares just the paired report image after first display and presents it on the first tap', async () => {
+    const { view, visible, mounted, select, setVisible } = await imageReport(2);
+    const [a, b] = reportImages;
+    expect(mounted()).toEqual([a]);
+    await loadAndDisplayImage(latestImageProps(a));
+    expect(mounted()).toEqual([a, b]);
+    await loadAndDisplayImage(latestImageProps(b));
+    expect(visible()).toBe(a);
+    await select(1);
+    expect(visible()).toBe(b);
+    expect(progressBarCount(view)).toBe(0);
+    await setVisible(false);
+    expect(mounted()).toEqual([b]);
+  });
+
+  it('uses the in-flight report image when tapped before preparation finishes', async () => {
+    const { select, visible, mounted, view } = await imageReport(2);
+    const [a, b] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a));
+    const pending = latestImageProps(b);
+    await select(1);
+    expect(visible()).toBe(a);
+    expect(progressBarCount(view)).toBe(0);
+    await loadAndDisplayImage(pending);
+    expect(visible()).toBe(b);
+    expect(mounted()).toEqual([a, b]);
+  });
+
+  it('cancels a pending report image when media is paused without scrolling', async () => {
+    const { mounted, setPaused, visible } = await imageReport(2);
+    const [a, b] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a));
+    const pending = latestImageProps(b);
+    expect(mounted()).toEqual([a, b]);
+    await setPaused(true);
+    expect(mounted()).toEqual([a]);
+    await loadAndDisplayImage(pending);
+    await setPaused(false);
+    expect(visible()).toBe(a);
+    expect(mounted()).toEqual([a]);
+  });
+
+  it('does not preload a report image embedded in a paragraph with other content', async () => {
+    const { select, mounted } = await imageReport(2, 'See details below');
+    const [a, b] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a));
+    expect(mounted()).toEqual([a]);
+    expect(imageWasRendered(b)).toBe(false);
+    await select(1);
+    expect(mounted()).toEqual([b]);
+  });
+
+  it('keeps the displayed report image until the next image is presented and reuses both on return', async () => {
+    const { view, select, visible } = await imageReport();
+    const [a, b] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a), { width: 640, height: 1600 });
+    expect(imageWasRendered(b)).toBe(false);
+    expect(visible()).toBe(a);
+    await select(1);
+    expect(visible()).toBe(a);
+    const next = latestImageProps(b);
+    await act(() => next.onLoad?.(pngLoadEvent(b, 'disk', { width: 640, height: 1920 })));
+    expect(visible()).toBe(a);
+    await displayImage(next);
+    expect(visible()).toBe(b);
+    for (const tab of [0, 1, 0, 1, 0, 1, 0, 1]) {
+      await select(tab);
+      expect(visible()).toBe(tab === 0 ? a : b);
+      expect(progressBarCount(view)).toBe(0);
+    }
+  });
+
+  it('discards superseded report images and ignores late callbacks after a rapid reversal', async () => {
+    const { select, visible, mounted } = await imageReport();
+    const [a, b, c] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a));
+    await select(1);
+    const stale = latestImageProps(b);
+    await select(0);
+    expect(mounted()).toEqual([a]);
+    await select(2);
+    await loadAndDisplayImage(stale);
+    expect(visible()).toBe(a);
+    const latest = latestImageProps(c);
+    await displayImage(latest);
+    expect(visible()).toBe(a);
+    await act(() => latest.onLoad?.(pngLoadEvent(c, 'disk', { width: 640, height: 1800 })));
+    expect(visible()).toBe(c);
+    expect(mounted()).toEqual([a, c]);
+  });
+
+  it('bounds report images to two and releases the spare outside visibility even in the prefetch window', async () => {
+    const { select, visible, mounted, setVisible } = await imageReport();
+    const [a, b, c] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a));
+    await select(1);
+    await loadAndDisplayImage(latestImageProps(b));
+    expect(mounted()).toEqual([a, b]);
+    await select(2);
+    expect(mounted()).toEqual([b, c]);
+    await loadAndDisplayImage(latestImageProps(c));
+    expect(visible()).toBe(c);
+    await setVisible(false);
+    expect(mounted()).toEqual([c]);
+    await setVisible(true);
+    expect(mounted()).toEqual([c]);
+    expect(visible()).toBe(c);
+  });
+
+  it('keeps the report image during automatic retry and exposes a real failure once retries finish', async () =>
+    withMockFetch(async (spy) => {
+      spy.mockResolvedValue(new Response('not svg', { headers: { 'content-type': 'image/png' } }));
+      const { view, select, visible, mounted } = await imageReport();
+      const [a, b] = reportImages;
+      await loadAndDisplayImage(latestImageProps(a));
+      await select(1);
+      const first = latestImageProps(b);
+      await failImage(first, 'first attempt failed');
+      await waitFor(() => expect(latestImageProps(b).onLoad).not.toBe(first.onLoad));
+      expect(visible()).toBe(a);
+      await failImage(b, 'automatic retry failed');
+      const retry = await waitFor(() => view.getByLabelText('图片加载失败，点按重试'));
+      expect(mounted()).toEqual([]);
+      await fireEvent.press(retry);
+      await loadAndDisplayImage(latestImageProps(b));
+      await select(0);
+      expect(visible()).toBe(b);
+    }));
+
+  it('keeps an oversized report image only until the next photo reaches the display', async () => {
+    const { select, visible, mounted } = await imageReport();
+    const [a, b] = reportImages;
+    await loadAndDisplayImage(latestImageProps(a), { width: 320, height: 24000 });
+    await select(1);
+    expect(visible()).toBe(a);
+    await loadAndDisplayImage(latestImageProps(b));
+    expect(mounted()).toEqual([b]);
+  });
+
   it('waits for a matching late onLoad after onDisplay without accepting an older request', async () => {
     const lateImageUrl = 'https://img.example.com/android-display-before-load.png';
     mockSourceHeaders = { Cookie: 'session=one' };
@@ -3009,13 +3313,16 @@ describe('topic media', () => {
     );
     await waitForSources(2);
     await fireEvent.press(screen.getByLabelText('播放音频'));
-    const audio = firstCreatedPlayer();
-    const video = mockCreateVideoPlayer.mock.results
-      .map((result) => result.value as MockVideoPlayer)
-      .find((player) => (player.source as { uri?: string })?.uri?.endsWith('mutual.mp4'))!;
+    const players = mockCreateVideoPlayer.mock.results.map((result) => result.value as MockVideoPlayer);
+    const playerFor = (file: string) =>
+      players.find((player) => (player.source as { uri?: string })?.uri?.endsWith(file))!;
+    const audio = playerFor('mutual.mp3');
+    const video = playerFor('mutual.mp4');
+    expect(audio.playing).toBe(true);
     audio.pause.mockClear();
     await act(() => video.emit('playWhenReadyChange', { playWhenReady: true }));
     expect(audio.pause).toHaveBeenCalled();
+    expect(audio.playing).toBe(false);
     expect(screen.getByLabelText('播放音频')).toBeTruthy();
     video.pause.mockClear();
     await fireEvent.press(screen.getByLabelText('播放音频'));
@@ -3057,6 +3364,166 @@ describe('topic media', () => {
     expectNoCalls({ release: video.release, mockReleaseReadNetworkGeneration });
     await act(() => video.emit('fullscreenChange', { fullscreen: false }));
     expectCalledOnce({ release: video.release, mockReleaseReadNetworkGeneration });
+  });
+
+  it('reuses the original network generation through repeated returns without preparing the source again', async () => {
+    readyMedia(120);
+    const tree = recycledVideoTree('yaohuo:played', 'https://cdn.example.com/return.mp4');
+    const screen = await render(tree(true));
+    const video = await preparedPlayer();
+    const original = mockRetainReadNetworkGeneration.mock.calls[0]![0];
+    await act(() => video.play());
+    video.currentTime = 13;
+    for (let i = 0; i < 3; i++) {
+      await screen.rerender(tree(false));
+      if (i === 1) await act(() => publishReadNetworkRuntimeRotation(original + 1, 'yaohuo'));
+      await screen.rerender(tree(true));
+      expect(latestVideoViewProps<{ player: MockVideoPlayer }>().player).toBe(video);
+      expect(video.currentTime).toBe(13);
+      expect(video.playing).toBe(false);
+    }
+    expectCalledOnce({
+      mockCreateVideoPlayer,
+      mockRetainReadNetworkGeneration,
+      mockReplaceMediaSource,
+      mockGetDefaultUserAgent
+    });
+    expectNoCalls({ release: video.release, mockReleaseReadNetworkGeneration });
+    await screen.unmount();
+    expectCalledOnce({ release: video.release, mockReleaseReadNetworkGeneration });
+    expect(mockReleaseReadNetworkGeneration).toHaveBeenCalledWith(original);
+  });
+
+  it('shows an ended video after recycling and clears the end state when replay starts', async () => {
+    readyMedia(12);
+    const tree = recycledVideoTree('yaohuo:ended', 'https://cdn.example.com/ended.mp4');
+    const screen = await render(tree(true));
+    const video = await preparedPlayer();
+    await act(() => video.play());
+    video.currentTime = 12;
+    mockVideoStatus = 'idle';
+    await act(() => {
+      video.pause();
+      video.emit('playToEnd');
+      video.emit('statusChange', { status: 'idle' });
+    });
+    await screen.rerender(tree(false));
+    await screen.rerender(tree(true));
+    expect(latestVideoViewProps<{ player: MockVideoPlayer }>().player).toBe(video);
+    expect(progressBarCount(screen)).toBe(0);
+    expect(video.currentTime).toBe(12);
+    await act(() => video.replay());
+    await screen.rerender(tree(true));
+    expect(progressBarCount(screen)).toBe(1);
+    mockVideoStatus = 'readyToPlay';
+    await act(() => latestVideoViewProps().onFirstFrameRender?.());
+    expect(progressBarCount(screen)).toBe(0);
+    expect(video.replaceAsync).toHaveBeenCalledTimes(1);
+    await screen.unmount();
+  });
+
+  it('keeps a played video usable when a new network lease would fail, but isolates a different account', async () => {
+    readyMedia(120);
+    const src = 'https://cdn.example.com/account.mp4';
+    const tree = recycledVideoTree('yaohuo:first', src);
+    const screen = await render(tree(true));
+    const video = await preparedPlayer();
+    await act(() => video.play());
+    await screen.rerender(tree(false));
+    mockRetainReadNetworkGeneration.mockRejectedValueOnce(new Error('new lease unavailable'));
+    await screen.rerender(tree(true));
+    expect(screen.queryByLabelText('视频加载失败，点按重试')).toBeNull();
+    expect(latestVideoViewProps<{ player: MockVideoPlayer }>().player).toBe(video);
+    await act(() => video.play());
+    expect(video.playing).toBe(true);
+    await screen.rerender(recycledVideoTree('yaohuo:second', src)(true));
+    await waitFor(() => expect(screen.getByLabelText('视频加载失败，点按重试')).toBeTruthy());
+    expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(2);
+    expect(video.playing).toBe(false);
+    await screen.unmount();
+    expectCalledOnce({ release: video.release, mockReleaseReadNetworkGeneration });
+  });
+
+  it('keeps the two most recently played videos across row recycling and restores evicted progress', async () => {
+    readyMedia(120);
+    const tree = (name: string) => (
+      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={[name]}>
+        <TopicBodyMediaRowBoundary rowKey={name}>
+          <ManagedTopicContentVideo
+            mediaContext={nodeSeekVideoMediaContext}
+            src={`https://cdn.example.com/${name}`}
+            contentType={name === 'b.m3u8' ? 'hls' : undefined}
+            theme={theme}
+          />
+        </TopicBodyMediaRowBoundary>
+      </TopicBodyMediaCoordinatorProvider>
+    );
+    const screen = await render(tree('a.mp4'));
+    const visit = async (name: string, expected?: MockVideoPlayer) => {
+      const previous = latestVideoViewProps<{ player: MockVideoPlayer }>().player;
+      await screen.rerender(tree(name));
+      const player = latestVideoViewProps<{ player: MockVideoPlayer }>().player;
+      expect(player).not.toBe(previous);
+      if (expected) expect(player).toBe(expected);
+      expect(player.playing).toBe(false);
+      expect(player.replaceAsync).toHaveBeenCalledTimes(1);
+      return player;
+    };
+    const a = await preparedPlayer();
+    await act(() => a.play());
+    a.currentTime = 23;
+    a.playbackRate = 1.5;
+    const b = await visit('b.m3u8');
+    expect(a.playing).toBe(false);
+    expect(a.release).not.toHaveBeenCalled();
+    expect(b.source).toMatchObject({ contentType: 'hls' });
+    await act(() => b.play());
+    b.currentTime = 42;
+    const preview = await visit('preview.mp4');
+    await act(() => preview.emit('playWhenReadyChange', { playWhenReady: true }));
+    await visit('a.mp4', a);
+    expect(preview.release).toHaveBeenCalledTimes(1);
+    expect(a.currentTime).toBe(23);
+    await visit('b.m3u8', b);
+    expect(b.currentTime).toBe(42);
+    await visit('a.mp4', a);
+    // Rebinding A without playing it must not move it ahead of B.
+    const c = await visit('c.mp4');
+    expectNoCalls({ a: a.release, b: b.release });
+    await act(() => c.play());
+    expect(a.release).toHaveBeenCalledTimes(1);
+    expect(b.release).not.toHaveBeenCalled();
+    await visit('b.m3u8', b);
+    const restored = await visit('a.mp4');
+    expect(restored).not.toBe(a);
+    expect(restored.currentTime).toBe(23);
+    expect(restored.playbackRate).toBe(1.5);
+    expect(restored.play).not.toHaveBeenCalled();
+    await screen.unmount();
+    for (const player of [a, b, c, preview, restored]) expect(player.release).toHaveBeenCalledTimes(1);
+    expect(mockRetainReadNetworkGeneration).toHaveBeenCalledTimes(5);
+    expect(mockReleaseReadNetworkGeneration).toHaveBeenCalledTimes(5);
+  });
+
+  it('rebinds a played fullscreen video after its row disappears and ignores a late inline play event', async () => {
+    readyMedia(120);
+    const tree = recycledVideoTree('yaohuo:played', 'https://cdn.example.com/played.mp4');
+    const screen = await render(tree(true));
+    const video = await preparedPlayer();
+    await act(() => video.emit('fullscreenChange', { fullscreen: true }));
+    await screen.rerender(tree(false));
+    await act(() => video.play());
+    video.currentTime = 41;
+    await act(() => video.emit('fullscreenChange', { fullscreen: false }));
+    expect(video.playing).toBe(false);
+    await act(() => video.play());
+    expect(video.playing).toBe(false);
+    await screen.rerender(tree(true));
+    expect(latestVideoViewProps<{ player: MockVideoPlayer }>().player).toBe(video);
+    expect(video.replaceAsync).toHaveBeenCalledTimes(1);
+    expect(video.currentTime).toBe(41);
+    await screen.unmount();
+    expect(video.release).toHaveBeenCalledTimes(1);
   });
 
   it('remembers the recycled video position and does not resume it automatically', async () => {

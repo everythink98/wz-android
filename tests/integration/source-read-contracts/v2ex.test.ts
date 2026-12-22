@@ -3,6 +3,8 @@ import { v2exRead } from '../../fixtures/v2exRead';
 import { createOfflineFetch } from '../../../dev/e2e/transport';
 import { jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseHtml } from '@/domain/forum/html';
+import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
 import { getReplies, getTopic, getUserDetails, getUserReplies, getUserTopics } from '@/sources/sourceRead';
@@ -891,9 +893,10 @@ describe('Android local sources', () => {
       author: 'neo',
       commentId: 7002,
       floor: 2,
-      replyTarget: { author: { name: 'alice', username: 'alice' } },
       thanksCount: 2
     });
+    expect(topic.replies[1].replyTarget).toBeUndefined();
+    expect(parseHtml(topic.replies[1].contentHtml).textContent).toBe('@alice answer');
   });
 
   it('preserves an explicit zero view count in V2EX structured HTML', async () => {
@@ -1279,6 +1282,44 @@ describe('Android local sources', () => {
     expect(topic.replies[0]).toMatchObject({ commentId: 8015, thanksCount: 2 });
   });
 
+  it.each(['HTML', 'API'] as const)(
+    'keeps V2EX mentions and floors inline without a duplicate header via %s (TOPIC-03)',
+    async (source) => {
+      const text = '@<a href="/member/Pipecraft">Pipecraft</a> #6 反馈一个问题';
+      const fetcher =
+        source === 'HTML'
+          ? onlyHtmlPage('/t/945124', htmlReply(13414050, 7, 'admin7785', text))
+          : unavailableTopicPage({ id: 945124, title: 'V2EX', replies: 1 }, [apiReply(13414050, 'admin7785', text)]);
+      const {
+        items: [reply]
+      } = await firstV2exReplies('945124', fetcher);
+      const { rows } = requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
+        role: 'reply',
+        source: 'v2ex',
+        topicId: '945124'
+      });
+      const body = parseHtml(rows.map((row) => ('html' in row ? row.html : '')).join(''));
+      const [user, floor] = body.querySelectorAll('a');
+      expect(user.getAttribute('href')).toBe('https://www.v2ex.com/member/Pipecraft');
+      expect(floor.getAttribute('data-forum-reply-floor')).toBe('6');
+      expect(floor.getAttribute('data-forum-reply-author')).toBe('Pipecraft');
+      expect(reply.replyTarget).toBeUndefined();
+      expect(body.textContent).toBe('@Pipecraft #6 反馈一个问题');
+    }
+  );
+
+  it('keeps a leading V2EX username clickable when only plain reply text is available', async () => {
+    const fetcher = unavailableTopicPage({ id: 945124, title: 'V2EX', replies: 1 }, [
+      { id: 13166488, member: { username: 'Pipecraft' }, content: '@ttentau1 没有楼层号' }
+    ]);
+    const { items } = await firstV2exReplies('945124', fetcher);
+    const reply = items[0];
+    const body = parseHtml(reply.contentHtml);
+    expect(body.textContent).toBe('@ttentau1 没有楼层号');
+    expect(body.querySelector('a')?.getAttribute('href')).toBe('https://www.v2ex.com/member/ttentau1');
+    expect(reply.replyTarget).toBeUndefined();
+  });
+
   it('ignores malformed V2EX reply target links without dropping replies', async () => {
     const { topic } = await readOriginTopic(
       { id: 814, title: 'V2EX malformed reply target', replies: 1 },
@@ -1339,9 +1380,10 @@ describe('Android local sources', () => {
       author: 'bob',
       commentId: 7102,
       floor: 2,
-      replyTarget: { author: { name: 'alice', username: 'alice' } },
       thanksCount: 3
     });
+    expect(topic.replies[1].replyTarget).toBeUndefined();
+    expect(parseHtml(topic.replies[1].contentHtml).textContent).toBe('@alice second html reply');
     expect(sourceDiagnosticSummary(topic)).toMatchObject({
       parserVariant: 'html-topic-fallback',
       partialErrorCount: 0

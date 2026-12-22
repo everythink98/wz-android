@@ -60,20 +60,23 @@ it('rejects a black fullscreen entry even when the later sample and all release 
     frame('091-20-await-fullscreen-exit-fullscreen-hold-start', 1),
     frame('091-20-await-fullscreen-exit-fullscreen-hold-end', 2)
   ];
-  expect(() => assertMediaPressureFrames(samples, 1)).not.toThrow();
-  expect(() => assertMediaPressureFrames(samples.slice(0, 3), 1)).toThrow('Missing');
-  expect(() => assertMediaPressureFrames(samples, 2)).toThrow('Missing');
-  expect(() => assertMediaPressureFrames([...samples, ...samples.slice(2)], 2)).toThrow(/Duplicate/);
+  const ended = frame('video-sample-ended', 1);
+  expect(() => assertMediaPressureFrames(samples, 1, ended)).not.toThrow();
+  expect(() => assertMediaPressureFrames(samples, 1, null)).toThrow('Missing ended');
+  expect(() => assertMediaPressureFrames(samples, 1, { ...ended, colorPixels: 5 })).toThrow('ended player');
+  expect(() => assertMediaPressureFrames(samples.slice(0, 3), 1, ended)).toThrow('Missing');
+  expect(() => assertMediaPressureFrames(samples, 2, ended)).toThrow('Missing');
+  expect(() => assertMediaPressureFrames([...samples, ...samples.slice(2)], 2, ended)).toThrow(/Duplicate/);
   const black = frame(samples[2].name, -1);
   expect(black.blackPixels).toBe(64 * 36);
-  expect(() => assertMediaPressureFrames(samples.with(2, black), 1)).toThrow('20-await-fullscreen-exit');
-  expect(() => assertMediaPressureFrames(samples.with(2, frame(samples[2].name, 2)), 1)).toThrow('unchanged');
+  expect(() => assertMediaPressureFrames(samples.with(2, black), 1, ended)).toThrow('20-await-fullscreen-exit');
+  expect(() => assertMediaPressureFrames(samples.with(2, frame(samples[2].name, 2)), 1, ended)).toThrow('unchanged');
 
   // Android's immersive-mode hint can paint the entire upper letterbox while the video stays black.
   const portrait = Buffer.alloc(64 * 112 * 4);
   for (let pixel = 0; pixel < 64 * 32; pixel++) portrait[pixel * 4] = 200;
   const hintOnly = mediaPatternFrame(samples[2].name, { width: 64, height: 112, data: portrait });
-  expect(() => assertMediaPressureFrames(samples.with(2, hintOnly), 1)).toThrow('No color pattern');
+  expect(() => assertMediaPressureFrames(samples.with(2, hintOnly), 1, ended)).toThrow('No color pattern');
 });
 
 it.each([
@@ -229,13 +232,16 @@ it.each([
 });
 
 function playbackRound(index: number, created: number, external: boolean) {
+  const a = created - 3;
+  const b = created - 2;
   return {
     index,
     created,
     released: created,
+    videoSerials: [a, b, a, created - 1, b, created],
     fullscreenRetention: external
       ? {
-          serial: created - 1,
+          serial: a,
           retainedMs: 750,
           startPosition: 3,
           startedPlaying: true,
@@ -251,7 +257,7 @@ function complete(externalEvery: 1 | 5 = 5) {
   const transitions = externalEvery === 1 ? 20 : 5;
   const roundResults = Array.from({ length: 20 }, (_, index) => {
     const external = index % externalEvery === 0 || index === 19;
-    created += external ? 4 : 3;
+    created += 5;
     return playbackRound(index, created, external);
   });
   return {
@@ -269,7 +275,7 @@ function complete(externalEvery: 1 | 5 = 5) {
     roundResults,
     created,
     released: created,
-    peakPlayers: 2,
+    peakPlayers: 4,
     livePlayers: 0,
     players: [],
     observerSubscriptions: 0,
@@ -524,7 +530,7 @@ it('requires the same release process and settled real playback/fullscreen/backg
   ).toThrow('restarted');
   const late = complete();
   late.completedRounds = 21;
-  late.created = late.released = late.created + 4;
+  late.created = late.released = late.created + 5;
   late.roundResults.push(playbackRound(20, late.created, true));
   expect(() => assertMediaPressureReceipt(late, expected, true)).toThrow('transitions');
   expect(() =>
@@ -560,12 +566,12 @@ it('rejects frozen counters and missing allocations for recycled audio/video rou
   }
 });
 
-it('requires the retained fullscreen player to come from the current recycle and precede the post-exit player', () => {
+it('requires the same played A after recycling and fullscreen and the same HLS B after C plays', () => {
   const result = complete();
   const external = result.roundResults[5];
   for (const serial of [
     result.roundResults[0].fullscreenRetention!.serial,
-    result.roundResults[4].created + 2,
+    result.roundResults[4].created + 3,
     external.created
   ]) {
     external.fullscreenRetention!.serial = serial;
@@ -577,7 +583,12 @@ it('requires the retained fullscreen player to come from the current recycle and
   const extra = complete();
   extra.roundResults[19].created = extra.roundResults[19].released = ++extra.created;
   extra.released = extra.created;
-  expect(() => assertMediaPressureReceipt(extra, expected, true)).not.toThrow();
+  expect(() => assertMediaPressureReceipt(extra, expected, true)).toThrow('round');
+  for (const visit of [2, 4, 5]) {
+    const changed = complete();
+    changed.roundResults[1].videoSerials[visit]--;
+    expect(() => assertMediaPressureReceipt(changed, expected, true)).toThrow('reuse or eviction');
+  }
 });
 
 it.runIf(process.platform === 'win32')('bounds a stalled local agent CLI without contacting a device', () => {

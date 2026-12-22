@@ -1,11 +1,24 @@
 import { ActivityIndicator } from 'react-native-paper';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction
+} from 'react';
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useEvent } from 'expo';
 import { VideoView, createVideoPlayer, type VideoPlayer } from 'expo-video';
 import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
-import { forumMediaPlayerSourceFromUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
+import {
+  forumMediaPlayerSourceFromUrl,
+  imageRequestHeadersForUrl,
+  mediaReferrerIdentity
+} from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
   MediaPlaybackSession,
@@ -42,6 +55,7 @@ function videoAspectRatio(size: { height?: number; width?: number } | null | und
 }
 
 export type ForumContentMediaAdmission = {
+  rowKey?: string;
   admitted: boolean;
   attemptId: string;
   failure: 'error' | 'timeout' | null;
@@ -84,35 +98,85 @@ type VideoRuntimeLeaseSnapshot =
   | {
       owner: VideoRuntimeLease;
       status: 'retained';
-      source: ForumMediaPlayerSource;
+      player: VideoPlayer;
+      source: ForumMediaPlayerSource | null;
       playerStatus: string;
       reachedReady: boolean;
     };
 
-/** The runtime retain survives row recycling until its native fullscreen player is disposed. */
+type VideoBinding = { player: VideoPlayer; handle: MediaPlaybackHandle; releasePlayer: () => void };
+type VideoLeaseState =
+  { phase: 'acquiring' | 'resolving' | 'failed' | 'retired' } | ({ phase: 'attached' } & VideoBinding);
+
+function releaseGeneration(generation: number) {
+  void releaseReadNetworkRuntimeGeneration(generation).catch(() => undefined);
+}
+
+// A parked player keeps its original network generation without retaining the row's React callbacks.
+function releaseVideo(player: VideoPlayer, generation: number) {
+  return () => {
+    try {
+      player.release();
+    } finally {
+      releaseGeneration(generation);
+    }
+  };
+}
+
 class VideoRuntimeLease {
-  private phase: 'acquiring' | 'resolving' | 'retained' | 'failed' | 'retired' = 'acquiring';
-  private players = 0;
+  private state: VideoLeaseState = { phase: 'acquiring' };
+  private readonly id: string;
   private readonly diagnostic: ReturnType<typeof playerLoadDiagnosticAttempt>;
 
   constructor(
     readonly key: string,
-    readonly generation: number,
+    private generation: number,
     private profile: ForumContentMediaSource,
     private admission: ForumContentMediaAdmission,
-    private publish: (snapshot: VideoRuntimeLeaseSnapshot) => void,
+    private session: MediaPlaybackSession,
+    private publish: Dispatch<SetStateAction<VideoRuntimeLeaseSnapshot | null>>,
     private retryGeneration: (generation: number) => void
   ) {
-    this.diagnostic = playerLoadDiagnosticAttempt(profile.src, 'video', generation);
+    const { mediaContext, src, contentType, nodeSeekMediaUserAgent, referrerPolicy } = profile;
+    const headers = imageRequestHeadersForUrl(src, {
+      mediaContext,
+      nodeSeekUserAgent: nodeSeekMediaUserAgent,
+      referrerPolicy
+    });
+    this.id = JSON.stringify([
+      mediaContext.sessionIdentity,
+      mediaContext.contentSource,
+      mediaContext.readLane,
+      admission.rowKey,
+      src,
+      contentType ?? 'auto',
+      mediaReferrerIdentity(headers)
+    ]);
+    this.diagnostic = playerLoadDiagnosticAttempt(src, 'video', generation);
+  }
+
+  private callbacks() {
+    return {
+      rowKey: this.admission.rowKey,
+      onTimeout: () => this.status('error', new Error('Video buffering timed out'))
+    };
   }
 
   async start() {
-    this.diagnostic.stage('runtime-lease');
-    this.publish({ owner: this, status: 'acquiring' });
     try {
+      const retained = this.session.reattachVideo(this.id, this.callbacks());
+      if (retained) {
+        this.attach(retained, null);
+        return;
+      }
+      this.diagnostic.stage('runtime-lease');
+      this.publish({ owner: this, status: 'acquiring' });
       const lease = await retainReadNetworkRuntimeGeneration(this.generation);
+      if (this.isRetired()) {
+        if (lease?.retained) releaseGeneration(this.generation);
+        return;
+      }
       if (!lease?.retained) {
-        if (this.phase === 'retired') return;
         const currentGeneration = lease?.generation ?? getReadNetworkRuntimeSnapshot().generation;
         if (
           Number.isSafeInteger(currentGeneration) &&
@@ -125,11 +189,7 @@ class VideoRuntimeLease {
         }
         return;
       }
-      if (this.phase === 'retired') {
-        this.release();
-        return;
-      }
-      this.phase = 'resolving';
+      this.state = { phase: 'resolving' };
       const source = await forumMediaPlayerSourceFromUrl(this.profile.src, {
         kind: 'video',
         contentType: this.profile.contentType,
@@ -139,36 +199,62 @@ class VideoRuntimeLease {
         runtimeGeneration: this.generation
       });
       if (this.isRetired()) return;
-      this.phase = 'retained';
       this.diagnostic.stage('player-replace');
-      this.publish({ owner: this, status: 'retained', source, playerStatus: 'idle', reachedReady: false });
+      const player = createVideoPlayer(null);
+      const handle = this.session.attach(player, this.id, 'video', this.callbacks());
+      this.attach({ player, handle, releasePlayer: releaseVideo(player, this.generation) }, source);
     } catch (error) {
       this.failed(error);
     }
   }
 
-  isRetired() {
-    return this.phase === 'retired';
+  private attach(binding: VideoBinding, source: ForumMediaPlayerSource | null) {
+    this.state = { phase: 'attached', ...binding };
+    const { player } = binding;
+    if (source) player.preservesPitch = true;
+    player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL_SECONDS;
+    this.publish({
+      owner: this,
+      status: 'retained',
+      player,
+      source,
+      playerStatus: player.status,
+      reachedReady: source === null
+    });
   }
 
-  retainPlayer() {
-    this.players += 1;
-    return () => {
-      this.players -= 1;
-      if (!this.players && this.isRetired()) this.release();
-    };
+  bind(session: MediaPlaybackSession) {
+    if (session === this.session) return;
+    this.session = session;
+    if (this.state.phase === 'attached') {
+      const { player, handle } = this.state;
+      handle.dispose();
+      this.state = { ...this.state, handle: session.attach(player, this.id, 'video', this.callbacks()) };
+    }
+  }
+
+  isRetired() {
+    return this.state.phase === 'retired';
+  }
+
+  get hasEnded() {
+    return this.state.phase === 'attached' && this.state.handle.hasEnded;
   }
 
   status(status: string, error?: unknown) {
-    if (this.phase !== 'retained') return false;
-    if (status === 'readyToPlay') {
+    if (this.state.phase !== 'attached') return;
+    if (status === 'readyToPlay' || status === 'ended') {
       this.diagnostic.ready();
       this.admission.settle('displayed');
     } else if (status === 'error') {
       this.diagnostic.failed(error);
       this.admission.settle('error');
     }
-    return true;
+    this.publish((current) =>
+      current?.status === 'retained' && current.owner === this && current.playerStatus !== status
+        ? { ...current, playerStatus: status, reachedReady: current.reachedReady || status === 'readyToPlay' }
+        : current
+    );
   }
 
   private failed(error?: unknown) {
@@ -186,13 +272,10 @@ class VideoRuntimeLease {
   }
 
   private finish(phase: 'failed' | 'retired') {
-    const held = this.phase === 'resolving' || this.phase === 'retained';
-    this.phase = phase;
-    if (held && !this.players) this.release();
-  }
-
-  private release() {
-    void releaseReadNetworkRuntimeGeneration(this.generation).catch(() => undefined);
+    const previous = this.state;
+    this.state = { phase };
+    if (previous.phase === 'resolving') releaseGeneration(this.generation);
+    if (previous.phase === 'attached') previous.handle.detach(previous.releasePlayer);
   }
 }
 
@@ -231,8 +314,17 @@ function ForumContentVideoRuntime({
     runtimeSnapshot && mediaContext.contentSource ? currentReadNetworkRuntimeGeneration(mediaContext.contentSource) : 0;
   const [playerGeneration, setPlayerGeneration] = useState(() => getReadNetworkRuntimeSnapshot().generation);
   const [runtimeLease, setRuntimeLease] = useState<VideoRuntimeLeaseSnapshot | null>(null);
+  const routePlayback = useMediaPlaybackSession();
+  const [fallbackPlayback] = useState(() => new MediaPlaybackSession());
+  const playback = routePlayback || fallbackPlayback;
+  const currentPlayback = useCommittedRef(playback);
+  useEffect(() => {
+    fallbackPlayback.updateGate(true);
+    return () => fallbackPlayback.dispose();
+  }, [fallbackPlayback]);
   const leaseKey = JSON.stringify([
     admission.attemptId,
+    admission.rowKey,
     playerGeneration,
     mediaContext,
     nodeSeekMediaUserAgent,
@@ -243,6 +335,8 @@ function ForumContentVideoRuntime({
   const request = useCommittedRef({ mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src, contentType });
   const acquiredAttempt = useRef(admission.attemptId);
   const currentLease = runtimeLease?.owner.key === leaseKey ? runtimeLease : null;
+  const leaseOwner = currentLease?.owner;
+  useLayoutEffect(() => leaseOwner?.bind(playback), [leaseOwner, playback]);
   const retained = currentLease?.status === 'retained' ? currentLease : null;
   const renderingLease = retained?.owner;
   const playerStatus = retained?.playerStatus ?? 'idle';
@@ -282,12 +376,13 @@ function ForumContentVideoRuntime({
       playerGeneration,
       request.current,
       admission,
+      currentPlayback.current,
       setRuntimeLease,
       setPlayerGeneration
     );
     void owner.start();
     return () => owner.retire();
-  }, [admission.admitted, admission.attemptId, admission.settle, leaseKey, playerGeneration, request]);
+  }, [admission.admitted, admission.attemptId, admission.settle, currentPlayback, leaseKey, playerGeneration, request]);
 
   useEffect(() => {
     if (!runtimeSnapshot || runtimeSnapshot.generation <= playerGeneration) return;
@@ -306,19 +401,6 @@ function ForumContentVideoRuntime({
     retryRuntimeGeneration,
     runtimeSnapshot
   ]);
-
-  const handleStatusChange = useCallback(
-    (status: string, error?: unknown) => {
-      const nextStatus = status || 'idle';
-      if (!renderingLease?.status(nextStatus, error)) return;
-      setRuntimeLease((current) =>
-        current?.status === 'retained' && current.owner === renderingLease && current.playerStatus !== nextStatus
-          ? { ...current, playerStatus: nextStatus, reachedReady: current.reachedReady || nextStatus === 'readyToPlay' }
-          : current
-      );
-    },
-    [renderingLease]
-  );
 
   const presentation = videoPresentation?.owner === renderingLease ? videoPresentation : null;
   const showVideo = admission.admitted && currentLease?.status === 'retained';
@@ -347,14 +429,12 @@ function ForumContentVideoRuntime({
         </View>
       ) : null}
       {showVideo && (
-        <ForumContentVideoPlayer
+        <BoundVideoPlayer
           key={leaseKey}
-          mediaContext={mediaContext}
-          source={currentLease.source}
-          src={src}
-          onProgress={admission.progress}
           lease={currentLease.owner}
-          onStatusChange={handleStatusChange}
+          player={currentLease.player}
+          source={currentLease.source}
+          onProgress={admission.progress}
           onPresentation={handlePresentation}
         />
       )}
@@ -380,93 +460,39 @@ function ForumContentVideoRuntime({
   );
 }
 
-type ForumContentVideoPlayerProps = Pick<ForumContentVideoProps, 'mediaContext' | 'src'> & {
-  onProgress: (value: number) => void;
-  onPresentation: (aspectRatio: number, hasFrame: boolean) => void;
-  lease: VideoRuntimeLease;
-  onStatusChange: (status: string, error?: unknown) => void;
-  source: ForumMediaPlayerSource;
-};
-
-type InlinePlayerResource = {
+function BoundVideoPlayer({
+  lease,
+  player,
+  source,
+  onProgress,
+  onPresentation
+}: {
   lease: VideoRuntimeLease;
   player: VideoPlayer;
-  bind: (session: MediaPlaybackSession) => void;
-};
-
-function ForumContentVideoPlayer({ lease, mediaContext, src, ...props }: ForumContentVideoPlayerProps) {
-  const [resource, setResource] = useState<InlinePlayerResource | null>(null);
-  const routePlayback = useMediaPlaybackSession();
-  const [fallbackPlayback] = useState(() => new MediaPlaybackSession());
-  const playback = routePlayback || fallbackPlayback;
-  const mediaIdentity = JSON.stringify([
-    mediaContext.sessionIdentity,
-    src,
-    mediaReferrerIdentity(props.source.headers)
-  ]);
-  const status = useCommittedRef(props.onStatusChange);
-  useEffect(() => {
-    const player = createVideoPlayer(null);
-    player.preservesPitch = true;
-    player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL_SECONDS;
-    const releaseLease = lease.retainPlayer();
-    let playbackHandle: MediaPlaybackHandle | undefined;
-    setResource({
-      lease,
-      player,
-      bind(session) {
-        // A route can change without replacing the native player. Retire the
-        // previous permissions and listeners before installing the next ones.
-        playbackHandle?.dispose();
-        playbackHandle = session.attach(player, mediaIdentity, 'video', {
-          onTimeout: () => status.current('error', new Error('Video buffering timed out'))
-        });
-      }
-    });
-    const release = () => {
-      try {
-        player.release();
-      } finally {
-        releaseLease();
-      }
-    };
-    return () => (playbackHandle ? playbackHandle.detach(release) : release());
-  }, [lease, mediaIdentity, status]);
-  useLayoutEffect(() => {
-    if (resource?.lease === lease) resource.bind(playback);
-  }, [lease, playback, resource]);
-  // Replacing the lease unmounts the old binding before the next player can receive events.
-  return resource?.lease === lease ? <BoundVideoPlayer {...props} player={resource.player} /> : null;
-}
-
-function BoundVideoPlayer({
-  onProgress,
-  onPresentation,
-  onStatusChange,
-  player,
-  source
-}: Omit<ForumContentVideoPlayerProps, 'lease' | 'mediaContext' | 'src'> & { player: VideoPlayer }) {
-  const statusCallback = useCommittedRef(onStatusChange);
-  const [ended, setEnded] = useState(false);
+  source: ForumMediaPlayerSource | null;
+  onProgress: (value: number) => void;
+  onPresentation: (aspectRatio: number, hasFrame: boolean) => void;
+}) {
+  const resumed = source === null;
   const [phase, setPhase] = useState<'waiting-for-surface' | 'waiting-for-frame' | 'rendered'>('waiting-for-surface');
   const onVideoSurfaceReady = useCallback(() => {
     setPhase((current) => (current === 'waiting-for-surface' ? 'waiting-for-frame' : current));
   }, []);
   const onFirstFrameRender = useCallback(() => {
-    setPhase((current) => (current === 'waiting-for-frame' ? 'rendered' : current));
-  }, []);
+    setPhase((current) => (resumed || current === 'waiting-for-frame' ? 'rendered' : current));
+  }, [resumed]);
   // Fabric can measure a row before Media3 has a display surface. Loading then can corrupt later frames.
   const surfaceReady = phase !== 'waiting-for-surface';
   useEffect(() => {
-    if (!surfaceReady) return;
+    if (!surfaceReady || !source) return;
     let active = true;
     void player.replaceAsync(source).catch((error) => {
-      if (active) statusCallback.current('error', error);
+      if (active) lease.status('error', error);
     });
     return () => {
       active = false;
     };
-  }, [surfaceReady, player, source, statusCallback]);
+  }, [surfaceReady, player, source, lease]);
   const progressCallback = useCommittedRef(onProgress);
   useEffect(() => {
     let lastBufferedPosition = 0;
@@ -475,22 +501,13 @@ function BoundVideoPlayer({
       lastBufferedPosition = bufferedPosition;
       progressCallback.current(bufferedPosition);
     });
-    const endSubscription = player.addListener('playToEnd', () => {
-      if (player.duration > 0) setEnded(true);
-    });
-    const playingSubscription = player.addListener('playingChange', ({ isPlaying }) => {
-      if (isPlaying) setEnded(false);
-    });
-    return () => {
-      timeSubscription.remove();
-      endSubscription.remove();
-      playingSubscription.remove();
-    };
+    return () => timeSubscription.remove();
   }, [player, progressCallback]);
   const statusEvent = useEvent(player, 'statusChange', { status: player.status });
-  const status = statusEvent.status === 'idle' && ended ? 'ended' : statusEvent.status;
+  // Android sends playToEnd before reporting idle. The session keeps that distinction across views.
+  const status = statusEvent.status === 'idle' && lease.hasEnded ? 'ended' : statusEvent.status;
   const videoTrack = useEvent(player, 'videoTrackChange', { videoTrack: player.videoTrack }).videoTrack;
-  useEffect(() => onStatusChange(status || 'idle', statusEvent.error), [onStatusChange, status, statusEvent.error]);
+  useEffect(() => lease.status(status || 'idle', statusEvent.error), [lease, status, statusEvent.error]);
   const aspectRatio = videoAspectRatio(videoTrack?.size);
   const hasReadyFrame = phase === 'rendered';
   useLayoutEffect(() => onPresentation(aspectRatio, hasReadyFrame), [aspectRatio, hasReadyFrame, onPresentation]);

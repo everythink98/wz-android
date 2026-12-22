@@ -1,5 +1,6 @@
 import { centered } from '@/ui/theme/layout';
 import { ActivityIndicator } from 'react-native-paper';
+import { TerminalImageResult, TerminalImageLayer } from './TerminalImagePanel';
 import { CircleAlert, RotateCw } from 'lucide-react-native';
 import {
   createContext,
@@ -586,6 +587,7 @@ function PreviewImageLayers({
     },
     [bodyMediaLease, isCurrent]
   );
+  const layer = useContext(TerminalImageLayer);
   const imageLoadingOverlayStyle = [StyleSheet.absoluteFill, imageStateFrameStyle];
   const imageDisplayed = Boolean(activeLoadedImage) && displayedImageLoadIdentity === imageLoadIdentity;
   const original = useOriginalImageUpgrade(props, requestIdentity, imageProps.source, imageDisplayed);
@@ -623,7 +625,7 @@ function PreviewImageLayers({
         />
       ) : null}
       {original.layer(
-        !imageDisplayed && (
+        !imageDisplayed && !layer?.hiddenWhileLoading && (
           <View style={imageLoadingOverlayStyle}>
             {loadFailed && !original.active ? (
               <Text numberOfLines={2} style={errorTextStyle}>
@@ -635,6 +637,10 @@ function PreviewImageLayers({
           </View>
         )
       )}
+      {/* A managed attempt can still be retried automatically. Only its final failure reaches PendingImageFrame. */}
+      {layer?.finish && (imageDisplayed || (loadFailed && !('rowKey' in bodyMediaLease))) ? (
+        <TerminalImageResult dimensions={imageDisplayed ? imageState.dimensions : undefined} />
+      ) : null}
     </View>
   );
   if (hasDestinationLink) {
@@ -694,8 +700,12 @@ function ImageFailureFrame({ children, errorTextStyle, lease, style, testID }: I
 }
 
 function PendingImageFrame(props: ImageFallbackProps) {
+  const report = useContext(TerminalImageLayer)?.finish;
   return props.lease.failure ? (
-    <ImageFailureFrame {...props} />
+    <>
+      {report && <TerminalImageResult />}
+      <ImageFailureFrame {...props} />
+    </>
   ) : (
     <View testID="topic-image-idle" style={props.style} />
   );
@@ -727,8 +737,10 @@ function PreviewImageBlock(props: PreviewImageBlockProps) {
 }
 
 function OrdinaryPreviewImageBlock(props: PreviewImageBlockProps) {
+  const layer = useContext(TerminalImageLayer);
   const bodyMediaLease = useTopicBodyMediaLease({
     kind: 'base',
+    priority: layer?.priority,
     groupPhotoKey: props.mediaGroup
       ? imageDisplayCacheIdentity(props.imageSource, props.imageRequestIdentity)
       : undefined,

@@ -12,7 +12,6 @@ import androidx.media3.exoplayer.LoadingInfo
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory
 import androidx.media3.exoplayer.hls.HlsManifest
-import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
@@ -28,7 +27,9 @@ import expo.modules.video.enums.ContentType
 import expo.modules.video.managers.VideoManager
 import expo.modules.video.records.VideoSource
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -38,6 +39,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
+import okio.ByteString.Companion.decodeHex
 import okio.ForwardingSource
 import okio.buffer
 import org.junit.After
@@ -83,7 +85,23 @@ class ForumPlayerCacheTest {
       }
       return@Interceptor response.body(stream.buffer().asResponseBody()).build()
     }
+    if (path == "/misdeclared.mp4") {
+      // linux.do 3404994: the only <source> declares HLS, but the response starts with an MP4 file type box.
+      val body = Buffer().writeInt(32).writeUtf8("ftypisom").writeInt(512).writeUtf8("isomiso2avc1mp41")
+      return@Interceptor response.header("Content-Type", "video/mp4").header("Content-Length", body.size.toString())
+        .body(body.readByteArray().toResponseBody()).build()
+    }
+    if (path == "/silent.aac") {
+      // One second of AAC-LC silence in ADTS frames, stereo at 44.1 kHz.
+      val frame = "fff1508001bffc211004608c1c".decodeHex()
+      val body = Buffer().apply { repeat(43) { write(frame) } }
+      return@Interceptor response.header("Content-Type", "audio/aac").header("Content-Length", body.size.toString())
+        .body(body.readByteArray().toResponseBody()).build()
+    }
     val text = when (path) {
+      "/radio" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\nstation\n"
+      "/station" -> "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsilent.aac\n#EXT-X-ENDLIST\n"
+      "/nested" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=120000\nmisdeclared.mp4\n"
       "/master", "/master.m3u8" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=120000\nvariant\n"
       "/alternate" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=240000\nchild\n"
       "/live.mpd" -> """
@@ -111,7 +129,11 @@ class ForumPlayerCacheTest {
       }
     }
     response
-      .header("Content-Type", if (path == "/master") "application/vnd.apple.mpegurl" else "application/octet-stream")
+      .header("Content-Type", when (path) {
+        "/master" -> "application/vnd.apple.mpegurl"
+        "/playlist.mp4" -> "video/mp4"
+        else -> "application/octet-stream"
+      })
       .header("Cache-Control", if (path == "/private") "no-store" else "public, max-age=3600")
       .header("Content-Length", text.length.toString())
       .body(text.toResponseBody()).build()
@@ -196,7 +218,24 @@ class ForumPlayerCacheTest {
     }
     try {
       handler.post { source.prepareSource(caller, null, PlayerId.UNSET) }
-      return window.get(10, TimeUnit.SECONDS)
+      // Like ExoPlayer, check for a failed manifest while waiting for the first timeline.
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      while (true) {
+        try {
+          return window.get(50, TimeUnit.MILLISECONDS)
+        } catch (timeout: TimeoutException) {
+          if (System.nanoTime() >= deadline) throw timeout
+          handler.post {
+            if (!window.isDone) {
+              try {
+                source.maybeThrowSourceInfoRefreshError()
+              } catch (error: java.io.IOException) {
+                window.completeExceptionally(error)
+              }
+            }
+          }
+        }
+      }
     } finally {
       handler.post {
         period?.let(source::releasePeriod)
@@ -209,6 +248,45 @@ class ForumPlayerCacheTest {
 
   private fun firstLiveSequence(item: VideoSource) =
     (firstWindow(item).manifest as HlsManifest).mediaPlaylist.mediaSequence
+
+  @Test
+  fun declaredHlsWithMp4BytesOpensAsAProgressiveVideo() {
+    val item = source("misdeclared.mp4", ContentType.HLS, hlsAccept)
+    val media = firstWindow(item).mediaItem.localConfiguration!!
+    assertEquals(item.uri, media.uri)
+    assertEquals("video/mp4", media.mimeType)
+    assertEquals(1, requests["/misdeclared.mp4"])
+  }
+
+  @Test
+  fun playlistBodyWinsOverMp4NameAndResponseTypeWithoutAnExtraRequest() {
+    val item = source("playlist.mp4", ContentType.HLS, hlsAccept)
+    assertEquals(1L, firstLiveSequence(item))
+    assertEquals(2L, firstLiveSequence(item))
+    assertEquals(2, requests["/playlist.mp4"])
+  }
+
+  @Test
+  fun declaredHlsPreparesTheSelectedTrackAndCachesOnlyTheSegment() {
+    val item = source("radio", ContentType.HLS, hlsAccept)
+    repeat(2) {
+      val playlist = (firstWindow(item, loadSegment = true).manifest as HlsManifest).mediaPlaylist
+      assertEquals("silent.aac", playlist.segments.single().url)
+    }
+    assertEquals(mapOf("/radio" to 2, "/station" to 2, "/silent.aac" to 1), requests)
+  }
+
+  @Test
+  fun invalidRootAndMp4InAChildPlaylistRemainManifestErrors() {
+    firstError["/login.mp4"] = "video/mp4"
+    for (path in listOf("login.mp4", "nested")) {
+      val error = assertThrows(ExecutionException::class.java) {
+        firstWindow(source(path, ContentType.HLS, hlsAccept))
+      }
+      assertTrue(error.cause is ParserException)
+    }
+    assertEquals(mapOf("/login.mp4" to 1, "/nested" to 1, "/misdeclared.mp4" to 1), requests)
+  }
 
   @Test
   fun dynamicDashManifestRefreshesWhileItsFirstSegmentStaysCached() {
@@ -308,10 +386,9 @@ class ForumPlayerCacheTest {
     fun verify(path: String, oldType: ContentType, accept: String = videoAccept, declared: Boolean = false) {
       val old = source(path, oldType, accept, generation = 8)
       val item = if (declared) source(path, ContentType.HLS, hlsAccept) else source(path, ContentType.AUTO, accept)
-      assertTrue(path, item.toMediaSource(context) is HlsMediaSource)
       repeat(2) { assertTrue(path, file(old).use { it.reader().readText() }.contains("#EXT-X-MEDIA-SEQUENCE:1")) }
       for (expected in 2..3) {
-        val fresh = playlist(item) as HlsMediaPlaylist
+        val fresh = (firstWindow(item).manifest as HlsManifest).mediaPlaylist
         assertEquals(path, expected.toLong(), fresh.mediaSequence)
         assertEquals(path, expected, fresh.segments.size)
       }

@@ -231,24 +231,6 @@ export function normalizeHtmlTopic(element: HTMLElement, fallbackCategory?: stri
   };
 }
 
-function v2exReplyTargetAuthor(value: unknown) {
-  const text = String(value || '')
-    .trim()
-    .replace(/^<p>/i, '')
-    .replace(/<\/p>$/i, '')
-    .trim();
-  const linked = text.match(/^@<a\b[^>]*href=["']\/member\/([^"']+)["'][^>]*>/i);
-  if (linked) {
-    try {
-      return decodeURIComponent(linked[1]);
-    } catch {
-      return undefined;
-    }
-  }
-  const plain = text.match(/^@([A-Za-z0-9_-]{1,32})\b/);
-  return plain ? plain[1] : undefined;
-}
-
 function parseV2exThanksCount(item: HTMLElement) {
   const raw = item.innerHTML || item.text;
   const text = textContentFromHtml(raw);
@@ -390,9 +372,13 @@ function hasV2exTargetRow(rows: HTMLElement[], target: ReplyLocationTarget) {
     : rows.some((row) => v2exRowFloor(row) === target.floor);
 }
 
-function v2exReplyTarget(html: string) {
-  const username = v2exReplyTargetAuthor(html);
-  return username ? { author: { name: username, username } } : undefined;
+function prepareV2exReplyContent(html: string, topicId: string) {
+  // V2EX addresses the recipient in the body. Keep even a plain leading mention navigable there.
+  const inline = html.replace(
+    /^(\s*(?:<p>\s*)?)@([A-Za-z0-9_-]{1,32})(?=\s|<|$)/i,
+    (_, prefix: string, username: string) => `${prefix}@<a href="${memberUrl(username)}">${username}</a>`
+  );
+  return prepareSanitizedForumContent(inline, { baseUrl: BASE_URL, role: 'reply', source: 'v2ex', topicId });
 }
 
 function parseV2exReplyDetail(
@@ -447,16 +433,9 @@ function parseV2exReplyDetail(
       (/^\d{4}[-/]/.test(replyTimeText) ? toV2exHtmlIsoString(replyTimeText) : '') ||
       replyTimeText.match(V2EX_RELATIVE_TIME)?.[0] ||
       '';
-    const replyContent = fields.content?.innerHTML || '';
-    const replyTarget = v2exReplyTarget(replyContent);
     const authorLink = strongMemberLink || darkMemberLink || anyMemberLink;
     const author = elementText(authorLink);
-    const preparedContent = prepareSanitizedForumContent(replyContent, {
-      baseUrl: BASE_URL,
-      role: 'reply',
-      source: 'v2ex',
-      topicId: id
-    });
+    const preparedContent = prepareV2exReplyContent(fields.content?.innerHTML || '', id);
     const contentHtml = preparedContent.contentHtml;
     if (!shouldKeepV2exReply(commentId, author, contentHtml)) continue;
     replies.push({
@@ -470,7 +449,6 @@ function parseV2exReplyDetail(
       ...(authorLevelLabel ? { authorLevelLabel } : {}),
       ...(floor ? { floor } : {}),
       ...(commentId ? { commentId } : {}),
-      ...(replyTarget ? { replyTarget } : {}),
       ...(typeof thanksCount === 'number' ? { thanksCount } : {})
     });
   }
@@ -1104,17 +1082,10 @@ function normalizeReply(raw: unknown, topicId: string): Reply | null {
   }
   const member = isRecord(raw.member) ? raw.member : {};
   const author = String(member.username || '').trim();
-  const sourceHtml = v2exApiContentHtml(raw);
-  const preparedContent = prepareSanitizedForumContent(sourceHtml, {
-    baseUrl: BASE_URL,
-    role: 'reply',
-    source: 'v2ex',
-    topicId
-  });
+  const preparedContent = prepareV2exReplyContent(v2exApiContentHtml(raw), topicId);
   const contentHtml = preparedContent.contentHtml;
   const commentId = typeof raw.id === 'number' ? raw.id : parsePositiveInteger(raw.id);
   if (!shouldKeepV2exReply(commentId, author, contentHtml)) return null;
-  const replyTarget = v2exReplyTarget(sourceHtml);
   const authorLevelLabel = v2exMemberLevelLabel(member);
   return {
     author,
@@ -1125,8 +1096,7 @@ function normalizeReply(raw: unknown, topicId: string): Reply | null {
     preparedContent,
     createdAt: toIsoString(raw.created),
     ...(commentId ? { commentId } : {}),
-    ...(authorLevelLabel ? { authorLevelLabel } : {}),
-    ...(replyTarget ? { replyTarget } : {})
+    ...(authorLevelLabel ? { authorLevelLabel } : {})
   };
 }
 
@@ -1146,7 +1116,6 @@ function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
       ...(meta.authorLevelLabel && !reply.authorLevelLabel ? { authorLevelLabel: meta.authorLevelLabel } : {}),
       ...(metaHasIsoDate || (!reply.createdAt && meta.createdAt) ? { createdAt: meta.createdAt } : {}),
       ...(meta.floor ? { floor: meta.floor } : {}),
-      ...(meta.replyTarget && !reply.replyTarget ? { replyTarget: meta.replyTarget } : {}),
       ...(typeof meta.thanksCount === 'number' ? { thanksCount: meta.thanksCount } : {})
     };
   });

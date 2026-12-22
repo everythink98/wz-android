@@ -408,18 +408,21 @@ export function parseForumContentHtml(value: unknown) {
   return parseForumDocument(value, HTML_BLOCK_TEXT_ELEMENTS, contentBlockTags);
 }
 
-// Use during one read-only pass. String selectors follow closest() and exclude the parentless root. Explicit
+// Use during one read-only pass. Selectors and predicates exclude the parentless root like closest(). Explicit
 // matches may include that root, e.g. when an entire text branch is excluded.
-export function createClosestElementLookup(selector: string | Iterable<HTMLElement>) {
+export function createClosestElementLookup(
+  selector: string | Iterable<HTMLElement> | ((node: HTMLElement) => boolean)
+) {
   const known = new WeakMap<HTMLElement, HTMLElement | null>();
-  if (typeof selector !== 'string') for (const node of selector) known.set(node, node);
+  const matcher = typeof selector === 'string' ? (node: HTMLElement) => node.matches(selector) : selector;
+  if (typeof matcher !== 'function') for (const node of matcher) known.set(node, node);
   return (node: HTMLElement) => {
     let match = known.get(node);
     if (match !== undefined) return match;
     const path: HTMLElement[] = [];
     while (node.parentNode) {
       path.push(node);
-      if (typeof selector === 'string' && node.matches(selector)) {
+      if (typeof matcher === 'function' && matcher(node)) {
         match = node;
         break;
       }

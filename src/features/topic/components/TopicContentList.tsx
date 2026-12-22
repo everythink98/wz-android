@@ -139,6 +139,8 @@ import {
 } from '../model/replyListModel';
 import {
   topicListCompiledRow,
+  terminalImagePairs,
+  terminalImagePanelFrame,
   topicListContentScope,
   topicListItemKey,
   topicListViewportFloor,
@@ -1216,7 +1218,11 @@ export const TopicContentList = memo(function TopicContentList({
     },
     [answerRows, replyHighlightQuery, replyListItems, settings.fontScale, theme.primarySoft, topicOpeningListItems]
   );
-  const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey, prepareTerminalTab);
+  const imagePairs = useMemo(
+    () => terminalImagePairs(topicOpeningListItems, replyListItems),
+    [topicOpeningListItems, replyListItems]
+  );
+  const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey, prepareTerminalTab, imagePairs);
   const { activeTabByKey, expandedByKey } = disclosureStore;
   const visibility = useMemo(() => ({ activeTabByKey, expandedByKey }), [activeTabByKey, expandedByKey]);
   const acceptedFloor = acceptedAnswer?.floor;
@@ -1658,6 +1664,8 @@ export const TopicContentList = memo(function TopicContentList({
       const quoteBodyLast =
         owner.type === 'topicQuoteContent' && index !== undefined ? !sameQuote(topicListItems[index + 1]) : undefined;
       const row = contentItem.type === 'content' ? contentItem.row : undefined;
+      // Swapping the wrapper key or the HTML provider would also discard the mounted photo.
+      const panel = terminalImagePanelFrame(row);
       const continuationBoundary = row ? contentBoundaryForContinuation(rowPresentationPart(row)) : null;
       const trimLeadingStyle = continuationBoundary?.trimLeading ? CONTENT_ROW_TRIM_LEADING : undefined;
       const trimTrailingStyle = continuationBoundary?.trimTrailing ? CONTENT_ROW_TRIM_TRAILING : undefined;
@@ -1687,7 +1695,10 @@ export const TopicContentList = memo(function TopicContentList({
       ];
       const wrapContent = (children: ReactNode) => {
         const content = (
-          <View key={article && row?.type === 'richText' ? undefined : frameKey} style={contentContainerStyle}>
+          <View
+            key={article && row?.type === 'richText' && !panel ? undefined : frameKey}
+            style={contentContainerStyle}
+          >
             {children}
           </View>
         );
@@ -1744,7 +1755,8 @@ export const TopicContentList = memo(function TopicContentList({
         />
       );
       const needsHtmlConfig =
-        !accepted && row.type !== 'codeBlock' && row.type !== 'imageGallery' && row.type !== 'terminalReportHeader';
+        !accepted &&
+        (panel || (row.type !== 'codeBlock' && row.type !== 'imageGallery' && row.type !== 'terminalReportHeader'));
       return wrapContent(
         <TopicSplitDisclosureScope scopeKey={accepted ? 'accepted-answer' : topicListContentScope(owner)}>
           {needsHtmlConfig ? (

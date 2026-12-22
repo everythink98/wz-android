@@ -2012,6 +2012,33 @@ describe('Android direct yaohuo API', () => {
     expect(result.items[0].createdAt).toMatch(/T19:40:00.000Z$/);
   });
 
+  it('shows a modern Yaohuo reply target once and keeps floor references written by the author', () => {
+    const { items } = parseReplies(
+      `<div class="recontent"><div class="forum-container">
+        <div class="forum-post" data-floor="13">
+          <div class="post-content"><span class="replay-other">回复<a href="/bbs/book_re.aspx?id=1620046&amp;tofloor=12">12楼</a></span><span class="recolon">:</span><span class="retext">回复12楼:这是原文<img src="face/淡定.gif"></span></div>
+        </div>
+        <div class="forum-post" data-floor="12">
+          <div class="post-header"><span class="user-nick"><a href="/bbs/userinfo.aspx?touserid=101">Alice</a></span></div>
+          <div class="post-content"><span class="replay-other">回复<a href="/bbs/book_re.aspx?id=1620046&amp;tofloor=9">9楼</a></span><span class="recolon">:</span><span class="retext">只显示正文</span></div>
+        </div>
+      </div></div>`,
+      { url: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1620046&classid=177&tofloor=12' }
+    );
+    expect(items).toMatchObject([
+      { floor: 12, replyTarget: { floor: 9 } },
+      { floor: 13, replyTarget: { floor: 12, author: { name: 'Alice', id: '101' } } }
+    ]);
+    const bodies = items.map((reply) => {
+      const { rows } = requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
+        role: 'reply',
+        source: 'yaohuo'
+      });
+      return rows.map(forumContentRowPlainText).join('');
+    });
+    expect(bodies).toEqual(['只显示正文', '回复12楼:这是原文表情']);
+  });
+
   it('keeps modern reply targets and header identity separate from authored reply content', () => {
     const result = parseReplies(
       `<div class="forum-post" data-floor="99">outside reply collection</div>

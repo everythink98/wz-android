@@ -121,6 +121,7 @@ export type ForumContentAncestorFrame =
       readonly defaultTabId: string;
       readonly kind: 'terminalTab';
       readonly reportSemanticId: string;
+      readonly imagePanel?: true;
       readonly singleTerminalBlock?: true;
       readonly tabId: string;
     });
@@ -332,6 +333,17 @@ const PLANNED_ISLAND_TAGS = new Set([
 
 function planningNodeHasContent(node: PlanningNode) {
   return Boolean(nodeTagName(node)) || node.toString().trim().length > 0;
+}
+
+function keepRootContent(node: PlanningNode, index: number, siblings: readonly PlanningNode[]) {
+  // A space between inline links separates visible text, e.g. V2EX's @user and #floor.
+  return (
+    planningNodeHasContent(node) ||
+    (index > 0 &&
+      index + 1 < siblings.length &&
+      nodeTagName(siblings[index - 1]) === 'a' &&
+      nodeTagName(siblings[index + 1]) === 'a')
+  );
 }
 
 type PlanningNode = {
@@ -1493,6 +1505,7 @@ type ForumContentAncestorFrameSeed =
       readonly kind: 'terminalTab';
       readonly reportSemanticId: string;
       readonly semanticId: string;
+      readonly imagePanel?: true;
       readonly singleTerminalBlock?: true;
       readonly tabId: string;
     };
@@ -2088,6 +2101,18 @@ function semanticChildren(children: readonly PlanningNode[] | undefined, path: s
   return (children || []).map((node, index) => ({ node, path: `${path}.${index}` }));
 }
 
+function isSingleTabImage(tab: PlanningNode) {
+  let node = tab;
+  // A media count alone also matches a caption, a video, or an inline emoji.
+  while (nodeTagName(node) !== 'img') {
+    const children = node.childNodes?.filter(planningNodeHasContent);
+    if (children?.length !== 1) return false;
+    node = children[0];
+    if (!['img', 'p', 'a', 'div', 'picture', 'span'].includes(nodeTagName(node))) return false;
+  }
+  return Boolean(nodeAttribute(node, 'src')) && !isInlineForumImage(htmlElementAttributes(node));
+}
+
 function terminalReportRows(
   node: PlanningNode,
   nodePath: string,
@@ -2126,9 +2151,18 @@ function terminalReportRows(
     headerChars += chars;
   }
 
-  const bodyRows = tabEntries.flatMap((entry, index) => {
-    const tabId = tabs[index].id;
+  const pages = tabEntries.map((entry) => {
     const rows = compileSemanticEntries(semanticChildren(entry.node.childNodes, entry.path), wrappers, context);
+    const only = rows.length === 1 ? rows[0] : undefined;
+    return {
+      rows,
+      image: only?.type === 'richText' && only.networkMediaCount === 1 && isSingleTabImage(entry.node),
+      terminal: only?.type === 'codeBlock' && only.variant === 'terminal'
+    };
+  });
+  const hasImage = pages.some((page) => page.image);
+  const bodyRows = pages.flatMap(({ rows, image, terminal }, index) => {
+    const tabId = tabs[index].id;
     return prependAncestorFrame(
       rows,
       {
@@ -2136,9 +2170,8 @@ function terminalReportRows(
         kind: 'terminalTab',
         reportSemanticId,
         semanticId: tabId,
-        ...(rows.length === 1 && rows[0].type === 'codeBlock' && rows[0].variant === 'terminal'
-          ? { singleTerminalBlock: true }
-          : {}),
+        ...(image || (terminal && hasImage) ? { imagePanel: true } : {}),
+        ...(terminal ? { singleTerminalBlock: true } : {}),
         tabId
       },
       true
@@ -2464,7 +2497,7 @@ function compileContentPlan(
           quotesByNode.set(node, null);
           continue;
         }
-        const quote = discourseQuotedPostMetadataFromNode(node, source, topicId);
+        const quote = discourseQuotedPostMetadataFromNode(node, source, topicId, closestAside);
         if (quote) quotesByNode.set(node, quote);
       }
     }
@@ -2473,7 +2506,7 @@ function compileContentPlan(
     if (source === 'v2ex') markV2exReplyReferenceNodes(body, topicId);
     const resolveImageUrl = createForumImageUrlResolver();
     const previewImages = media || rebuilt ? normalizeForumContentMediaNodes(body, resolveImageUrl).previewImages : [];
-    const bounded = boundedSemanticContentNodes(body.childNodes.filter(planningNodeHasContent));
+    const bounded = boundedSemanticContentNodes(body.childNodes.filter(keepRootContent));
     if (raw && !bounded.nodes.length) throw new Error('Parser returned no renderable content.');
     // Depth planning includes the compact wrapper. Its children supply the rows and selection.
     let nodes = bounded.nodes;
@@ -2481,7 +2514,7 @@ function compileContentPlan(
     if (compact && nodes.length === 1 && nodes[0] === compact) {
       bounded.postorder.pop();
       wrappers.push({ node: compact });
-      nodes = compact.childNodes.filter(planningNodeHasContent);
+      nodes = compact.childNodes.filter(keepRootContent);
     }
     const analysis = analyzeNodes(bounded.postorder, resolveImageUrl, (node, tagName) => {
       if (marker && tagName === marker.tag) {

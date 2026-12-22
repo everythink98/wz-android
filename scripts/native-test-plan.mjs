@@ -28,6 +28,7 @@ const reactClasses = [
   'com.facebook.react.views.image.ReactImageViewEventTest',
   'com.facebook.react.views.textinput.ReactTextInputUnderlineBackgroundTest',
   'com.facebook.react.views.text.TextLayoutManagerInlineViewSizeTest',
+  'com.facebook.react.views.text.InlineEmojiLayoutTest',
   'com.facebook.react.views.text.internal.span.CustomLineHeightSpanTest'
 ];
 const screensClasses = ['FeedPopAnimationTest', 'RetainedFeedStackTest'].map(
