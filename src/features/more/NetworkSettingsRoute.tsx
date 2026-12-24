@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useFocusEffect, useIsFocused, useNavigation } from '@react-navigation/native';
-import { AppState, Keyboard, Pressable, ScrollView, SectionList, Text, View } from 'react-native';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
+import { Keyboard, Pressable, ScrollView, SectionList, Text, View } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import {
   Activity,
@@ -24,7 +24,7 @@ import {
 } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { IconButton } from '@/ui/controls/ButtonControls';
-import { AppTextInput } from '@/ui/controls/InputControls';
+import { AppSwitch, AppTextInput } from '@/ui/controls/InputControls';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { observeKeyboardTop } from '@/ui/controls/useAndroidModalKeyboard';
 import { PillRail } from '@/ui/controls/SelectionControls';
@@ -41,7 +41,6 @@ import {
   activeNetworkProxyProfile,
   networkMode,
   normalizeDohUrl,
-  readSystemNetworkLabel,
   type NetworkMode
 } from '@/platform/network/networkProxy';
 import { NetworkProxyScreen } from './components/NetworkProxyScreen';
@@ -78,6 +77,7 @@ function serviceNote(service: DohService) {
 type DohDraft = {
   selection: DohService | 'custom' | undefined;
   customUrl: string;
+  forceDoh: boolean;
 };
 
 type NetworkChange = { visit: AbortSignal } & (
@@ -198,6 +198,7 @@ function DohServiceSheet({
 }) {
   const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
   const { selection } = draft;
+  const forceHint = draft.forceDoh ? '连接 VPN 时仍使用所选服务' : 'VPN 接管阅坛时暂停，断开后自动恢复';
   const [panel, setPanel] = useState<'services' | 'address'>('services');
   const editing = selection === 'custom' && panel === 'address';
   useLayoutEffect(() => {
@@ -266,6 +267,24 @@ function DohServiceSheet({
                 onChange({ selection: 'custom' });
               }}
             />
+            <View style={styles.divider} />
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel="强制使用 DoH"
+              accessibilityHint={forceHint}
+              accessibilityState={{ checked: draft.forceDoh, disabled: busy }}
+              disabled={busy}
+              onPress={() => onChange({ forceDoh: !draft.forceDoh })}
+              style={({ pressed }) => [styles.row, styles.choice, pressed && styles.pressed]}
+            >
+              <View style={styles.rowCopy}>
+                <Text style={styles.title}>强制使用 DoH</Text>
+                <Text style={styles.description}>{forceHint}</Text>
+              </View>
+              <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                <AppSwitch value={draft.forceDoh} disabled={busy} />
+              </View>
+            </Pressable>
           </ScrollView>
         )}
         {selection === 'custom' && (
@@ -512,23 +531,6 @@ function NetworkSettingsOverview({
   openVerification?: () => void;
 }) {
   const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
-  const [systemNetwork, setSystemNetwork] = useState<string>();
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-      const update = () => {
-        void readSystemNetworkLabel().then((label) => {
-          if (active) setSystemNetwork(label);
-        });
-      };
-      update();
-      const sub = AppState.addEventListener('focus', update);
-      return () => {
-        active = false;
-        sub.remove();
-      };
-    }, [])
-  );
   const [change, latest, setChange] = useDraftState<NetworkChange | undefined>(undefined);
   const active = focused && !change?.visit.aborted ? change : undefined;
   const dohDraft = active?.draft;
@@ -544,7 +546,10 @@ function NetworkSettingsOverview({
   const dohName = savedUrl ? (presetName ?? `自定义 · ${new URL(savedUrl).host}`) : undefined;
   const busy = applying || loading;
   const failed = !applying && runtime.applyStatus === 'failed';
-  const canApplyDoh = !!endpoint && (endpoint !== savedUrl || failed);
+  const paused = !failed && selected === 'doh' && runtime.effectiveMode === 'system';
+  const forceDoh = !!shownState?.forceDoh;
+  const dohDescription = paused ? `VPN 已接管，暂停 ${dohName}` : forceDoh ? `强制使用 ${dohName}` : dohName;
+  const canApplyDoh = !!endpoint && (endpoint !== savedUrl || dohDraft?.forceDoh !== forceDoh || failed);
   const committed = useCommittedRef({ runtime, change, busy });
   const readyVisit = () => (committed.current.busy || latest.current !== change ? null : currentVisit());
   const choose = async (mode: NetworkMode, visit: AbortSignal, confirmedReset = false) => {
@@ -556,7 +561,7 @@ function NetworkSettingsOverview({
     if (mode === 'proxy' && !current.activeProfile) return openPage({ page: 'proxies', intent: 'enable' });
     setChange({ phase: 'applying', visit, draft: dohDraft });
     try {
-      if (mode === 'doh') await current.setNetworkMode(mode, endpoint);
+      if (mode === 'doh') await current.setNetworkMode(mode, endpoint, dohDraft?.forceDoh);
       else await current.setNetworkMode(mode);
       if (currentVisit() === visit) {
         if (mode === 'doh') Keyboard.dismiss();
@@ -574,7 +579,11 @@ function NetworkSettingsOverview({
       setChange({
         phase: 'choosing',
         visit,
-        draft: { selection: preset ?? (savedUrl ? 'custom' : undefined), customUrl: preset ? '' : (savedUrl ?? '') }
+        draft: {
+          selection: preset ?? (savedUrl ? 'custom' : undefined),
+          customUrl: preset ? '' : (savedUrl ?? ''),
+          forceDoh
+        }
       });
       return;
     }
@@ -587,11 +596,11 @@ function NetworkSettingsOverview({
       );
     } else void choose(mode, visit);
   };
-  const status = failed ? '连接状态待确认' : loading ? '正在读取网络设置' : systemNetwork;
+  const status = failed ? '连接状态待确认' : loading ? '正在读取网络设置' : runtime.systemNetworkLabel;
   let dohSubtitle;
   if (failed) dohSubtitle = status;
   else if (runtime.effectiveMode === 'proxy') dohSubtitle = '应用后将停用当前代理';
-  else if (savedUrl) dohSubtitle = `当前服务 · ${preset?.name ?? '自定义'}`;
+  else if (savedUrl) dohSubtitle = `${paused ? 'VPN 连接中，已暂停' : '当前服务'} · ${preset?.name ?? '自定义'}`;
   const applyError = applying ? '' : active?.phase === 'failed' ? active.message : runtime.applyError;
   const showDiagnostics = !loading && !failed;
 
@@ -604,7 +613,7 @@ function NetworkSettingsOverview({
               key={row.id}
               icon={row.icon}
               title={row.title}
-              description={row.id === 'doh' && dohName ? dohName : row.description}
+              description={row.id === 'doh' && dohDescription ? dohDescription : row.description}
               opens={row.id === 'doh' ? '选择 DoH 服务' : undefined}
               selected={!failed && selected === row.id}
               disabled={busy}
@@ -629,7 +638,7 @@ function NetworkSettingsOverview({
         <Section title="诊断">
           {focused && showDiagnostics && (
             <ConnectivityTest
-              key={profile && selected === 'proxy' ? profile.id : (savedUrl ?? selected)}
+              key={profile && selected === 'proxy' ? profile.id : paused ? 'vpn' : (savedUrl ?? selected)}
               fetcher={runtime.networkProxyFetcher}
               disabled={busy}
               canStart={() => !!readyVisit()}

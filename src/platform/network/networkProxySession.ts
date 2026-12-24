@@ -1,3 +1,4 @@
+import { AppState, DeviceEventEmitter } from 'react-native';
 import { buildProxyApplyFingerprint } from '@/domain/network/proxyScope';
 import { createListenerSet } from '@/domain/shared/listenerSet';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
@@ -19,7 +20,9 @@ import {
   networkProxyAdmission,
   networkProxySummary,
   normalizeDohUrl,
+  readSystemNetworkType,
   saveNetworkProxyState,
+  systemNetworkLabel,
   validateNetworkProxyProfile,
   type NetworkMode,
   type NetworkProxyProfile,
@@ -27,14 +30,22 @@ import {
   type ProfileEdit
 } from './networkProxy';
 
+type Confirmation = { settings: NetworkProxyState; mode: NetworkMode };
 type Connection =
-  | { kind: 'loading' | 'applying'; settled: Promise<unknown>; confirmed?: NetworkProxyState }
+  | { kind: 'loading' | 'applying'; settled: Promise<unknown>; confirmed?: Confirmation }
   | { kind: 'disabled' | 'applied'; reads: AbortController }
-  | { kind: 'failed'; cause: 'storage' | 'damaged' | 'apply'; error: string; confirmed?: NetworkProxyState };
+  | { kind: 'failed'; cause: 'storage' | 'damaged' | 'apply'; error: string; confirmed?: Confirmation };
 
 type Change =
   | ProfileEdit
-  | { kind: 'mode'; mode: NetworkMode; endpoint?: string; trace: DiagnosticTrace; reset?: Connection }
+  | {
+      kind: 'mode';
+      mode: NetworkMode;
+      endpoint?: string;
+      forceDoh: boolean;
+      trace: DiagnosticTrace;
+      reset?: Connection;
+    }
   | { kind: 'rollback'; expected: NetworkProxyState; previous: NetworkProxyState; reapply: boolean };
 
 export type NetworkReads = {
@@ -100,20 +111,25 @@ function diagnosticProxyState(state: NetworkProxyState) {
   };
 }
 
-function networkProxyApplyKey(state: NetworkProxyState) {
-  const route = activeNetworkRoute(state);
+function networkProxyApplyKey(state: NetworkProxyState, systemNetwork?: string) {
+  const route = activeNetworkRoute(state, systemNetwork);
   return route?.protocol === 'doh' ? route.endpoint : buildProxyApplyFingerprint(route);
 }
 
 // Saved profiles can change without restarting a route. Only an unsettled or failed
 // connection needs to remember the last settings the native side confirmed.
-function snapshotOf(proxyState: NetworkProxyState, connection: Connection) {
+function snapshotOf(proxyState: NetworkProxyState, connection: Connection, systemNetwork?: string) {
   const applyStatus = connection.kind;
   const applyError = connection.kind === 'failed' ? connection.error : '';
-  const confirmedState = 'reads' in connection ? proxyState : connection.confirmed;
-  const effectiveMode = confirmedState && networkMode(confirmedState);
-  const admission = networkProxyAdmission(proxyState, applyStatus, applyError);
+  const mode = networkMode(proxyState, systemNetwork);
+  const confirmed = 'reads' in connection ? { settings: proxyState, mode } : connection.confirmed;
+  const confirmedState = confirmed?.settings;
+  const effectiveMode = confirmed?.mode;
+  const admission = networkProxyAdmission(proxyState, applyStatus, applyError, systemNetwork);
   return {
+    systemNetwork,
+    mode,
+    confirmed,
     connection,
     admission,
     view: {
@@ -122,6 +138,7 @@ function snapshotOf(proxyState: NetworkProxyState, connection: Connection) {
       applyError,
       confirmedState,
       effectiveMode,
+      systemNetworkLabel: systemNetworkLabel(systemNetwork),
       loaded: applyStatus !== 'loading',
       activeProfile: activeNetworkProxyProfile(proxyState),
       summary: networkProxySummary(confirmedState ?? proxyState, applyError, effectiveMode),
@@ -137,9 +154,10 @@ function nextSettings(current: NetworkProxyState, change: Change) {
   const { mode } = change;
   if (mode === 'proxy' && !activeNetworkProxyProfile(current)) throw new Error('请先选择一个代理。');
   const dohUrl = mode === 'doh' ? normalizeDohUrl(change.endpoint) : undefined;
-  return networkMode(current) === mode && current.dohUrl === dohUrl
+  const forceDoh = mode === 'doh' && change.forceDoh;
+  return networkMode(current) === mode && current.dohUrl === dohUrl && !!current.forceDoh === forceDoh
     ? current
-    : { ...current, enabled: mode === 'proxy', dohUrl };
+    : { ...current, enabled: mode === 'proxy', dohUrl, forceDoh: forceDoh || undefined };
 }
 
 export function createNetworkProxySession(notify: (message: string) => void) {
@@ -156,17 +174,26 @@ export function createNetworkProxySession(notify: (message: string) => void) {
     return owner;
   }
 
-  function publish(settings: NetworkProxyState, connection: Connection = snapshot.connection) {
+  function publish(
+    settings: NetworkProxyState,
+    connection: Connection = snapshot.connection,
+    systemNetwork = snapshot.systemNetwork
+  ) {
     const previous = snapshot.connection;
-    snapshot = snapshotOf(settings, connection);
+    snapshot = snapshotOf(settings, connection, systemNetwork);
     if (previous !== connection && 'reads' in previous) previous.reads.abort();
     listeners.notify();
   }
 
-  function apply(active: ProxyOwner, settings: NetworkProxyState, parentTrace?: DiagnosticTrace) {
-    const route = activeNetworkRoute(settings);
+  function apply(
+    active: ProxyOwner,
+    settings: NetworkProxyState,
+    parentTrace?: DiagnosticTrace,
+    systemNetwork = snapshot.systemNetwork
+  ) {
+    const route = activeNetworkRoute(settings, systemNetwork);
     const trace = parentTrace ?? beginDiagnosticTrace('proxy', 'apply', diagnosticProxyState(settings));
-    const confirmed = snapshot.view.confirmedState;
+    const { confirmed } = snapshot;
     const isCurrent = () => !active.signal.aborted && snapshot.connection === operation;
     markDiagnosticStage(trace, 'apply', { channel: 'native', state: 'start' });
     const task = applyForegroundNetworkProxy(route, active.assertActive)
@@ -186,8 +213,21 @@ export function createNetworkProxySession(notify: (message: string) => void) {
         throw error;
       });
     const operation: Connection = { kind: 'applying', settled: task.catch(() => undefined), confirmed };
-    publish(settings, operation);
+    publish(settings, operation, systemNetwork);
     return task;
+  }
+
+  function updateSystemNetwork(active: ProxyOwner, type?: string) {
+    if (active.signal.aborted || !type || type === snapshot.systemNetwork) return;
+    const { proxyState } = snapshot.view;
+    if (snapshot.mode === networkMode(proxyState, type) || snapshot.connection.kind === 'loading') {
+      publish(proxyState, snapshot.connection, type);
+      return;
+    }
+    // Route changes share the same admission gate and cancellation as an explicit mode change.
+    void apply(active, proxyState, undefined, type).catch((error) => {
+      if (!active.signal.aborted && snapshot.connection.kind === 'failed') notify(errorMessage(error));
+    });
   }
 
   async function restore(active: ProxyOwner, read: Promise<NetworkProxyState>) {
@@ -208,7 +248,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
         kind: 'failed',
         cause: damaged ? 'damaged' : 'storage',
         error: message,
-        confirmed: snapshot.view.confirmedState
+        confirmed: snapshot.confirmed
       });
       notify(message);
       markDiagnosticStage(trace, 'persist', { store: 'secure-store', state: 'failure' });
@@ -230,7 +270,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       publish(snapshot.view.proxyState, {
         kind: 'loading',
         settled: owner.loaded,
-        confirmed: snapshot.view.confirmedState
+        confirmed: snapshot.confirmed
       });
     }
     // Effect replay adopts the in-flight read and its original deadline.
@@ -238,10 +278,27 @@ export function createNetworkProxySession(notify: (message: string) => void) {
     bootstrapRead ??= readPersistedProxyState().finally(() => {
       bootstrapRead = undefined;
     });
-    void restore(active, bootstrapRead).finally(active.finishStartup);
+    // A default-network event invalidates the previous read, including the cold-start read.
+    const initialNetwork = Promise.withResolvers<void>();
+    let latest: ReturnType<typeof readSystemNetworkType>;
+    const refresh = async () => {
+      const check = readSystemNetworkType();
+      latest = check;
+      const type = await check;
+      if (latest !== check) return;
+      updateSystemNetwork(active, type);
+      initialNetwork.resolve();
+    };
+    const network = DeviceEventEmitter.addListener('forumDefaultNetworkChanged', refresh);
+    const focus = AppState.addEventListener('focus', refresh);
+    void refresh();
+    const initial = Promise.all([bootstrapRead, initialNetwork.promise]).then(([settings]) => settings);
+    void restore(active, initial).finally(active.finishStartup);
     const unregister = registerAppNetworkProxy(ensureNetworkProxyReady);
     return () => {
       active.retire();
+      network.remove();
+      focus.remove();
       if ('reads' in snapshot.connection) snapshot.connection.reads.abort();
       unregister();
     };
@@ -292,7 +349,13 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       if (active.signal.aborted) return null;
 
       const reapply = change.kind !== 'rollback' || change.reapply;
-      if (!reapply || (!unreadable && !retry && networkProxyApplyKey(base) === networkProxyApplyKey(saved))) {
+      const { systemNetwork } = snapshot;
+      if (
+        !reapply ||
+        (!unreadable &&
+          !retry &&
+          networkProxyApplyKey(base, systemNetwork) === networkProxyApplyKey(saved, systemNetwork))
+      ) {
         publish(saved);
         return null;
       }
@@ -310,14 +373,14 @@ export function createNetworkProxySession(notify: (message: string) => void) {
     });
   }
 
-  function setNetworkMode(mode: NetworkMode, endpoint?: string) {
+  function setNetworkMode(mode: NetworkMode, endpoint?: string, forceDoh = false) {
     const active = currentOwner();
     const reset = mode === 'system' ? snapshot.connection : undefined;
     return modes.run(null, async () => {
       active.assertActive();
       const trace = beginDiagnosticTrace('proxy', 'set-mode', { isEnabled: mode !== 'system' });
       try {
-        const operation = await commit(active, { kind: 'mode', mode, endpoint, trace, reset });
+        const operation = await commit(active, { kind: 'mode', mode, endpoint, forceDoh, trace, reset });
         if (!operation) return finishDiagnosticTrace(trace, 'noop');
         const status = await operation.applied.catch(async (error) => {
           if (operation.rollback && !active.signal.aborted) {
@@ -380,7 +443,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       return snapshot.connection.reads.signal;
     },
     // Under DoH only an actual response can authorize browser fallback.
-    allowWebViewFallback: (_url, trigger) => trigger === 'response' || networkMode(snapshot.view.proxyState) !== 'doh'
+    allowWebViewFallback: (_url, trigger) => trigger === 'response' || snapshot.mode !== 'doh'
   };
 
   return {
@@ -392,7 +455,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       ensureNetworkProxyReady,
       networkReads,
       readCurrentNetworkProxyStatus: (): CurrentNetworkProxyStatus => ({
-        mode: networkMode(snapshot.view.proxyState),
+        mode: snapshot.mode,
         applyKind: snapshot.connection.kind,
         blockMessage: snapshot.admission.message
       }),

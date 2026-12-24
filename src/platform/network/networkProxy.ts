@@ -4,6 +4,7 @@ import type { Source } from '@/domain/forum/sourceCatalog';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { getReadNetworkRuntimeSnapshot, publishReadNetworkRuntimeRotation } from './readNetworkRuntime';
+import { withAbortableTimeout } from './request';
 
 export const NETWORK_PROXY_STORAGE_KEY = 'network-proxy-settings';
 export const MAX_NETWORK_PROXY_PROFILES = 10;
@@ -38,6 +39,7 @@ export type NetworkProxyState = {
   activeId: string | null;
   profiles: NetworkProxyProfile[];
   dohUrl?: string;
+  forceDoh?: boolean;
 };
 
 export type NetworkMode = 'system' | 'proxy' | 'doh';
@@ -181,8 +183,11 @@ export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
   const activeId = cleanText(input.activeId);
   const hasActive = activeId && profiles.some((profile) => profile.id === activeId);
   if (input.enabled && input.dohUrl !== undefined) throw new InvalidSavedNetworkProxyStateError();
+  if (input.forceDoh !== undefined && (typeof input.forceDoh !== 'boolean' || input.dohUrl === undefined))
+    throw new InvalidSavedNetworkProxyStateError();
   return {
     ...(input.dohUrl !== undefined ? { dohUrl: normalizeDohUrl(input.dohUrl) } : {}),
+    ...(input.forceDoh ? { forceDoh: true } : {}),
     enabled: Boolean(input.enabled && hasActive),
     activeId: hasActive ? activeId : null,
     profiles
@@ -260,12 +265,13 @@ export function activeNetworkProxyProfile(state: NetworkProxyState) {
   return state.activeId ? state.profiles.find((profile) => profile.id === state.activeId) || null : null;
 }
 
-export function networkMode(state: NetworkProxyState): NetworkMode {
-  return state.enabled ? 'proxy' : state.dohUrl ? 'doh' : 'system';
+export function networkMode(state: NetworkProxyState, systemNetwork?: string): NetworkMode {
+  if (state.enabled) return 'proxy';
+  return state.dohUrl && (systemNetwork !== 'vpn' || state.forceDoh) ? 'doh' : 'system';
 }
 
-export function activeNetworkRoute(state: NetworkProxyState): NetworkRoute | null {
-  if (state.dohUrl && !state.enabled) return { protocol: 'doh', endpoint: state.dohUrl };
+export function activeNetworkRoute(state: NetworkProxyState, systemNetwork?: string): NetworkRoute | null {
+  if (state.dohUrl && networkMode(state, systemNetwork) === 'doh') return { protocol: 'doh', endpoint: state.dohUrl };
   return state.enabled ? activeNetworkProxyProfile(state) : null;
 }
 
@@ -320,7 +326,8 @@ export function networkProxySummary(state: NetworkProxyState, applyError = '', c
     if (confirmedMode === 'proxy') return '代理异常 · 上次使用应用代理';
     return networkMode(state) === 'doh' ? 'DoH + ECH 异常' : '代理异常';
   }
-  if (confirmedMode === 'system') return '跟随系统';
+  if (confirmedMode === 'system') return state.dohUrl ? 'VPN · DoH 已暂停' : '跟随系统';
+  if (state.forceDoh) return '强制 DoH + ECH';
   if (networkMode(state) === 'doh') return 'DoH + ECH';
   if (!state.enabled || !active) {
     return '未启用';
@@ -334,7 +341,8 @@ type NetworkProxyAdmission =
 export function networkProxyAdmission(
   state: NetworkProxyState,
   status: NetworkProxyApplyStatus,
-  error = ''
+  error = '',
+  systemNetwork?: string
 ): NetworkProxyAdmission {
   switch (status) {
     case 'loading':
@@ -348,7 +356,7 @@ export function networkProxyAdmission(
       if (state.enabled && !activeNetworkProxyProfile(state)) {
         return { reason: 'missing_credential', message: '代理未选择。' };
       }
-      if ((networkMode(state) !== 'system') !== (status === 'applied'))
+      if ((networkMode(state, systemNetwork) !== 'system') !== (status === 'applied'))
         return { reason: 'not_ready', message: '网络设置未生效。' };
       return { reason: null, message: '' };
   }
@@ -367,9 +375,14 @@ const systemNetworkLabels = new Map<string, string>([
   ['unknown', '暂时无法识别']
 ]);
 
-export async function readSystemNetworkLabel(module = networkProxyNativeModule()) {
-  const value = await module?.getSystemNetworkType?.().catch(() => undefined);
-  return typeof value === 'string' ? systemNetworkLabels.get(value) : undefined;
+export async function readSystemNetworkType(module = networkProxyNativeModule()) {
+  if (!module?.getSystemNetworkType) return undefined;
+  const value = await withAbortableTimeout(module.getSystemNetworkType(), { timeoutMs: 3_000 }).catch(() => undefined);
+  return typeof value === 'string' ? value : undefined;
+}
+
+export function systemNetworkLabel(type?: string) {
+  return type && systemNetworkLabels.get(type);
 }
 
 export class InvalidSavedNetworkProxyStateError extends Error {

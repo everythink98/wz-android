@@ -87,6 +87,19 @@ describe('network proxy settings', () => {
     }
   });
 
+  it('defaults legacy DoH settings to VPN priority and round-trips the forced option', async () => {
+    const state = { ...createEmptyNetworkProxyState(), dohUrl: 'https://resolver.example/dns-query' };
+    const forced = { ...state, forceDoh: true };
+    expect(activeNetworkRoute(normalizeNetworkProxyState(state), 'vpn')).toBeNull();
+    expect(await saveNetworkProxyState(forced)).toEqual(forced);
+    vi.mocked(SecureStore.getItemAsync).mockResolvedValue(vi.mocked(SecureStore.setItemAsync).mock.calls[0][1]);
+    expect(activeNetworkRoute(await loadNetworkProxyState(), 'vpn')).toEqual({
+      protocol: 'doh',
+      endpoint: state.dohUrl
+    });
+    expect(() => normalizeNetworkProxyState({ ...state, forceDoh: 'false' })).toThrow();
+  });
+
   it('validates HTTP and SOCKS5 proxy profiles with optional credentials', () => {
     expect(
       validateNetworkProxyProfile({

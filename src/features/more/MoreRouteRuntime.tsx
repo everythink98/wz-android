@@ -24,6 +24,7 @@ export type MoreRouteRuntimeValue = {
     | 'canResetDamagedConfiguration'
     | 'confirmedState'
     | 'effectiveMode'
+    | 'systemNetworkLabel'
     | 'deleteProxyProfile'
     | 'proxyState'
     | 'selectProxyProfile'

@@ -3,6 +3,7 @@ package com.wz.reader
 import android.os.Handler
 import android.os.Looper
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.content.Context
 import android.webkit.WebSettings
@@ -331,8 +332,22 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
   private val connectivity = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+  // Invalidate only. The bridge reads the app's current default outside the callback,
+  // so a late loss of the old network cannot override its replacement.
+  private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+    private fun changed() {
+      if (!invalidated && reactContext.hasActiveReactInstance())
+        reactContext.emitDeviceEvent("forumDefaultNetworkChanged", null)
+    }
+
+    override fun onAvailable(network: Network) = changed()
+    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = changed()
+    override fun onLost(network: Network) = changed()
+  }
 
   init {
+    // Startup and foreground reads still work if Android refuses another callback.
+    runCatching { connectivity.registerDefaultNetworkCallback(defaultNetworkCallback) }
     proxyServers.register(owner)
     LinuxDoCookieResponses.loginDeletionListener.set(loginDeletionListener)
     NetworkProxyRuntime.imageDimensionListener.set(imageDimensionListener)
@@ -680,6 +695,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
 
   override fun invalidate() {
     invalidated = true
+    runCatching { connectivity.unregisterNetworkCallback(defaultNetworkCallback) }
     LinuxDoCookieResponses.loginDeletionListener.compareAndSet(loginDeletionListener, null)
     NetworkProxyRuntime.imageDimensionListener.compareAndSet(imageDimensionListener, null)
     workers.shutdownNow().filterIsInstance<WorkerTask>().forEach { it.reject() }

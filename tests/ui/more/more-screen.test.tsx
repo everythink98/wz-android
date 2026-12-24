@@ -839,6 +839,7 @@ function createMoreRouteRuntime(overrides: MoreRouteRuntimeOverrides = {}): More
       canResetDamagedConfiguration: false,
       confirmedState: undefined,
       effectiveMode: 'system',
+      systemNetworkLabel: undefined,
       proxyState: networkProxy.createEmptyNetworkProxyState(),
       summary: props.utilities.proxy.summary,
       deleteProxyProfile: jest.fn(async () => undefined),
@@ -1305,8 +1306,25 @@ describe('network settings transitions', () => {
     expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
     await fireEvent.press(view.getByText('应用'));
     expect(runtime.proxy.setNetworkMode).toHaveBeenCalledTimes(1);
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', endpoint);
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', endpoint, false);
     expect(view.queryByText('选择 DoH 服务')).toBeNull();
+  });
+
+  it('shows DoH paused under VPN and only forces the same service after confirmation', async () => {
+    const endpoint = 'https://resolver.example/dns-query';
+    const runtime = savedDoh(endpoint, { effectiveMode: 'system', applyStatus: 'disabled' });
+    const view = await renderNetworkSettings(runtime);
+    const open = () => fireEvent.press(view.getByRole('radio', { name: /DoH.*VPN.*暂停/, checked: true }));
+    await open();
+    const toggle = () => view.getByRole('switch', { name: '强制使用 DoH', checked: false });
+    expect(view.getByText('应用')).toBeDisabled();
+    await fireEvent.press(toggle());
+    await fireEvent.press(view.getByText('取消'));
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await open();
+    await fireEvent.press(toggle());
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', endpoint, true);
   });
 
   it('reopens the active DoH preset without switching when a different service is cancelled', async () => {
@@ -1402,7 +1420,7 @@ describe('network settings transitions', () => {
       await showAndroidKeyboard(357);
       await fireEvent.changeText(input, endpoint);
       await fireEvent.press(view.getByText('应用'));
-      expect(setNetworkMode).toHaveBeenCalledWith('doh', endpoint);
+      expect(setNetworkMode).toHaveBeenCalledWith('doh', endpoint, false);
     } finally {
       await hideAndroidKeyboard();
     }
@@ -1418,8 +1436,10 @@ describe('network settings transitions', () => {
   it('keeps diagnostics in place and the confirmed mode highlighted while switching back to system', async () => {
     const pending = Promise.withResolvers<void>();
     onCleanup(() => pending.resolve());
-    jest.spyOn(networkProxy, 'readSystemNetworkLabel').mockResolvedValue('Wi-Fi');
-    const runtime = savedDoh('https://resolver.example/dns-query', { setNetworkMode: jest.fn(() => pending.promise) });
+    const runtime = savedDoh('https://resolver.example/dns-query', {
+      systemNetworkLabel: 'Wi-Fi',
+      setNetworkMode: jest.fn(() => pending.promise)
+    });
     const view = await renderNetworkSettings(runtime);
     const connection = await view.findByText('Wi-Fi');
     const test = view.getByRole('button', { name: '测试当前网络' });
@@ -1465,7 +1485,7 @@ describe('network settings transitions', () => {
     expect(view.queryByRole('alert')).toBeNull();
     expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
     await fireEvent.press(view.getByText('应用'));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.example/dns-query');
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.example/dns-query', false);
   });
 
   it('explains that applying DoH will disable the proxy and leaves it active on dismiss', async () => {
@@ -1503,7 +1523,7 @@ describe('network settings transitions', () => {
     expect(view.queryByText(/无法应用该服务/)).toBeNull();
     await fireEvent.press(view.getByText('应用'));
     expect(setNetworkMode).toHaveBeenCalledTimes(2);
-    expect(setNetworkMode).toHaveBeenLastCalledWith('doh', 'https://cf-doh.yormb.cn/google/dns-query');
+    expect(setNetworkMode).toHaveBeenLastCalledWith('doh', 'https://cf-doh.yormb.cn/google/dns-query', false);
     expect(view.queryByText('选择 DoH 服务')).toBeNull();
   });
 
@@ -1519,7 +1539,7 @@ describe('network settings transitions', () => {
     expect(sheet.getByText('连接状态待确认')).toBeTruthy();
     expect(sheet.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
     await fireEvent.press(sheet.getByText('应用'));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', dohUrl);
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', dohUrl, false);
   });
 
   it('accepts one confirmation per visit and keeps the attempted route error visible', async () => {
@@ -1569,7 +1589,7 @@ describe('network settings transitions', () => {
     });
     expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '应用' }));
-    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://next.example/dns-query');
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://next.example/dns-query', false);
   });
 
   it('ignores a queued confirmation from a dismissed DoH picker on the same screen', async () => {

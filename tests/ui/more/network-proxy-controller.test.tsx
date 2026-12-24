@@ -38,7 +38,7 @@ import { getLinuxDoCurrentUserIdentity } from '@/sources/linuxdo/account';
 import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
 import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import { AppState } from 'react-native';
+import { AppState, DeviceEventEmitter } from 'react-native';
 import { linuxDoNotificationAdapter } from '@/sources/discourseNotifications';
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import {
@@ -52,6 +52,7 @@ import { privateConversationMessage } from '../../helpers/notificationFixtures';
 const mockLoadNetworkProxyState = jest.fn<() => Promise<NetworkProxyState>>();
 const mockSaveNetworkProxyState = jest.fn<(state: NetworkProxyState) => Promise<NetworkProxyState>>();
 const mockApplyNetworkProxy = jest.fn<(profile: NetworkRoute | null) => Promise<unknown>>();
+const mockSystemNetwork = jest.fn<() => Promise<string>>();
 
 jest.mock('expo-task-manager', () => ({ isTaskDefined: () => false, defineTask: jest.fn() }));
 jest.mock('expo-background-task', () => ({ BackgroundTaskResult: { Failed: 'failed', Success: 'success' } }));
@@ -59,6 +60,7 @@ jest.mock('@/platform/storage/readerDataStore', () => ({ withReaderSettings: jes
 jest.mock('@/platform/network/networkProxy', () => ({
   ...jest.requireActual<typeof import('@/platform/network/networkProxy')>('@/platform/network/networkProxy'),
   applyNetworkProxy: (profile: NetworkRoute | null) => mockApplyNetworkProxy(profile),
+  readSystemNetworkType: () => mockSystemNetwork(),
   loadNetworkProxyState: () => mockLoadNetworkProxyState(),
   saveNetworkProxyState: (state: NetworkProxyState) => mockSaveNetworkProxyState(state)
 }));
@@ -116,6 +118,12 @@ function resetProxyMocks() {
   mockLoadNetworkProxyState.mockResolvedValue(EMPTY_PROXY_STATE);
   mockSaveNetworkProxyState.mockImplementation(async (state) => state);
   mockApplyNetworkProxy.mockResolvedValue({ ok: true });
+  mockSystemNetwork.mockReset().mockResolvedValue('wifi');
+}
+
+async function changeSystemNetwork(type: string) {
+  mockSystemNetwork.mockResolvedValue(type);
+  await act(async () => DeviceEventEmitter.emit('forumDefaultNetworkChanged'));
 }
 
 function renderProxyRuntime(options: ProxyRuntimeOptions = {}) {
@@ -353,6 +361,121 @@ describe('network proxy controller', () => {
   });
 
   beforeEach(resetProxyMocks);
+
+  it('suspends DoH under VPN at startup and resumes the saved endpoint without overwriting it', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockSystemNetwork.mockResolvedValue('vpn');
+    const hook = await renderProxyRuntimeUntil('disabled');
+    const { networkReads, readCurrentNetworkProxyStatus } = hook.result.current;
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[null]]);
+    expect(hook.result.current.proxyState).toEqual(DOH_STATE);
+    expect(hook.result.current.summary).toContain('VPN');
+    expect(readCurrentNetworkProxyStatus()).toEqual({ mode: 'system', applyKind: 'disabled', blockMessage: '' });
+    expect(networkReads.allowWebViewFallback(dohUrl, 'transport')).toBe(true);
+    const viaVpn = await networkReads.signal();
+    await changeSystemNetwork('vpn');
+    expect(viaVpn.aborted).toBe(false);
+    await changeSystemNetwork('wifi');
+    expect(viaVpn.aborted).toBe(true);
+    expect(readCurrentNetworkProxyStatus()).toEqual({ mode: 'doh', applyKind: 'applied', blockMessage: '' });
+    expect(networkReads.allowWebViewFallback(dohUrl, 'transport')).toBe(false);
+    const encrypted = await networkReads.signal();
+    await changeSystemNetwork('vpn');
+    expect(encrypted.aborted).toBe(true);
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[null], [{ protocol: 'doh', endpoint: dohUrl }], [null]]);
+    expect(mockSaveNetworkProxyState).not.toHaveBeenCalled();
+  });
+
+  it('honors a forced resolver under VPN, then restores the latest selection when the VPN disconnects', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockSystemNetwork.mockResolvedValue('vpn');
+    const hook = await renderProxyRuntimeUntil('disabled');
+    const { setNetworkMode } = hook.result.current;
+    await actAndWait(() => setNetworkMode('doh', dohUrl, true));
+    expect(mockSaveNetworkProxyState).toHaveBeenLastCalledWith({ ...DOH_STATE, forceDoh: true });
+    expect(hook.result.current.effectiveMode).toBe('doh');
+    await changeSystemNetwork('wifi');
+    await changeSystemNetwork('vpn');
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(2);
+    await actAndWait(() => setNetworkMode('doh', dohUrl, false));
+    expect(mockApplyNetworkProxy).toHaveBeenLastCalledWith(null);
+    const next = 'https://next.example/';
+    await actAndWait(() => setNetworkMode('doh', next));
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(3);
+    await changeSystemNetwork('cellular');
+    expect(mockApplyNetworkProxy).toHaveBeenLastCalledWith({ protocol: 'doh', endpoint: next });
+    await actAndWait(() => setNetworkMode('system'));
+    await changeSystemNetwork('vpn');
+    await changeSystemNetwork('wifi');
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(5);
+    expect(hook.result.current.proxyState.dohUrl).toBeUndefined();
+  });
+
+  it('starts on the latest VPN observation even when the first network read is still pending', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    const old = deferred<string>();
+    mockSystemNetwork.mockReturnValueOnce(old.promise);
+    const hook = await renderProxyRuntime();
+    try {
+      await changeSystemNetwork('vpn');
+      expect(hook.result.current.applyStatus).toBe('disabled');
+      expect(mockApplyNetworkProxy.mock.calls).toEqual([[null]]);
+    } finally {
+      await act(async () => old.resolve('wifi'));
+    }
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[null]]);
+    expect(hook.result.current.effectiveMode).toBe('system');
+  });
+
+  it('blocks after failed DoH restoration and can retry without discarding the VPN preference', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockSystemNetwork.mockResolvedValue('vpn');
+    const hook = await renderProxyRuntimeUntil('disabled');
+    mockApplyNetworkProxy.mockRejectedValueOnce(new Error('restore failed'));
+    await changeSystemNetwork('wifi');
+    await expect(hook.result.current.ensureNetworkProxyReady()).rejects.toThrow('restore failed');
+    expect(hook.result.current.effectiveMode).toBe('system');
+    expect(hook.result.current.proxyState).toEqual(DOH_STATE);
+    await actAndWait(() => hook.result.current.setNetworkMode('doh', dohUrl));
+    expect(hook.result.current.effectiveMode).toBe('doh');
+    expect(mockSaveNetworkProxyState).not.toHaveBeenCalled();
+  });
+
+  it('keeps requests blocked while a superseded VPN switch finishes and ignores stale network reads', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    const hook = await renderProxyRuntimeUntil('applied');
+    const stale = deferred<string>();
+    mockSystemNetwork.mockReturnValueOnce(stale.promise);
+    await changeSystemNetwork('wifi');
+    const pending = deferred<void>();
+    mockApplyNetworkProxy.mockReturnValueOnce(pending.promise);
+    await changeSystemNetwork('vpn');
+    expect(hook.result.current.applyStatus).toBe('applying');
+    await changeSystemNetwork('wifi');
+    await act(async () => stale.resolve('vpn'));
+    expect(hook.result.current.readCurrentNetworkProxyStatus().blockMessage).toBeTruthy();
+    await act(async () => pending.resolve());
+    expect(mockApplyNetworkProxy.mock.calls.map(([route]) => route?.protocol)).toEqual(['doh', undefined, 'doh']);
+    expect(hook.result.current.effectiveMode).toBe('doh');
+    expect(hook.result.current.applyStatus).toBe('applied');
+  });
+
+  it('keeps an explicit app proxy in place when VPN connectivity changes', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA));
+    const hook = await renderProxyRuntimeUntil('applied');
+    await changeSystemNetwork('vpn');
+    await changeSystemNetwork('wifi');
+    expect(hook.result.current.effectiveMode).toBe('proxy');
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA]]);
+  });
+
+  it('uses VPN priority and the saved force option for background notification requests', async () => {
+    mockSystemNetwork.mockResolvedValue('vpn');
+    mockLoadNetworkProxyState.mockResolvedValueOnce(DOH_STATE).mockResolvedValueOnce({ ...DOH_STATE, forceDoh: true });
+    await expect(restoreProxyFromNotificationTask()).resolves.toBe('success');
+    await expect(restoreProxyFromNotificationTask()).resolves.toBe('success');
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[null], [{ protocol: 'doh', endpoint: dohUrl }]]);
+  });
 
   it.each([
     ['nodeseek', 'round trip'],
