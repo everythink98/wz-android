@@ -200,6 +200,11 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       // Native callbacks may reenter; hold the slot until the old renderer has stopped.
       const settling: QueueSlot<T> = { phase: 'settling' };
       slot = settling;
+      const release = () => {
+        if (slot !== settling) return;
+        slot = { phase: 'idle' };
+        startNext();
+      };
       cleanup(entry);
       try {
         if (wasActive && !skipStopLoading) stopLoading();
@@ -210,10 +215,10 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
           try {
             settle();
           } finally {
-            if (slot === settling) {
-              slot = { phase: 'idle' };
-              startNext();
-            }
+            // A shared abort reaches sibling requests one listener at a time.
+            // Keep the slot until their individual signals have been notified.
+            if (entry.request.abortSignal?.aborted) queueMicrotask(release);
+            else release();
           }
         }
       }

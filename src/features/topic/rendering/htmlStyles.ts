@@ -1,8 +1,10 @@
+import type { HtmlRenderersProps } from './types';
 import { wrappedRow } from '@/ui/theme/layout';
 import { StyleSheet } from 'react-native';
 import {
   createReaderFontSizer,
   fontFamilyValue,
+  lineHeightMultiplier,
   readerLinkColor,
   type ReaderTheme,
   type ReadingTypography
@@ -44,4 +46,22 @@ export function createHtmlRendererStyles(settings: ReadingTypography, theme: Rea
     inlineForumImageText: text(theme.ink, 16, 20),
     inlineForumImage: { width: scale(104), height: scale(82), marginHorizontal: 2, resizeMode: 'contain' }
   });
+}
+
+export function topicBodyRendererProps(
+  settings: ReadingTypography,
+  ink: string,
+  onPress: NonNullable<HtmlRenderersProps['a']>['onPress']
+): HtmlRenderersProps {
+  const marker = {
+    enableDynamicMarkerBoxWidth: true,
+    markerBoxStyle: { paddingRight: Math.round(6 * settings.fontScale) },
+    markerTextStyle: {
+      color: ink,
+      fontFamily: fontFamilyValue(settings.fontFamily),
+      fontSize: Math.round(16 * settings.fontScale),
+      lineHeight: Math.round(16 * settings.fontScale * lineHeightMultiplier(settings.lineHeight))
+    }
+  };
+  return { a: { onPress }, img: { enableExperimentalPercentWidth: true }, ol: marker, ul: marker };
 }

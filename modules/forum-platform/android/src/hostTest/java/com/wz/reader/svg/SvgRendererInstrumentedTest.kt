@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.util.Base64
 import android.view.View
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.bumptech.glide.Glide
 import com.caverock.androidsvg.SVG
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyMap
@@ -231,6 +233,27 @@ class SvgRendererInstrumentedTest {
       cache.listFiles().orEmpty().forEach { check(it.delete()) }
       check(!cache.exists() || cache.delete())
       check(root.delete())
+    }
+  }
+
+  @Test
+  fun anonymousGlideSvgLoadProducesTargetPixelsWithoutViewOptions() {
+    val svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 300">
+      <path d="M0 0H300V300H0Z" fill="red"/>
+    </svg>""".toByteArray()
+    val requests = Glide.with(instrumentation.targetContext)
+    // Neither a file extension nor the Expo view's props participate in this load.
+    val target = requests.asDrawable().load(svg).submit(120, 120)
+    try {
+      val drawable = target.get(10, TimeUnit.SECONDS)
+      assertTrue("Glide handed vector commands to the view", drawable is BitmapDrawable)
+      val bitmap = (drawable as BitmapDrawable).bitmap
+      assertEquals(120, bitmap.width)
+      assertEquals(60, bitmap.height)
+      assertEquals(Color.RED, bitmap.getPixel(30, 30))
+      assertEquals(Color.TRANSPARENT, bitmap.getPixel(90, 30))
+    } finally {
+      requests.clear(target)
     }
   }
 

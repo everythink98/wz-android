@@ -30,14 +30,9 @@ export function nodeSeekAfterCheck(status: IdentityResult, read: ReadRecovery | 
 
 // A Linux.do session can have several independent targets. Public pages can continue without a login,
 // but account-scoped reads and the separately authorized reading record cannot.
-export function linuxDoReadDecision(
-  read: LinuxDoVerificationRecovery,
-  anonymousOnly: boolean,
-  sameAccount: boolean,
-  isActive: (read: LinuxDoVerificationRecovery) => boolean
-) {
+export function linuxDoReadDecision(read: LinuxDoVerificationRecovery, anonymousOnly: boolean, sameAccount: boolean) {
   if (anonymousOnly && ('kind' in read || !canResumePublicRead('linuxdo', read.plans))) return 'login-required';
-  if (!sameAccount || !isActive(read) || ('kind' in read && read.isExpired?.())) return 'stale';
+  if (!sameAccount || !read.isCurrent() || ('kind' in read && read.isExpired?.())) return 'stale';
   return 'resume';
 }
 

@@ -115,6 +115,7 @@ type RecoveryTarget = {
 export type LinuxDoRecoveryPanel = {
   phase: 'idle' | 'web' | 'checking' | 'result';
   dedicated: boolean;
+  openingGeneration?: number;
   routeKey?: string;
   results: { kind: 'page' | 'reading'; outcome: RecoveryTarget['outcome']; error?: string }[];
 };
@@ -127,15 +128,21 @@ export type LinuxDoForumDocumentEvent = 'navigation' | 'challenge-return';
 type RecoverySession = {
   scope: LinuxDoRecoveryScope;
   phase: Exclude<LinuxDoRecoveryPanel['phase'], 'idle'>;
-  dedicated: boolean;
   routeKey?: string;
   targets: RecoveryTarget[];
   lastCheckTraceId?: string;
 };
 
-function interruptedRecoveryClose(session: RecoverySession) {
+// A read attached to an existing panel keeps that panel's document and account handoff.
+type PanelOpening =
+  { purpose: 'login' | 'website'; recovery?: RecoverySession } | { purpose: 'recovery'; recovery: RecoverySession };
+
+type LinuxDoPanel =
+  { purpose: 'closed'; openingGeneration?: never; recovery?: never } | (PanelOpening & { openingGeneration: number });
+
+function interruptedRecoveryClose(panel: LinuxDoPanel) {
   return {
-    reason: session.dedicated ? 'authoritative-recovery' : 'initialization-incomplete'
+    reason: panel.purpose === 'recovery' ? 'authoritative-recovery' : 'initialization-incomplete'
   } as const;
 }
 
@@ -232,7 +239,7 @@ export function useVerificationController({
   const linuxDoVerificationTraceRef = useRef<DiagnosticTrace | null>(null);
   const getLinuxDoSurfaceGenerationRef = useCommittedRef(getLinuxDoSurfaceGeneration);
   const linuxDoVerificationGenerationRef = useRef(0);
-  const standaloneVerification = useRef(false);
+  const panel = useRef<LinuxDoPanel>({ purpose: 'closed' });
   const linuxDoEgressSequenceRef = useRef(0);
   const postChallengeWaitTokenRef = useRef(0);
   const linuxDoDocumentRef = useRef<LinuxDoDocumentState>(null);
@@ -245,11 +252,10 @@ export function useVerificationController({
   }));
   const linuxDoInitializationConfirmedRef = useRef(false);
   const linuxDoTerminalWebViewSessionRef = useRef<number | null>(null);
-  const recoverySessionRef = useRef<RecoverySession | null>(null);
   const cancellations = useRef<ReturnType<typeof createRecoveryCancellations>>(null);
   initializeRef(cancellations, createRecoveryCancellations);
   const recoveryRouteFocused = useCallback(() => {
-    const routeKey = recoverySessionRef.current?.routeKey;
+    const routeKey = panel.current.recovery?.routeKey;
     return !routeKey || isRecoveryRouteFocused(routeKey);
   }, [isRecoveryRouteFocused]);
   const linuxDoActiveCheckRef = useRef<LinuxDoCheckOwner | null>(null);
@@ -258,7 +264,7 @@ export function useVerificationController({
   const linuxDoCloseRef = useRef<ReturnType<typeof createLinuxDoCloseHandoff>>(null);
   initializeRef(linuxDoCloseRef, createLinuxDoCloseHandoff);
   const onQueuedLinuxDoLoginCanceledRef = useCommittedRef(onQueuedLinuxDoLoginCanceled);
-  const changeLinuxDoPanelRef = useRef<(visible: boolean, startAtChallenge?: boolean) => boolean>(() => false);
+  const changeLinuxDoPanelRef = useRef<(visible: boolean, websiteOnly?: boolean) => boolean>(() => false);
   const showLinuxDoVerificationRef = useRef<
     ((message?: string, request?: LinuxDoVerificationRequest, routeKey?: string) => Promise<boolean>) | null
   >(null);
@@ -368,23 +374,21 @@ export function useVerificationController({
     [revokeAutomatic]
   );
 
-  const publishRecovery = useCallback(
-    (startAtChallenge = false) => {
-      const session = recoverySessionRef.current;
-      onRecoveryStateChanged({
-        phase: session?.phase || 'idle',
-        dedicated: session?.dedicated ?? startAtChallenge,
-        routeKey: session?.routeKey,
-        results:
-          session?.targets.map(({ recovery, outcome, error }) => ({
-            kind: 'kind' in recovery ? 'reading' : 'page',
-            outcome,
-            error
-          })) || []
-      });
-    },
-    [onRecoveryStateChanged]
-  );
+  const publishRecovery = useCallback(() => {
+    const session = panel.current.recovery;
+    onRecoveryStateChanged({
+      phase: session?.phase || 'idle',
+      dedicated: panel.current.purpose === 'website' || panel.current.purpose === 'recovery',
+      openingGeneration: panel.current.openingGeneration,
+      routeKey: session?.routeKey,
+      results:
+        session?.targets.map(({ recovery, outcome, error }) => ({
+          kind: 'kind' in recovery ? 'reading' : 'page',
+          outcome,
+          error
+        })) || []
+    });
+  }, [onRecoveryStateChanged]);
 
   const publishLinuxDoCheck = useCallback(
     (next: LinuxDoCheckOwner | null, reason?: 'unmount' | 'background') => {
@@ -397,11 +401,11 @@ export function useVerificationController({
         // A closed or replaced session owns its own presentation.
         if (
           previous?.kind === 'recovery' &&
-          previous.session === recoverySessionRef.current &&
+          previous.session === panel.current.recovery &&
           previous.session.phase === 'checking'
         ) {
           const { session } = previous;
-          recoverySessionRef.current = {
+          panel.current.recovery = {
             ...session,
             phase: 'result',
             targets:
@@ -432,7 +436,7 @@ export function useVerificationController({
   }, []);
 
   const cancelPendingTargets = useCallback(
-    (session: RecoverySession | null, cancel: (target: RecoveryTarget) => void = cancelRecoveryTarget) => {
+    (session: RecoverySession | undefined, cancel: (target: RecoveryTarget) => void = cancelRecoveryTarget) => {
       session?.targets.filter((target) => target.outcome !== 'completed').forEach(cancel);
     },
     [cancelRecoveryTarget]
@@ -450,8 +454,8 @@ export function useVerificationController({
       cancelLinuxDoEgressProbe('unmount');
       ++linuxDoVerificationGenerationRef.current;
       publishLinuxDoCheck(null, 'unmount');
-      cancelPendingTargets(recoverySessionRef.current);
-      recoverySessionRef.current = null;
+      cancelPendingTargets(panel.current.recovery);
+      panel.current = { purpose: 'closed' };
       linuxDoCloseRef.current.dispose(cancelRecoveryTarget);
       if (linuxDoVerificationTraceRef.current) {
         finishDiagnosticTrace(linuxDoVerificationTraceRef.current, 'canceled', {
@@ -479,8 +483,7 @@ export function useVerificationController({
         const decision = linuxDoReadDecision(
           recovery,
           anonymousOnly,
-          sameRecoveryScope(session.scope, getRecoveryScope()),
-          (read) => read.isCurrent()
+          sameRecoveryScope(session.scope, getRecoveryScope())
         );
         if (decision !== 'resume') {
           target.outcome = 'stale';
@@ -528,7 +531,7 @@ export function useVerificationController({
     const trace = beginDiagnosticTrace('credential', 'check', {
       source: 'linuxdo',
       mode,
-      parentTraceId: recoverySessionRef.current?.lastCheckTraceId,
+      parentTraceId: panel.current.recovery?.lastCheckTraceId,
       surfaceGeneration: getLinuxDoSurfaceGenerationRef.current()
     });
     linuxDoVerificationTraceRef.current = trace;
@@ -554,7 +557,7 @@ export function useVerificationController({
       isLinuxDoSurfaceVisible() &&
       canOpenLinuxDoPanel() &&
       linuxDoActiveCheckRef.current === null &&
-      (!recoverySessionRef.current || recoverySessionRef.current.phase === 'web');
+      (!panel.current.recovery || panel.current.recovery.phase === 'web');
     if (!isEntryValid(automatic.webViewKey, automatic.generation)) return revokeAutomatic('skipped-stale-callback');
     if (page.pageStatus === 'unknown' || page.hasChallengeMarker !== false) return;
     if (!recoveryRouteFocused()) return recordAutoCheckReason('skipped-unfocused', automatic.webViewKey);
@@ -628,7 +631,7 @@ export function useVerificationController({
         (linuxDoDocumentRef.current.automatic.phase !== 'unarmed' &&
           linuxDoDocumentRef.current.automatic.webViewKey === webViewKey) ||
         linuxDoActiveCheckRef.current !== null ||
-        (recoverySessionRef.current && recoverySessionRef.current.phase !== 'web')
+        (panel.current.recovery && panel.current.recovery.phase !== 'web')
       )
         return;
       linuxDoDocumentRef.current.automatic = {
@@ -653,7 +656,7 @@ export function useVerificationController({
 
   const recordLinuxDoVerificationPageEvent = useCallback(
     (event: LinuxDoVerificationPageEvent, webViewKey: number) => {
-      if (!isLinuxDoSurfaceVisible() && !recoverySessionRef.current) return;
+      if (!isLinuxDoSurfaceVisible() && !panel.current.recovery) return;
       const isCurrent = webViewKey === linuxDoWebViewSessionRef.current;
       const trace = isCurrent ? currentLinuxDoVerificationTrace('open') : linuxDoVerificationTraceRef.current;
       if (!trace) return;
@@ -716,8 +719,8 @@ export function useVerificationController({
 
   const beginLinuxDoDocumentNavigation = useCallback(
     (webViewKey: number, nextUrl?: string) => {
-      if (webViewKey !== linuxDoWebViewSessionRef.current || !isLinuxDoSurfaceVisible() || !canOpenLinuxDoPanel())
-        return;
+      // A network change can retire the document while opening a new panel is blocked in the background.
+      if (webViewKey !== linuxDoWebViewSessionRef.current || !isLinuxDoSurfaceVisible()) return;
       const doc = linuxDoDocumentRef.current;
       const hasBoundDocument =
         doc.probe.phase !== 'empty' ||
@@ -744,7 +747,6 @@ export function useVerificationController({
     [
       canContinueAfterChallenge,
       cancelLinuxDoEgressProbe,
-      canOpenLinuxDoPanel,
       continueAfterChallenge,
       finishActiveTrace,
       publishLinuxDoCheck,
@@ -799,14 +801,9 @@ export function useVerificationController({
   );
 
   const resetLinuxDoWebView = useCallback(() => {
-    if (
-      !canOpenLinuxDoPanel() ||
-      linuxDoCloseRef.current.isClosing() ||
-      (recoverySessionRef.current && recoverySessionRef.current.phase !== 'web')
-    )
-      return;
+    const session = panel.current.recovery;
+    if (!canOpenLinuxDoPanel() || linuxDoCloseRef.current.isClosing() || (session && session.phase !== 'web')) return;
     publishLinuxDoCheck(null);
-    const session = recoverySessionRef.current;
     if (session && !validateRecoveryTargets(session)) {
       session.phase = 'result';
       nextLinuxDoWebViewSession('refresh');
@@ -814,8 +811,8 @@ export function useVerificationController({
       setMountLinuxDoWebView(false);
       setLoadingLinuxDoPageForSession(false);
       void awaitLinuxDoWebViewUnmount().then(() => {
-        if (recoverySessionRef.current === session && isLinuxDoSurfaceVisible())
-          onLinuxDoSurfaceClosed(interruptedRecoveryClose(session));
+        if (panel.current.recovery === session && isLinuxDoSurfaceVisible())
+          onLinuxDoSurfaceClosed(interruptedRecoveryClose(panel.current));
       });
       publishRecovery();
       return;
@@ -873,7 +870,7 @@ export function useVerificationController({
       reason: AuthSurfaceCloseReason = 'close-button',
       handoff?: { keepTicket: boolean }
     ) => {
-      const session = recoverySessionRef.current;
+      const session = panel.current.recovery;
       if (!isLinuxDoSurfaceVisible() && !session && !linuxDoCloseRef.current.isClosing()) return;
       const userDismissed = reason === 'close-button' || reason === 'hardware-back';
       const cancelOnClose = (target: { recovery: LinuxDoVerificationRecovery }) => {
@@ -889,12 +886,12 @@ export function useVerificationController({
       // The page permits cookie handoff; Account still confirms identity after unmount.
       const initializedDocument =
         page?.pageStatus === 'logged-in' && page.hasSessionInitialization === true && page.hasChallengeMarker === false;
+      const websiteOnly = panel.current.purpose === 'website';
       const needsInitialization =
-        (!standaloneVerification.current || linuxDoDocumentRef.current.mainSiteEntered) &&
+        (!websiteOnly || linuxDoDocumentRef.current.mainSiteEntered) &&
         !linuxDoInitializationConfirmedRef.current &&
         !initializedDocument;
-      const recheckPrevious =
-        needsInitialization && standaloneVerification.current && userDismissed && canRecheckPreviousAccount();
+      const recheckPrevious = needsInitialization && websiteOnly && userDismissed && canRecheckPreviousAccount();
       if (
         needsInitialization &&
         !recheckPrevious &&
@@ -908,8 +905,7 @@ export function useVerificationController({
         if (session.targets.some((target) => 'kind' in target.recovery && target.outcome !== 'completed'))
           notify('本次阅读同步已停止，未确认的请求不会重发。');
       }
-      recoverySessionRef.current = null;
-      standaloneVerification.current = false;
+      panel.current = { purpose: 'closed' };
       if (!linuxDoCloseRef.current.isClosing()) {
         publishRecovery();
         linuxDoVerificationGenerationRef.current += 1;
@@ -956,7 +952,7 @@ export function useVerificationController({
           });
         completeClose(wasVisible && !session?.routeKey, {
           visible: isLinuxDoSurfaceVisible,
-          openLogin: (startAtChallenge) => changeLinuxDoPanelRef.current(true, startAtChallenge),
+          openLogin: (websiteOnly) => changeLinuxDoPanelRef.current(true, websiteOnly),
           loginCanceled: () => onQueuedLinuxDoLoginCanceledRef.current(),
           isCurrent: (recovery) => !cancellations.current.targets.has(recovery) && recovery.isCurrent(),
           verification: () => showLinuxDoVerificationRef.current
@@ -985,7 +981,7 @@ export function useVerificationController({
     ]
   );
   useEffect(() => {
-    const session = recoverySessionRef.current;
+    const session = panel.current.recovery;
     if (!session) return;
     const scope = getRecoveryScope();
     // The source lifecycle releases the entire group together when disabled.
@@ -1005,33 +1001,29 @@ export function useVerificationController({
   );
 
   const openLinuxDoPanel = useCallback(
-    (purpose: 'login' | 'website' | 'recovery') => {
-      const startAtChallenge = purpose === 'website';
+    (next: PanelOpening) => {
       const trace = currentLinuxDoVerificationTrace('open');
       if (!canOpenLinuxDoPanel()) {
         markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'disabled' });
         finishLinuxDoVerificationTrace(trace, 'blocked', { reason: 'source_disabled' });
         return false;
       }
-      if (purpose !== 'recovery' && linuxDoCloseRef.current.queueLogin(startAtChallenge, cancelRecoveryTarget)) {
+      if (
+        next.purpose !== 'recovery' &&
+        linuxDoCloseRef.current.queueLogin(next.purpose === 'website', cancelRecoveryTarget)
+      ) {
         markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'queued' });
         return true;
       }
       onBeforeLinuxDoSurfaceOpened();
       markDiagnosticStage(trace, 'guard', { source: 'linuxdo', state: 'open' });
-      const takingOverDedicatedRecovery = purpose !== 'recovery' && recoverySessionRef.current?.dedicated === true;
-      if (purpose !== 'recovery') {
-        cancelPendingTargets(recoverySessionRef.current);
-        recoverySessionRef.current = null;
-        standaloneVerification.current = startAtChallenge;
-        publishRecovery(startAtChallenge);
-        linuxDoVerificationGenerationRef.current += 1;
-        publishLinuxDoCheck(null);
-      }
-      const wasVisible = isLinuxDoSurfaceVisible();
-      if (!wasVisible || takingOverDedicatedRecovery) {
-        onLinuxDoSurfaceOpened({ accountBarrier: !recoverySessionRef.current });
-      }
+      const accountBarrier = next.purpose !== 'recovery';
+      const takingOverDedicatedRecovery = accountBarrier && panel.current.purpose === 'recovery';
+      cancelPendingTargets(panel.current.recovery);
+      panel.current = { ...next, openingGeneration: ++linuxDoVerificationGenerationRef.current };
+      publishLinuxDoCheck(null);
+      publishRecovery();
+      if (!isLinuxDoSurfaceVisible() || takingOverDedicatedRecovery) onLinuxDoSurfaceOpened({ accountBarrier });
       resetLinuxDoWebView();
       return true;
     },
@@ -1050,8 +1042,8 @@ export function useVerificationController({
     ]
   );
   const changeLinuxDoPanel = useCallback(
-    (visible: boolean, startAtChallenge = false) => {
-      if (visible) return openLinuxDoPanel(startAtChallenge ? 'website' : 'login');
+    (visible: boolean, websiteOnly = false) => {
+      if (visible) return openLinuxDoPanel({ purpose: websiteOnly ? 'website' : 'login' });
       closeLinuxDoPanel();
       return true;
     },
@@ -1067,11 +1059,11 @@ export function useVerificationController({
       if (!canOpenLinuxDoPanel()) {
         if (website || (recovery && 'explicit' in recovery && recovery.explicit && recovery.isCurrent()))
           notify('暂时无法打开网站验证，请稍后重试。');
-        if (recovery?.cancel && !recoverySessionRef.current?.targets.some((target) => target.recovery === recovery))
+        if (recovery?.cancel && !panel.current.recovery?.targets.some((target) => target.recovery === recovery))
           cancelRecoveryTarget({ recovery });
         return false;
       }
-      const previous = recoverySessionRef.current;
+      const previous = panel.current.recovery;
       if (
         !recovery &&
         (previous || isLinuxDoSurfaceVisible()) &&
@@ -1096,7 +1088,7 @@ export function useVerificationController({
           if (query && cancellations.current.dismissedQueries.get(query) === queryUpdateStamp(query)) return false;
           if (query) cancellations.current.dismissedQueries.delete(query);
         }
-        const session = recoverySessionRef.current;
+        const session = panel.current.recovery;
         if (session && (!session.routeKey || session.routeKey === routeKey)) {
           const index = session.targets.findIndex((target) => target.id === id);
           if (index < 0) {
@@ -1121,26 +1113,29 @@ export function useVerificationController({
         onQueuedLinuxDoLoginCanceledRef.current
       );
       if (queued) return queued;
+      let next: PanelOpening = { purpose: website ? 'website' : 'login' };
       if (recovery) {
-        recoverySessionRef.current = {
+        const existing = panel.current.purpose !== 'closed' && isLinuxDoSurfaceVisible() ? panel.current : null;
+        const session: RecoverySession = {
           scope: getRecoveryScope(),
           phase: 'web',
-          dedicated: !isLinuxDoSurfaceVisible(),
-          routeKey: isLinuxDoSurfaceVisible() ? undefined : routeKey,
+          routeKey: existing ? undefined : routeKey,
           targets: [{ id: recoveryTargetId(recovery), recovery, outcome: 'pending' }]
         };
-        publishRecovery();
-        ++linuxDoVerificationGenerationRef.current;
-        publishLinuxDoCheck(null);
         markReadingRecovery(startLinuxDoVerificationTrace('open'), recovery, 'paused');
-        // Attaching recovery to manual login must preserve its current document.
-        if (isLinuxDoSurfaceVisible()) return true;
+        if (existing) {
+          panel.current = { ...existing, recovery: session };
+          // Invalidate a pending account check without replacing the open WebView.
+          ++linuxDoVerificationGenerationRef.current;
+          publishLinuxDoCheck(null);
+          publishRecovery();
+          return true;
+        }
+        next = { purpose: 'recovery', recovery: session };
       }
       changeNodeSeekLoginPanel(false, 'switch-surface');
       closeYaohuoLoginPanel('switch-surface');
-      if (!openLinuxDoPanel(recovery ? 'recovery' : website ? 'website' : 'login')) {
-        return false;
-      }
+      if (!openLinuxDoPanel(next)) return false;
       if (!request) {
         updateLinuxDoSession({ type: 'verification-started', at: new Date().toISOString() });
       }
@@ -1328,12 +1323,12 @@ export function useVerificationController({
   );
 
   const retryLinuxDoRecovery = useCallback(() => {
-    const session = recoverySessionRef.current;
+    const session = panel.current.recovery;
     if (!session || session.phase !== 'result' || !canOpenLinuxDoPanel()) return;
     if (validateRecoveryTargets(session)) {
       session.phase = 'web';
       onBeforeLinuxDoSurfaceOpened();
-      onLinuxDoSurfaceOpened({ accountBarrier: !session.dedicated });
+      onLinuxDoSurfaceOpened({ accountBarrier: panel.current.purpose !== 'recovery' });
       resetLinuxDoWebView();
     }
     publishRecovery();
@@ -1351,7 +1346,7 @@ export function useVerificationController({
       linuxDoActiveCheckRef.current === check &&
       linuxDoWebViewSessionRef.current === check.webViewSession &&
       linuxDoVerificationGenerationRef.current === check.generation &&
-      (check.kind === 'account' || recoverySessionRef.current === check.session),
+      (check.kind === 'account' || panel.current.recovery === check.session),
     [linuxDoWebViewSessionRef]
   );
 
@@ -1397,7 +1392,7 @@ export function useVerificationController({
       try {
         if (!(await unmountDocumentForCheck(check, current)) || !current()) return;
         let anonymousOnly = false;
-        if (!session.dedicated) {
+        if (panel.current.purpose !== 'recovery') {
           await handoffLinuxDoCookies(trace.traceId);
           if (!current()) return;
           const result = await reconcileAccountStatus('linuxdo', { publishAnonymous: true });
@@ -1441,7 +1436,6 @@ export function useVerificationController({
         });
         await awaitLinuxDoCookieHandoff();
         if (!current()) return;
-        validateRecoveryTargets(session, anonymousOnly);
         markDiagnosticStage(trace, 'apply', { source: 'linuxdo', state: 'resuming-read' });
         // Snapshot this check's targets; notifications arriving later wait for another explicit check.
         for (const target of [...session.targets]) {
@@ -1531,7 +1525,7 @@ export function useVerificationController({
 
   const checkLinuxDoCookie = useCallback(async () => {
     revokeAutomatic('revoked-manual');
-    const session = recoverySessionRef.current;
+    const session = panel.current.recovery;
     if (linuxDoActiveCheckRef.current || !canOpenLinuxDoPanel()) return;
     if (session ? session.phase !== 'web' || !recoveryRouteFocused() : !isLinuxDoSurfaceVisible()) return;
     const scope = {
@@ -1555,7 +1549,7 @@ export function useVerificationController({
         return;
       }
       markDiagnosticStage(trace, 'credential', { source: 'linuxdo', state: 'started' });
-      const websiteOnly = standaloneVerification.current;
+      const websiteOnly = panel.current.purpose === 'website';
       if (!(await unmountDocumentForCheck(check, isCurrentLinuxDoCheck, websiteOnly)) || !isCurrentLinuxDoCheck())
         return;
       await handoffLinuxDoCookies(trace.traceId);
@@ -1649,12 +1643,12 @@ export function useVerificationController({
       onQueuedLinuxDoLoginCanceledRef.current();
     }
     cancelLinuxDoEgressProbe('background');
-    const session = recoverySessionRef.current;
+    const session = panel.current.recovery;
     if (session?.phase === 'checking') {
       ++linuxDoVerificationGenerationRef.current;
       publishLinuxDoCheck(null, 'background');
       cancelPendingTargets(session);
-      if (isLinuxDoSurfaceVisible()) onLinuxDoSurfaceClosed(interruptedRecoveryClose(session));
+      if (isLinuxDoSurfaceVisible()) onLinuxDoSurfaceClosed(interruptedRecoveryClose(panel.current));
       finishActiveTrace('canceled', { reason: 'canceled' });
     }
     if (!isLinuxDoSurfaceVisible() || linuxDoActiveCheckRef.current === null) return;

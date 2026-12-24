@@ -8,7 +8,7 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { TopicOpeningTitle, useOpeningTitle } from './TopicOpeningTitle';
-import { createTopicStyles, createTopicTableStyles, type TopicStyles } from '../styles';
+import { createTopicStyles, type TopicStyles } from '../styles';
 import {
   createContext,
   memo,
@@ -44,7 +44,7 @@ import {
 import { Searchbar } from 'react-native-paper';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
-import { RenderHTMLConfigProvider, TRenderEngineProvider, type CustomBlockRenderer } from 'react-native-render-html';
+import { type CustomBlockRenderer } from 'react-native-render-html';
 import { Bookmark, BookmarkCheck, ChevronDown, Search, ThumbsUp, X } from 'lucide-react-native';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import type { ReadingSession } from '@/platform/query/discourseReadingRuntime';
@@ -69,7 +69,7 @@ import type { HtmlRenderers } from '../rendering/types';
 import type { ReplyFilter } from '../model/types';
 import { formatDateTime, forumAccessRequirementText } from '@/domain/forum/presentation';
 import { contentBoundaryForContinuation } from '../rendering/htmlStyles';
-import { HTML_ALLOWED_INLINE_STYLES, useForumHtmlFonts } from '@/ui/content/forumHtmlStyles';
+
 import { FORUM_NODESEEK_STARDUST_TAG as NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/domain/forum/contentTags';
 import { nodeSeekStardustReceiveFromAttributes } from '@/domain/forum/structuredComposer';
 import {
@@ -150,7 +150,7 @@ import {
   type TopicListItem
 } from '../model/topicListModel';
 import { stripHtml } from '@/domain/forum/text';
-import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
+
 import {
   monotonicNowMs,
   useTopicBodyMediaFirstRowMarker,
@@ -169,9 +169,9 @@ import {
   topicSemanticRowVisible,
   useTopicSplitDisclosureStore
 } from '../rendering/TopicSplitDisclosure';
-import { useContentBoundarySpacing } from '../rendering/TopicContentPresentation';
+import { TopicBodyEngine, TopicBodyConfig, useTopicBodyRenderers } from '../rendering/TopicBodyRenderer';
 import type { CompiledForumContentRow, ForumContentPart } from '@/domain/forum/topicContentSplit';
-import { createTopicTableRenderers, TopicTableScrollProvider } from '../rendering/topicTableRenderers';
+import { TopicTableScrollProvider } from '../rendering/topicTableRenderers';
 import { NodeSeekStardustCard } from './NodeSeekStardustCard';
 import { DiscoursePolicyPanel } from '@/ui/content/DiscoursePolicyPanel';
 import {
@@ -229,16 +229,13 @@ const NodeSeekStardustRenderer: CustomBlockRenderer = (props) => {
   return actions && receive ? <NodeSeekStardustCard actions={actions} receive={receive} /> : null;
 };
 
-const SELECTABLE_TEXT_PROPS = { selectable: true } as const;
-const NON_SELECTABLE_TEXT_PROPS = { selectable: false } as const;
-
 function TopicSelectionRenderHtmlConfig({
   actions,
   children,
   renderers,
   renderersProps,
   selectable
-}: Pick<ComponentProps<typeof RenderHTMLConfigProvider>, 'renderers' | 'renderersProps'> & {
+}: Pick<ComponentProps<typeof TopicBodyConfig>, 'renderers' | 'renderersProps'> & {
   actions?: TopicActionsController;
   children: ReactNode;
   selectable?: boolean;
@@ -247,16 +244,9 @@ function TopicSelectionRenderHtmlConfig({
   const textSelectable = selectable ?? !rowActive;
   if (!actions && selectable === false) return children;
   const content = (
-    <RenderHTMLConfigProvider
-      renderers={renderers}
-      renderersProps={renderersProps}
-      defaultTextProps={textSelectable ? SELECTABLE_TEXT_PROPS : NON_SELECTABLE_TEXT_PROPS}
-      enableExperimentalBRCollapsing
-      enableExperimentalGhostLinesPrevention
-      enableExperimentalMarginCollapsing
-    >
+    <TopicBodyConfig renderers={renderers} renderersProps={renderersProps} selectable={textSelectable}>
       {children}
-    </RenderHTMLConfigProvider>
+    </TopicBodyConfig>
   );
   return actions ? (
     <TopicStardustActionsContext.Provider value={actions}>{content}</TopicStardustActionsContext.Provider>
@@ -444,12 +434,6 @@ function YaohuoFavoriteButton({
   );
 }
 
-const HTML_IGNORED_DOM_TAGS = ['script', 'style', 'noscript'];
-const ContentBoundarySpacingRenderer: CustomBlockRenderer = ({ InternalRenderer, ...props }) => {
-  const boundarySpacing = useContentBoundarySpacing(props.tnode);
-  return <InternalRenderer {...props} style={boundarySpacing ? { ...props.style, ...boundarySpacing } : props.style} />;
-};
-
 export type TopicContentProps = {
   active?: boolean;
   actions: TopicActionsController;
@@ -559,11 +543,8 @@ export const TopicContentList = memo(function TopicContentList({
   const {
     contentWidth,
     htmlBaseStyle,
-    htmlClassesStyles,
-    htmlIgnoredStyles,
     htmlRenderers,
     htmlRenderersProps,
-    htmlTagsStyles,
     mediaContext,
     mediaSessionIdentity,
     nodeSeekMediaUserAgent
@@ -599,11 +580,6 @@ export const TopicContentList = memo(function TopicContentList({
   const commentSearchTouchRef = useRef<NativeTouchEvent | null>(null);
   const endedEmpty = topic?.source === 'yaohuo' && topic.closed && topic.replyCount === 0 && sourceReplies.length === 0;
   const { settings, styles, theme } = useReaderThemeStyles(createTopicStyles);
-  const forumHtmlFonts = useForumHtmlFonts(settings.fontFamily);
-  const htmlCustomElementModels = useMemo(
-    () => createHtmlCustomElementModels(settings.lineHeight),
-    [settings.lineHeight]
-  );
   const { fontScale: systemFontScale, height: windowHeight, width: windowWidth } = useWindowDimensions();
   const replyOrderMenuTriggerRef = useRef<ViewInstance>(null);
   const item = useMemo(() => topicWithAuthorFallback(topic, selectedTopic) || selectedTopic, [topic, selectedTopic]);
@@ -1623,35 +1599,11 @@ export const TopicContentList = memo(function TopicContentList({
     stopReplyScroll,
     positionCommand
   ]);
-  const tableStyles = useMemo(() => createTopicTableStyles(theme), [theme]);
-  const tableRenderers = useMemo(
-    () =>
-      createTopicTableRenderers({
-        minColumnWidth: Math.round(
-          96 *
-            (typeof htmlBaseStyle.fontSize === 'number' && htmlBaseStyle.fontSize > 0 ? htmlBaseStyle.fontSize / 16 : 1)
-        ),
-        styles: tableStyles
-      }),
-    [htmlBaseStyle.fontSize, tableStyles]
+  const readingRenderers = useMemo<HtmlRenderers>(
+    () => ({ ...htmlRenderers, [NODESEEK_STARDUST_PLACEHOLDER_TAG]: NodeSeekStardustRenderer }),
+    [htmlRenderers]
   );
-  const genericHtmlRenderers = useMemo<HtmlRenderers>(() => {
-    return {
-      ...htmlRenderers,
-      ...tableRenderers,
-      [NODESEEK_STARDUST_PLACEHOLDER_TAG]: NodeSeekStardustRenderer,
-      h1: ContentBoundarySpacingRenderer,
-      h2: ContentBoundarySpacingRenderer,
-      h3: ContentBoundarySpacingRenderer,
-      h4: ContentBoundarySpacingRenderer,
-      h5: ContentBoundarySpacingRenderer,
-      h6: ContentBoundarySpacingRenderer,
-      hr: ContentBoundarySpacingRenderer,
-      ol: ContentBoundarySpacingRenderer,
-      p: ContentBoundarySpacingRenderer,
-      ul: ContentBoundarySpacingRenderer
-    };
-  }, [htmlRenderers, tableRenderers]);
+  const genericHtmlRenderers = useTopicBodyRenderers(readingRenderers, theme, htmlBaseStyle.fontSize, 'scroll');
   const renderOpeningContent = useCallback(
     (owner: OpeningBody, contentItem: TopicContentItem, index?: number) => {
       const accepted = owner.type === 'topicAcceptedAnswer';
@@ -2427,18 +2379,7 @@ export const TopicContentList = memo(function TopicContentList({
   ]);
 
   return (
-    <TRenderEngineProvider
-      {...forumHtmlFonts}
-      baseStyle={htmlBaseStyle}
-      allowedStyles={HTML_ALLOWED_INLINE_STYLES}
-      classesStyles={htmlClassesStyles}
-      customHTMLElementModels={htmlCustomElementModels}
-      emSize={typeof htmlBaseStyle.fontSize === 'number' ? htmlBaseStyle.fontSize : 16}
-      enableUserAgentStyles
-      ignoredStyles={htmlIgnoredStyles}
-      tagsStyles={htmlTagsStyles}
-      ignoredDomTags={HTML_IGNORED_DOM_TAGS}
-    >
+    <TopicBodyEngine settings={settings} styles={html}>
       <TopicSplitDisclosureProvider key={detailTopicStateKey} value={disclosureStore}>
         <TopicTableScrollProvider key={detailTopicStateKey}>
           <TopicListMediaProvider
@@ -2523,6 +2464,6 @@ export const TopicContentList = memo(function TopicContentList({
           </TopicListMediaProvider>
         </TopicTableScrollProvider>
       </TopicSplitDisclosureProvider>
-    </TRenderEngineProvider>
+    </TopicBodyEngine>
   );
 });

@@ -7,7 +7,7 @@ import { ReaderStyleProvider as ObservedReaderStyles } from '@/ui/theme/ReaderSt
 import { resolveReaderStyleSettings, createTheme as createObservedTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import React, { useLayoutEffect as useObservedLayoutEffect } from 'react';
-import { Dimensions, NativeModules, PixelRatio, Pressable, StyleSheet, Text } from 'react-native';
+import { AppState, Dimensions, NativeModules, PixelRatio, Pressable, StyleSheet, Text } from 'react-native';
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { compileForumContent } from '@/domain/forum/topicContentSplit';
 import { createNotificationImagePreviewReader } from '@/features/notifications/notificationImagePreview';
@@ -70,6 +70,7 @@ const mockCommittedPreviewImages = new Map<number, string | null>();
 let mockWebViewMounts = 0;
 let mockWebViewUnmounts = 0;
 let mockWebViewNextToken = 0;
+let mockReducedMotion = false;
 const createMockZoomState = (
   scale = mockZoomScale,
   translateX = mockZoomTranslateX,
@@ -171,6 +172,7 @@ jest.mock('react-native-reanimated', () => {
   }
   return {
     ...actual,
+    useReducedMotion: () => mockReducedMotion,
     useSharedValue(initialValue: unknown) {
       const sharedValue = ReactModule.useRef<{ value: unknown } | null>(null);
       if (!sharedValue.current) {
@@ -628,6 +630,16 @@ function capturePendingPreviewCallbacks() {
 
 const ANIMATED_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>';
+const NATIVE_SVG_SOURCE = { width: 920, height: 460, mediaType: 'image/svg+xml', svgAnimation: ANIMATED_SVG };
+
+function changeAppState(state: 'background' | 'active') {
+  return act(() => {
+    AppState.currentState = state;
+    for (const [type, update] of jest.mocked(AppState.addEventListener).mock.calls) {
+      if (type === 'change') update(state);
+    }
+  });
+}
 
 function withSvgFetch(svg: string, run: (spy: FetchSpy) => Promise<void>) {
   return withMockFetch((spy) => {
@@ -717,6 +729,9 @@ async function withObservedRoot(
 describe('Image preview', () => {
   const mockRenderSvgPoster = setupSvgRenderer();
   beforeEach(() => {
+    AppState.currentState = 'active';
+    jest.mocked(AppState.addEventListener).mockClear();
+    mockReducedMotion = false;
     mockZoomScale = 1;
     mockZoomTranslateX = 0;
     mockZoomTranslateY = 0;
@@ -1581,22 +1596,76 @@ describe('Image preview', () => {
     expect(previewZoom(view).props.maxScale).toBe(3);
   });
 
+  it('plays a natively decoded animated SVG only on the selected preview page and retains its bitmap on failure', async () => {
+    const view = await renderPreview([
+      previewItem('https://example.com/plain'),
+      previewItem('https://example.com/drawing')
+    ]);
+    await loadAndDisplayPreview(view, 1, NATIVE_SVG_SOURCE);
+    expect(view.queryByTestId('compatible-svg-document-view')).toBeNull();
+    await swipePreviewNext(view);
+    const player = await waitFor(() => view.getByTestId('compatible-svg-document-view'));
+    expect(player.props.source.html).toContain(Buffer.from(ANIMATED_SVG).toString('base64'));
+    expect(flatStyle(previewImage(view, 1)).opacity).not.toBe(0);
+    await fireSvgReady(player);
+    expect(flatStyle(previewImage(view, 1)).opacity).toBe(0);
+    await fireSvgCrash(player);
+    expect(flatStyle(previewImage(view, 1)).opacity).not.toBe(0);
+    expect(view.queryByTestId('compatible-svg-document-view')).toBeNull();
+    expect(previewImage(view, 1)).toBeTruthy();
+  });
+
+  it.each([true, false])(
+    'holds the native SVG bitmap through the first compositor callback (ready=%s)',
+    async (ready) => {
+      const pending = Promise.withResolvers<boolean>();
+      const waitForAnimationFrame = jest.fn<(target: number) => Promise<boolean>>(() => pending.promise);
+      NativeModules.SvgRendererModule = { ...NativeModules.SvgRendererModule, waitForAnimationFrame };
+      const view = await renderPreview([previewItem('https://example.com/frame')]);
+      await loadAndDisplayPreview(view, 0, NATIVE_SVG_SOURCE);
+      const player = view.getByTestId('compatible-svg-document-view');
+      await fireEvent(player, 'message', { nativeEvent: { target: 45, data: svgReadyMessage(player) } });
+      expect(waitForAnimationFrame).toHaveBeenCalledWith(45);
+      expect(flatStyle(previewImage(view)).opacity).not.toBe(0);
+      await act(async () => pending.resolve(ready));
+      expect(flatStyle(previewImage(view)).opacity === 0).toBe(ready);
+      expect(Boolean(view.queryByTestId('compatible-svg-document-view'))).toBe(ready);
+    }
+  );
+
+  it('releases the SVG document in the background and holds the bitmap until the new player is ready', async () => {
+    const view = await renderPreview([previewItem('https://example.com/svg-background')]);
+    await loadAndDisplayPreview(view, 0, NATIVE_SVG_SOURCE);
+    const first = view.getByTestId('compatible-svg-document-view');
+    await fireSvgReady(first);
+    expect(flatStyle(previewImage(view, 0)).opacity).toBe(0);
+    await changeAppState('background');
+    expect(view.queryByTestId('compatible-svg-document-view')).toBeNull();
+    expect(flatStyle(previewImage(view, 0)).opacity).not.toBe(0);
+    await changeAppState('active');
+    const second = view.getByTestId('compatible-svg-document-view');
+    expect(flatStyle(previewImage(view, 0)).opacity).not.toBe(0);
+    await fireSvgReady(second);
+    expect(flatStyle(previewImage(view, 0)).opacity).toBe(0);
+  });
+
   it('alternates cached movement and sharp settled SVG detail with the controls visible', async () => {
     const view = await renderPreview([previewItem('https://example.com/vector')]);
     await loadPreviewImage(view, 0, { height: 480, width: 640, mediaType: 'image/svg+xml' }, 'disk');
 
-    expect(previewImage(view).props.cacheSvgInHardwareLayer).toBe(true);
+    expect(previewImage(view).props.svgPreview.scale).toBe(1);
     await fireEvent(previewZoom(view), 'pinchStart');
     mockZoomScale = 2;
+    mockZoomVisibleRect = { x: 25, y: 50, width: 50, height: 50 };
     await fireEvent(previewZoom(view), 'gestureEnd');
-    expect(previewImage(view).props.cacheSvgInHardwareLayer).toBe(false);
+    expect(previewImage(view).props.svgPreview).toEqual({ scale: 2, x: 0.25, y: 0.5, width: 0.5, height: 0.5 });
     expectLabels(view, '关闭图片预览', '保存图片');
 
     await fireEvent(previewZoom(view), 'panStart');
-    expect(previewImage(view).props.cacheSvgInHardwareLayer).toBe(true);
+    expect(previewImage(view).props.svgPreview.scale).toBe(1);
     mockZoomScale = 1;
     await fireEvent(previewZoom(view), 'gestureEnd');
-    expect(previewImage(view).props.cacheSvgInHardwareLayer).toBe(true);
+    expect(previewImage(view).props.svgPreview.scale).toBe(1);
   });
 
   it('fits the page to the original dimensions once they are known', async () => {
@@ -2055,7 +2124,12 @@ describe('Image preview', () => {
       await fireEvent(previewImage(view), 'error');
       const first = await waitFor(() => view.getByTestId(posterId));
       expect(first.props.cachePolicy).toBe(noStore ? 'none' : 'disk');
-      await fireEvent(first, 'display');
+      // A quick return before the first frame still owns this page's decoded SVG.
+      await swipePreviewNext(view);
+      await swipePreviewPrevious(view);
+      expect(fetchSvgDocument).toHaveBeenCalledTimes(1);
+      expect(renderPoster).toHaveBeenCalledTimes(1);
+      await fireEvent(view.getByTestId(posterId), 'display');
       if (animated) await fireSvgReady(view.getByTestId('compatible-svg-document-view'));
       await revisitFirstPreviewAfterSlotReuse(view);
 
@@ -2728,6 +2802,56 @@ describe('Image preview', () => {
         expect(svgContainerOpacity(view)).not.toBe(0);
         expect(fetchSpy).toHaveBeenCalledTimes(1);
       })
+  );
+
+  it.each(['native', 'fallback'])('keeps a static SVG preview with reduced motion (%s)', async (decoder) =>
+    withAnimatedSvgFetch(async () => {
+      mockReducedMotion = true;
+      const view = await renderPreview([previewItem(`https://example.com/reduced-${decoder}.svg`)]);
+      if (decoder === 'native') {
+        await loadAndDisplayPreview(view, 0, { mediaType: 'image/svg+xml', svgAnimation: ANIMATED_SVG });
+      } else {
+        await fireEvent(previewImage(view), 'error');
+        await fireEvent(await waitFor(() => view.getByTestId(/^preview-(?:continuity|svg-poster)-0$/)), 'display');
+      }
+      expect(view.queryByTestId('compatible-svg-document-view')).toBeNull();
+      expectNoTexts(view, '图片加载中...', '图片加载失败');
+    })
+  );
+
+  it.each(['background', 'background-before-poster', 'first-frame'] as const)(
+    'keeps the fallback poster through %s interruption',
+    async (interruption) =>
+      withFakeMediaTimers(() =>
+        withAnimatedSvgFetch(async () => {
+          const view = await renderPreview([previewItem('https://example.com/animated-' + interruption + '.svg')]);
+          const player = await openSvgDocument(view);
+          if (interruption !== 'first-frame') await changeAppState('background');
+          const poster = view.getByTestId('preview-continuity-0');
+          if (interruption !== 'background-before-poster') await fireEvent(poster, 'display');
+          await act(() => jest.advanceTimersByTime(30_001));
+          if (interruption !== 'background-before-poster') expectNoTexts(view, '图片加载中...', '图片加载失败');
+          if (interruption !== 'first-frame') {
+            await changeAppState('active');
+            expect(view.queryByText('图片加载失败')).toBeNull();
+            if (interruption === 'background-before-poster') await fireEvent(poster, 'display');
+            const resumed = view.getByTestId('compatible-svg-document-view');
+            await fireSvgReady(resumed);
+            await fireEvent(previewZoom(view), 'pinchStart');
+            expect(svgContainerOpacity(view)).toBe(0);
+            await fireSvgCrash(resumed);
+          } else {
+            NativeModules.SvgRendererModule = {
+              ...NativeModules.SvgRendererModule,
+              waitForAnimationFrame: async () => false
+            };
+            await fireEvent(player, 'message', { nativeEvent: { target: 45, data: svgReadyMessage(player) } });
+          }
+          expect(view.queryByTestId('compatible-svg-document-view')).toBeNull();
+          expectNoTexts(view, '图片加载中...', '图片加载失败');
+          expect(flatStyle(view.getByTestId('preview-continuity-0')).opacity).not.toBe(0);
+        })
+      )
   );
 
   it('keeps an existing SVG poster mounted until it displays after the renderer exits', async () =>

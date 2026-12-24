@@ -29,7 +29,7 @@ import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { fetchWithTimeout } from '@/platform/network/request';
 import { fetchYaohuoDocument } from './reader';
-import { markYaohuoFaceImages } from './topicParser';
+import { markYaohuoFaceImages } from '@/domain/forum/forumContentMedia';
 import { isYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
 import { readYaohuoJsonResponse } from './sessionParser';
 import { buildYaohuoMessageReplyRequest, YAOHUO_MESSAGE_MAX_LENGTH } from './actionRequest';

@@ -182,6 +182,15 @@ function signedInPage(
     hasSessionInitialization
   });
 }
+function signedOutPage(id: string) {
+  const url = 'https://linux.do/latest';
+  return linuxDoWebViewMessage(url, {
+    documentKey: url + ':' + id,
+    status: 'logged-out',
+    hasChallengeMarker: false,
+    userAgent: 'fixture'
+  });
+}
 function mockNativeClear(clear: () => Promise<boolean> = async () => true) {
   const clearManagedLoginCookies = jest.fn(clear);
   NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
@@ -2199,6 +2208,8 @@ describe('local login identity restoration', () => {
 });
 
 type SiteHostProps = {
+  encryptedDns?: boolean;
+  webViewBlockMessage?: string;
   active?: boolean;
   enabled?: boolean;
   ready?: boolean;
@@ -2208,17 +2219,27 @@ type SiteHostProps = {
 function createSiteHost(
   source: SessionSite | readonly Source[],
   fetcher: Fetcher,
-  screen: 'topic' | 'more' | 'search'
+  screen: 'topic' | 'more' | 'search',
+  navigation?: Parameters<typeof useAccountRuntime>[0]['recoveryNavigation']
 ) {
   let current!: AccountRuntime;
   const notify = jest.fn();
   const route = { key: screen, tab: false, reading: screen !== 'more' };
-  function Harness({ active = true, enabled = true, ready = true, notifyCallback = notify }: SiteHostProps) {
+  function Harness({
+    active = true,
+    enabled = true,
+    ready = true,
+    notifyCallback = notify,
+    encryptedDns,
+    webViewBlockMessage
+  }: SiteHostProps) {
     current = useAccountRuntime({
       ...accountDefaults,
       appActive: active,
+      encryptedDns,
+      webViewBlockMessage: webViewBlockMessage ?? '',
       isAccountCenterFocused: () => screen === 'more',
-      recoveryNavigation: {
+      recoveryNavigation: navigation ?? {
         getPublishedRoute: () => route,
         getRoute: () => route,
         hasRoute: (key) => key === route.key,
@@ -3345,6 +3366,7 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
 
       await first.view.unmount();
       appQueryClient.clear();
+      expect(canReadNotifications(first.runtime(), site, id)).toBe(false);
       const restarted = await renderSiteRuntime(site, fetcher);
       try {
         expect(canReadNotifications(restarted.runtime(), site, id)).toBe(true);
@@ -6448,6 +6470,19 @@ it('does not re-block linux.do cookies when a retired login marker resolves afte
   }
 });
 
+async function renderLinuxDoVerification(
+  screen: 'topic' | 'more' | 'search',
+  encryptedDns: boolean,
+  options: Partial<Pick<Parameters<typeof useAccountRuntime>[0], 'fetcher' | 'recoveryNavigation'>> = {}
+) {
+  const { fetcher = async () => Response.json({}), recoveryNavigation } = options;
+  const { Harness, mount, runtime } = createSiteHost('linuxdo', fetcher, screen, recoveryNavigation);
+  const view = await settleLocalIdentityRestore('linuxdo', () => mount({ encryptedDns }));
+  await waitFor(() => expect(runtime().read.sessionsReady).toBe(true));
+  const openWebsite = () => runtime().center.handleAccountCenterCommand({ type: 'open-linuxdo-verification' });
+  return { Harness, view, runtime, openWebsite };
+}
+
 async function openReadingVerification(
   runtime: () => AccountRuntime,
   queryKey: ReadRecovery['queryKey'],
@@ -6460,6 +6495,176 @@ async function openReadingVerification(
   );
   await advanceAccountTime(100);
 }
+
+it('waits for the first DoH forum document when checking website access before the history callback', async () => {
+  jest.useFakeTimers();
+  const identity = jest.fn(async () => Response.json({ current_user: null }));
+  const { view, openWebsite } = await renderLinuxDoVerification('more', true, {
+    fetcher: async (url) => (url === traceUrl ? new Response('ip=192.0.2.17\nhttp=h2\n') : identity())
+  });
+  const initialization = jest.mocked(waitForLinuxDoLoginInitialization);
+  const previousInitialization = initialization.getMockImplementation()!;
+  const cookies = jest.mocked(readManagedCookieHeader);
+  const previous = cookies.getMockImplementation()!;
+  try {
+    await actAndWait(openWebsite);
+    await advanceAccountTime(100);
+    const first = loginPage(view);
+    const url = 'https://linux.do/latest';
+    expect(first.props.source.uri).toBe(url);
+    await fireEvent(first, 'mainFrameLoadStart', { nativeEvent: { url } });
+    cookies.mockResolvedValue({ status: 'ok', header: '' });
+    initialization.mockImplementation(realLoginInitialization());
+    await pressTexts(view, '检测并继续');
+    await advanceAccountTime(600);
+    expect(view.queryByTestId('login-webview')).toBe(first);
+    expect(identity).not.toHaveBeenCalled();
+    await loadWebPage(first, url);
+    await fireEvent(first, 'message', signedOutPage('1234'));
+    await advanceAccountTime(600);
+    expect(view.queryByTestId('login-webview')).toBeNull();
+    expect(identity).toHaveBeenCalledTimes(1);
+  } finally {
+    initialization.mockImplementation(previousInitialization);
+    cookies.mockImplementation(previous);
+    await view.unmount();
+  }
+});
+
+it.each([true, false])(
+  'keeps the open website document when a pending read joins it (DoH=%s)',
+  async (encryptedDns) => {
+    jest.useFakeTimers();
+    const { view, runtime, openWebsite } = await renderLinuxDoVerification('more', encryptedDns);
+    await actAndWait(openWebsite);
+    await advanceAccountTime(100);
+    const page = loginPage(view);
+    const initial = page.props.source.uri;
+    await openReadingVerification(runtime, ['feed', 'attached']);
+    expect(loginPage(view)).toBe(page);
+    expect(page.props.source.uri).toBe(initial);
+    expect(page.props.androidUseAppRequestHandler).toBe(true);
+    expect(Boolean(view.queryByLabelText('备用验证'))).toBe(encryptedDns);
+  }
+);
+
+it.each([true, false])('reopens the default verification route after a blocked read (DoH=%s)', async (encryptedDns) => {
+  jest.useFakeTimers();
+  const { view, runtime } = await renderLinuxDoVerification('topic', encryptedDns);
+  const resume = jest.fn(async () => 'verification-required' as const);
+  const expected = encryptedDns ? 'https://linux.do/latest' : 'https://cdk.linux.do/';
+  await openReadingVerification(runtime, ['topic', 'still-blocked'], resume);
+  expect(loginPage(view).props.source.uri).toBe(expected);
+  await pressTexts(view, '检测并继续');
+  await view.findByText('重新验证');
+  await pressTexts(view, '重新验证');
+  await advanceAccountTime(100);
+  expect(loginPage(view).props.source.uri).toBe(expected);
+  expect(resume).toHaveBeenCalledTimes(1);
+  if (encryptedDns) {
+    await pressLabels(view, '备用验证');
+    await advanceAccountTime(100);
+    expect(loginPage(view).props.source.uri).toBe('https://cdk.linux.do/');
+  }
+});
+
+it.each(['another tab', 'same tab', 'account center'] as const)(
+  'keeps the alternate DoH choice within one verification and resets it on reopening (%s)',
+  async (entry) => {
+    jest.useFakeTimers();
+    const standalone = entry === 'account center';
+    let route = { key: standalone ? 'more' : 'feed', tab: true, reading: false };
+    const getRoute = () => route;
+    const screen = standalone ? 'more' : 'search';
+    const { Harness, view, runtime, openWebsite } = await renderLinuxDoVerification(screen, true, {
+      recoveryNavigation: {
+        getRoute,
+        getPublishedRoute: getRoute,
+        hasRoute: () => true,
+        subscribe: () => () => undefined,
+        tabBarHeight: 68
+      }
+    });
+    if (standalone) {
+      await actAndWait(openWebsite);
+      await advanceAccountTime(100);
+    } else await openReadingVerification(runtime, ['feed', 'first']);
+    await pressLabels(view, '备用验证');
+    await advanceAccountTime(100);
+    const alternate = loginPage(view);
+    await openReadingVerification(runtime, ['feed', 'second']);
+    expect(loginPage(view)).toBe(alternate);
+    expect(alternate.props.source.uri).toBe('https://cdk.linux.do/');
+    await pressLabels(view, '刷新页面');
+    await advanceAccountTime(100);
+    const refreshed = loginPage(view);
+    expect(refreshed.props.source.uri).toBe('https://cdk.linux.do/');
+    const lateError = refreshed.props.onError;
+
+    if (entry === 'another tab') {
+      route = { ...route, key: 'search' };
+      await view.rerender(<Harness encryptedDns />);
+      expect(view.queryByTestId('linuxdo-read-recovery')).toBeNull();
+      await openReadingVerification(runtime, ['search']);
+    } else {
+      await act(async () => {
+        expect(runtime().hosts.closeTopmostSurface()).toBe('linuxdo-panel-closed');
+        if (standalone) await openWebsite();
+        else
+          expect(
+            await runtime().hosts.showLinuxDoVerification('读取需要验证', currentReadRecovery(['feed', 'independent']))
+          ).toBe(true);
+      });
+      await advanceAccountTime(standalone ? 450 : 100);
+    }
+    const forum = loginPage(view);
+    expect(forum.props.source.uri).toBe('https://linux.do/latest');
+    await act(async () => lateError({ nativeEvent: { url: 'https://cdk.linux.do/' } }));
+    expect(loginPage(view)).toBe(forum);
+    expect(view.getByLabelText('备用验证')).toBeTruthy();
+  }
+);
+
+it.each([true, false])('awaits a fresh verification document after a network block (active=%s)', async (active) => {
+  jest.useFakeTimers();
+  const { Harness, view, runtime } = await renderLinuxDoVerification('topic', true);
+  const resume = jest.fn(async () => 'completed' as const);
+  const url = 'https://linux.do/latest';
+  const cookies = jest.mocked(readManagedCookieHeader);
+  const previous = cookies.getMockImplementation()!;
+  try {
+    await openReadingVerification(runtime, ['feed', 'remount'], resume);
+    cookies.mockResolvedValue({ status: 'ok', header: '' });
+    const first = loginPage(view);
+    const { onShouldStartLoadWithRequest, onMessage } = first.props;
+    await fireEvent(first, 'message', signedOutPage('1111'));
+    if (!active) await view.rerender(<Harness encryptedDns active={false} />);
+    await view.rerender(<Harness encryptedDns active={active} webViewBlockMessage="网络切换中" />);
+    expect(view.queryByTestId('login-webview')).toBeNull();
+    await view.rerender(<Harness encryptedDns />);
+    const fresh = loginPage(view);
+    expect(fresh).not.toBe(first);
+    await act(async () => {
+      fresh.props.onMainFrameLoadStart({ nativeEvent: { url } });
+      fresh.props.onLoadStart({ nativeEvent: { url, loading: true } });
+      fresh.props.onHttpError({ nativeEvent: { url, statusCode: 403, hasCfMitigatedChallenge: true } });
+    });
+    jest.mocked(waitForLinuxDoLoginInitialization).mockImplementationOnce(realLoginInitialization());
+    await pressTexts(view, '检测并继续');
+    await advanceAccountTime(600);
+    expect(resume).not.toHaveBeenCalled();
+    await fireEvent(fresh, 'message', signedOutPage('2222'));
+    await act(async () => {
+      expect(onShouldStartLoadWithRequest({ url, isTopFrame: true })).toBe(false);
+      onMessage(signedInPage(false, url + ':3333'));
+    });
+    await advanceAccountTime(600);
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+  } finally {
+    cookies.mockImplementation(previous);
+    await view.unmount();
+  }
+});
 
 async function reenableForReading(enabled: (value: boolean) => Promise<unknown>) {
   await enabled(false);

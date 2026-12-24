@@ -20,23 +20,30 @@ import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import android.net.ConnectivityManager
 import android.util.Log
 import android.util.Base64
 
-data class NetworkProxyProfile(
+internal sealed interface NetworkRoute
+
+internal data class NetworkProxyProfile(
   val protocol: String,
   val host: String,
   val port: Int,
   val username: String?,
   val password: String?
-)
+) : NetworkRoute
 
 internal data class ProxyTarget(val host: String, val port: Int)
 internal data class LocalProxyRequest(
@@ -48,6 +55,9 @@ internal data class LocalProxyRequest(
 )
 
 private const val MAX_PROXY_CONNECTIONS = 16
+// Chromium's kDefaultMaxSocketsPerProxyChain. A busy CONNECT can drop a required script
+// even when the main document loaded successfully.
+private const val WEBVIEW_DOH_CONNECTIONS = 32
 private const val PROXY_IDLE_TIMEOUT_MS = 120_000
 
 class NetworkProxySelector : ProxySelector() {
@@ -79,24 +89,38 @@ class NetworkProxySelector : ProxySelector() {
   }
 }
 
-internal class LocalNetworkProxyServer(
-  private val upstream: NetworkProxyProfile,
-  maxConnections: Int = MAX_PROXY_CONNECTIONS,
-  private val idleTimeoutMs: Int = PROXY_IDLE_TIMEOUT_MS,
-  private val socketConnector: (Socket, String, Int) -> Unit = { socket, host, port ->
-    socket.connect(InetSocketAddress(host, port), 15_000)
+// The normal fast path returns immediately. Slow DNS and TCP setup must also
+// notice a vanished downstream before the next query or address attempt.
+internal fun <T> Future<T>.awaitRelayClient(checkClient: () -> Unit): T {
+  while (true) {
+    try {
+      return get(100, TimeUnit.MILLISECONDS)
+    } catch (_: TimeoutException) {
+      checkClient()
+    }
   }
+}
+
+internal class LocalNetworkProxyServer(
+  route: NetworkRoute,
+  maxConnections: Int = if (route is EncryptedDnsProfile) WEBVIEW_DOH_CONNECTIONS else MAX_PROXY_CONNECTIONS,
+  private val idleTimeoutMs: Int = PROXY_IDLE_TIMEOUT_MS,
+  connectivity: ConnectivityManager? = null,
+  val encryptedDns: DohResolver? = (route as? EncryptedDnsProfile)?.let {
+    DohResolver(it, network = { connectivity?.activeNetwork?.networkHandle })
+  },
+  private val socketConnector: (Socket, InetSocketAddress, Int) -> Unit = Socket::connect
 ) {
-  private val serverSocket = ServerSocket(0, MAX_PROXY_CONNECTIONS, InetAddress.getByName("127.0.0.1"))
+  private val upstream = route as? NetworkProxyProfile
+  private val serverSocket = ServerSocket(0, maxConnections, InetAddress.getByName("127.0.0.1"))
   private val acceptExecutor = Executors.newSingleThreadExecutor()
+  // Release idle workers after a page's connection burst without closing active tunnels.
   private val connectionExecutor = ThreadPoolExecutor(
-    maxConnections,
-    maxConnections,
-    0L,
-    TimeUnit.MILLISECONDS,
-    SynchronousQueue()
+    0, maxConnections, 30L, TimeUnit.SECONDS, SynchronousQueue()
   )
-  private val copyExecutor = Executors.newFixedThreadPool(maxConnections * 2)
+  private val copyExecutor = ThreadPoolExecutor(
+    maxConnections * 2, maxConnections * 2, 30L, TimeUnit.SECONDS, LinkedBlockingQueue()
+  ).apply { allowCoreThreadTimeOut(true) }
   private sealed interface SocketOwnership {
     class Accepting(val sockets: MutableSet<Socket>) : SocketOwnership
     data object Stopped : SocketOwnership
@@ -104,8 +128,8 @@ internal class LocalNetworkProxyServer(
   @Volatile private var socketOwnership: SocketOwnership =
     SocketOwnership.Accepting(ConcurrentHashMap.newKeySet<Socket>())
   private val socketLock = Any()
-  private val hasUpstreamAuth = !upstream.username.isNullOrEmpty() || !upstream.password.isNullOrEmpty()
-  private val httpProxyAuthHeader: String? = if (!hasUpstreamAuth) null else {
+  private val hasUpstreamAuth = !upstream?.username.isNullOrEmpty() || !upstream?.password.isNullOrEmpty()
+  private val httpProxyAuthHeader: String? = if (upstream == null || !hasUpstreamAuth) null else {
     val credentials = (upstream.username ?: "") + ":" + (upstream.password ?: "")
     "Proxy-Authorization: Basic " + Base64.encodeToString(credentials.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
   }
@@ -149,6 +173,7 @@ internal class LocalNetworkProxyServer(
     }
     Log.i(NETWORK_PROXY_LOG_TAG, "local proxy stopped")
     serverSocket.closeQuietly()
+    encryptedDns?.close()
     ownedSockets.forEach(Socket::closeQuietly)
     acceptExecutor.shutdownNow()
     connectionExecutor.shutdownNow()
@@ -177,127 +202,136 @@ internal class LocalNetworkProxyServer(
     }
   }
 
-  private fun connectPlainOwned(host: String, port: Int): Socket {
-    val socket = own(Socket())
+  private fun handleClient(local: Socket) {
     try {
-      socketConnector(socket, host, port)
-      return socket
-    } catch (error: Exception) {
-      closeOwned(socket)
-      throw error
-    }
-  }
-
-  private fun handleClient(client: Socket) {
-    try {
-      client.use { local ->
+      local.soTimeout = 30_000
+      // Keep the streams used for headers: they may already contain the first payload bytes.
+      val clientInput = local.getInputStream().buffered()
+      val header = readHeaderBlock(clientInput)
+      val request = parseLocalProxyRequest(header)
+      fun checkClient() {
+        // Probe only during a slow setup. Keep any pipelined bytes for pipeBoth.
+        if (clientInput.available() > 0) return
+        local.soTimeout = 1
         try {
+          clientInput.mark(1)
+          if (clientInput.read() < 0) throw EOFException("Proxy client disconnected")
+          clientInput.reset()
+        } catch (_: SocketTimeoutException) {
+          // An idle client is waiting for the relay.
+        } finally {
           local.soTimeout = 30_000
-          // Keep the streams used for headers: they may already contain the first payload bytes.
-          val clientInput = local.getInputStream().buffered()
-          val header = readHeaderBlock(clientInput)
-          val request = parseLocalProxyRequest(header)
-          if (request.method == "CONNECT") {
-            val (remote, remoteInput) = connectToTarget(request.target)
-            try {
-              local.getOutputStream().write(CONNECT_ESTABLISHED_BYTES)
-              pipeBoth(local, remote, copyExecutor, idleTimeoutMs, leftInput = clientInput, rightInput = remoteInput)
-            } finally {
-              closeOwned(remote)
-            }
-            return
-          }
-
-          val remote = if (upstream.protocol == "http") {
-            connectPlainOwned(upstream.host, upstream.port)
-          } else {
-            connectViaSocks5(request.target)
-          }
-          try {
-            val outboundHeader = if (upstream.protocol == "http") {
-              headerWithHttpProxyAuthorization(header)
-            } else {
-              originHeaderForDirectRequest(header, request)
-            }
-            remote.getOutputStream().write(outboundHeader.toByteArray(HEADER_CHARSET))
-            pipeBoth(local, remote, copyExecutor, idleTimeoutMs, request.contentLength, leftInput = clientInput)
-          } finally {
-            closeOwned(remote)
-          }
-        } catch (_: IOException) {
-          try { writeProxyError(local.getOutputStream(), 502, "Proxy Error") } catch (_: IOException) {}
-        } catch (_: IllegalArgumentException) {
-          try { writeProxyError(local.getOutputStream(), 400, "Bad Request") } catch (_: IOException) {}
         }
       }
+      val tunnel = request.method == "CONNECT"
+      val remote = if (upstream == null) connectDirect(request.target, tunnel, ::checkClient) else own(Socket())
+      try {
+        val remoteInput = upstream?.connect(remote, request.target, tunnel)
+        if (tunnel) {
+          local.getOutputStream().write(CONNECT_ESTABLISHED_BYTES)
+        } else {
+          val outboundHeader = if (upstream?.protocol == "http") {
+            headerWithHttpProxyAuthorization(header)
+          } else {
+            originHeaderForDirectRequest(header, request)
+          }
+          remote.getOutputStream().write(outboundHeader.toByteArray(HEADER_CHARSET))
+        }
+        pipeBoth(
+          local, remote, copyExecutor, idleTimeoutMs,
+          leftByteLimit = if (tunnel) null else request.contentLength,
+          leftInput = clientInput, rightInput = remoteInput
+        )
+      } finally {
+        closeOwned(remote)
+      }
+    } catch (_: IOException) {
+      try { writeProxyError(local.getOutputStream(), 502, "Proxy Error") } catch (_: IOException) {}
+    } catch (_: IllegalArgumentException) {
+      try { writeProxyError(local.getOutputStream(), 400, "Bad Request") } catch (_: IOException) {}
     } finally {
-      synchronized(socketLock) {
-        (socketOwnership as? SocketOwnership.Accepting)?.sockets?.remove(client)
-      }
+      closeOwned(local)
     }
   }
 
-  private fun connectToTarget(target: ProxyTarget): Pair<Socket, InputStream?> =
-    if (upstream.protocol == "http") connectViaHttpProxy(target) else connectViaSocks5(target) to null
-
-  private fun connectViaHttpProxy(target: ProxyTarget): Pair<Socket, InputStream> {
-    val socket = connectPlainOwned(upstream.host, upstream.port)
-    try {
-      socket.soTimeout = 15_000
-      val authorityHost = if (target.host.contains(':')) "[${target.host}]" else target.host
-      val connectRequest = buildString(128) {
-        append("CONNECT ").append(authorityHost).append(':').append(target.port).append(" HTTP/1.1\r\n")
-        append("Host: ").append(authorityHost).append(':').append(target.port).append("\r\n")
-        httpProxyAuthHeader?.let { append(it).append("\r\n") }
-        append("Proxy-Connection: Keep-Alive\r\n\r\n")
+  private fun connectDirect(target: ProxyTarget, https: Boolean, checkClient: () -> Unit): Socket {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+    for (address in requireNotNull(encryptedDns).addresses(target.host, target.port, https, checkClient)) {
+      val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+      if (remaining <= 0) break
+      val socket = own(Socket(Proxy.NO_PROXY))
+      val timeout = minOf(remaining, DOH_CONNECT_TIMEOUT_MS.toLong()).toInt()
+      try {
+        // The connection's copy workers are still idle until setup succeeds.
+        copyExecutor.submit {
+          socketConnector(socket, InetSocketAddress(address, target.port), timeout)
+        }.awaitRelayClient(checkClient)
+        return socket
+      } catch (error: ExecutionException) {
+        closeOwned(socket)
+        if (error.cause !is IOException) throw IOException("中继连接失败", error.cause)
+        checkClient()
+      } catch (error: Exception) {
+        closeOwned(socket)
+        if (error is InterruptedException) Thread.currentThread().interrupt()
+        throw IOException("中继已取消", error)
       }
-      socket.getOutputStream().write(connectRequest.toByteArray(HEADER_CHARSET))
-      val input = socket.getInputStream().buffered()
-      val response = readHeaderBlock(input)
-      val statusLine = response.substringBefore("\r\n")
-      if (!isSuccessfulProxyConnectResponse(statusLine)) throw IOException("HTTP proxy rejected CONNECT")
-      socket.soTimeout = 0
-      return socket to input
-    } catch (error: Exception) {
-      closeOwned(socket)
-      throw error
     }
+    throw IOException("DoH 未找到可连接的公网地址")
   }
 
-  private fun connectViaSocks5(target: ProxyTarget): Socket {
-    val socket = connectPlainOwned(upstream.host, upstream.port)
-    try {
-      socket.soTimeout = 15_000
-      val input = socket.getInputStream()
-      val output = socket.getOutputStream()
-      output.write(if (hasUpstreamAuth) SOCKS5_GREETING_AUTH else SOCKS5_GREETING_NO_AUTH)
-      output.flush()
-      val version = readByte(input)
-      val method = readByte(input)
-      if (version != 0x05) throw IOException("Invalid SOCKS5 response")
-      when (method) {
-        0x02 -> sendSocks5Auth(output, input)
-        0x00 -> Unit
-        else -> throw IOException("SOCKS5 proxy rejected authentication")
-      }
-      sendSocks5Connect(output, target)
-      val replyVersion = readByte(input)
-      val replyCode = readByte(input)
-      readByte(input)
-      val addressType = readByte(input)
-      if (replyVersion != 0x05 || replyCode != 0x00) throw IOException("SOCKS5 connect failed")
-      consumeSocks5Address(input, addressType)
-      readByte(input)
-      readByte(input)
-      socket.soTimeout = 0
-      return socket
-    } catch (error: Exception) {
-      closeOwned(socket)
-      throw error
+  private fun NetworkProxyProfile.connect(socket: Socket, target: ProxyTarget, tunnel: Boolean): InputStream? {
+    socketConnector(socket, InetSocketAddress(host, port), 15_000)
+    if (protocol == "http" && !tunnel) return null
+    socket.soTimeout = 15_000
+    val input = if (protocol == "http") connectViaHttpProxy(socket, target) else connectViaSocks5(socket, target)
+    socket.soTimeout = 0
+    return input
+  }
+
+  private fun connectViaHttpProxy(socket: Socket, target: ProxyTarget): InputStream {
+    val authorityHost = if (target.host.contains(':')) "[${target.host}]" else target.host
+    val connectRequest = buildString(128) {
+      append("CONNECT ").append(authorityHost).append(':').append(target.port).append(" HTTP/1.1\r\n")
+      append("Host: ").append(authorityHost).append(':').append(target.port).append("\r\n")
+      httpProxyAuthHeader?.let { append(it).append("\r\n") }
+      append("Proxy-Connection: Keep-Alive\r\n\r\n")
     }
+    socket.getOutputStream().write(connectRequest.toByteArray(HEADER_CHARSET))
+    val input = socket.getInputStream().buffered()
+    val response = readHeaderBlock(input)
+    val statusLine = response.substringBefore("\r\n")
+    if (!isSuccessfulProxyConnectResponse(statusLine)) throw IOException("HTTP proxy rejected CONNECT")
+    return input
+  }
+
+  private fun connectViaSocks5(socket: Socket, target: ProxyTarget): InputStream {
+    val input = socket.getInputStream()
+    val output = socket.getOutputStream()
+    output.write(if (hasUpstreamAuth) SOCKS5_GREETING_AUTH else SOCKS5_GREETING_NO_AUTH)
+    output.flush()
+    val version = readByte(input)
+    val method = readByte(input)
+    if (version != 0x05) throw IOException("Invalid SOCKS5 response")
+    when (method) {
+      0x02 -> sendSocks5Auth(output, input)
+      0x00 -> Unit
+      else -> throw IOException("SOCKS5 proxy rejected authentication")
+    }
+    sendSocks5Connect(output, target)
+    val replyVersion = readByte(input)
+    val replyCode = readByte(input)
+    readByte(input)
+    val addressType = readByte(input)
+    if (replyVersion != 0x05 || replyCode != 0x00) throw IOException("SOCKS5 connect failed")
+    consumeSocks5Address(input, addressType)
+    readByte(input)
+    readByte(input)
+    return input
   }
 
   private fun sendSocks5Auth(output: OutputStream, input: InputStream) {
+    val upstream = requireNotNull(upstream)
     val username = (upstream.username ?: "").toByteArray(Charsets.UTF_8)
     val password = (upstream.password ?: "").toByteArray(Charsets.UTF_8)
     if (username.size > 255 || password.size > 255) throw IOException("SOCKS5 credentials are too long")
@@ -402,7 +436,7 @@ private val HTTP_REQUEST_LINE_PATTERN = Regex("^([A-Za-z]+) ([^\\s]+) (HTTP/1\\.
 private val HTTP_HEADER_NAME_PATTERN = Regex("^[A-Za-z0-9_-]+$")
 private val successfulProxyConnectStatus = Regex("""HTTP/1\.[01] 2[0-9]{2}(?: [^\r\n]*)?""")
 
-private fun Closeable.closeQuietly() {
+internal fun Closeable.closeQuietly() {
   try { close() } catch (_: IOException) {}
 }
 
@@ -537,7 +571,25 @@ private fun parseStrictAuthority(value: String, expectedPort: Int, requireExplic
   return ProxyTarget(normalizePublicTargetHost(host), port)
 }
 
-private fun normalizePublicTargetHost(host: String): String {
+// InetAddress.isSiteLocalAddress excludes shared, benchmark and reserved address space.
+private fun isSpecialUse(bytes: ByteArray): Boolean {
+  val first = bytes[0].toInt() and 255
+  val second = bytes[1].toInt() and 255
+  val third = bytes[2].toInt() and 255
+  if (bytes.size == 4) return when (first) {
+    0, in 240..255 -> true
+    100 -> second in 64..127
+    192 -> second == 0 && (third == 2 || (third == 0 && bytes[3].toInt() !in 9..10))
+    198 -> second in 18..19 || (second == 51 && third == 100)
+    203 -> second == 0 && third == 113
+    else -> false
+  }
+  return (first and 0xfe) == 0xfc ||
+    (first == 1 && (1..7).all { bytes[it].toInt() == 0 }) ||
+    (first == 0x20 && second == 1 && third == 0x0d && bytes[3] == 0xb8.toByte())
+}
+
+internal fun normalizePublicTargetHost(host: String): String {
   val clean = stripIpv6Brackets(host)
   if (
     clean.isBlank() || clean != clean.trim() || clean.contains('@') || clean.contains('%') ||
@@ -570,10 +622,9 @@ private fun normalizePublicTargetHost(host: String): String {
       ))
     )
     if (isIpv4EmbeddedIpv6) throw IllegalArgumentException("IPv4-embedded IPv6 proxy targets are not allowed")
-    val isUniqueLocalIpv6 = bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc
     if (
       literal.isAnyLocalAddress || literal.isLoopbackAddress || literal.isSiteLocalAddress ||
-      literal.isLinkLocalAddress || literal.isMulticastAddress || isUniqueLocalIpv6
+      literal.isLinkLocalAddress || literal.isMulticastAddress || isSpecialUse(bytes)
     ) throw IllegalArgumentException("Local or private proxy targets are not allowed")
     return clean.lowercase(Locale.US)
   }
@@ -742,7 +793,7 @@ private fun copySocket(
 private fun stripIpv6Brackets(host: String): String =
   if (host.startsWith("[") && host.endsWith("]")) host.substring(1, host.length - 1) else host
 
-private fun isLocalDevHost(host: String): Boolean {
+internal fun isLocalDevHost(host: String): Boolean {
   val clean = stripIpv6Brackets(host).lowercase(Locale.US)
   return clean == "localhost"
     || clean.endsWith(".localhost")

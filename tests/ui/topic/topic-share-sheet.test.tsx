@@ -11,6 +11,7 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import type { TopicDetail } from '@/domain/forum/models';
+import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { act, fireEvent, render, within } from '../render';
 import { actResolveAndWait } from '../../helpers/actAndWait';
@@ -162,6 +163,22 @@ function renderShareSheet(item: TopicDetail = topic) {
 
 function renderShareHtml(contentHtml: string) {
   return renderShareSheet({ ...topic, contentHtml });
+}
+
+function preparedOpening(html: string, item = topic) {
+  const { url: baseUrl, id: topicId, source } = item;
+  const preparedContent = prepareSanitizedForumContent(html, { baseUrl, topicId, source, role: 'opening' });
+  return { ...item, preparedContent, contentHtml: preparedContent.contentHtml };
+}
+
+async function expectShareAfterDisplay(view: Awaited<ReturnType<typeof render>>, ...labels: string[]) {
+  for (const label of labels) {
+    const photo = view.getByLabelText(label);
+    await fireEvent(photo, 'load', { source: { width: 640, height: 480 } });
+    expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
+    await fireEvent(photo, 'display');
+  }
+  expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
 }
 
 function linuxDoContext(sessionIdentity: string) {
@@ -590,39 +607,43 @@ describe('Topic body image sharing', () => {
     expect(mockLoadImage).not.toHaveBeenCalled();
   });
 
-  it('keeps a tall original the same size on paper when other images reduce its decode budget', async () => {
-    jest.replaceProperty(Platform, 'OS', 'android');
-    // Expo reports the dimensions of the downsampled Android drawable, not the original dimensions.
-    mockLoadImage.mockImplementation(async ({ uri }, options) => {
-      const { maxWidth, maxHeight } = options as { maxWidth: number; maxHeight: number };
-      const width = Math.min(1000, maxWidth, Math.floor(maxHeight / 5));
-      return { uri, width, height: width * 5, release: mockReleaseImage };
-    });
-    const picture = '<img src="https://example.com/tall.png" alt="长原图">';
-    const measure = async (otherImageCount: number) => {
-      const view = await renderShareHtml(
-        picture +
-          Array.from(
-            { length: otherImageCount },
-            (_, index) => `<img src="https://example.com/other-${index}.png">`
-          ).join('')
-      );
-      const first = view.getByLabelText('长原图');
-      const decoded = first.props.source as { width: number; height: number };
-      await fireEvent(first, 'load', { source: decoded });
-      await fireEvent(first, 'display');
-      const { width, height } = StyleSheet.flatten(view.getByLabelText('长原图').props.style);
-      await view.unmount();
-      return { decodedWidth: decoded.width, width, height };
-    };
+  it.each(['block', 'inline'])(
+    'keeps a tall %s image the same size when other images reduce its decode budget',
+    async (kind) => {
+      jest.replaceProperty(Platform, 'OS', 'android');
+      // Expo reports the dimensions of the downsampled Android drawable, not the original dimensions.
+      mockLoadImage.mockImplementation(async ({ uri }, options) => {
+        const { maxWidth, maxHeight } = options as { maxWidth: number; maxHeight: number };
+        const width = Math.min(1000, maxWidth, Math.floor(maxHeight / 5));
+        return { uri, width, height: width * 5, release: mockReleaseImage };
+      });
+      // Keep the first image in the same flow. Adjacent images on one line would turn a block into an attachment.
+      const picture = `<p>${kind === 'inline' ? '图前' : ''}<img src="https://example.com/tall.png" alt="长原图"></p>`;
+      const measure = async (otherImageCount: number) => {
+        const view = await renderShareHtml(
+          picture +
+            Array.from(
+              { length: otherImageCount },
+              (_, index) => `<img src="https://example.com/other-${index}.png">`
+            ).join('')
+        );
+        const first = view.getByLabelText('长原图');
+        const decoded = first.props.source as { width: number; height: number };
+        await fireEvent(first, 'load', { source: decoded });
+        await fireEvent(first, 'display');
+        const { width, height } = StyleSheet.flatten(view.getByLabelText('长原图').props.style);
+        await view.unmount();
+        return { decodedWidth: decoded.width, width, height };
+      };
 
-    const single = await measure(0);
-    const crowded = await measure(29);
+      const single = await measure(0);
+      const crowded = await measure(29);
 
-    expect(crowded.decodedWidth).toBeLessThan(single.decodedWidth);
-    expect(crowded.width).toBe(single.width);
-    expect(crowded.height).toBeCloseTo(single.height, 0);
-  });
+      expect(crowded.decodedWidth).toBeLessThan(single.decodedWidth);
+      expect(crowded.width).toBe(single.width);
+      expect(crowded.height).toBeCloseTo(single.height, 0);
+    }
+  );
 
   it('exports the existing request-matched PNG for a linked SVG picture and retains its document dimensions', async () => {
     const uri = 'https://images.example/packet-cover';
@@ -649,6 +670,25 @@ describe('Topic body image sharing', () => {
     await fireEvent(picture, 'load', { source: { width: 840, height: 1120 } });
     expect(picture).toHaveStyle({ width: 42, height: 56 });
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
+  });
+
+  it('renders an extensionless SVG slide through its declared picture source before decoding the share image', async () => {
+    const uri = 'https://images.example/slide-cover';
+    const poster = 'file:///cache/slide-cover.png';
+    jest
+      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
+      .mockResolvedValue({ bytes: Buffer.from('<svg width="160" height="80"/>') });
+    jest
+      .spyOn(svgPosterRenderer, 'renderSvgPoster')
+      .mockResolvedValue({ uri: poster, documentWidth: 160, documentHeight: 80, width: 640, height: 320 });
+    const view = await renderLinuxDoPicture(
+      linuxDoContext('linuxdo:slide'),
+      `<div class="d-image-grid" data-mode="carousel"><picture><source type="image/svg+xml" srcset="${uri}"><img alt="矢量封面" src="/fallback.png"></picture></div>`
+    );
+    expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual([poster]);
+    const picture = view.getByLabelText('矢量封面');
+    await fireEvent(picture, 'load', { source: { width: 640, height: 320 } });
+    expect(picture).toHaveStyle({ width: 160, height: 80 });
   });
 
   it('retries an uncached extensionless picture through the bounded SVG renderer with the original request policy', async () => {
@@ -949,9 +989,12 @@ describe('Topic body image sharing', () => {
     expect(view.getByText(topic.url)).toBeTruthy();
     const content = within(view.getByTestId('topic-share-content'));
     const actions = within(view.getByTestId('topic-share-actions'));
-    expect(content.queryByTestId('topic-share-actions')).toBeNull();
-    expect(content.queryByRole('button', { name: '分享图片' })).toBeNull();
-    expect(content.queryByRole('button', { name: '保存到相册' })).toBeNull();
+    for (const id of ['topic-share-actions', 'topic-code-scroll', 'topic-html-table-scroll']) {
+      expect(content.queryByTestId(id)).toBeNull();
+    }
+    for (const name of ['复制完整代码', '分享图片', '保存到相册']) {
+      expect(content.queryByRole('button', { name })).toBeNull();
+    }
     expect(actions.getByRole('button', { name: '分享图片' })).toBeDisabled();
     expect(actions.getByRole('button', { name: '保存到相册' })).toBeDisabled();
     expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
@@ -984,6 +1027,55 @@ describe('Topic body image sharing', () => {
     await actResolveAndWait(pendingShare, () => pendingShare.promise);
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
+  });
+
+  it('exports every image in a prepared carousel, a closed disclosure and the full quote before admitting capture', async () => {
+    const opening = preparedOpening(
+      '<details><summary>完整说明</summary><p>隐藏内容<img src="/inside.png" alt="折叠图片"></p></details>' +
+        '<div class="d-image-grid" data-mode="carousel"><img src="/slide1.png" alt="轮播甲"><img src="/slide2.png" alt="轮播乙"></div>' +
+        '<aside class="quote" data-topic="41" data-post="2"><blockquote><p>' +
+        '引用'.repeat(250) +
+        '</p><p>引用末尾</p><img src="/last.png" alt="引用图片"></blockquote></aside>',
+      { ...topic, source: 'linuxdo', id: '42', url: 'https://linux.do/t/topic/42' }
+    );
+    expect(opening.preparedContent.contentPlan.rows.map((row) => row.type)).toEqual(
+      expect.arrayContaining(['disclosureHeader', 'imageGallery', 'quote'])
+    );
+    const view = await renderShareSheet(opening);
+    expectTexts(view, '完整说明', '隐藏内容', '引用末尾');
+    await layout(view, 5100);
+    await expectShareAfterDisplay(view, '折叠图片', '轮播甲', '轮播乙', '引用图片');
+  });
+
+  it('waits for the original pictures in both standalone and mixed disclosure headings', async () => {
+    const opening = preparedOpening(
+      '<details><summary><img src="/heading.png" alt="图标题"></summary>正文甲</details>' +
+        '<details><summary>说明<img src="/photo.png" alt="标题配图"></summary>正文乙</details>'
+    );
+    const view = await renderShareSheet(opening);
+    await layout(view);
+    expectTexts(view, '正文甲', '正文乙');
+    await expectShareAfterDisplay(view, '图标题', '标题配图');
+  });
+
+  it.each([
+    ['table', 4],
+    ['table', 5],
+    ['summary', 4],
+    ['summary', 5]
+  ] as const)('exports all images from one %s with %i pictures before capture', async (kind, count) => {
+    const labels = Array.from({ length: count }, (_, i) => `配图${i}`);
+    const photos = labels.map((label, i) => `<img src="/photo-${i}.png" alt="${label}">`);
+    const body =
+      kind === 'table'
+        ? `<table><tr><th colspan="${count}">表头</th></tr><tr>${photos.map((photo) => `<td>${photo}</td>`).join('')}</tr><tr><td>末行</td></tr></table>`
+        : `<details><summary>${photos.join('')}</summary>折叠正文</details>`;
+    const view = await renderShareSheet(preparedOpening(`<p>之前</p>${body}<p>之后</p>`));
+    await layout(view);
+    expectTexts(view, '之前', '之后', ...(kind === 'table' ? ['表头', '末行'] : ['折叠正文']));
+    await expectShareAfterDisplay(view, ...labels);
+    expect(mockLoadImage).toHaveBeenCalledTimes(count);
+    await startCapture(view);
   });
 
   it.each(['failure', 'timeout'])(
@@ -1113,6 +1205,217 @@ describe('Topic body image sharing', () => {
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
   });
 
+  it('flows mixed stickers with their sentence and uses the decoded size at reading scale', async () => {
+    const view = await renderShareHtml(
+      '<p>开头<br>前文 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01"> 后文' +
+        '<br>结尾 <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/xhj/001.png" alt="xhj001"></p>'
+    );
+    const large = view.getByLabelText('ac01');
+    const small = view.getByLabelText('xhj001');
+    await fireEvent(large, 'load', { source: { width: 150, height: 130 } });
+    await fireEvent(small, 'load', { source: { width: 48, height: 48 } });
+    expect(large).toHaveStyle({ width: 100, height: 87 });
+    expect(small).toHaveStyle({ width: 48, height: 48 });
+    const sentence = view.getByText('开头\n前文  后文\n结尾 ', { normalizer: (text) => text });
+    expect(within(sentence).getByLabelText('ac01')).toBe(large);
+    expect(within(sentence).getByLabelText('xhj001')).toBe(small);
+    await fireEvent(large, 'display');
+    await fireEvent(small, 'display');
+    await startCapture(view);
+  });
+
+  it('keeps the authored lines and a single outer paragraph gap around a sticker in the share card', async () => {
+    const view = await renderShareHtml(
+      '<p>第一行<br>第二行<br><img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01"></p>'
+    );
+    expect(view.getByText('第一行\n第二行', { normalizer: (value) => value })).toBeTruthy();
+    expect(view.getByTestId('forum-sticker-row')).toHaveStyle({ marginTop: 8, marginBottom: 0 });
+    expect(view.getByLabelText('ac01')).toHaveStyle({ width: 100, height: 87 });
+  });
+
+  it('keeps an unsized emoji at the reading size when its high-resolution image loads', async () => {
+    const view = await renderShareHtml('<p>文字<img class="emoji" src="https://example.com/emoji.png" alt="表情"></p>');
+    const emoji = view.getByLabelText('表情');
+    expect(emoji).toHaveStyle({ width: 20, height: 20 });
+    await fireEvent(emoji, 'load', { source: { width: 144, height: 144 } });
+    expect(emoji).toHaveStyle({ width: 20, height: 20 });
+  });
+
+  it('keeps the declared width and attachment insets for an ordinary picture in a sentence', async () => {
+    const view = await renderShareHtml(
+      '<p>图前<img src="https://example.com/picture.png" width="270" alt="行内图">图后</p>'
+    );
+    const photo = view.getByLabelText('行内图');
+    await fireEvent(photo, 'load', { source: { width: 900, height: 600 } });
+    expect(photo).toHaveStyle({ width: 270, height: 180 });
+    expect(photo.parent).toHaveStyle({ paddingHorizontal: 2 });
+    expect(within(view.getByText('图前图后')).getByLabelText('行内图')).toBe(photo);
+  });
+
+  it('uses the reading column inside a numbered list inside a quote, including both attachment insets', async () => {
+    const opening = preparedOpening(
+      '<blockquote><ol start="7"><li><p>前<img src="/wide.jpg" alt="引用内的图">后</p></li></ol></blockquote>'
+    );
+    const view = await renderShareSheet(opening);
+    const photo = view.getByLabelText('引用内的图');
+    await fireEvent(photo, 'load', { source: { width: 900, height: 600 } });
+    // 440 dp column, 18 dp quote border/padding, 28 dp list marker, 4 dp attachment insets.
+    expect(photo).toHaveStyle({ width: 390, height: 260 });
+    expect(within(view.getByTestId('topic-blockquote-frame')).getByText('7.')).toBeTruthy();
+    expect(within(view.getByText('前后')).getByLabelText('引用内的图')).toBe(photo);
+  });
+
+  it('retains an inline portrait height that exceeds the paper width', async () => {
+    const view = await renderShareHtml(
+      '<p>图前<img src="https://example.com/tall.png" height="540" alt="竖图">图后</p>'
+    );
+    const photo = view.getByLabelText('竖图');
+    await fireEvent(photo, 'load', { source: { width: 900, height: 2700 } });
+    expect(photo).toHaveStyle({ width: 180, height: 540 });
+  });
+
+  it.each(['role="emoji"', 'title=":joy:"'])(
+    'retains an expression classified by %s after loading the original',
+    async (marker) => {
+      const view = await renderShareHtml(`<p>前<img ${marker} src="/42.png" alt="笑">后</p>`);
+      const emoji = view.getByLabelText('笑');
+      await fireEvent(emoji, 'load', { source: { width: 144, height: 144 } });
+      expect(emoji).toHaveStyle({ width: 20, height: 20 });
+    }
+  );
+
+  it('loads the original file without losing the display URL’s emoji classification or trusting forged layout data', async () => {
+    const view = await renderShareHtml(
+      '<p>前<img src="/images/emoji/joy.png" data-original="https://example.com/full.png" alt="笑">后' +
+        '<img src="https://example.com/photo.png" data-share-layout-src="/images/emoji/joy.png" alt="照片"></p>'
+    );
+    expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual([
+      'https://example.com/full.png',
+      'https://example.com/photo.png'
+    ]);
+    const emoji = view.getByLabelText('笑');
+    const photo = view.getByLabelText('照片');
+    for (const image of [emoji, photo]) await fireEvent(image, 'load', { source: { width: 144, height: 144 } });
+    expect(emoji).toHaveStyle({ width: 20, height: 20 });
+    expect(photo).toHaveStyle({ width: 144, height: 144 });
+  });
+
+  it('keeps a verified Yaohuo face inline and bounded after sanitizing the post again', async () => {
+    const view = await renderShareSheet({
+      ...topic,
+      source: 'yaohuo',
+      url: 'https://www.yaohuo.me/bbs-1570569.html',
+      contentHtml:
+        '<p><img class="ubbimg" data-forum-bounded-inline-image="true" src="https://yaohuo.me/bbs/face/汗.gif" alt="汗"></p>'
+    });
+    const face = view.getByLabelText('汗');
+    await fireEvent(face, 'load', { source: { width: 140, height: 184 } });
+    expect(face).toHaveStyle({ width: 76, height: 100 });
+    expect(face.parent).toHaveStyle({ paddingHorizontal: 2 });
+  });
+
+  it('keeps a video sticker poster in its authored row with the following text in the same paragraph', async () => {
+    const view = await renderShareSheet({
+      ...topic,
+      source: 'nodeseek',
+      url: 'https://www.nodeseek.com/post-42-1',
+      contentHtml:
+        '<p>第一行<br><video class="sticker" alt="贴纸"><source src="https://www.nodeseek.com/static/image/sticker/emoji/13.webm"></video><br>下一行</p>'
+    });
+    const row = view.getByTestId('forum-sticker-row');
+    const image = within(row).getByLabelText('贴纸');
+    await fireEvent(image, 'load', { source: { width: 300, height: 300 } });
+    expect(image).toHaveStyle({ width: 100, height: 100 });
+    expect(view.getAllByTestId('p')).toHaveLength(1);
+    expect(within(view.getByTestId('p')).getByText('下一行')).toBeTruthy();
+  });
+
+  it('uses the reading column and a single paragraph gap before a Discourse lightbox', async () => {
+    const window = native.Dimensions.get('window');
+    try {
+      await act(async () => native.Dimensions.set({ window: { ...window, width: 360 } }));
+      const view = await renderShareHtml(
+        '<p>第一行<br>最后一行<br>\n<div class="lightbox-wrapper"><a class="lightbox" href="https://example.com/full.jpg">' +
+          '<img src="https://example.com/small.jpg" width="315" height="500" alt="原图"></a></div></p>'
+      );
+      const photo = view.getByLabelText('原图');
+      await fireEvent(photo, 'load', { source: { width: 1290, height: 2042 } });
+      expect(StyleSheet.flatten(photo.props.style).width).toBe(320);
+      const text = view.getByText('第一行\n最后一行', { normalizer: (value) => value });
+      expect(text.props.textBreakStrategy).not.toBe('balanced');
+      expect(view.getByTestId('p')).toHaveStyle({ marginBottom: 18 });
+      expect(photo.parent).toHaveStyle({ marginTop: 0 });
+    } finally {
+      await act(async () => native.Dimensions.set({ window }));
+    }
+  });
+
+  it('continues one authored paragraph across the four-image boundary without adding a second paragraph gap', async () => {
+    const markup = Array.from({ length: 5 }, (_, i) => `<img src="/photo-${i}.png" alt="段落图${i}">`).join('<br>');
+    const view = await renderShareSheet(preparedOpening(`<p>${markup}</p>`));
+    const pictures = view.getAllByLabelText(/^段落图/);
+    expect(pictures).toHaveLength(5);
+    for (const picture of pictures) {
+      await fireEvent(picture, 'load', { source: { width: 640, height: 480 } });
+      await fireEvent(picture, 'display');
+    }
+    expect(view.getAllByTestId('p').map((p) => StyleSheet.flatten(p.props.style).marginBottom)).toEqual([0, 18]);
+    expect(
+      pictures.map((picture) => {
+        const { marginTop, marginBottom } = StyleSheet.flatten(picture.parent!.props.style);
+        return [marginTop, marginBottom];
+      })
+    ).toEqual([
+      [0, 0],
+      [6, 0],
+      [6, 0],
+      [6, 0],
+      [6, 0]
+    ]);
+    await layout(view, 3800);
+    expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
+  });
+
+  it.each([
+    ['', 'flex-start'],
+    ['center', 'center'],
+    ['right', 'flex-end']
+  ] as const)('aligns a narrow picture like the reading page for text-align %s', async (align, alignItems) => {
+    const view = await renderShareHtml(
+      `<p style="text-align:${align}"><img src="https://example.com/left.png" alt="窄图"></p>`
+    );
+    const photo = view.getByLabelText('窄图');
+    await fireEvent(photo, 'load', { source: { width: 80, height: 40 } });
+    expect(photo.parent).toHaveStyle({ alignItems });
+  });
+
+  it('fits a nested table to the outer cell using its own column count', async () => {
+    const view = await renderShareHtml(
+      '<table><tr><td><table><tr><th>甲</th><th>乙</th></tr></table></td></tr></table>'
+    );
+    await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(240, 120));
+    const cells = view.getAllByTestId('th');
+    expect(cells).toHaveLength(2);
+    for (const cell of cells) expect(cell).toHaveStyle({ width: 120 });
+    expect(view.queryByTestId('topic-html-table-scroll')).toBeNull();
+  });
+
+  it('wraps a wide table before the cell padding consumes the text column', async () => {
+    const cells = Array.from({ length: 24 }, (_, i) => `<td>第${i + 1}列</td>`).join('');
+    const view = await renderShareHtml(`<table><tr>${cells}</tr></table>`);
+    const row = view.getByTestId('tr');
+    expectTexts(view, '第1列', '第24列');
+    const width = StyleSheet.flatten(view.getByTestId('table').props.style).width;
+    const columns = view.getAllByTestId('td');
+    expect(columns).toHaveLength(24);
+    for (const column of columns) {
+      const style = StyleSheet.flatten(column.props.style);
+      expect(style.width).toBeLessThanOrEqual(width);
+      expect(style.width - style.paddingLeft - style.paddingRight - style.borderRightWidth).toBeGreaterThanOrEqual(16);
+    }
+    expect(row).toHaveStyle({ flexWrap: 'wrap' });
+  });
+
   it('fits images within table cells and preserves small emoji dimensions', async () => {
     const view = await renderShareHtml(
       '<table><tr><td><img src="https://example.com/table.png" alt="表格图"></td>' +
@@ -1135,7 +1438,8 @@ describe('Topic body image sharing', () => {
     );
     await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(96, 120));
     await fireEvent(view.getByLabelText('混排图'), 'load', { source: { width: 640, height: 480 } });
-    expect(view.getByLabelText('混排图')).toHaveStyle({ width: 96, height: 72 });
+    expect(view.getByLabelText('混排图')).toHaveStyle({ width: 92, height: 69 });
+    expect(view.getByLabelText('混排图').parent).toHaveStyle({ paddingHorizontal: 2 });
   });
 
   it.each(['before', 'after'] as const)(
@@ -1167,6 +1471,14 @@ describe('Topic body image sharing', () => {
 
     expect(view.getByLabelText('超长图')).toHaveStyle({ width: 100, height: 10_000 });
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
+  });
+  it('replaces mismatched thumbnail dimensions with the same natural ratio as the reading page', async () => {
+    const view = await renderShareHtml(
+      '<p><img src="https://example.com/photo.jpg" width="200" height="100" alt="正文原图"></p>'
+    );
+    const image = view.getByLabelText('正文原图');
+    await fireEvent(image, 'load', { source: { width: 1600, height: 400 } });
+    expect(image).toHaveStyle({ width: 440, height: 110 });
   });
 
   it.each(['share', 'save'])(

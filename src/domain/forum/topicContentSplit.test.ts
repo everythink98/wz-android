@@ -1809,6 +1809,110 @@ describe('Android topic content splitting', () => {
     }
   );
 
+  function largeSticker(alt: string) {
+    return `<img class="sticker" width="120" height="99" alt="${alt}" src="https://www.nodeseek.com/static/image/smiley/xhj032.png">`;
+  }
+
+  it.each(['opening', 'reply'] as const)('copies only authored breaks around large stickers in a %s', (role) => {
+    const sticker = largeSticker('笑');
+    for (const before of ['', '<br>']) {
+      for (const after of ['', '<br>']) {
+        const { rows } = compilePost('nodeseek', role, `<p>左${before}${sticker}${after}右</p>`);
+        expect(rows.map(forumContentRowPlainText).join('')).toBe(`左${before && '\n'}笑${after && '\n'}右`);
+      }
+    }
+  });
+
+  describe.each(['opening', 'reply'] as const)('copies stickers across row splits in a %s', (role) => {
+    const image = largeSticker('X');
+    const video =
+      '<forum-video-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/00.webm" ' +
+      'data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/00.png" alt="Y" width="100" height="100"></forum-video-sticker>';
+    const videoSource =
+      '<video class="sticker" alt="Y" width="100" height="100"><source src="https://www.nodeseek.com/static/image/sticker/emoji/00.webm"></video>';
+    const options = { baseUrl: 'https://www.nodeseek.com/post-1-1', source: 'nodeseek', role, topicId: '1' } as const;
+    for (const [alt, sticker] of Object.entries({ X: image, Y: videoSource })) {
+      it.each([
+        ['\u3000', '\u3000'],
+        ['&#x3000;', '\u3000'],
+        ['\u00a0', '\u00a0'],
+        ['&nbsp;', '\u00a0']
+      ])(`keeps non-collapsible spaces %j around ${alt}`, (gap, space) => {
+        const { contentPlan } = prepareSanitizedForumContent(`<p>左${gap}${sticker}${gap}右</p>`, options);
+        expect(contentPlan.rows.map(forumContentRowPlainText).join('')).toBe(`左${space}${alt}${space}右`);
+      });
+      it.each([0, 1, 2])(`keeps %i line breaks before ${alt} at a physical row boundary`, (lines) => {
+        const count = alt === 'X' ? 4 : 2;
+        const html = `<p>左${sticker.repeat(count)}中${'<br>'.repeat(lines)}${sticker}右</p>`;
+        const { contentPlan } = prepareSanitizedForumContent(html, options);
+        expect(contentPlan.rows).toHaveLength(2);
+        // Block stickers are prefix/trailing runs. Native copy concatenates rows without trimming each one.
+        const copied = contentPlan.rows
+          .map(selectionToken)
+          .flatMap(({ prefix, owners }) => [...prefix, ...owners.flatMap((owner) => [owner, ...owner.trailing])])
+          .map((run) => run.text)
+          .join('');
+        expect(copied.trim()).toBe(`左${alt.repeat(count)}中${'\n'.repeat(lines)}${alt}右`);
+      });
+      for (const tag of ['strong', 'em', 'a']) {
+        it.each(['', ' ', '\n'])(`keeps the break before ${alt} inside ${tag} with indentation %j`, (indent) => {
+          const open = tag === 'a' ? '<a href="https://www.nodeseek.com/">' : `<${tag}>`;
+          const html = `<p>${open}左<br>${indent}${sticker}</${tag}>右</p>`;
+          const { contentPlan } = prepareSanitizedForumContent(html, options);
+          expect(contentPlan.rows.map(forumContentRowPlainText).join('')).toBe(`左\n${alt}右`);
+        });
+      }
+    }
+    it.each(['&#32;', '<em> </em>'])('ignores encoded or formatted indentation %j before a sticker', (indent) => {
+      const { rows } = compilePost('nodeseek', role, `<p><strong>左<br>${indent}${image}</strong>右</p>`);
+      expect(rows.map(forumContentRowPlainText).join('')).toBe('左\nX右');
+    });
+    it('keeps a formatted break after a sticker with trailing whitespace', () => {
+      const { rows } = compilePost('nodeseek', role, `<p>左<strong>${image} <br>${image}</strong>右</p>`);
+      expect(rows.map(forumContentRowPlainText).join('')).toBe('左X\nX右');
+    });
+    for (const [alt, markup] of Object.entries({ X: image, Y: video, XY: image + video })) {
+      it.each([1, 4, 5, 9])(`preserves spaces and line breaks around %i groups of ${alt}`, (count) => {
+        for (const left of ['<br>', ' ']) {
+          for (const right of ['<br>', ' ']) {
+            const { rows } = compilePost('nodeseek', role, `<p>左${left}${markup.repeat(count)}${right}右</p>`);
+            const expected = `左${left}${alt.repeat(count)}${right}右`.replaceAll('<br>', '\n');
+            expect(rows.map(forumContentRowPlainText).join('')).toBe(expected);
+          }
+        }
+      });
+    }
+  });
+
+  it.each(['opening', 'reply'] as const)('keeps authored spaces around large stickers during copy (%s)', (role) => {
+    const sticker = largeSticker('wave');
+    for (const [body, expected] of [
+      [`red ${sticker} blue`, 'red wave blue'],
+      [`red  ${sticker}!`, 'red wave!'],
+      [`<b>red</b>${sticker} \t blue`, 'redwave blue'],
+      [`<em>red ${sticker} blue</em>`, 'red wave blue'],
+      [`<em>red </em>${sticker}<b> blue</b>`, 'red wave blue'],
+      [`red ${sticker}  ${sticker} blue`, 'red wave wave blue'],
+      [`red ${sticker.repeat(5)} blue`, 'red wavewavewavewavewave blue'],
+      [`red <br>\n${sticker}<br> blue`, 'red\nwave\nblue']
+    ]) {
+      const { rows } = compilePost('nodeseek', role, `<p>${body}</p>`);
+      expect(rows.map(forumContentRowPlainText).join('')).toBe(expected);
+    }
+  });
+
+  it.each(['opening', 'reply'] as const)('copies the lines around a sticker row in a %s paragraph', (role) => {
+    const sticker = '<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01">';
+    for (const lines of [1, 2, 3]) {
+      const breaks = '<br>\n'.repeat(lines);
+      const html = `<p>第一行<br>第二行${breaks}${sticker}${breaks}第三行<br>第四行</p>`;
+      const { rows } = compilePost('nodeseek', role, html);
+      expect(rows.map(forumContentRowPlainText).join('\n')).toBe(
+        ['第一行\n第二行', 'ac01', '第三行\n第四行'].join('\n'.repeat(lines))
+      );
+    }
+  });
+
   it('keeps the break between formatted text and a block image outside the native text offsets', () => {
     const { rows } = compilePost(
       'v2ex',

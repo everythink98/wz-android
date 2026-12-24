@@ -9,6 +9,7 @@ import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import React, { type ReactNode, type RefObject } from 'react';
 import type { FlashListRef } from '@shopify/flash-list';
 import {
+  AppState,
   DeviceEventEmitter,
   type NativeScrollEvent,
   PixelRatio,
@@ -28,7 +29,12 @@ import RenderHTML, {
   type CustomTextualRenderer
 } from 'react-native-render-html';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
-import { compileForumContent, prepareTopicContent, prepareReplyContent } from '@/domain/forum/topicContentSplit';
+import {
+  compileForumContent,
+  forumContentRowPlainText,
+  prepareTopicContent,
+  prepareReplyContent
+} from '@/domain/forum/topicContentSplit';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
 import { normalizePostData, prepareNodeSeekOpeningWithPolls } from '@/sources/nodeseek/topicParser';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
@@ -914,7 +920,12 @@ function htmlWithReply(html: string) {
   return linuxDoTopic({ contentHtml: html, replies: [linuxDoReply(2, html)] });
 }
 describe('article and reply text flow (TOPIC-01/02/03)', () => {
+  const exactText = { normalizer: (text: string) => text };
   const picture = (index: number) => `![图${index}](https://img.example.com/flow-${index}.jpg)`;
+  const stickerHtml = (path: string, label: string) =>
+    `<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/${path}" alt="${label}">`;
+  const linuxDoOpening = (html: string) =>
+    prepareLinuxDoContent(html, [], { role: 'opening', topicId: '42' }).preparedContent;
   const markdownTopic = (markdown: string) =>
     prepareTopicContent(
       prepareNodeSeekOpeningWithPolls(
@@ -927,11 +938,12 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     );
   const paragraphs = (view: Awaited<ReturnType<typeof render>>) =>
     view.getAllByTestId('p').map((p) => flatStyle(p).marginBottom);
+  const verticalMargins = (node: Parameters<typeof flatStyle>[0]) => {
+    const { marginTop, marginBottom } = flatStyle(node);
+    return [marginTop, marginBottom];
+  };
   const imageMargins = (view: Awaited<ReturnType<typeof render>>) =>
-    view.getAllByTestId(/^topic-image-(idle|frame)$/).map((frame) => {
-      const { marginTop, marginBottom } = flatStyle(frame.parent!);
-      return [marginTop, marginBottom];
-    });
+    view.getAllByTestId(/^topic-image-(idle|frame)$/).map((frame) => verticalMargins(frame.parent!));
 
   async function receiveHeader(headers: Record<string, string> | undefined, width: number, height: number) {
     const sessionId = headers?.['X-WZ-Image-Session'];
@@ -1303,7 +1315,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
       [6, 8]
     ]);
     expect(view.getAllByText('后文')).toHaveLength(2);
-    expect(view.queryAllByText(/\n后文/, { normalizer: (text) => text })).toHaveLength(0);
+    expect(view.queryAllByText(/\n后文/, exactText)).toHaveLength(0);
   });
 
   it('leaves a single line break to the block image and keeps the following text on its first line', async () => {
@@ -1313,7 +1325,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
         [6, 8],
         [6, 8]
       ]);
-      expect(view.getAllByText('后文\n续行', { normalizer: (text) => text })).toHaveLength(2);
+      expect(view.getAllByText('后文\n续行', exactText)).toHaveLength(2);
     };
     checkFlow();
     await displayReadingImage('https://img.example.com/flow-1.jpg', 1080, 720);
@@ -1346,7 +1358,7 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
         `<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example.com/full-${i}.png">` +
         `<img src="https://img.example.com/flow-${i}.png" alt="图${i}"></a></div>`
     ).join('<br>');
-    const preparedContent = prepareLinuxDoContent(html, [], { role: 'opening', topicId: '42' }).preparedContent;
+    const preparedContent = linuxDoOpening(html);
     const topic = linuxDoTopic({ id: '42', contentHtml: preparedContent.contentHtml, preparedContent });
     const view = await readAllRows(topic);
     expect(imageMargins(view)).toEqual([...Array(4).fill([6, 0]), [6, 8]]);
@@ -1367,12 +1379,133 @@ describe('article and reply text flow (TOPIC-01/02/03)', () => {
     expect(paragraphs(view)).toEqual([18, 18, 18, 18, 18, 0]);
   });
 
+  it('aligns a picture with its paragraph in both the article and reply', async () => {
+    const { contentHtml } = linuxDoOpening(
+      '<p style="text-align:right"><img src="https://img.example.com/align.png" width="80" height="40"></p>'
+    );
+    const view = await readAllRows(htmlWithReply(contentHtml));
+    expect(
+      view.getAllByTestId(/^topic-image-(idle|frame)$/).map((frame) => flatStyle(frame.parent!).justifyContent)
+    ).toEqual(['flex-end', 'flex-end']);
+  });
+
+  it('keeps mid-sentence and trailing stickers in the text of the article and reply', async () => {
+    const html = `<p>开头<br>前文 ${stickerHtml('ac/01.png', 'ac01')} 后文<br>结尾 ${stickerHtml('xhj/001.png', 'xhj001')}</p>`;
+    const view = await readAllRows(htmlWithReply(html));
+    const rows = selectionSurfaceProps(view).rows as TopicSelectionItem[];
+    const row = rows.find((item) => item.selectionToken.includes('开头'));
+    const text = '开头\n前文  后文\n结尾 ';
+    expect(JSON.parse(row!.selectionToken).owners).toMatchObject([
+      {
+        text,
+        tape: [
+          { at: text.indexOf(' 后文'), text: 'ac01' },
+          { at: text.length, text: 'xhj001' }
+        ]
+      }
+    ]);
+    const sentences = view.getAllByText(text, exactText);
+    expect(sentences).toHaveLength(2);
+    for (const sentence of sentences) {
+      expect(within(sentence).getAllByTestId('topic-inline-image-attachment')).toHaveLength(2);
+    }
+  });
+
   it('preserves the paragraphs around mixed stickers without separating lines in the same paragraph', async () => {
-    const sticker = '<img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01">';
+    const sticker = stickerHtml('ac/01.png', 'ac01');
     const html = `<p>一${sticker}</p><p>二${sticker}<br>三${sticker}</p>`;
     const view = await readAllRows(htmlWithReply(html));
     expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
-    expect(view.getAllByTestId('p').map((p) => p.children.length)).toEqual([1, 2, 1, 2]);
+    expect(view.getAllByText('二\n三', exactText)).toHaveLength(2);
+  });
+
+  it('copies only the authored spaces between NodeSeek stickers in an article and reply', async () => {
+    const topic = markdownTopic('开头\n:ac01: :ac02::ac03:\n结尾');
+    const view = await readAllRows(topic);
+    const opening = selectionSurfaceProps(view).rows as TopicSelectionItem[];
+    const reply = topic.replies[0].preparedContent.contentPlan.rows;
+    for (const rows of [opening, reply]) {
+      expect(rows.map(forumContentRowPlainText).join('')).toBe('开头\nac01 ac02ac03\n结尾');
+    }
+  });
+
+  it('keeps authored line breaks on both sides of a NodeSeek sticker row in the article and reply', async () => {
+    const view = await readAllRows(markdownTopic('第一行\n第二行\n:ac01:\n第三行\n第四行\n\n另起一段'));
+    expect(view.getAllByTestId('forum-sticker-row')).toHaveLength(2);
+    expect(paragraphs(view)).toEqual([18, 18, 18, 0]);
+    for (const text of ['第一行\n第二行', '第三行\n第四行']) {
+      expect(view.getAllByText(text, exactText)).toHaveLength(2);
+    }
+  });
+
+  it('keeps a video sticker row and its adjacent lines inside one paragraph in both reading surfaces', async () => {
+    const { contentHtml } = linuxDoOpening(
+      '<p>第一行<br><video class="sticker" alt="贴纸"><source src="https://www.nodeseek.com/static/image/sticker/emoji/13.webm"></video><br>下一行</p>'
+    );
+    const view = await readAllRows(htmlWithReply(contentHtml));
+    expect(view.getAllByTestId('forum-sticker-row')).toHaveLength(2);
+    expect(paragraphs(view)).toEqual([18, 0]);
+  });
+
+  it('keeps a known inline sticker frame stable when its image header arrives', async () => {
+    const topic = markdownTopic('加载前 :ac02: 加载后');
+    const view = await render(<ContentListFixture topic={topic} />);
+    const frame = () => flatStyle(view.getAllByTestId('topic-inline-image-attachment')[0]);
+    const waiting = frame();
+    await showAllReadingRows();
+    const image = view.getAllByTestId('topic-inline-image')[0];
+    await receiveHeader(image.props.source.headers, 150, 130);
+    expect(frame()).toMatchObject({ width: 104, height: 87 });
+    expect(frame()).toEqual(waiting);
+  });
+
+  it('leaves outer spacing to the paragraph when a sticker is its first or last line', async () => {
+    const view = await readAllRows(markdownTopic(':ac01:\n中间一行\n:ac02:'));
+    expect(view.getAllByTestId('forum-sticker-row').map(verticalMargins)).toEqual([
+      [0, 10],
+      [8, 0],
+      [0, 10],
+      [8, 0]
+    ]);
+  });
+
+  it('honors line breaks inside emphasis when the line contains only stickers', async () => {
+    const view = await readAllRows(markdownTopic('**开头\n:ac01:\n:ac02:\n结束**'));
+    expect(view.getAllByTestId('forum-sticker-row')).toHaveLength(4);
+    expect(paragraphs(view)).toEqual([18, 0]);
+    for (const text of ['开头', '结束']) {
+      expect(view.getAllByText(text)).toHaveLength(2);
+    }
+  });
+
+  it('flows the still image for a small video sticker with its sentence', async () => {
+    const html =
+      '<p>贴纸前<forum-video-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/00.webm" ' +
+      'data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/00.png" ' +
+      'alt="emoji00" width="50" height="50"></forum-video-sticker>贴纸后</p>';
+    const view = await readAllRows(htmlWithReply(html));
+    const sentences = view.getAllByText('贴纸前贴纸后');
+    expect(sentences).toHaveLength(2);
+    for (const sentence of sentences) {
+      expect(within(sentence).getByTestId('topic-inline-image-attachment')).toHaveStyle({ width: 54, height: 50 });
+    }
+  });
+
+  it('fits an inline sticker and its insets inside the available text column', async () => {
+    const row = compileRichRow(`<p>表格内 ${stickerHtml('ac/03.png', 'ac03')}</p>`);
+    const view = await render(<ProductionRichTextRow html={row.html} contentWidth={76} />);
+    const image = view.getByTestId('topic-inline-image');
+    await receiveHeader(image.props.source.headers, 150, 130);
+    expect(flatStyle(view.getByTestId('topic-inline-image-attachment'))).toMatchObject({ width: 76, height: 62 });
+  });
+
+  it('aligns a short decoded sticker using its measured height', async () => {
+    const row = compileRichRow('<p>文字<img class="sticker" src="https://img.example.com/short.png" alt="笑"></p>');
+    const view = await render(<ProductionRichTextRow html={row.html} />);
+    const image = view.getByTestId('topic-inline-image');
+    await receiveHeader(image.props.source.headers, 40, 12);
+    const style = flatStyle(view.getByTestId('topic-inline-image-attachment'));
+    expect(style).toMatchObject({ height: 12, transform: [{ translateY: 6 }] });
   });
 
   it('trims the same final reply paragraph after a quote or code block', async () => {
@@ -1801,6 +1934,73 @@ describe('topic rich-text selection', () => {
       await fireEvent(image, 'touchEnd', touch(160, 0));
       expect(onOpenImagePreview).toHaveBeenCalledTimes(1);
       expectImagePreviewCall(onOpenImagePreview, 'https://images.invalid/touch-1.png');
+    }
+  );
+
+  it.each([
+    { role: 'opening', outcome: 'snap-back' },
+    { role: 'reply', outcome: 'snap-back' },
+    { role: 'opening', outcome: 'cancel' },
+    { role: 'reply', outcome: 'next' }
+  ] as const)(
+    'pauses SVG playback through a horizontal gallery drag in $role ($outcome)',
+    async ({ role, outcome }) => {
+      jest.useFakeTimers();
+      const previous = AppState.currentState;
+      AppState.currentState = 'active';
+      try {
+        const uri = 'https://images.invalid/animated-slide.svg';
+        const html = carouselHtml([
+          `<img src="${uri}" width="200" height="100">`,
+          '<img src="https://images.invalid/next-slide.png" width="200" height="100">'
+        ]);
+        const screen = await render(<ContentListFixture topic={roleContentTopic(role, html)} />);
+        await showAllReadingRows({ load: false });
+        const image = mockReadingImages.get(uri)!;
+        const svgAnimation =
+          '<svg xmlns="http://www.w3.org/2000/svg"><rect width="200" height="100"><animate attributeName="opacity" from="0" to="1" dur="1s" repeatCount="indefinite"/></rect></svg>';
+        await act(async () => {
+          image.onLoad?.({
+            cacheType: 'disk',
+            source: { width: 200, height: 100, url: uri, mediaType: 'image/svg+xml', svgAnimation }
+          });
+          image.onDisplay?.();
+        });
+        const settle = () =>
+          act(async () => {
+            await jest.advanceTimersByTimeAsync(400);
+          });
+        const player = () => screen.queryByTestId('compatible-svg-document-view');
+        await settle();
+        expect(player()).toBeTruthy();
+        const gesture = createGestureController<PanGestureHandlerEventPayload>('rnrc-gesture-handler');
+        const translationX = outcome === 'next' ? -256 : -32;
+        await act(async () => {
+          gesture.begin({ translationX: 0, translationY: 0 });
+          gesture.activate({ translationX: -11, translationY: 0 });
+          gesture.update({ translationX, translationY: 0 });
+          await jest.advanceTimersByTimeAsync(0);
+        });
+        expect(player()).toBeNull();
+        await settle();
+        expect(player()).toBeNull();
+        await act(async () => {
+          const event = { translationX, translationY: 0, velocityX: outcome === 'next' ? -320 : 0, velocityY: 0 };
+          if (outcome === 'cancel') gesture.cancel(event);
+          else gesture.end(event);
+        });
+        await settle();
+        if (outcome === 'next') {
+          expect(mockReadingImages.get('https://images.invalid/next-slide.png')?.originalUpgradeEnabled).toBe(true);
+          expect(player()).toBeNull();
+        } else {
+          expect(player()).toBeTruthy();
+        }
+        await screen.unmount();
+      } finally {
+        AppState.currentState = previous;
+        jest.useRealTimers();
+      }
     }
   );
 

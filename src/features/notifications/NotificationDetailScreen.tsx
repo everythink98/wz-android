@@ -261,7 +261,9 @@ const DetailHtml = memo(function DetailHtml({
       if (!src || failedSource === identity) return <Text style={tnode.styles.nativeTextFlow}>{label}</Text>;
       const size = inlineForumImageAttachmentSize(attributes, settings.fontScale, contentWidth);
       return (
-        <View style={[size, inlineForumImageAlignmentStyle(attributes, settings.fontScale, bodyStyle.lineHeight)]}>
+        <View
+          style={[size, inlineForumImageAlignmentStyle(attributes, size, settings.fontScale, bodyStyle.lineHeight)]}
+        >
           <Image
             accessibilityLabel={label}
             resizeMode="contain"

@@ -15,7 +15,7 @@ import {
   type OpenImagePreview
 } from '@/platform/media/imagePreviewCatalog';
 import { resolveTopicBodyLink } from '@/domain/forum/links';
-import { fontFamilyValue, lineHeightMultiplier, type ReadingTypography, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReadingTypography, type ReaderTheme } from '@/ui/theme/tokens';
 import type {
   ReplyLocationTarget,
   TopicLocationTarget,
@@ -24,8 +24,9 @@ import type {
   UserReference
 } from '@/domain/forum/models';
 import type { HtmlRenderers, HtmlRenderersProps } from './types';
-import { createHtmlRendererStyles } from './htmlStyles';
+import { createHtmlRendererStyles, topicBodyRendererProps } from './htmlStyles';
 import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
+
 import { useContentBoundarySpacing } from './TopicContentPresentation';
 import { FORUM_REPLY_REFERENCE_TAG } from '@/domain/forum/topicContentHtml';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
@@ -129,16 +130,6 @@ export function useHtmlRenderingController({
     }
   );
   const contentRenderers = useMemo<HtmlRenderers>(() => {
-    const BlockquoteRenderer: CustomBlockRenderer = (props) => {
-      const boundarySpacing = useContentBoundarySpacing(props.tnode);
-      const { InternalRenderer, ...internalRendererProps } = props;
-      return (
-        <InternalRenderer
-          {...internalRendererProps}
-          style={boundarySpacing ? { ...props.style, ...boundarySpacing } : props.style}
-        />
-      );
-    };
     const ReplyReferenceRenderer: CustomBlockRenderer = (props) => {
       const attributes = props.tnode.attributes || {};
       const mention = attributes['data-mention'] || '';
@@ -308,7 +299,6 @@ export function useHtmlRenderingController({
         theme
       }),
       a: ReplyReferenceLinkRenderer,
-      blockquote: BlockquoteRenderer,
       [FORUM_MATH_BLOCK_TAG]: MathBlockRenderer,
       [FORUM_MATH_INLINE_TAG]: MathInlineRenderer,
       [FORUM_REPLY_REFERENCE_TAG]: ReplyReferenceRenderer
@@ -351,30 +341,10 @@ export function useHtmlRenderingController({
     [contentRenderers, iframeRenderer]
   );
 
-  const htmlRenderersProps = useMemo<HtmlRenderersProps>(() => {
-    const listRendererProps = {
-      enableDynamicMarkerBoxWidth: true,
-      markerBoxStyle: {
-        paddingRight: Math.round(6 * settings.fontScale)
-      },
-      markerTextStyle: {
-        color: theme.ink,
-        fontFamily: fontFamilyValue(settings.fontFamily),
-        fontSize: Math.round(16 * settings.fontScale),
-        lineHeight: Math.round(16 * settings.fontScale * lineHeightMultiplier(settings.lineHeight))
-      }
-    };
-    return {
-      a: {
-        onPress: (event, href) => openHtmlLink(href, event)
-      },
-      img: {
-        enableExperimentalPercentWidth: true
-      },
-      ol: listRendererProps,
-      ul: listRendererProps
-    };
-  }, [openHtmlLink, settings.fontFamily, settings.fontScale, settings.lineHeight, theme.ink]);
+  const htmlRenderersProps = useMemo<HtmlRenderersProps>(
+    () => topicBodyRendererProps(settings, theme.ink, (event, href) => openHtmlLink(href, event)),
+    [openHtmlLink, settings.fontFamily, settings.fontScale, settings.lineHeight, theme.ink]
+  );
 
   return {
     htmlBaseStyle,

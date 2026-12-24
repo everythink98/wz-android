@@ -123,7 +123,8 @@ describe('CompatibleSvgDocumentView', () => {
     expect(html).not.toMatch(/\b(?:eval|fetch|XMLHttpRequest)\s*\(/i);
     expect(html).not.toMatch(/https?:\/\//i);
 
-    expect(props.androidLayerType).toBeUndefined();
+    // A clipped redraw can otherwise drop whole rows of the animated SVG.
+    expect(props.androidLayerType).toBe('hardware');
     expect(props).toEqual(
       expect.objectContaining({
         allowFileAccess: false,

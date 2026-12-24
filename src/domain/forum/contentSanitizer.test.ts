@@ -5,6 +5,16 @@ import { sanitizeContentHtml } from './contentSanitizer';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 describe('picture sources in forum posts', () => {
+  it('strips forged sticker joins and filters inline image candidates', () => {
+    const root = parseHtml(
+      sanitizeContentHtml(
+        '<forum-sticker-row data-forum-sticker-join="both"><forum-inline-image src="/a.png" srcset="file:///private 1x, /b.png 2x">a</forum-inline-image></forum-sticker-row>',
+        'https://linux.do/'
+      )
+    );
+    expect(root.querySelector('forum-sticker-row')?.getAttribute('data-forum-sticker-join')).toBeUndefined();
+    expect(root.querySelector('forum-inline-image')?.getAttribute('srcset')).toBe('https://linux.do/b.png 2x');
+  });
   it('decodes only caption candidates and respects word boundaries across nested metadata', () => {
     const prose = `<article>${'ordinary text &amp; other text '.repeat(2000)}</article>`;
     const caption = '<div>图<span>片</span>60&#48;<br>×400 1.5 MB</div>';

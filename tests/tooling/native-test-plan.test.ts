@@ -106,6 +106,9 @@ function instrumentationInstallTransport(permissionGranted = false) {
 describe('Native behavior test selection', () => {
   it('does not schedule Native tests for unrelated content and includes all owners after dependency changes', () => {
     expect(relatedNativeTasks(['README.md', 'src/features/user/UserScreen.tsx'])).toEqual([]);
+    expect(relatedNativeTasks(['patches/react-native-webview+14.0.1.patch'])).toEqual(
+      expect.arrayContaining([':app:testReleaseUnitTest', ':forum-platform:testDebugUnitTest'])
+    );
     expect(relatedNativeTasks(['package-lock.json'])).toEqual(Object.keys(nativeTestTasks));
   });
   it('executes App and Composer together with the test source overlay', () => {
@@ -200,6 +203,15 @@ describe('Native behavior test selection', () => {
     ],
     ['patches/react-native+0.88.1.patch', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
     ['plugins/withForumPlatform.js', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
+    [
+      'src/features/topic/media/TopicMediaFlashList.tsx',
+      ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'
+    ],
+    ...taskCases(
+      ':react-native-screens:testDebugUnitTest',
+      'src/features/topic/media/TopicSvgOverlay.tsx',
+      'src/features/topic/rendering/previewRenderers.tsx'
+    ),
     ...taskCases(
       ':forum-platform:testDebugUnitTest',
       'plugins/withForumPlatform.js',
@@ -231,7 +243,13 @@ describe('Native behavior test selection', () => {
       'src/ui/composer/useComposerHostActionBridge.ts'
     ),
     ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
-    ['patches/expo-image+58.0.19.patch', ':expo-image:testDebugUnitTest'],
+    ...taskCases(
+      ':expo-image:testDebugUnitTest',
+      'patches/expo-image+58.0.19.patch',
+      'src/features/topic/rendering/previewRenderers.tsx',
+      'src/ui/avatar/Avatar.tsx',
+      'src/ui/media/PreviewPageLoadLayer.tsx'
+    ),
     ['patches/expo-blur+58.0.6.patch', ':expo-blur:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':forum-platform:testDebugUnitTest'],
     ...taskCases(

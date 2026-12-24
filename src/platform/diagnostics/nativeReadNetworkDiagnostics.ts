@@ -28,6 +28,8 @@ const phases = new Set([
   'connect-start',
   'tls-start',
   'tls-end',
+  'ech-end',
+  'verification-failed',
   'connect-end',
   'connect-failed',
   'connection-acquired',
@@ -49,6 +51,9 @@ const phases = new Set([
 ]);
 const outcomes = new Set(['success', 'failure', 'canceled', 'noop', 'rollback', 'retired']);
 const eventEnums = Object.entries({
+  resource: new Set(['document', 'script', 'style', 'other']),
+  dnsQuery: new Set(['address', 'https']),
+  verificationFailure: new Set(['dns', 'tls', 'redirect', 'response', 'body', 'transport', 'http']),
   socketFailure: new Set(['reset', 'aborted', 'closed', 'refused', 'unreachable', 'timeout', 'broken_pipe', 'other']),
   socketErrno: new Set([
     'ECONNRESET',

@@ -117,7 +117,7 @@ export function SettingsAction({
             styles.face,
             grow && styles.fluidFace,
             !inactive && styles[tone],
-            pressed && styles.pressed,
+            pressed && !loading && styles.pressed,
             inactive && styles.disabled
           ]}
         >
@@ -164,15 +164,19 @@ export function SettingsDisclosure({
 
 export function SettingsFormActions({
   busy,
+  busyLabel = '保存中',
   confirmLabel,
   disabled,
+  leading,
   onCancel,
   onConfirm,
   onDelete
 }: {
   busy: boolean;
+  busyLabel?: string;
   confirmLabel: string;
   disabled?: boolean;
+  leading?: ReactNode;
   onCancel: () => void;
   onConfirm: () => void;
   onDelete?: () => void;
@@ -180,11 +184,13 @@ export function SettingsFormActions({
   const { styles } = useReaderThemeStyles(createSettingsStyles);
   return (
     <View style={[styles.actions, styles.formActions]}>
+      {leading}
       {onDelete ? <SettingsAction label="删除" tone="danger" disabled={busy} onPress={onDelete} /> : null}
-      <View style={styles.grow} />
-      <SettingsAction label="取消" disabled={busy} onPress={onCancel} />
+      {!leading && <View style={styles.grow} />}
+      <SettingsAction grow={!!leading} label="取消" disabled={busy} onPress={onCancel} />
       <SettingsAction
-        label={busy ? '保存中' : confirmLabel}
+        grow={!!leading}
+        label={busy ? busyLabel : confirmLabel}
         tone="confirm"
         loading={busy}
         disabled={disabled}

@@ -145,6 +145,8 @@ export function useAppRuntime() {
     nodeSeekRecoveryThreshold: readerData.settings.nodeSeekRecoveryThreshold,
     onInitialAuthDeepLinkSettled: lifecycle.settleInitialAuthDeepLink,
     openUser: openUserRoute,
+    networkReads: networkRuntime.networkReads,
+    encryptedDns: networkRuntime.effectiveMode === 'doh',
     proxyEnabled: networkProxyState.enabled,
     readCurrentNetworkProxyStatus,
     readerDataLoaded,

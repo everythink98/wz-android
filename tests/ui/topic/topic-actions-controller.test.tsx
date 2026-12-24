@@ -456,6 +456,7 @@ describe('topic action query mutations', () => {
         session.resolve(new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
         if (editor) await expect(editor).rejects.toMatchObject({ reason: 'cloudflare' });
       });
+      if (reader === 'both') await rerenderActive(hook, true);
       await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
       await hook.unmount();
     }

@@ -1,13 +1,14 @@
 import webStyles from '@/platform/web/styles.generated.json';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { View, type StyleProp, type ViewStyle } from 'react-native';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AppState, View, type StyleProp, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
 import type { CompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
+import { waitForSvgAnimationFrame } from '@/platform/media/svgPosterRenderer';
 import { escapeHtmlAttribute } from '@/domain/forum/html';
 import { svgStyles as componentStyles } from './styles';
 
 type CompatibleSvgDocumentViewProps = Readonly<{
-  artifact: CompatibleSvgArtifact;
+  artifact: Pick<CompatibleSvgArtifact, 'requestIdentity' | 'documentDataUri'>;
   style?: StyleProp<ViewStyle>;
   onLoad?: () => void;
   onError?: () => void;
@@ -23,7 +24,7 @@ type CompatibleSvgNavigationRequest = Readonly<{
 }>;
 
 type CompatibleSvgMessageEvent = Readonly<{
-  nativeEvent: Readonly<{ data?: string }>;
+  nativeEvent: Readonly<{ data?: string; target?: unknown }>;
 }>;
 
 const EMPTY_SVG_DATA_URI = 'data:image/svg+xml;base64,PHN2Zy8+';
@@ -32,6 +33,19 @@ const SVG_READY_MESSAGE = 'wz-svg-ready';
 const SVG_ERROR_MESSAGE = 'wz-svg-error';
 
 let nextDocumentInstanceId = 0;
+
+function observeForeground(update: () => void) {
+  const subscription = AppState.addEventListener('change', update);
+  return () => subscription.remove();
+}
+
+function foreground() {
+  return AppState.currentState == null || AppState.currentState === 'active';
+}
+
+export function useSvgForeground() {
+  return useSyncExternalStore(observeForeground, foreground, foreground);
+}
 
 export function CompatibleSvgDocumentView({ artifact, style, ...events }: CompatibleSvgDocumentViewProps) {
   const { requestIdentity, documentDataUri } = artifact;
@@ -109,7 +123,10 @@ function CompatibleSvgDocumentFrame({
   const handleMessage = useCallback(
     (event: CompatibleSvgMessageEvent) => {
       if (event.nativeEvent.data === readyMessage) {
-        settle('load');
+        void waitForSvgAnimationFrame(event.nativeEvent.target).then(
+          (ready) => settle(ready ? 'load' : 'error'),
+          () => settle('error')
+        );
       } else if (event.nativeEvent.data === errorMessage) {
         settle('error');
       }
@@ -135,6 +152,7 @@ function CompatibleSvgDocumentFrame({
   return (
     <WebView
       testID="compatible-svg-document-view"
+      androidLayerType="hardware"
       source={source}
       containerStyle={componentStyles.webView}
       style={componentStyles.webView}

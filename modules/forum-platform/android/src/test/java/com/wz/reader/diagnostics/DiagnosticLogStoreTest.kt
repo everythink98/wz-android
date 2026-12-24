@@ -24,6 +24,14 @@ class DiagnosticLogStoreTest {
     assertEquals("short\n" + latest, DiagnosticJournal.nativeCrashWithContext("short\n", latest))
   }
 
+  @Test fun retainsOnlyDiagnosticDnsQueryKinds() {
+    for (kind in listOf("address", "https")) {
+      val fields = mapOf("dnsQuery" to kind, "verificationFailure" to "dns")
+      assertEquals(fields, DiagnosticJournal.safeNetworkFields(fields))
+    }
+    assertTrue(DiagnosticJournal.safeNetworkFields(mapOf("dnsQuery" to "private.example")).isEmpty())
+  }
+
   @Test fun retainsTheOriginalImageSaveConsumerInTheJournal() {
     val fields = DiagnosticJournal.safeNetworkFields(mapOf("imageConsumer" to "save-image", "url" to "PRIVATE_URL"))
     assertEquals(mapOf("imageConsumer" to "save-image"), fields)

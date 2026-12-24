@@ -283,9 +283,12 @@ class TopicShareCaptureInstrumentedTest {
       try {
         assertEquals(1440, bitmap.width)
         var maximumTransitions = 0
+        var rightAlignedRows = 0
         for (y in 0 until bitmap.height step 8) {
           var previous = 0
           var transitions = 0
+          var firstBlue = bitmap.width
+          var bluePixels = 0
           for (x in 0 until bitmap.width) {
             val color = bitmap.getPixel(x, y)
             val stripe = when {
@@ -293,14 +296,21 @@ class TopicShareCaptureInstrumentedTest {
               android.graphics.Color.blue(color) > 220 && android.graphics.Color.red(color) < 35 -> 2
               else -> 0
             }
+            if (stripe == 2) {
+              firstBlue = minOf(firstBlue, x)
+              bluePixels++
+            }
             if (stripe != 0) {
               if (previous != 0 && previous != stripe) transitions++
               previous = stripe
             }
           }
           maximumTransitions = maxOf(maximumTransitions, transitions)
+          // The 48 dp square sits in the last quarter of the paper. The striped original spans the full column.
+          if (firstBlue > bitmap.width * 3 / 4 && bluePixels > bitmap.width / 15) rightAlignedRows++
         }
         assertTrue("original image stripe detail must survive preview and export", maximumTransitions >= 170)
+        assertTrue("paragraph alignment must reach the exported picture", rightAlignedRows * 8 > bitmap.width / 15)
         instrumentation.sendStatus(0, android.os.Bundle().apply {
           putString("stream", "\nSHARE_SHEET_PNG size=${bitmap.width}x${bitmap.height} bytes=${captured.length()} stripeTransitions=$maximumTransitions\n")
         })

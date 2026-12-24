@@ -1,11 +1,19 @@
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
 
-export type NetworkLogEntry = { time: number; site: string; stage: string; result: string; failed: boolean };
+export type NetworkLogEntry = {
+  time: number;
+  site: string;
+  stage: string;
+  result: string;
+  failed: boolean;
+  ech?: 'encrypted' | 'unconfigured';
+};
 
 const nativeStages = new Map([
   ['dns-end', 'DNS 解析'],
   ['tls-end', 'TLS 握手'],
+  ['ech-end', 'ECH 握手'],
   ['response-headers', 'HTTP 响应'],
   ['connect-failed', '建立连接'],
   ['call-failed', '网络请求'],
@@ -32,6 +40,26 @@ const failures = new Map([
   ['http_error', 'HTTP 错误']
 ]);
 
+const verificationResources = new Map([
+  ['document', '网站验证页'],
+  ['script', '验证页脚本'],
+  ['style', '验证页样式'],
+  ['other', '验证页资源']
+]);
+const verificationFailures = new Map([
+  ['dns', 'DNS 解析失败'],
+  ['tls', 'TLS 握手失败'],
+  ['redirect', '无法处理跳转'],
+  ['response', '响应格式不符'],
+  ['body', '读取响应中断'],
+  ['transport', '网络请求失败'],
+  ['http', '网站响应错误']
+]);
+const dnsQueryKinds = new Map([
+  ['address', 'IP 地址'],
+  ['https', 'HTTPS 记录']
+]);
+
 const accountStages = new Map([
   ['getAccountOverview', '我的资料'],
   ['getAccountLedger', '账户流水'],
@@ -54,8 +82,31 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
         if (native) {
           if (event.diagnosticKind !== 'network' || event.operation !== 'request' || event.outcome === 'canceled')
             continue;
-          let stage = nativeStages.get(event.phase);
+          const verification = event.phase === 'verification-failed' && event.source === 'linuxdo';
+          let stage = verification ? verificationResources.get(event.resource) : nativeStages.get(event.phase);
           if (!stage || !Number.isSafeInteger(event.timeMs) || event.timeMs <= 0 || event.timeMs > 8.64e15) continue;
+          if (verification) {
+            const failure = verificationFailures.get(event.verificationFailure);
+            if (!failure || event.outcome !== 'failure') continue;
+            const query = event.verificationFailure === 'dns' && dnsQueryKinds.get(event.dnsQuery);
+            const reason = query ? `${failure}（${query}）` : failure;
+            const detail = http || failures.get(event.socketFailure);
+            entries.push({
+              time: event.timeMs,
+              site,
+              stage,
+              result: detail ? `${reason} · ${detail}` : reason,
+              failed: true
+            });
+            continue;
+          }
+          if (event.phase === 'ech-end') {
+            if (event.outcome !== 'success' && event.outcome !== 'noop') continue;
+            const ech = event.outcome === 'success' ? 'encrypted' : 'unconfigured';
+            const result = ech === 'encrypted' ? '握手域名已加密' : '无 ECH 配置，使用普通 HTTPS';
+            entries.push({ time: event.timeMs, site, stage, result, failed: false, ech });
+            continue;
+          }
           const failed = event.phase.endsWith('failed') || httpStatus >= 400;
           if (failed && event.errorType === 'UnknownHostException') stage = 'DNS 解析';
           if (failed && ['SSLHandshakeException', 'SSLPeerUnverifiedException'].includes(event.errorType))
@@ -142,7 +193,7 @@ function networkLogEntries(nativeLines: string, jsLines: string): NetworkLogEntr
             event.operation === 'check' &&
             event.phase === 'transport' &&
             event.isCurrent === true &&
-            ['alternate', 'alternate-login', 'challenge'].includes(event.verificationPage) &&
+            ['forum', 'alternate', 'alternate-login', 'challenge'].includes(event.verificationPage) &&
             ['load-end', 'http-error', 'load-error', 'load-timeout', 'renderer-gone'].includes(event.verificationAction)
           ) {
             if (event.verificationAction === 'load-end' && event.hasLoadError === true) continue;

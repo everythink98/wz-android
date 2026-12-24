@@ -1160,7 +1160,7 @@ index d5a3740..44b3cdd 100644
              mapOf("registrationName" to "onScrollBeginDrag"),
          getJSEventName(ScrollEventType.END_DRAG) to mapOf("registrationName" to "onScrollEndDrag"),
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
-index b553f6a..f58df3c 100644
+index b553f6af..5e3bc87e 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.kt
 @@ -187,6 +187,9 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
@@ -1235,7 +1235,31 @@ index b553f6a..f58df3c 100644
      Systrace.beginSection(Systrace.TRACE_TAG_REACT, "ReactScrollView.onScrollChanged")
      try {
        super.onScrollChanged(x, y, oldX, oldY)
-@@ -1171,8 +1201,17 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+@@ -590,16 +620,19 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
+ 
+     velocityHelper.calculateVelocity(ev)
+     val action = ev.actionMasked
+-    if (action == MotionEvent.ACTION_UP && dragging) {
++    // A system gesture can end the drag without ACTION_UP. Pair the begin
++    // event even on cancellation, but never start a fling or a snap for it.
++    val canceled = action == MotionEvent.ACTION_CANCEL
++    if ((action == MotionEvent.ACTION_UP || canceled) && dragging) {
+       ReactScrollViewHelper.updateFabricScrollState(this)
+-      val velocityX = velocityHelper.xVelocity
+-      val velocityY = velocityHelper.yVelocity
++      val velocityX = if (canceled) 0f else velocityHelper.xVelocity
++      val velocityY = if (canceled) 0f else velocityHelper.yVelocity
+       ReactScrollViewHelper.emitScrollEndDragEvent(this, velocityX, velocityY)
+       if (!ReactNativeFeatureFlags.shouldTriggerResponderTransferOnScrollAndroid()) {
+         NativeGestureUtil.notifyNativeGestureEnded(this, ev)
+       }
+       dragging = false
+-      handlePostTouchScrolling(Math.round(velocityX), Math.round(velocityY))
++      if (canceled) disableFpsListener() else handlePostTouchScrolling(Math.round(velocityX), Math.round(velocityY))
+     }
+ 
+     if (action == MotionEvent.ACTION_DOWN) {
+@@ -1171,8 +1204,17 @@ constructor(context: Context, private val fpsListener: FpsListener? = null) :
    }
  
    override fun scrollToPreservingMomentum(x: Int, y: Int) {
@@ -1519,7 +1543,7 @@ index c20f271..55721c3 100644
  
        int nextTextAlign = update.getTextAlign();
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
-index 66e6f24..c1c80c7 100644
+index 66e6f24f..4189dd56 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.kt
 @@ -25,6 +25,7 @@ import android.util.LayoutDirection
@@ -1530,7 +1554,16 @@ index 66e6f24..c1c80c7 100644
  import com.facebook.common.logging.FLog
  import com.facebook.infer.annotation.Assertions
  import com.facebook.react.bridge.JavaOnlyArray
-@@ -285,7 +286,7 @@ internal object TextLayoutManager {
+@@ -274,6 +275,8 @@ internal object TextLayoutManager {
+                     reactTag,
+                     inlineViewSizeToPixels(fragment.getDouble(FR_KEY_WIDTH)),
+                     inlineViewSizeToPixels(fragment.getDouble(FR_KEY_HEIGHT)),
++                    textAttributes.lineHeight,
++                    textAttributes.fontSize,
+                 ),
+             ),
+         )
+@@ -285,7 +288,7 @@ internal object TextLayoutManager {
                  (textAttributes.accessibilityRole ==
                      ReactAccessibilityDelegate.AccessibilityRole.LINK)
          if (roleIsLink) {
@@ -1539,7 +1572,7 @@ index 66e6f24..c1c80c7 100644
              ops.add(SetSpanOperation(start, end, ReactLinkSpan(i)))
            } else {
              ops.add(SetSpanOperation(start, end, ReactClickableSpan(reactTag)))
-@@ -381,11 +382,9 @@ internal object TextLayoutManager {
+@@ -381,11 +384,9 @@ internal object TextLayoutManager {
            ops.add(SetSpanOperation(start, end, CustomLineHeightSpan(textAttributes.lineHeight)))
          }
  
@@ -1553,7 +1586,16 @@ index 66e6f24..c1c80c7 100644
          } else {
            ops.add(SetSpanOperation(start, end, ReactTagSpan(reactTag)))
          }
-@@ -508,7 +507,7 @@ internal object TextLayoutManager {
+@@ -494,6 +495,8 @@ internal object TextLayoutManager {
+                 fragment.reactTag,
+                 inlineViewSizeToPixels(fragment.width),
+                 inlineViewSizeToPixels(fragment.height),
++                fragment.props.lineHeight,
++                fragment.props.fontSize,
+             ),
+             start,
+             end,
+@@ -508,7 +511,7 @@ internal object TextLayoutManager {
                      ReactAccessibilityDelegate.AccessibilityRole.LINK)
  
          if (roleIsLink) {
@@ -1562,7 +1604,7 @@ index 66e6f24..c1c80c7 100644
              spannable.setSpan(ReactLinkSpan(i), start, end, spanFlags)
            } else {
              spannable.setSpan(ReactClickableSpan(fragment.reactTag), start, end, spanFlags)
-@@ -617,11 +616,9 @@ internal object TextLayoutManager {
+@@ -617,11 +620,9 @@ internal object TextLayoutManager {
            spannable.setSpan(CustomLineHeightSpan(fragment.props.lineHeight), start, end, spanFlags)
          }
  
@@ -1576,7 +1618,7 @@ index 66e6f24..c1c80c7 100644
          } else {
            spannable.setSpan(ReactTagSpan(fragment.reactTag), start, end, spanFlags)
          }
-@@ -662,7 +659,7 @@ internal object TextLayoutManager {
+@@ -662,7 +663,7 @@ internal object TextLayoutManager {
  
    @VisibleForTesting
    internal fun inlineViewSizeToPixels(size: Double): Int =
@@ -1585,7 +1627,7 @@ index 66e6f24..c1c80c7 100644
  
    @OptIn(UnstableReactNativeAPI::class)
    fun getOrCreateSpannableForText(
-@@ -736,17 +733,14 @@ internal object TextLayoutManager {
+@@ -736,17 +737,14 @@ internal object TextLayoutManager {
        outputReactTags: IntArray?,
        textEffectRegistry: TextEffectRegistry? = null,
    ): Spannable {
@@ -1605,7 +1647,7 @@ index 66e6f24..c1c80c7 100644
      } else {
        val sb = SpannableStringBuilder()
  
-@@ -775,11 +769,25 @@ internal object TextLayoutManager {
+@@ -775,11 +773,25 @@ internal object TextLayoutManager {
          op.execute(sb, priorityIndex)
        }
  
@@ -1633,6 +1675,22 @@ index 66e6f24..c1c80c7 100644
    private fun createLayout(
        text: Spannable,
        boring: BoringLayout.Metrics?,
+@@ -1558,8 +1570,13 @@ internal object TextLayoutManager {
+         placeholderLeftPosition -= placeholderWidth
+       }
+ 
+-      // Vertically align the inline view to the baseline of the line of text.
+-      val placeholderTopPosition = layout.getLineBaseline(line) - placeholderHeight
++      val placeholderTopPosition =
++          if (placeholder.centerVertically) {
++            val lineTop = layout.getLineTop(line)
++            lineTop + (layout.getLineBottom(line) - lineTop - placeholderHeight) / 2f
++          } else {
++            layout.getLineBaseline(line) - placeholderHeight
++          }
+ 
+       // The attachment array returns the positions of each of the attachments as
+       metrics.top = placeholderTopPosition
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
 index 5d30f85..4b91598 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
@@ -1747,6 +1805,53 @@ index 5d30f85..4b91598 100644
      fm.ascent -= ceil(leading / 2.0f).toInt()
      fm.descent += floor(leading / 2.0f).toInt()
  
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/TextInlineViewPlaceholderSpan.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/TextInlineViewPlaceholderSpan.kt
+index f2efb3c5..9cc678e9 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/TextInlineViewPlaceholderSpan.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/TextInlineViewPlaceholderSpan.kt
+@@ -16,8 +16,15 @@ import android.text.style.ReplacementSpan
+  * TextInlineViewPlaceholderSpan is a span for inlined views that are inside <Text></Text>. It
+  * computes its size based on the input size. It contains no draw logic, just positioning logic.
+  */
+-internal class TextInlineViewPlaceholderSpan(val reactTag: Int, val width: Int, val height: Int) :
+-    ReplacementSpan(), ReactSpan {
++internal class TextInlineViewPlaceholderSpan(
++    val reactTag: Int,
++    val width: Int,
++    val height: Int,
++    lineHeight: Float = Float.NaN,
++    private val fontSize: Int = 0,
++) : ReplacementSpan(), ReactSpan {
++  val centerVertically = lineHeight > 0 && height > lineHeight
++
+   override fun getSize(
+       paint: Paint,
+       text: CharSequence?,
+@@ -25,12 +32,20 @@ internal class TextInlineViewPlaceholderSpan(val reactTag: Int, val width: Int,
+       end: Int,
+       fm: FontMetricsInt?,
+   ): Int {
+-    // NOTE: This getSize code is copied from DynamicDrawableSpan and modified to not use a Drawable
+     if (fm != null) {
+-      fm.ascent = -height
+-      fm.descent = 0
++      // Reserve both sides of the text baseline for a view taller than the requested line.
++      // Small inline icons and text without an explicit line height keep the usual baseline.
++      if (centerVertically) {
++        // The attachment run may inherit the TextView's default size instead of the adjacent text's.
++        paint.getFontMetricsInt(fm)
++        val scale = if (fontSize > 0 && paint.textSize > 0f) fontSize / paint.textSize else 1f
++        fm.descent = ((height + (fm.ascent + fm.descent) * scale) / 2).toInt().coerceIn(0, height)
++      } else {
++        fm.descent = 0
++      }
++      fm.ascent = fm.descent - height
+       fm.top = fm.ascent
+-      fm.bottom = 0
++      fm.bottom = fm.descent
+     }
+     return width
+   }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.kt
 index 4c4bb25..b31ae04 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.kt

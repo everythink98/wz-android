@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
+  LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
   LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
   LINUXDO_WEBVIEW_PROBE_SCRIPT,
   NODESEEK_LOGIN_PROBE_SCRIPT,
@@ -734,6 +735,46 @@ describe('linux.do login WebView probe script', () => {
       status: 'logged-in',
       hasChallengeMarker: false
     });
+  });
+
+  it('distinguishes a rendered DoH forum with a background check from an active challenge', () => {
+    const forum =
+      '<header class="d-header"><button class="login-button">登录</button></header>' +
+      '<main id="main-outlet"><div class="topic-list-item"><a class="title">话题</a></div></main>';
+    const probe = (
+      html: string,
+      cfChlOpt = {},
+      visible = true,
+      script = LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT,
+      url = 'https://linux.do/'
+    ) => {
+      const document = createLinuxDoProbeDocument(html, url, { cfChlOpt });
+      vi.spyOn(document.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new document.page.DOMRect(0, 0, 120, visible ? 32 : 0)
+      );
+      document.page.eval(script);
+      return document.messages()[0];
+    };
+    expect(probe(forum)).toMatchObject({ status: 'logged-out', hasChallengeMarker: false, hasInterstitial: false });
+    const login = '<h1>LINUX DO CDK</h1><button>使用 LINUX DO 登录</button>';
+    const cdk = (html: string, path = '/login', config = {}) =>
+      probe(html, config, true, LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT, 'https://cdk.linux.do' + path);
+    expect(cdk(login)).toMatchObject({ status: 'unknown', hasChallengeMarker: false, hasInterstitial: false });
+    for (const message of [
+      cdk(login, '/'),
+      cdk(login, '/login', { cType: 'managed' }),
+      cdk(login + '<div id="challenge-stage"></div>'),
+      cdk('<h1>LINUX DO CDK</h1>'),
+      probe(forum, {}, true, LINUXDO_WEBVIEW_PROBE_SCRIPT),
+      probe(forum, { cType: 'managed' }),
+      probe(forum, {}, false),
+      probe('<div style="opacity: 0">' + forum + '</div>'),
+      probe(loggedInHeader),
+      probe(forum + '<form id="challenge-form"></form>'),
+      probe(forum + '<iframe src="https://challenges.cloudflare.com/"></iframe>')
+    ]) {
+      expect(message).toMatchObject({ hasChallengeMarker: true });
+    }
   });
 });
 

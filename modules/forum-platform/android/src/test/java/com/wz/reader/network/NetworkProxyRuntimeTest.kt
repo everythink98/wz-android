@@ -1256,6 +1256,7 @@ class NetworkProxyRuntimeTest {
       client.newCall(request).execute().use { assertEquals(200, it.code) }
     }
     try {
+      NetworkProxyRuntime.setLocalProxyPort(null)
       request(runtime.imageClient, "$origin/start")
       request(runtime.imageClient, "$origin/start", "same-origin")
       // HLS reuses the manifest's request headers even for a segment hosted elsewhere.
@@ -1266,6 +1267,7 @@ class NetworkProxyRuntimeTest {
         requests.map { it["referer"] })
       assertTrue(requests.all { "cookie" !in it && it.keys.none { name -> name.startsWith("x-wz-") } })
     } finally {
+      NetworkProxyRuntime.blockNetworkRequests()
       server.close()
       executor.shutdownNow()
       runtime.finishRetirement()
@@ -3547,13 +3549,28 @@ class NetworkProxyRuntimeTest {
   private fun withHttpRelay(
     backlog: Int = 1,
     idleTimeoutMs: Int? = null,
+    dohPort: Int? = null,
     upstream: (Socket) -> Unit,
     exercise: (LocalNetworkProxyServer, Socket) -> Unit
   ) {
     ServerSocket(0, backlog, InetAddress.getByName("127.0.0.1")).use { listener ->
       val profile = NetworkProxyProfile("http", "127.0.0.1", listener.localPort, null, null)
-      val server = if (idleTimeoutMs == null) LocalNetworkProxyServer(profile)
-        else LocalNetworkProxyServer(profile, idleTimeoutMs = idleTimeoutMs)
+      val server = when {
+        dohPort != null -> {
+          val fixture = object : DohTestFixture() {}
+          val ip = byteArrayOf(93, 90, 80, 7)
+          val dns = fixture.resolver { query ->
+            if (query.contentEquals(DohMessage.query("example.invalid", DohMessage.A))) fixture.answer(query, ip)
+            else fixture.answer(query)
+          }
+          LocalNetworkProxyServer(fixture.profile, encryptedDns = dns) { socket, target, timeout ->
+            assertEquals(InetSocketAddress(InetAddress.getByAddress(ip), dohPort), target)
+            socket.connect(listener.localSocketAddress, timeout)
+          }
+        }
+        idleTimeoutMs != null -> LocalNetworkProxyServer(profile, idleTimeoutMs = idleTimeoutMs)
+        else -> LocalNetworkProxyServer(profile)
+      }
       val executor = Executors.newSingleThreadExecutor()
       val accepted = AtomicReference<Socket?>()
       try {
@@ -3676,8 +3693,8 @@ class NetworkProxyRuntimeTest {
       "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n"
 
     assertEquals(
-      ProxyTarget("2001:db8::1", 443),
-      parseLocalProxyRequest(request("[2001:db8::1]:443")).target
+      ProxyTarget("2606:4700:4700::1111", 443),
+      parseLocalProxyRequest(request("[2606:4700:4700::1111]:443")).target
     )
 
     listOf(
@@ -3758,8 +3775,8 @@ class NetworkProxyRuntimeTest {
       client.getOutputStream().apply {
         write(
           (
-            "CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"
-              + "Host: [2001:db8::1]:443\r\n\r\n!"
+            "CONNECT [2606:4700:4700::1111]:443 HTTP/1.1\r\n"
+              + "Host: [2606:4700:4700::1111]:443\r\n\r\n!"
           ).toByteArray()
         )
         flush()
@@ -3767,8 +3784,8 @@ class NetworkProxyRuntimeTest {
       assertTrue(readHeaderBlock(client.getInputStream()).startsWith("HTTP/1.1 200 "))
       assertEquals('?'.code, client.getInputStream().read())
       assertEquals('!'.code, client.getInputStream().read())
-      assertTrue(received.get().startsWith("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"))
-      assertTrue(received.get().contains("Host: [2001:db8::1]:443\r\n"))
+      assertTrue(received.get().startsWith("CONNECT [2606:4700:4700::1111]:443 HTTP/1.1\r\n"))
+      assertTrue(received.get().contains("Host: [2606:4700:4700::1111]:443\r\n"))
     }
   }
 
@@ -3836,13 +3853,32 @@ class NetworkProxyRuntimeTest {
   }
 
   @Test
+  fun directDohConnectPreservesEarlyBytesAndTheReplyAfterHalfClose() {
+    val payload = byteArrayOf(22, 3, 1, 0, -1)
+    val reply = byteArrayOf(-1, 0, 3, 2)
+    withHttpRelay(dohPort = 443, upstream = { accepted ->
+      accepted.soTimeout = 2_000
+      assertArrayEquals(payload, accepted.getInputStream().readBytes())
+      accepted.getOutputStream().write(reply)
+    }) { _, client ->
+      val header = "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
+      client.getOutputStream().write(header.toByteArray() + payload)
+      client.shutdownOutput()
+      val input = client.getInputStream()
+      assertTrue(readHeaderBlock(input).startsWith("HTTP/1.1 200 "))
+      assertArrayEquals(reply, input.readBytes())
+    }
+  }
+
+  @Test
   fun completedHttpRequestsKeepTheConnectionOpenUntilTheBinaryResponseDrains() {
-    for (requestBody in listOf("", "body")) {
+    for ((requestBody, dohPort) in listOf("" to null, "body" to null, "body" to 80)) {
       val body = ByteArray(65537) { index -> (index % 251).toByte() }
-      withHttpRelay(upstream = { accepted ->
+      withHttpRelay(dohPort = dohPort, upstream = { accepted ->
         accepted.soTimeout = 2_000
         val input = accepted.getInputStream()
-        readHeaderBlock(input)
+        val header = readHeaderBlock(input)
+        if (dohPort != null) assertEquals("POST /apk HTTP/1.1", header.substringBefore("\r\n"))
         for (character in requestBody) assertEquals(character.code, input.read())
         val output = accepted.getOutputStream()
         output.write((
@@ -3861,7 +3897,8 @@ class NetworkProxyRuntimeTest {
         val method = if (requestBody.isEmpty()) "GET" else "POST"
         client.getOutputStream().write((
           method + " http://example.invalid/apk HTTP/1.1\r\nHost: example.invalid\r\n" +
-            "Content-Length: " + requestBody.length + "\r\nConnection: close\r\n\r\n" + requestBody
+            "Content-Length: " + requestBody.length + "\r\nConnection: close\r\n\r\n" + requestBody +
+            if (dohPort != null) "not-part-of-the-body" else ""
         ).toByteArray(Charsets.US_ASCII))
         val input = client.getInputStream()
         assertTrue(readHeaderBlock(input).startsWith("HTTP/1.1 200 "))
@@ -4561,10 +4598,12 @@ class NetworkProxyRuntimeTest {
 
       val omitClient = uploadClient(okhttp3.CookieJar.NO_COOKIES)
       val includeClient = uploadClient(managedJar)
+      NetworkProxyRuntime.setLocalProxyPort(null)
       try {
         assertNull("credentials: omit must send no Cookie header", upload(omitClient))
         assertEquals("_t=live-token; _forum_session=live-session", upload(includeClient))
       } finally {
+        NetworkProxyRuntime.blockNetworkRequests()
         omitClient.connectionPool.evictAll()
         includeClient.connectionPool.evictAll()
       }

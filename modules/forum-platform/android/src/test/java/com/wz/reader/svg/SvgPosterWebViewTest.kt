@@ -74,6 +74,38 @@ class SvgPosterWebViewTest {
     return result.get(1, TimeUnit.SECONDS)
   }
 
+  @Test fun pendingAnimationFrameSettlesOnceWhenTheViewOrModuleGoesAway() {
+    val activity = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().visible()
+    try {
+      for (stop in listOf("detach", "invalidate", "ready")) {
+        val lifetime = kotlinx.coroutines.Job()
+        lateinit var visual: WebView.VisualStateCallback
+        val view = object : WebView(activity.get()) {
+          override fun postVisualStateCallback(requestId: Long, callback: VisualStateCallback) {
+            visual = callback
+          }
+        }
+        activity.get().setContentView(view)
+        val outcomes = mutableListOf<Boolean>()
+        awaitSvgFrame(view, 17, lifetime, observePromise { method, args ->
+          if (method == "resolve") outcomes.add(args[0] as Boolean)
+        })
+        when (stop) {
+          "detach" -> activity.get().setContentView(android.view.View(activity.get()))
+          "invalidate" -> lifetime.cancel()
+          else -> visual.onComplete(17)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(stop, listOf(stop == "ready"), outcomes)
+        visual.onComplete(17)
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        assertEquals(1, outcomes.size)
+      }
+    } finally {
+      activity.pause().stop().destroy()
+    }
+  }
+
   @Test fun preparationMemoryFailureRejectsThisRequestAndRunsTheNextOne() {
     val ordinary = context
     val failure = object : ContextWrapper(ordinary) {

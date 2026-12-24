@@ -131,7 +131,7 @@ function AvatarImage({
       style={[imageStyle, StyleSheet.absoluteFill]}
       contentFit="cover"
       recyclingKey={imageKey}
-      cachePolicy={image.retryCount > 0 ? 'none' : undefined}
+      cachePolicy={image.retryCount > 0 ? 'none' : 'memory-disk'}
       onError={retryOrFailImage}
     />
   );

@@ -86,7 +86,6 @@ const PASSWORD_ACCESS_ALLOWED_FILES = new Set([
   'features/account/useAccountCredentialController.ts',
   'features/more/components/NetworkProxyScreen.tsx',
   'platform/network/networkProxy.ts',
-  'platform/network/useNetworkProxyRuntime.ts',
   'platform/storage/credentialVault.ts'
 ]);
 const URL_PASSWORD_RECEIVER_NAMES = new Set([

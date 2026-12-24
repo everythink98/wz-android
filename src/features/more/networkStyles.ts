@@ -58,21 +58,34 @@ export function createNetworkSettingsStyles(theme: ReaderTheme, settings: Reader
   const ui = createUiTypography(settings);
   const accent = theme.accent;
   const hairlineBottom = bottomDivider(theme);
-  const status = { flexDirection: 'row' as const, alignItems: 'center' as const, paddingVertical: 10, gap: 12 };
   const sectionHeading = ui.weightedText('600', accent, 13, 18);
   return StyleSheet.create({
     page: screenSurface(theme),
-    content: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 32, gap: 16 },
-    group: hairlineBottom,
-    heading: { ...sectionHeading, marginBottom: 2 },
-    status,
-    row: { ...status, minHeight: 48 },
+    content: { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 32, gap: 20 },
+    group: { gap: 2 },
+    dohHeader: centeredRow,
+    dohForm: { flexShrink: 1, gap: 10 },
+    dohList: { flexGrow: 0, flexShrink: 1 },
+    dohDetails: { gap: 4, paddingBottom: 4 },
+    sectionHeader: { ...row(12, 'space-between'), marginHorizontal: 4, paddingBottom: 8 },
+    heading: sectionHeading,
+    status: { ...ui.text(theme.muted, 13, 19), flexShrink: 1, textAlign: 'right' },
+    row: { ...row(12), paddingVertical: 10, minHeight: 48 },
+    choice: { paddingHorizontal: 12, borderRadius: readerRadii.content },
+    selected: { backgroundColor: theme.primarySoft },
+    indicator: {
+      ...centeredSquare(20),
+      borderRadius: readerRadii.pill,
+      borderWidth: 1.5,
+      borderColor: theme.lineStrong
+    },
+    checked: { borderColor: accent, backgroundColor: accent },
     rowCopy: bodyColumn(2),
     divider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.line },
+    actionDivider: { marginLeft: 45, marginRight: 12 },
     title: ui.weightedText('500', theme.ink, 15, 21),
-    checkSlot: { width: 20 },
-    active: { color: accent },
-    pressed: { opacity: 0.6 },
+    active: { color: accent, fontWeight: '600' },
+    pressed: { backgroundColor: theme.surface2 },
     description: ui.text(theme.muted, 13, 19),
     error: ui.text(theme.danger, 13, 19),
     logToolbar: { ...hairlineBottom, ...centeredRow, paddingHorizontal: 12, backgroundColor: theme.surface },

@@ -202,7 +202,7 @@ describe('production startup Metro transform', () => {
       '@/domain/session/siteSessionState': { accountSessionAccess },
       '@/platform/concurrency/keyedSerialRunner': { createKeyedSerialRunner },
       './networkProxy': {
-        enabledNetworkProxyProfile: () => null,
+        activeNetworkRoute: () => null,
         loadNetworkProxyState: async () => ({ enabled: false }),
         applyNetworkProxy: applyProxy
       },

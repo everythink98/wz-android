@@ -1,6 +1,7 @@
 import { decodeHTMLAttribute } from 'entities';
 import {
   createForumElementReplacements,
+  decodeHtmlEntities,
   escapeHtmlFully,
   escapeQuotedHtmlTagDelimiters,
   FORUM_AUDIO_TAG,
@@ -26,6 +27,7 @@ import {
   FORUM_STICKER_TAG
 } from './contentTags';
 import { isNodeSeekHost } from './sourceCatalog';
+import { isYaohuoExpressionImage } from './yaohuoUbbDocument';
 import { normalizeForumImageUrl, normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
 
 export { FORUM_INLINE_MEDIA_LINE_TAG, FORUM_STICKER_ROW_TAG, FORUM_STICKER_TAG };
@@ -103,11 +105,13 @@ type ParsedForumImageNode = {
 
 type ForumContentMediaRoot = ReturnType<typeof parseHtml>;
 
+export const STICKER_JOIN_ATTR = 'data-forum-sticker-join';
+export const STICKER_SPACE_ATTR = 'data-forum-sticker-space';
 const STICKER_ROW_ATTR = 'data-forum-sticker-row';
 const STICKER_ROW_PATTERN = new RegExp(`(^|\\s)${STICKER_ROW_ATTR}\\s*=`, 'i');
 const LEGACY_INLINE_SIZED_IMAGE_ATTRIBUTE = 'data-forum-inline-sized';
 const INLINE_STICKER_MAX_SIZE = 64;
-const FORUM_STICKER_MEDIA_PATTERN = new RegExp(`<${FORUM_STICKER_TAG}\\b|<${FORUM_VIDEO_STICKER_TAG}\\b`, 'i');
+const FORUM_STICKER_MEDIA_PATTERN = new RegExp(`<(?:img|${FORUM_STICKER_TAG}|${FORUM_VIDEO_STICKER_TAG})\\b`, 'i');
 const FORUM_VIDEO_STICKER_ELEMENT_PATTERN = new RegExp(
   `<${FORUM_VIDEO_STICKER_TAG}\\b([^>]*)>[\\s\\S]*?<\\/${FORUM_VIDEO_STICKER_TAG}>`,
   'gi'
@@ -442,7 +446,7 @@ export function normalizeForumContentMediaNodes(
 }
 
 export function normalizeForumStickerMediaHtml(html: string) {
-  if (!/<img\b/i.test(html) && !FORUM_STICKER_MEDIA_PATTERN.test(html)) return html;
+  if (!FORUM_STICKER_MEDIA_PATTERN.test(html)) return html;
   if (!/<p\b/i.test(html)) return html;
   try {
     const root = parseHtml(html);
@@ -558,6 +562,14 @@ function forumImageKind(
   )
     return 'emoji';
   return 'body';
+}
+
+// Only run on sanitized Yaohuo HTML, after untrusted layout flags have been removed.
+export function markYaohuoFaceImages(root: HTMLElement) {
+  for (const image of root.querySelectorAll('img')) {
+    const src = image.getAttribute('src');
+    if (src && isYaohuoExpressionImage(src)) image.setAttribute(FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE, 'true');
+  }
 }
 
 export function isBoundedInlineForumImage(attributes: Record<string, string | undefined>) {
@@ -820,25 +832,26 @@ function upgradeForumStickerParagraphs(
   let changed = false;
   transformForumElements(root, paragraphs, (paragraph) => {
     const html = paragraph.innerHTML || '';
-    if (!/<img\b/i.test(html) && !FORUM_STICKER_MEDIA_PATTERN.test(html)) return;
-    const replacement = stickerRowHtmlFromParagraph(paragraph);
+    if (!FORUM_STICKER_MEDIA_PATTERN.test(html)) return;
+    // Topic text already has native inline images, including selection and soft wrapping.
+    // Only the standalone message renderer needs a separate layout for mixed sticker lines.
+    const replacement = stickerRowHtmlFromParagraph(
+      paragraph,
+      flowRemainingSticker ? undefined : inlineStickerMediaLineHtml
+    );
     if (replacement) {
       changed = true;
       const replacements = forumElementReplacementNodes(paragraph, replacement.html);
+      if (replacement.keepParagraph) paragraph.set_content(replacements);
       if (flowRemainingSticker) {
-        for (const replacement of replacements) {
-          if (!(replacement instanceof HTMLElement)) continue;
-          for (const image of replacement.querySelectorAll('img')) {
+        for (const container of replacement.keepParagraph ? [paragraph] : replacements) {
+          if (!(container instanceof HTMLElement)) continue;
+          for (const image of container.querySelectorAll('img')) {
             if (isForumStickerImage(htmlElementAttributes(image))) flowRemainingSticker(image);
           }
         }
       }
-      // A mixed sticker line is a layout aid inside the author's paragraph, just like a text line.
-      if (replacement.keepParagraph) {
-        paragraph.set_content(replacements);
-        return;
-      }
-      return replacements;
+      if (!replacement.keepParagraph) return replacements;
     }
   });
   return changed;
@@ -855,103 +868,159 @@ const blockMediaTags = new Set([
   FORUM_MATH_BLOCK_TAG
 ]);
 
-function stickerRowHtmlFromParagraph(paragraph: HTMLElement) {
+type StickerPart = { kind: 'inline' | 'large' | 'break' | 'block'; html: string };
+
+function appendStickerPart(parts: StickerPart[], part: StickerPart) {
+  const previous = parts.at(-1);
+  if ((part.kind === 'inline' || part.kind === 'large') && previous?.kind === part.kind) {
+    previous.html += (part.kind === 'large' ? ' ' : '') + part.html;
+  } else parts.push(part);
+}
+
+function isStickerIndentation(html: string) {
+  // Formatting around indentation must not count as a text neighbour across a line break.
+  // Keep images and other inline objects even when they have no text.
+  if (!html.startsWith('<') && !html.startsWith('&')) return false;
+  const content = transformHtmlSegments(html, decodeHtmlEntities, (tag) =>
+    /^<\/?(?:a|b|strong|i|em|u|s|del|ins|mark|small|span|font|sub|sup)(?=[\s/>])/i.test(tag) ? '' : tag
+  );
+  return !/[^ \t\r\n\f]/.test(content);
+}
+
+function stickerRowHtmlFromParagraph(paragraph: HTMLElement, wrapMixedLine?: (html: string) => string) {
   const output: string[] = [];
   const lines: string[] = [];
-  let keepParagraph = true;
   let previousText = false;
-  let line: Node[] = [];
+  let line: StickerPart[] = [];
   let changed = false;
-  const flush = () => {
-    const nodes = line;
+  const endParagraph = () => {
+    if (lines.length) output.push(`<p>${lines.join('')}</p>`);
+    lines.length = 0;
+    previousText = false;
+  };
+  const appendRow = (html: string, join: 'before' | 'after' | 'both' | '' = '') => {
+    changed = true;
+    // A sticker row occupies a line inside the topic paragraph. It must not turn the
+    // author's other line breaks into paragraph margins or discard the paragraph style.
+    // Large stickers wrap visually. Keep their original neighbours for text selection.
+    const attributes = join && !wrapMixedLine ? ` ${STICKER_JOIN_ATTR}="${join}"` : '';
+    const row = `<${FORUM_STICKER_ROW_TAG}${attributes}>${stickerRowMediaHtml(html)}</${FORUM_STICKER_ROW_TAG}>`;
+    if (wrapMixedLine) {
+      endParagraph();
+      output.push(row);
+    } else {
+      lines.push(row);
+      previousText = false;
+    }
+  };
+  const appendText = (piece: string) => {
+    const formatted = wrapMixedLine?.(piece);
+    const inlineHtml =
+      formatted || inlineMixedStickerMediaHtml(piece, wrapMixedLine ? FORUM_STICKER_TAG : INLINE_FORUM_IMAGE_TAG);
+    if (inlineHtml !== piece) changed = true;
+    if (!formatted && previousText) lines.push('<br>');
+    lines.push(inlineHtml);
+    previousText = !formatted;
+  };
+  const flush = (atBreak = false) => {
+    const parts = line;
     line = [];
-    const piece = escapeQuotedHtmlTagDelimiters(nodes.map((node) => node.toString()).join('')).trim();
+    const piece = parts.map((part) => part.html).join('');
     if (!piece) {
-      lines.push(`<${FORUM_INLINE_MEDIA_LINE_TAG}><br></${FORUM_INLINE_MEDIA_LINE_TAG}>`);
+      if (atBreak) lines.push(`<${FORUM_INLINE_MEDIA_LINE_TAG}><br></${FORUM_INLINE_MEDIA_LINE_TAG}>`);
       previousText = false;
       return;
     }
-    if (isStickerMediaOnlyHtml(piece)) {
-      keepParagraph = false;
-      output.push(`<${FORUM_STICKER_ROW_TAG}>${stickerRowMediaHtml(piece)}</${FORUM_STICKER_ROW_TAG}>`);
-      changed = true;
-      return;
+    if (isStickerMediaOnlyHtml(piece)) return appendRow(piece);
+    for (const [index, part] of parts.entries()) {
+      if (part.kind === 'large') {
+        const join = parts.length === 1 ? '' : index === 0 ? 'after' : index === parts.length - 1 ? 'before' : 'both';
+        appendRow(part.html, join);
+      } else appendText(part.html);
     }
-    const large = splitLargeStickerMediaFromTextHtml(nodes);
-    if (large) keepParagraph = false;
-    const formatted = large || inlineStickerMediaLineHtml(piece);
-    const inlineHtml = formatted ? piece : inlineMixedStickerMediaHtml(piece);
-    if (formatted || inlineHtml !== piece) changed = true;
-    output.push(formatted || `<p>${inlineHtml}</p>`);
-    if (!formatted && previousText) lines.push('<br>');
-    lines.push(formatted || inlineHtml);
-    previousText = !formatted;
   };
-  for (const child of paragraph.childNodes) {
-    const tag = nodeTagName(child);
-    if (tag === 'br' || blockMediaTags.has(tag)) {
-      flush();
-      if (tag !== 'br') {
-        keepParagraph = false;
-        output.push(child.toString());
+  for (const part of stickerParagraphParts(paragraph, !wrapMixedLine)) {
+    if (part.kind === 'break' || part.kind === 'block') {
+      flush(part.kind === 'break');
+      if (part.kind === 'block') {
+        endParagraph();
+        output.push(part.html);
       }
-    } else line.push(child);
+    } else {
+      // Trim only collapsible HTML whitespace. NBSP and ideographic spaces belong to the text.
+      const html = part.html.replace(/^[ \t\r\n\f]+|([^ \t\r\n\f])[ \t\r\n\f]+$/g, '$1');
+      if (html && (part.kind !== 'inline' || !isStickerIndentation(html))) appendStickerPart(line, { ...part, html });
+    }
   }
   flush();
-  return changed ? { html: (keepParagraph ? lines : output).join(''), keepParagraph } : undefined;
+  if (!changed) return;
+  if (!output.length) return { html: lines.join(''), keepParagraph: true };
+  endParagraph();
+  return { html: output.join(''), keepParagraph: false };
 }
 
-function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
-  const result: string[] = [];
-  const rowItems: string[] = [];
-  let inlineBuffer = '';
-  const flushRowItems = () => {
-    if (!rowItems.length) return;
-    result.push(`<${FORUM_STICKER_ROW_TAG}>${rowItems.join(' ')}</${FORUM_STICKER_ROW_TAG}>`);
-    rowItems.length = 0;
+// Whitespace at the visual edges is trimmed. Carry it on the attachment so selection
+// can restore it even if the row is split across several native views.
+function markStickerSpaces(paragraph: HTMLElement, stickers: ReadonlyMap<Node, 'large' | 'inline'>) {
+  const pending = paragraph.childNodes.slice().reverse();
+  let previous: HTMLElement | 'text' | undefined;
+  let space = false;
+  const append = (next: HTMLElement | 'text') => {
+    if (space && previous) {
+      // Small stickers flow with text, but on their own line they become separate attachments too.
+      if (next !== 'text' && stickers.get(next) === 'large') next.setAttribute(STICKER_SPACE_ATTR, 'before');
+      else if (previous !== 'text' && (next !== 'text' || stickers.get(previous) === 'large')) {
+        previous.setAttribute(STICKER_SPACE_ATTR, previous.hasAttribute(STICKER_SPACE_ATTR) ? 'both' : 'after');
+      }
+    }
+    previous = next;
+    space = false;
   };
-  const flushInlineBuffer = () => {
-    const inlineHtml = inlineMixedStickerMediaHtml(inlineBuffer).trim();
-    inlineBuffer = '';
-    if (!inlineHtml) return;
-    flushRowItems();
-    result.push(inlineStickerMediaLineHtml(inlineHtml) || `<p>${inlineHtml}</p>`);
-  };
-  const large = new Set<HTMLElement>();
-  const containers = new Set<HTMLElement>();
-  for (const node of nodes) {
-    if (!(node instanceof HTMLElement)) continue;
-    const tag = nodeTagName(node);
-    const media =
-      tag === 'img' || tag === FORUM_VIDEO_STICKER_TAG
-        ? [node]
-        : node.querySelectorAll(`img, ${FORUM_VIDEO_STICKER_TAG}`);
-    for (const image of media) {
-      const attributes = htmlElementAttributes(image);
-      if (
-        !(nodeTagName(image) === FORUM_VIDEO_STICKER_TAG || isForumStickerImage(attributes)) ||
-        stickerDimension(attributes) <= INLINE_STICKER_MAX_SIZE
-      )
-        continue;
-      large.add(image);
-      for (
-        let parent = image.parentNode;
-        parent && parent !== node.parentNode && !containers.has(parent);
-        parent = parent.parentNode
-      )
-        containers.add(parent);
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (node instanceof TextNode) {
+      const text = node.text;
+      space ||= /^[ \t\r\n\f]/.test(text);
+      if (/[^ \t\r\n\f]/.test(text)) {
+        append('text');
+        space = /[ \t\r\n\f]$/.test(text);
+      }
+    } else if (node instanceof HTMLElement) {
+      const tag = nodeTagName(node);
+      if (tag === 'br' || blockMediaTags.has(tag)) {
+        previous = undefined;
+        space = false;
+      } else if (stickers.has(node)) append(node);
+      else if (tag === 'img' || tag === INLINE_FORUM_IMAGE_TAG || tag === FORUM_VIDEO_STICKER_TAG) append('text');
+      else for (let i = node.childNodes.length - 1; i >= 0; i--) pending.push(node.childNodes[i]);
     }
   }
-  if (!large.size) return '';
-  type StickerPart = { large: boolean; html: string };
-  const appendPart = (parts: StickerPart[], part: StickerPart) => {
-    const previous = parts.at(-1);
-    if (previous && previous.large === part.large) previous.html += (part.large ? ' ' : '') + part.html;
-    else parts.push(part);
-  };
+}
+
+function stickerParagraphParts(paragraph: HTMLElement, preserveSelection: boolean) {
+  const stickers = new Map<Node, 'large' | 'inline'>();
+  const containers = new Set<HTMLElement>();
+  // A break inside emphasis or a link has the same meaning as a direct child of the paragraph.
+  for (const node of paragraph.querySelectorAll(`br, img, ${FORUM_VIDEO_STICKER_TAG}`)) {
+    const tag = nodeTagName(node);
+    if (tag !== 'br') {
+      const attributes = htmlElementAttributes(node);
+      if (tag !== FORUM_VIDEO_STICKER_TAG && !isForumStickerImage(attributes)) continue;
+      const kind = stickerDimension(attributes) > INLINE_STICKER_MAX_SIZE ? 'large' : 'inline';
+      stickers.set(node, kind);
+      if (kind === 'inline') continue;
+    }
+    for (
+      let parent = node.parentNode;
+      parent && parent !== paragraph && !containers.has(parent);
+      parent = parent.parentNode
+    )
+      containers.add(parent);
+  }
+  if (preserveSelection && stickers.size) markStickerSpaces(paragraph, stickers);
   // Media splitting runs before the content planner bounds the document depth.
   type Frame = { children: readonly Node[]; next: number; parts: StickerPart[]; wrapper?: HTMLElement };
-  const root: Frame = { children: nodes, next: 0, parts: [] };
+  const root: Frame = { children: paragraph.childNodes, next: 0, parts: [] };
   const stack = [root];
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
@@ -963,29 +1032,23 @@ function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
       const start = escapeQuotedHtmlTagDelimiters(`<${tag}${rawAttrs ? ' ' + rawAttrs : ''}>`);
       const parent = stack[stack.length - 1]!;
       for (const piece of frame.parts) {
-        piece.html = start + piece.html + `</${tag}>`;
-        appendPart(parent.parts, piece);
+        if (piece.kind !== 'break') piece.html = start + piece.html + `</${tag}>`;
+        appendStickerPart(parent.parts, piece);
       }
+    } else if (nodeTagName(child) === 'br') {
+      frame.parts.push({ kind: 'break', html: '' });
+    } else if (frame === root && blockMediaTags.has(nodeTagName(child))) {
+      frame.parts.push({ kind: 'block', html: child.toString() });
     } else if (child instanceof HTMLElement && containers.has(child)) {
       stack.push({ children: child.childNodes, next: 0, parts: [], wrapper: child });
     } else {
-      appendPart(frame.parts, {
-        large: child instanceof HTMLElement && large.has(child),
+      appendStickerPart(frame.parts, {
+        kind: stickers.get(child) ?? 'inline',
         html: escapeQuotedHtmlTagDelimiters(child.toString())
       });
     }
   }
-  for (const { large: standalone, html } of root.parts) {
-    if (standalone) {
-      flushInlineBuffer();
-      rowItems.push(stickerRowMediaHtml(html).trim());
-    } else {
-      inlineBuffer += html;
-    }
-  }
-  flushInlineBuffer();
-  flushRowItems();
-  return result.join('');
+  return root.parts;
 }
 
 function inlineStickerMediaLineHtml(html: string) {
@@ -1009,27 +1072,12 @@ function stickerDimension(attributes: Record<string, string | undefined>) {
 }
 
 function isStickerMediaOnlyHtml(html: string) {
-  const withoutStickerMedia = removeStickerMediaHtml(html);
-  return (
-    withoutStickerMedia.hasSticker &&
-    textContentFromHtml(withoutStickerMedia.html).trim() === '' &&
-    !/<img\b/i.test(withoutStickerMedia.html) &&
-    !FORUM_STICKER_MEDIA_PATTERN.test(withoutStickerMedia.html)
-  );
-}
-
-function removeStickerMediaHtml(html: string) {
-  let hasSticker = false;
-  const withoutVideoStickers = html.replace(FORUM_VIDEO_STICKER_ELEMENT_PATTERN, () => {
-    hasSticker = true;
-    return ' ';
-  });
-  const withoutStickerImages = withoutVideoStickers.replace(/<img\b([^>]*)>/gi, (match, attributesText: string) => {
-    if (!isForumStickerImage(forumImageAttributesFromText(attributesText))) return match;
-    hasSticker = true;
-    return ' ';
-  });
-  return { hasSticker, html: withoutStickerImages };
+  const rest = html
+    .replace(FORUM_VIDEO_STICKER_ELEMENT_PATTERN, ' ')
+    .replace(/<img\b([^>]*)>/gi, (match, attributesText: string) =>
+      isForumStickerImage(forumImageAttributesFromText(attributesText)) ? ' ' : match
+    );
+  return rest !== html && !FORUM_STICKER_MEDIA_PATTERN.test(rest) && !textContentFromHtml(rest).trim();
 }
 
 function stickerRowMediaHtml(html: string) {
@@ -1050,13 +1098,13 @@ function stickerImageHtml(attributesText: string, attributes: Record<string, str
   return `<${FORUM_STICKER_TAG}${attributesText ? ` ${attributesText}` : ''}>${label}</${FORUM_STICKER_TAG}>`;
 }
 
-function inlineMixedStickerMediaHtml(html: string) {
+function inlineMixedStickerMediaHtml(html: string, tag: typeof FORUM_STICKER_TAG | typeof INLINE_FORUM_IMAGE_TAG) {
   return html.replace(FORUM_VIDEO_STICKER_ELEMENT_PATTERN, (match, attributesText: string) => {
     const attributes = forumImageAttributesFromText(attributesText);
     const fallbackSrc = forumImageAttributeValue(attributes, 'data-fallback-src');
     if (!fallbackSrc) return match;
     const label = escapedMediaLabel(attributes, DEFAULT_FORUM_EXPRESSION_LABEL);
-    return `<${FORUM_STICKER_TAG} ${stickerFallbackAttributesText(attributes, fallbackSrc)}>${label}</${FORUM_STICKER_TAG}>`;
+    return `<${tag} ${stickerFallbackAttributesText(attributes, fallbackSrc)}>${label}</${tag}>`;
   });
 }
 

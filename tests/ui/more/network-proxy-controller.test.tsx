@@ -16,8 +16,10 @@ import {
   setDiagnosticWriter,
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
+import { useSessionController } from '@/features/account/useSessionController';
+import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
-import type { NetworkProxyProfile, NetworkProxyState } from '@/platform/network/networkProxy';
+import type { NetworkProxyProfile, NetworkProxyState, NetworkRoute } from '@/platform/network/networkProxy';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import {
   fetchWithTimeout,
@@ -49,14 +51,14 @@ import { privateConversationMessage } from '../../helpers/notificationFixtures';
 
 const mockLoadNetworkProxyState = jest.fn<() => Promise<NetworkProxyState>>();
 const mockSaveNetworkProxyState = jest.fn<(state: NetworkProxyState) => Promise<NetworkProxyState>>();
-const mockApplyNetworkProxy = jest.fn<(profile: NetworkProxyProfile | null) => Promise<unknown>>();
+const mockApplyNetworkProxy = jest.fn<(profile: NetworkRoute | null) => Promise<unknown>>();
 
 jest.mock('expo-task-manager', () => ({ isTaskDefined: () => false, defineTask: jest.fn() }));
 jest.mock('expo-background-task', () => ({ BackgroundTaskResult: { Failed: 'failed', Success: 'success' } }));
 jest.mock('@/platform/storage/readerDataStore', () => ({ withReaderSettings: jest.fn() }));
 jest.mock('@/platform/network/networkProxy', () => ({
   ...jest.requireActual<typeof import('@/platform/network/networkProxy')>('@/platform/network/networkProxy'),
-  applyNetworkProxy: (profile: NetworkProxyProfile | null) => mockApplyNetworkProxy(profile),
+  applyNetworkProxy: (profile: NetworkRoute | null) => mockApplyNetworkProxy(profile),
   loadNetworkProxyState: () => mockLoadNetworkProxyState(),
   saveNetworkProxyState: (state: NetworkProxyState) => mockSaveNetworkProxyState(state)
 }));
@@ -77,6 +79,8 @@ function restoreProxyFromNotificationTask() {
 const deferred = <T,>() => Promise.withResolvers<T>();
 
 const EMPTY_PROXY_STATE: NetworkProxyState = { enabled: false, activeId: null, profiles: [] };
+const dohUrl = 'https://dns.example/';
+const DOH_STATE = { ...EMPTY_PROXY_STATE, dohUrl };
 
 const profileA: NetworkProxyProfile = {
   id: 'proxy-a',
@@ -93,6 +97,8 @@ const profileB: NetworkProxyProfile = {
   host: 'b.proxy.example',
   port: 1080
 };
+
+const alternate = { ...profileA, id: profileB.id, name: profileB.name };
 
 type ProxyRuntimeHook = RenderHookResult<ReturnType<typeof useNetworkProxyRuntime>, void>;
 type ProxyRuntimeOptions = Partial<Parameters<typeof useNetworkProxyRuntime>[0]>;
@@ -236,6 +242,32 @@ describe('network proxy controller', () => {
     expect(mockSaveNetworkProxyState).not.toHaveBeenCalled();
   });
 
+  it('retries an active proxy edit after native failure without writing the same settings twice', async () => {
+    const edited = { ...profileA, host: 'retry.example' };
+    mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA));
+    const hook = await renderProxyRuntimeUntil('applied');
+    mockApplyNetworkProxy.mockRejectedValueOnce(new Error('offline'));
+    const save = () => hook.result.current.upsertProxyProfile(edited);
+    await actAndWait(() => expect(save()).rejects.toThrow('offline'));
+    await actAndWait(save);
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA], [edited], [edited]]);
+    expect(mockSaveNetworkProxyState).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.applyStatus).toBe('applied');
+  });
+
+  it('retries a failed route when the user selects a different profile for the same proxy', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA, [profileA, alternate]));
+    mockApplyNetworkProxy.mockRejectedValueOnce(new Error('temporarily unavailable'));
+    const hook = await renderProxyRuntimeUntil('failed');
+
+    await act(() => hook.result.current.selectProxyProfile(alternate.id));
+
+    expect(hook.result.current.proxyState.activeId).toBe(alternate.id);
+    expect(hook.result.current.applyStatus).toBe('applied');
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA], [alternate]]);
+    await expect(hook.result.current.ensureNetworkProxyReady()).resolves.toBeUndefined();
+  });
+
   it.each(['account', 'source'] as const)(
     'stops a private reply when %s access closes during proxy preparation',
     async (blockedBy) => {
@@ -321,6 +353,142 @@ describe('network proxy controller', () => {
   });
 
   beforeEach(resetProxyMocks);
+
+  it.each([
+    ['nodeseek', 'round trip'],
+    ['linuxdo', 'switch'],
+    ['nodeseek', 'handshake failure'],
+    ['linuxdo', 'handshake failure'],
+    ['nodeseek', 'challenge'],
+    ['linuxdo', 'challenge'],
+    ['linuxdo', 'system failure'],
+    ['nodeseek', 'system failure']
+  ] as const)('keeps %s browser fallback tied to the original route and response on %s', async (site, scenario) => {
+    const system = scenario === 'system failure';
+    mockLoadNetworkProxyState.mockResolvedValue(system ? EMPTY_PROXY_STATE : DOH_STATE);
+    const direct = deferred<Response>();
+    const started = deferred<void>();
+    const baseFetcher = async () => {
+      started.resolve();
+      return direct.promise;
+    };
+    const { result } = await renderHook(() => {
+      const network = useNetworkProxyRuntime({ notify: jest.fn(), baseFetcher });
+      const session = useSessionController({
+        networkReads: network.networkReads,
+        defaultFetcher: network.networkProxyFetcher,
+        linuxDoBrowserWebViewRef: { current: null },
+        nodeSeekBrowserWebViewRef: { current: null },
+        refreshAnonymousUserAgent: async () => undefined,
+        onSiteSessionEvent: () => true,
+        commitLinuxDoWebViewUserAgent: jest.fn(),
+        commitNodeSeekWebViewUserAgent: jest.fn(),
+        forumSessionEpochsRef: { current: initialForumSessionEpochs },
+        nodeSeekRecoveryThreshold: 1,
+        notify: jest.fn()
+      });
+      return { session, network };
+    });
+    await waitFor(() => expect(result.current.network.applyStatus).toBe(system ? 'disabled' : 'applied'));
+    const controller = new AbortController();
+    const url = site === 'nodeseek' ? 'https://www.nodeseek.com/' : 'https://linux.do/session/current.json';
+    let failure: unknown;
+    const read = result.current.session
+      .forumFetchWithWebViewFallback(
+        url,
+        withBrowserFetchIntent({ signal: controller.signal }, { owner: 'account', priority: 'background' })
+      )
+      .catch((error: unknown) => {
+        failure = error;
+      });
+    try {
+      await started.promise;
+      if (scenario === 'switch' || scenario === 'round trip') {
+        await actAndWait(() => result.current.network.setNetworkMode('system'));
+        if (scenario === 'round trip') {
+          await actAndWait(() => result.current.network.setNetworkMode('doh', dohUrl));
+        }
+      }
+      await act(async () => {
+        if (scenario === 'challenge') {
+          direct.resolve(
+            new Response('Challenge', {
+              status: 403,
+              headers: { 'cf-mitigated': 'challenge', 'Content-Type': 'text/html' }
+            })
+          );
+        } else direct.reject(new TypeError('Network request failed'));
+      });
+      const pending = () =>
+        result.current.session.hiddenBrowserFetchRequests[site === 'linuxdo' ? 'linuxDo' : 'nodeSeek'];
+      await waitFor(() => expect(failure || pending()).toBeTruthy());
+      expect(controller.signal.aborted).toBe(false);
+      if (scenario === 'challenge' || system) {
+        expect(pending()).toMatchObject({ url });
+      } else {
+        expect(pending()).toBeNull();
+        expect(failure).toBeInstanceOf(Error);
+      }
+    } finally {
+      await act(async () => {
+        controller.abort();
+        await read;
+      });
+    }
+  });
+
+  it('can edit the fallback proxy while the encrypted route is unavailable', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockApplyNetworkProxy.mockRejectedValueOnce(new Error('DoH unavailable'));
+    const hook = await renderProxyRuntimeUntil('failed');
+    await actAndWait(() => hook.result.current.upsertProxyProfile(profileA));
+    await actAndWait(() => hook.result.current.selectProxyProfile(profileA.id));
+    expect(hook.result.current.applyStatus).toBe('failed');
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1);
+    await actAndWait(() => hook.result.current.setNetworkMode('proxy'));
+    expect(mockApplyNetworkProxy).toHaveBeenLastCalledWith(profileA);
+    expect(hook.result.current.effectiveMode).toBe('proxy');
+  });
+
+  it('retries an unchanged failed resolver once without rewriting the saved route', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockApplyNetworkProxy.mockRejectedValue(new Error('DoH unavailable'));
+    const hook = await renderProxyRuntimeUntil('failed');
+    await actAndWait(() =>
+      expect(hook.result.current.setNetworkMode('doh', dohUrl)).rejects.toThrow('DoH unavailable')
+    );
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(2);
+    expect(mockSaveNetworkProxyState).not.toHaveBeenCalled();
+    expect(hook.result.current.applyStatus).toBe('failed');
+  });
+
+  it('does not reapply an unconfirmed route while rolling back a second failure', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(DOH_STATE);
+    mockApplyNetworkProxy
+      .mockRejectedValueOnce(new Error('old failure'))
+      .mockRejectedValueOnce(new Error('new failure'));
+    const hook = await renderProxyRuntimeUntil('failed');
+    await actAndWait(() =>
+      expect(hook.result.current.setNetworkMode('doh', 'https://next.example/')).rejects.toThrow('new failure')
+    );
+    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(2);
+    expect(hook.result.current.proxyState.dohUrl).toBe(dohUrl);
+    expect(hook.result.current.applyError).toBe('new failure');
+  });
+
+  it('switches between encrypted DNS and an existing proxy without reusing the previous resolver', async () => {
+    mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA));
+    const hook = await renderProxyRuntimeUntil('applied');
+    for (const endpoint of ['https://one.example/dns-query', 'https://two.example/dns-query']) {
+      await actAndWait(() => hook.result.current.setNetworkMode('doh', endpoint));
+      expect(mockApplyNetworkProxy).toHaveBeenLastCalledWith({ protocol: 'doh', endpoint });
+      expect(hook.result.current.effectiveMode).toBe('doh');
+      expect(hook.result.current.readCurrentNetworkProxyStatus().blockMessage).toBe('');
+    }
+    await actAndWait(() => hook.result.current.setNetworkMode('proxy'));
+    expect(mockApplyNetworkProxy).toHaveBeenLastCalledWith(profileA);
+    expect(hook.result.current.proxyState.dohUrl).toBeUndefined();
+  });
 
   afterEach(() => {
     setDiagnosticWriter(null);
@@ -626,6 +794,24 @@ describe('network proxy controller', () => {
     await expect(hook.result.current.ensureNetworkProxyReady()).rejects.toThrow('代理配置读取失败');
   });
 
+  it('requires a new reset confirmation when the retry first reveals damaged network settings', async () => {
+    const { InvalidSavedNetworkProxyStateError } = actualNetworkProxy();
+    mockLoadNetworkProxyState
+      .mockRejectedValueOnce(new Error('temporarily unavailable'))
+      .mockRejectedValue(new InvalidSavedNetworkProxyStateError());
+    const hook = await renderProxyRuntimeUntil('failed');
+    expect(hook.result.current.canResetDamagedConfiguration).toBe(false);
+
+    await actAndWait(() => expect(hook.result.current.setNetworkMode('system')).rejects.toThrow('已损坏'));
+    expectNoCalls({ mockSaveNetworkProxyState, mockApplyNetworkProxy });
+    expect(hook.result.current.canResetDamagedConfiguration).toBe(true);
+    await expect(hook.result.current.ensureNetworkProxyReady()).rejects.toThrow('已损坏');
+
+    await actAndWait(() => hook.result.current.setNetworkMode('system'));
+    expect(mockSaveNetworkProxyState).toHaveBeenCalledWith(EMPTY_PROXY_STATE);
+    expect(mockApplyNetworkProxy).toHaveBeenCalledWith(null);
+  });
+
   it('requires an explicit reset before replacing a confirmed damaged proxy configuration', async () => {
     const read = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('{broken');
     mockLoadNetworkProxyState.mockImplementation(actualNetworkProxy().loadNetworkProxyState);
@@ -743,7 +929,7 @@ describe('network proxy controller', () => {
       expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1);
 
       await actResolveAndWait(startupApply, () => reset, { ok: true });
-      expect(mockApplyNetworkProxy.mock.calls.map(([profile]) => profile?.id || null)).toEqual([profileA.id, null]);
+      expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA], [null]]);
       expect(hook.result.current.proxyState.enabled).toBe(false);
       expect(hook.result.current.applyStatus).toBe('disabled');
     } finally {
@@ -892,7 +1078,9 @@ describe('network proxy controller', () => {
           await editing;
         });
         await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(3));
-        expect(mockApplyNetworkProxy.mock.calls[2]?.[0]?.id).toBe(profileB.id);
+        expect(mockApplyNetworkProxy.mock.calls[2]?.[0]).toEqual(profileB);
+        await actAndWait(() => hook.result.current.upsertProxyProfile({ ...profileB, name: 'Renamed while applying' }));
+        expect(hook.result.current.confirmedState?.activeId).toBe(profileA.id);
         const pendingApply = {
           status: hook.result.current.applyStatus,
           error: hook.result.current.applyError,
@@ -909,6 +1097,7 @@ describe('network proxy controller', () => {
         await actResolveAndWait(secondApply, () => Promise.all([selection, request]), { ok: true });
         expect(pendingApply).toEqual({ status: 'applying', error: '', loaded: true });
         await waitForProxyRuntime(hook, 'applied');
+        expect(hook.result.current.confirmedState).toEqual(hook.result.current.proxyState);
         expect(readStatus()).toEqual({ mode: 'proxy', applyKind: 'applied', blockMessage: '' });
         expect(baseFetcher).toHaveBeenCalledTimes(1);
         expect(notify).not.toHaveBeenCalled();
@@ -1033,20 +1222,24 @@ describe('network proxy controller', () => {
     expect(JSON.stringify(recordedEvents)).not.toMatch(/proxy-a|a\.proxy\.example|"A"|8080/);
   });
 
-  it('does not restart an enabled proxy when only its saved name changes', async () => {
-    mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA));
-    const hook = await renderProxyRuntimeUntil('applied');
+  it.each([true, false])(
+    'keeps confirmed names and equivalent selections current without restarting (enabled: %s)',
+    async (enabled) => {
+      mockLoadNetworkProxyState.mockResolvedValue(proxyState(profileA, [profileA, alternate], enabled));
+      const status = enabled ? 'applied' : 'disabled';
+      const hook = await renderProxyRuntimeUntil(status);
 
-    await actAndWait(() => hook.result.current.upsertProxyProfile({ ...profileA, name: 'Renamed' }));
+      const renamed = { ...profileA, name: 'Renamed' };
+      await actAndWait(() => hook.result.current.upsertProxyProfile(renamed));
+      expect(mockSaveNetworkProxyState).toHaveBeenCalledWith(proxyState(renamed, [renamed, alternate], enabled));
+      expect(hook.result.current.confirmedState?.profiles[0]).toEqual(renamed);
 
-    expect(mockSaveNetworkProxyState).toHaveBeenCalledWith(
-      expect.objectContaining({
-        profiles: [expect.objectContaining({ id: profileA.id, name: 'Renamed' })]
-      })
-    );
-    expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.applyStatus).toBe('applied');
-  });
+      await actAndWait(() => hook.result.current.selectProxyProfile(alternate.id));
+      expect(hook.result.current.confirmedState?.activeId).toBe(alternate.id);
+      expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.applyStatus).toBe(status);
+    }
+  );
 
   it('settles rapid enable then disable commands in order', async () => {
     const events: DiagnosticEvent[] = [];
@@ -1078,7 +1271,7 @@ describe('network proxy controller', () => {
 
     expect(hook.result.current.proxyState.enabled).toBe(false);
     expect(hook.result.current.applyStatus).toBe('disabled');
-    expect(mockApplyNetworkProxy.mock.calls.map(([profile]) => profile?.id || null)).toEqual([null, profileA.id, null]);
+    expect(mockApplyNetworkProxy.mock.calls).toEqual([[null], [profileA], [null]]);
 
     const enableTraceId = events.find(
       (event) => event.operation === 'set-mode' && event.phase === 'intent' && event.isEnabled === true
@@ -1462,10 +1655,10 @@ describe('network proxy lifetime ownership', () => {
   it('keeps a replacement gated behind an already dispatched native apply authority', async () => {
     const oldApply = deferred<unknown>();
     let nativeQueue: Promise<void> = Promise.resolve();
-    const started: (string | null)[] = [];
+    const started: (NetworkRoute | null)[] = [];
     mockApplyNetworkProxy.mockImplementation((profile) => {
       const task = nativeQueue.then(async () => {
-        started.push(profile?.id ?? null);
+        started.push(profile);
         if (started.length === 1) await oldApply.promise;
         return { ok: true };
       });
@@ -1479,7 +1672,7 @@ describe('network proxy lifetime ownership', () => {
     let request: Promise<unknown> | undefined;
     let settled = false;
     try {
-      await waitFor(() => expect(started).toEqual([profileA.id]));
+      await waitFor(() => expect(started).toEqual([profileA]));
       await first.unmount();
       replacement = await renderProxyRuntime({ baseFetcher });
       request = replacement.result.current.networkProxyFetcher('https://example.invalid/current').then(() => {
@@ -1487,10 +1680,10 @@ describe('network proxy lifetime ownership', () => {
       });
       await actAndWait(() => Promise.resolve());
       expect(settled).toBe(false);
-      expect(started).toEqual([profileA.id]);
+      expect(started).toEqual([profileA]);
       expect(baseFetcher).not.toHaveBeenCalled();
       await actResolveAndWait(oldApply, () => request, { ok: true });
-      expect(started).toEqual([profileA.id, profileB.id]);
+      expect(started).toEqual([profileA, profileB]);
       expect(settled).toBe(true);
     } finally {
       await actResolveAndWait(oldApply, () => Promise.allSettled([request, nativeQueue]), { ok: true });

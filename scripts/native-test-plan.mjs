@@ -58,6 +58,7 @@ export const nativeTestTasks = {
       file.startsWith('modules/forum-platform/') ||
       file.startsWith('patches/expo-image+') ||
       file.startsWith('patches/expo-video+') ||
+      file.startsWith('patches/react-native-webview+') ||
       file.startsWith('plugins/') ||
       file.startsWith('src/platform/network/') ||
       file.startsWith('src/platform/diagnostics/') ||
@@ -87,6 +88,11 @@ export const nativeTestTasks = {
       'ManagedCookieClearTest',
       'ManagedCookieResponsesTest',
       'MediaProxyAdmissionTest',
+      'DohRouteTest',
+      'DohConnectionTest',
+      'DohLifecycleTest',
+      'DohVerificationTest',
+      'YaohuoVerificationCookiesTest',
       'NetworkProxyRuntimeTest',
       'NetworkProxyProfileTest',
       'NetworkUserAgentTest',
@@ -163,11 +169,16 @@ export const nativeTestTasks = {
     (file) =>
       file.startsWith('modules/forum-platform/') ||
       file === 'plugins/withForumPlatform.js' ||
+      file === 'src/features/topic/media/TopicMediaFlashList.tsx' ||
       file.startsWith('src/platform/network/')
   ),
   ':react-native-screens:testDebugUnitTest': {
     sourceRoots: ['tests/native/screens'],
-    related: (file) => file.startsWith('patches/react-native-screens+') || file.startsWith('tests/native/screens/'),
+    related: (file) =>
+      file.startsWith('patches/react-native-screens+') ||
+      file.startsWith('tests/native/screens/') ||
+      file === 'src/features/topic/media/TopicSvgOverlay.tsx' ||
+      file === 'src/features/topic/rendering/previewRenderers.tsx',
     args: ['-I', '../tests/native/screens/animation.gradle', ...screensClasses.flatMap((name) => ['--tests', name])],
     reports: 'node_modules/react-native-screens/android/build/test-results/testDebugUnitTest',
     classes: screensClasses
@@ -181,12 +192,19 @@ export const nativeTestTasks = {
     'expo.modules.blur.ExpoBlurTargetViewTest',
     'expo.modules.blur.ExpoBlurViewTest'
   ]),
-  ':expo-image:testDebugUnitTest': dependencyUnitTests('expo-image', [
-    'expo.modules.image.AnimationProbeTest',
-    'expo.modules.image.ImageDiskCacheTest',
-    'expo.modules.image.events.GlideRequestListenerTest',
-    'expo.modules.image.ExpoImageViewWrapperTest'
-  ])
+  ':expo-image:testDebugUnitTest': dependencyUnitTests(
+    'expo-image',
+    [
+      'expo.modules.image.AnimationProbeTest',
+      'expo.modules.image.ImageDiskCacheTest',
+      'expo.modules.image.events.GlideRequestListenerTest',
+      'expo.modules.image.ExpoImageViewWrapperTest'
+    ],
+    (file) =>
+      file === 'src/features/topic/rendering/previewRenderers.tsx' ||
+      file === 'src/ui/avatar/Avatar.tsx' ||
+      file === 'src/ui/media/PreviewPageLoadLayer.tsx'
+  )
 };
 
 function configuredSdks(annotations, file) {

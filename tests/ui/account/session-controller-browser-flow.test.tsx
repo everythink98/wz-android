@@ -1,6 +1,6 @@
 import { queryPlan } from '../../helpers/readPlans';
 import { casePairs } from '../../helpers/casePairs';
-import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
+import { captureDiagnosticEvents, withCapturedDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import { actStart, actAndWait } from '../../helpers/actAndWait';
@@ -21,6 +21,8 @@ import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useSessionController } from '@/features/account/useSessionController';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
 import { getCurrentUserIdentity, getTopic } from '@/sources/sourceRead';
+import { loadLinuxDoComposerRules } from '@/sources/linuxdo/pollCapabilities';
+import { nodeSeekNotificationAdapter } from '@/sources/nodeseek/notifications';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
 import {
@@ -157,6 +159,40 @@ describe('session controller browser flow', () => {
         await Promise.allSettled(requests);
         jest.useRealTimers();
       }
+    }
+  );
+
+  it.each(casePairs(['nodeseek', 'linuxdo'], ['route', 'caller']))(
+    'stops only the active %s browser read when the shared %s signal aborts',
+    async (site, scope) => {
+      const route = new AbortController();
+      const caller = scope === 'caller' ? new AbortController() : undefined;
+      const stopLoading = jest.fn<() => void>();
+      const options = {
+        ...sessionDefaults(async () => challengeResponse()),
+        networkReads: { signal: async () => route.signal, allowWebViewFallback: () => true },
+        linuxDoBrowserWebViewRef: { current: { stopLoading } },
+        nodeSeekBrowserWebViewRef: { current: { stopLoading } }
+      };
+      const hook = await renderHook(() => useSessionController(options));
+      const fetcher = jest.fn(browserFetcher(hook.result.current, site));
+      const shared = { fetcher, signal: caller?.signal, userAgent: 'test-fixture' };
+      const events = await withCapturedDiagnosticEvents(async () => {
+        const { pending } = await actStart(() =>
+          site === 'nodeseek'
+            ? nodeSeekNotificationAdapter.listPage({ ...shared, identityKey: 'nodeseek:7', userId: '7' })
+            : loadLinuxDoComposerRules(shared, true)
+        );
+        await act(async () => {
+          (caller ?? route).abort();
+          await expect(pending).rejects.toThrow('请求已取消');
+          for (const read of fetcher.mock.results) await expect(read.value).rejects.toThrow('请求已取消');
+        });
+      });
+      expect(events.filter((event) => event.state === 'queued')).toHaveLength(3);
+      expect(stopLoading).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.state === 'active')).toHaveLength(1);
+      expect(hook.result.current.hiddenBrowserFetchRequests).toEqual({ linuxDo: null, nodeSeek: null });
     }
   );
 

@@ -34,6 +34,16 @@ class TopicShareImageTest {
     it.toByteArray()
   }
 
+  @Test fun packedImageReportsDecodedPixelsAfterDensityChange() {
+    val source = image(Color.GREEN)
+    source.bitmap.density = 420
+    source.setTargetDensity(560)
+    assertNotEquals(source.bitmap.width, source.intrinsicWidth)
+    val packed = requireNotNull(ShareRaster.matching(png(source), source))
+    assertEquals(source.bitmap.width, packed.intrinsicWidth)
+    assertEquals(source.bitmap.height, packed.intrinsicHeight)
+  }
+
   @Test fun rejectsStalePixelsCorruptionAndResizedSources() {
     val reference = image(Color.RED)
     assertNull(ShareRaster.matching(png(image(Color.GREEN)), reference))

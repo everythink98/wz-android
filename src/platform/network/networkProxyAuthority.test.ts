@@ -43,6 +43,14 @@ function expectedEffects(prefix: readonly Event[]): string[] {
 }
 
 describe('background network proxy authority', () => {
+  it('applies the selected DoH endpoint on a headless start', async () => {
+    const endpoint = 'https://resolver.example/dns-query';
+    io.read.mockResolvedValueOnce(JSON.stringify({ enabled: false, activeId: null, profiles: [], dohUrl: endpoint }));
+    io.apply.mockResolvedValueOnce({ ok: true });
+    await restoreBackgroundNetworkProxy(() => undefined);
+    expect(io.apply).toHaveBeenLastCalledWith({ protocol: 'doh', endpoint });
+  });
+
   it('uses only the current owner across every order of two app lifetimes and one settings read', async () => {
     let completed = 0;
     let stale = 0;

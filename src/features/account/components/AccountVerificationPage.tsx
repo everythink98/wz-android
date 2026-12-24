@@ -65,25 +65,22 @@ function VerificationDocument({
   onClose
 }: AccountVerificationPageProps) {
   const [revision, refresh] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [phase, setPhase] = useState<'opening' | 'retrying' | 'ready' | 'failed'>('opening');
   const uri = target === 'connect' ? LINUXDO_CONNECT_HOME : getCustomLoginSiteOrigin(target) + '/';
   const { styles } = useReaderThemeStyles(createAccountHostStyles);
   const isCurrent = useWebViewDocumentMount(undefined, [target, revision, blockMessage].join(':'));
   const fail = () => {
-    if (!isCurrent()) return;
-    setLoading(false);
-    setError('验证页面加载失败，请刷新后重试。');
+    if (isCurrent()) setPhase('failed');
   };
   const label = target === 'connect' ? 'Connect' : sourceCatalog[target].label;
   return (
     <LoginWebViewSurface
       title={label + ' 网站验证'}
       subtitle={subtitle}
-      loading={loading && !blockMessage}
+      loading={!blockMessage && (phase === 'opening' || phase === 'retrying')}
       showContentWhileLoading
       loadingText="正在打开验证页面…"
-      error={blockMessage || error}
+      error={blockMessage || (phase === 'failed' ? '验证页面加载失败，请刷新后重试。' : '')}
       onClose={onClose}
       closeTestID="account-verification-close"
       primaryAction={
@@ -92,7 +89,7 @@ function VerificationDocument({
           icon={ShieldCheck}
           primary
           label={actionLabel}
-          disabled={!!blockMessage || !!error}
+          disabled={!!blockMessage || phase === 'failed' || phase === 'retrying'}
           onPress={onContinue}
         />
       }
@@ -103,8 +100,7 @@ function VerificationDocument({
           displayLabel=""
           disabled={!!blockMessage}
           onPress={() => {
-            setLoading(true);
-            setError('');
+            setPhase('retrying');
             refresh((value) => value + 1);
           }}
         />
@@ -114,6 +110,7 @@ function VerificationDocument({
         <WebView
           key={revision}
           testID="account-verification-webview"
+          androidUseAppRequestHandler={target === 'linuxdo'}
           source={{ uri }}
           style={styles.webView}
           ref={activeDocumentRef}
@@ -152,8 +149,13 @@ function VerificationDocument({
               // Other page messages do not report a browser identity.
             }
           }}
+          onHttpError={({ nativeEvent: { url, statusCode, hasCfMitigatedChallenge } }) => {
+            if (statusCode >= 400 && statusCode !== 403 && !hasCfMitigatedChallenge && allowsDocument(target, url))
+              fail();
+          }}
           onLoadEnd={() => {
-            if (isCurrent()) setLoading(false);
+            // WebView also emits load-end after a main-document HTTP failure.
+            if (isCurrent()) setPhase((current) => (current === 'failed' ? current : 'ready'));
           }}
           onError={fail}
           onRenderProcessGone={fail}

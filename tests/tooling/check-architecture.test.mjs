@@ -935,13 +935,15 @@ test('blocks subpath, default/require, alias, template-chunk, icon/portal, and i
 });
 
 test('enforces proxy-credential-boundary for .password ownership and JSX key / JSON.stringify serialization', () => {
+  const passwordRead = 'export const leakProp = (profile: { password: string }) => profile.password;';
   const issues = architectureIssues({
     'domain/network/proxyScope.ts':
       'export const fingerprint = (profile: { password?: string }) => String(Boolean(profile.password));',
     'sources/v2ex/protocol.ts':
       'export const checkUrl = (href: string) => { const { password } = new URL(href); const url = new URL(href); return !password && !url.password; };',
-    'features/more/NetworkSettingsRoute.tsx':
-      'export const leakProp = (profile: { password: string }) => profile.password;',
+    'features/more/NetworkSettingsRoute.tsx': passwordRead,
+    'platform/network/useNetworkProxyRuntime.ts': passwordRead,
+    'platform/network/networkProxySession.ts': passwordRead,
     'features/more/BracketLeak.tsx':
       "export const leakBracket = (profile: Record<string, string>) => profile['password'];",
     'features/more/DestructureLeak.tsx':
@@ -950,7 +952,7 @@ test('enforces proxy-credential-boundary for .password ownership and JSX key / J
       'export const BadKey = ({ profile }: { profile: { password: string } }) => <div key={profile.password} />;',
       'export const GoodInput = ({ profile }: { profile: { password: string } }) => <input value={profile.password} key="password" />;'
     ].join('\n'),
-    'platform/network/useNetworkProxyRuntime.ts':
+    'platform/network/networkProxy.ts':
       'export const badSerialize = (profile: { password: string }) => { const secret = profile.password; return JSON.stringify([secret]); };'
   });
 
@@ -959,6 +961,8 @@ test('enforces proxy-credential-boundary for .password ownership and JSX key / J
     'features/more/DestructureLeak.tsx',
     'features/more/NetworkSettingsRoute.tsx',
     'features/more/components/NetworkProxyScreen.tsx',
+    'platform/network/networkProxy.ts',
+    'platform/network/networkProxySession.ts',
     'platform/network/useNetworkProxyRuntime.ts'
   ]);
 });

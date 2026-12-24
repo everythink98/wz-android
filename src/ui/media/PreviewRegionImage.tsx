@@ -1,20 +1,22 @@
 import { requireNativeComponent, type NativeSyntheticEvent, type ViewProps } from 'react-native';
 
-export type PreviewRegionViewport = {
-  height: number;
-  width: number;
-  x: number;
-  y: number;
-};
-
 type SourceSizeEvent = NativeSyntheticEvent<{ height: number; width: number }>;
 
-type PreviewRegionImageProps = ViewProps & {
-  filePath: string;
-  onSourceSize?: (event: SourceSizeEvent) => void;
+export type PreviewRegion = {
   scale: number;
-  suspended: boolean;
-  viewport: PreviewRegionViewport;
+  viewport: {
+    height: number;
+    width: number;
+    x: number;
+    y: number;
+  };
 };
+
+type PreviewRegionImageProps = ViewProps &
+  PreviewRegion & {
+    filePath: string;
+    onSourceSize?: (event: SourceSizeEvent) => void;
+    suspended: boolean;
+  };
 
 export const PreviewRegionImage = requireNativeComponent<PreviewRegionImageProps>('WzPreviewRegionImage');

@@ -123,7 +123,7 @@ class InlineEmojiLayoutTest {
     }, 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
   }
 
-  private fun attributedText() = with(TextLayoutManager) {
+  private fun attributedText(imageHeight: Double) = with(TextLayoutManager) {
     val attributes = WritableMapBuffer()
         .put(TextAttributeProps.TA_KEY_FONT_SIZE, 42.0)
         .put(TextAttributeProps.TA_KEY_LINE_HEIGHT, 67.2)
@@ -137,7 +137,7 @@ class InlineEmojiLayoutTest {
         .put(FR_KEY_TEXT_ATTRIBUTES, attributes)
         .put(FR_KEY_IS_ATTACHMENT, true)
         .put(FR_KEY_WIDTH, 64.0)
-        .put(FR_KEY_HEIGHT, 53.0)
+        .put(FR_KEY_HEIGHT, imageHeight)
     WritableMapBuffer()
         .put(AS_KEY_BASE_ATTRIBUTES, attributes)
         .put(AS_KEY_FRAGMENTS, WritableMapBuffer().put(0, fragment).put(1, image))
@@ -152,14 +152,14 @@ class InlineEmojiLayoutTest {
     }
   }
 
-  private fun prepare(width: Int): PreparedLayout {
+  private fun prepare(width: Int, imageHeight: Double = 53.0): PreparedLayout {
     val paragraph = WritableMapBuffer()
         .put(TextLayoutManager.PA_KEY_TEXT_BREAK_STRATEGY, "highQuality")
         .put(TextLayoutManager.PA_KEY_HYPHENATION_FREQUENCY, "none")
         .put(TextLayoutManager.PA_KEY_INCLUDE_FONT_PADDING, false)
     return Mockito.mockStatic(NativeLoader::class.java).use {
       TextLayoutManager.createPreparedLayout(
-          RuntimeEnvironment.getApplication().assets, attributedText().readable(), paragraph.readable(),
+          RuntimeEnvironment.getApplication().assets, attributedText(imageHeight).readable(), paragraph.readable(),
           width.toFloat(), YogaMeasureMode.EXACTLY, 0f, YogaMeasureMode.UNDEFINED, style)
     }
   }
@@ -183,6 +183,28 @@ class InlineEmojiLayoutTest {
   private fun imageLeft(prepared: PreparedLayout, width: Int): Float =
       TextLayoutManager.measurePreparedLayout(
           prepared, width.toFloat(), YogaMeasureMode.EXACTLY, 0f, YogaMeasureMode.UNDEFINED)[3]
+
+  @Test
+  fun `tall sticker is centered beside the painted text without crossing the line edges`() =
+      withEmojiCompat {
+        val width = 865
+        val height = 228
+        val prepared = prepare(width, height.toDouble())
+        val top = TextLayoutManager.measurePreparedLayout(
+            prepared, width.toFloat(), YogaMeasureMode.EXACTLY, 0f, YogaMeasureMode.UNDEFINED)[2]
+        val layout = mount(prepared, width).layout
+        assertThat(layout.lineCount).isEqualTo(1)
+        assertThat(top).isGreaterThanOrEqualTo(0f)
+        assertThat(top + height).isLessThanOrEqualTo(layout.height.toFloat())
+        val bitmap = Bitmap.createBitmap(width, layout.height, Bitmap.Config.ARGB_8888)
+        layout.draw(Canvas(bitmap))
+        val ink = (0 until bitmap.height).filter { y ->
+          (0 until bitmap.width).any { x -> Color.alpha(bitmap.getPixel(x, y)) > 0 }
+        }
+        val textCenter = (ink.first() + ink.last()) / 2f
+        assertThat(kotlin.math.abs(textCenter - (top + height / 2f))).isLessThan(8f)
+        bitmap.recycle()
+      }
 
   @Test
   fun `trailing image clears the last painted character after emoji substitution`() =

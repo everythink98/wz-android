@@ -325,19 +325,22 @@ export async function withAbortableTimeout<T>(
   task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   {
     signal,
+    scopeSignal,
     timeoutMs = 0,
     canceledError = () => new RequestCanceledError(),
     timeoutError = () => new RequestTimeoutError(),
     deferAbortCleanup
   }: {
     signal?: AbortSignal | null;
+    scopeSignal?: AbortSignal;
     timeoutMs?: number;
     canceledError?: () => Error;
     timeoutError?: () => Error;
     deferAbortCleanup?: (cleanup: () => void) => void;
   } = {}
 ): Promise<T> {
-  const race = createRequestTimeoutRace(signal ? [signal] : [], timeoutMs, canceledError, timeoutError);
+  const parents = [signal, scopeSignal].filter((item): item is AbortSignal => !!item);
+  const race = createRequestTimeoutRace(parents, timeoutMs, canceledError, timeoutError);
   try {
     const operation = Promise.resolve().then(() => {
       if (typeof task !== 'function') return task;

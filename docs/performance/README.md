@@ -19,7 +19,7 @@
 ## 已证伪路线
 
 - **启动/打包**：`inlineRequires` 增 HBC 0.74% 且冷启无稳赢；`UIManager` 惰性常量回补未降首 buffer；代理直连快路径尾部回退；`Startup Profile` 主 DEX 翻倍且不稳（仅保留 6 路径 Baseline Profile，仅改引导链时重算）。
-- **网络/内核**：GeckoView 包 58→146 MiB 且会话隔离；NodeSeek 403 下 OkHttp 与 Cronet 同 403，勿盲切库/猜 Header。
+- **网络**。NodeSeek 曾在 OkHttp 和 Cronet 下都返回 403。先核对站点响应，再决定是否调整网络库或请求头。
 - **导航/列表**：隐藏 Tab 改 `opacity:0/1` 破中文 IME 且帧仍 miss；复用首页动画映射令相邻超期 0→17；首页保 `scrollEventThrottle=64` 与硬件层；Search 冷开 VectorDrawable/RN PNG/quad UNION/关模糊/按需筛选均未稳赢（仅留原生位图缓存与首尾行边框）。
 - **解析/媒体/编辑器**：正文迁 Hermes Worker 往返 323→442 ms；`memory-disk` 增 43–49 MiB PSS、`Bitmap.asShared()` 慢帧 45→104，禁降画质与 `largeHeap`；Glide 后台回收、合并 `topProgress`、BlurView 降采样否决；WebView `software` 压扁文字、CSS `fixed` 滞后 118–217 ms（保硬件层与原生 `ComposerToolbar`）；Markdown 仅按不可变 `editor.state.doc` 缓存。
 

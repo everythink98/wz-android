@@ -13,6 +13,7 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Point
 import android.util.DisplayMetrics
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -71,6 +72,35 @@ class MaintainVisibleScrollPositionHelperTest {
     flags.close()
     maps.close()
     DisplayMetricsHolder.setScreenDisplayMetrics(null)
+  }
+
+  @Test
+  fun canceledDragSendsOneEndEventWithoutFlingVelocity() {
+    val scroll = object : ReactScrollView(context) {
+      fun begin(event: MotionEvent) = handleInterceptedTouchEvent(event)
+    }
+    scroll.id = 41
+    scroll.addView(ReactViewGroup(context))
+    scroll.layout(0, 0, 400, 400)
+    scroll.getChildAt(0).layout(0, 0, 400, 1200)
+    val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 20f, 100f, 0)
+    val move = MotionEvent.obtain(0, 20, MotionEvent.ACTION_MOVE, 20f, 50f, 0)
+    val cancel = MotionEvent.obtain(0, 30, MotionEvent.ACTION_CANCEL, 20f, 30f, 0)
+    try {
+      scroll.onTouchEvent(down)
+      scroll.begin(move)
+      scroll.onTouchEvent(move)
+      scroll.onTouchEvent(cancel)
+      scroll.onTouchEvent(cancel)
+      assertEquals(1, events.count { it.eventName == "topScrollBeginDrag" })
+      val end = events.filter { it.eventName == "topScrollEndDrag" }
+      assertEquals(1, end.size)
+      assertEquals(0.0, end.single().internal_getEventData()!!.getMap("velocity")!!.getDouble("y"), 0.0)
+    } finally {
+      down.recycle()
+      move.recycle()
+      cancel.recycle()
+    }
   }
 
   @Test

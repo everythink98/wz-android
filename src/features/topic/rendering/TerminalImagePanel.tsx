@@ -1,5 +1,6 @@
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { PixelRatio, StyleSheet, View } from 'react-native';
+import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoading';
 import type { TopicRenderableContentRow as Row } from '../model/topicOpeningPresentation';
 import { useTopicMediaRowVisible } from '../media/TopicBodyMediaCoordinator';
 import { useTerminalImagePeer } from './TopicSplitDisclosure';
@@ -130,7 +131,7 @@ export function TerminalImagePanel({ row, render }: { row: Row; render: (page: R
                     }
               }
             >
-              {render(page.row)}
+              <OriginalImageUpgradeBoundary enabled={page === shown}>{render(page.row)}</OriginalImageUpgradeBoundary>
             </TerminalImageLayer.Provider>
           )}
         </View>

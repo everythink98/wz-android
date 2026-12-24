@@ -5,21 +5,15 @@ import {
   LinuxDoCloudflareError,
   responseRetryAfterMs
 } from '@/platform/network/cloudflareChallenge';
-import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import { browserFetchIntentFromInit, type BrowserFallbackPolicy } from '@/platform/network/browserFetchIntent';
 import {
-  cancelRequestTimeoutForFallback,
   DEFAULT_REQUEST_TIMEOUT_MS,
   requestBodyCleanup,
   withAbortableTimeout,
   type Fetcher
 } from '@/platform/network/request';
-import {
-  beginDiagnosticTrace,
-  diagnosticTraceForRequest,
-  diagnosticRequestFields,
-  finishDiagnosticTrace,
-  markDiagnosticStage
-} from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import { fetchWebViewFallback } from '@/sources/webViewFallback';
 import {
   normalizeDiagnosticReason,
   type DiagnosticFields,
@@ -47,9 +41,7 @@ type LinuxDoEvidenceWindow = Readonly<
 
 type LinuxDoChallengeEvidence = ReturnType<typeof cloudflareChallengeDiagnostics>;
 
-type LinuxDoReadTransport =
-  | { channel: 'direct'; response: Response; challenge?: LinuxDoChallengeEvidence; detachAbort?: () => void }
-  | { channel: 'webview'; response: Response };
+type DirectRead = { response: Response; challenge?: LinuxDoChallengeEvidence; detachAbort?: () => void };
 
 class LinuxDoDirectFetchTimeoutError extends Error {}
 
@@ -58,15 +50,15 @@ async function fetchLinuxDoDirectly(
   input: string,
   init: RequestInit | undefined,
   get: boolean,
-  allowWebViewFallback: (url: string) => boolean
-): Promise<LinuxDoReadTransport> {
-  const hasFallback = get && allowWebViewFallback(input);
+  allowWebViewFallback: BrowserFallbackPolicy
+): Promise<DirectRead> {
+  const hasFallback = get && allowWebViewFallback(input, 'transport');
   const registerBodyCleanup = requestBodyCleanup(init);
   let detachAbort: (() => void) | undefined;
   const direct = await withAbortableTimeout(
     async (signal) => {
       const response = await defaultFetcher(input, { ...init, signal });
-      const direct = { channel: 'direct', response } as const;
+      const direct = { response };
       if (!get || response.status === 429 || (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0))
         return direct;
       if (isCloudflareChallengeResponse(response)) {
@@ -130,141 +122,6 @@ export function isLinuxDoBrowserRequestPair(input: string, initialRequestUrl: st
   return isLinuxDoRequestUrl(initialRequestUrl) && isLinuxDoRequestUrl(input);
 }
 
-async function fetchLinuxDoThroughWebView(
-  webViewFetcher: Fetcher,
-  url: string,
-  init: RequestInit | undefined,
-  directResponse: Response,
-  evidence: LinuxDoChallengeEvidence
-) {
-  void directResponse.body?.cancel().catch(() => undefined);
-  const challenge = Object.assign(new LinuxDoCloudflareError(directResponse), evidence);
-  const inheritedTrace = diagnosticTraceForRequest(init);
-  const trace =
-    inheritedTrace ||
-    beginDiagnosticTrace('source', 'transport-fallback', {
-      source: 'linuxdo',
-      reason: 'verification_required'
-    });
-  markDiagnosticStage(trace, 'transport', {
-    ...diagnosticRequestFields(init),
-    source: 'linuxdo',
-    channel: 'direct',
-    state: 'fallback',
-    reason: 'verification_required',
-    ...evidence
-  });
-  return fetchTracedLinuxDoWebView(webViewFetcher, url, init, { trace, ownsTrace: !inheritedTrace, challenge });
-}
-
-async function fetchLinuxDoWebViewOnly(
-  webViewFetcher: Fetcher,
-  url: string,
-  init?: RequestInit,
-  directFailure?: { owner?: 'account'; reason: 'network_error' | 'timeout' }
-) {
-  const inheritedTrace = diagnosticTraceForRequest(init);
-  const trace =
-    inheritedTrace ||
-    beginDiagnosticTrace('source', directFailure ? 'transport-fallback' : 'webview-transport', {
-      source: 'linuxdo',
-      channel: directFailure ? 'direct' : 'webview',
-      ...directFailure
-    });
-  if (directFailure) {
-    markDiagnosticStage(trace, 'transport', {
-      ...diagnosticRequestFields(init),
-      source: 'linuxdo',
-      channel: 'direct',
-      state: 'fallback',
-      ...directFailure
-    });
-  }
-  markDiagnosticStage(trace, 'transport', {
-    ...diagnosticRequestFields(init),
-    source: 'linuxdo',
-    channel: 'webview',
-    state: 'start',
-    ...(directFailure ? { owner: directFailure.owner } : {})
-  });
-  return fetchTracedLinuxDoWebView(webViewFetcher, url, init, {
-    trace,
-    ownsTrace: !inheritedTrace,
-    ownerFields: directFailure ? { owner: directFailure.owner } : {}
-  });
-}
-
-async function fetchTracedLinuxDoWebView(
-  webViewFetcher: Fetcher,
-  url: string,
-  init: RequestInit | undefined,
-  {
-    trace,
-    ownsTrace,
-    ownerFields = {},
-    challenge
-  }: {
-    trace: DiagnosticTrace;
-    ownsTrace: boolean;
-    ownerFields?: { owner?: 'account' };
-    challenge?: LinuxDoCloudflareError;
-  }
-) {
-  try {
-    cancelRequestTimeoutForFallback(init);
-    const response = await webViewFetcher(url, init);
-    markDiagnosticStage(trace, 'transport', {
-      ...diagnosticRequestFields(init),
-      source: 'linuxdo',
-      channel: 'webview',
-      state: 'finish',
-      ...ownerFields,
-      status: response.status
-    });
-    if (ownsTrace) {
-      finishDiagnosticTrace(trace, response.ok ? 'success' : 'failure', {
-        source: 'linuxdo',
-        channel: 'webview',
-        ...ownerFields,
-        ...(response.ok ? {} : { reason: 'http_error' })
-      });
-    }
-    return response;
-  } catch (error) {
-    const reason = normalizeDiagnosticReason(error);
-    markDiagnosticStage(trace, 'transport', {
-      ...diagnosticRequestFields(init),
-      source: 'linuxdo',
-      channel: 'webview',
-      state: 'failure',
-      reason,
-      ...ownerFields
-    });
-    if (ownsTrace) {
-      finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : 'failure', {
-        source: 'linuxdo',
-        channel: 'webview',
-        reason,
-        ...ownerFields
-      });
-    }
-    if (
-      !challenge ||
-      (typeof error === 'object' &&
-        error !== null &&
-        'reason' in error &&
-        (error.reason === 'private-access-stale' || error.reason === 'source-disabled')) ||
-      reason === 'canceled' ||
-      reason === 'stale' ||
-      reason === 'superseded' ||
-      (error instanceof LinuxDoHiddenBrowserFailureError && error.reason === 'content-too-large')
-    ) {
-      throw error;
-    }
-    throw challenge;
-  }
-}
-
 export function createLinuxDoWebViewFallbackFetcher({
   allowWebViewFallback = () => true,
   defaultFetcher = fetch,
@@ -272,7 +129,7 @@ export function createLinuxDoWebViewFallbackFetcher({
   recoverReadChannel,
   webViewFetcher
 }: {
-  allowWebViewFallback?: (url: string) => boolean;
+  allowWebViewFallback?: BrowserFallbackPolicy;
   defaultFetcher?: Fetcher;
   readNetworkRuntimeGeneration?: () => number;
   recoverReadChannel?: (expectedGeneration: number, trace: DiagnosticTrace) => Promise<unknown>;
@@ -325,82 +182,69 @@ export function createLinuxDoWebViewFallbackFetcher({
     const method = String(init?.method || 'GET').toUpperCase();
     const ordinal = ++requestOrdinal;
     // Credit owns its request deadline and visible verification.
-    const isIdempotentRead =
-      (method === 'GET' || method === 'HEAD') && isLinuxDoRequestUrl(url) && new URL(url).origin !== LINUXDO_CREDIT_URL;
-    const requestStartGeneration = readNetworkRuntimeGeneration();
-    let transport: LinuxDoReadTransport;
-    try {
-      transport = isIdempotentRead
-        ? await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET', allowWebViewFallback)
-        : { channel: 'direct', response: await defaultFetcher(input, init) };
-    } catch (error) {
-      if (
-        error instanceof LinuxDoDirectFetchTimeoutError &&
-        method === 'GET' &&
-        !init?.signal?.aborted &&
-        allowWebViewFallback(url)
-      ) {
-        const response = await fetchLinuxDoWebViewOnly(webViewFetcher, url, init, { reason: 'timeout' });
-        transport = { channel: 'webview', response };
-        if (response.ok) {
-          const expectedWindow = evidenceWindow;
-          registerForumReadResponseEvidence(init, response, {
-            commit: () =>
-              recordQualifiedReadFallback('timeout', ordinal, expectedWindow, requestStartGeneration, recoveryFields),
-            kind: 'fallback',
-            ordinal,
-            source: 'linuxdo'
-          });
-        }
-      } else {
-        const intent = browserFetchIntentFromInit(init);
-        if (
-          url === LINUXDO_CURRENT_SESSION_URL &&
-          method === 'GET' &&
-          intent?.owner === 'account' &&
-          intent.priority === 'background' &&
-          normalizeDiagnosticReason(error) === 'network_error' &&
-          allowWebViewFallback(url)
-        ) {
-          const fallbackResponse = await fetchLinuxDoWebViewOnly(webViewFetcher, url, init, {
-            owner: 'account',
-            reason: 'network_error'
-          });
-          if (fallbackResponse.ok) {
-            const expectedWindow = evidenceWindow;
-            registerForumReadResponseEvidence(init, fallbackResponse, {
-              commit: () =>
-                recordQualifiedReadFallback(
-                  'network_error',
-                  ordinal,
-                  expectedWindow,
-                  requestStartGeneration,
-                  recoveryFields
-                ),
-              kind: 'fallback',
-              ordinal,
-              source: 'linuxdo'
-            });
-          }
-          return fallbackResponse;
-        }
-        throw error;
-      }
-    }
-    const { response } = transport;
     if (
-      transport.channel === 'webview' ||
-      !isIdempotentRead ||
-      method !== 'GET' ||
-      response.status === 429 ||
-      (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0)
-    ) {
+      (method !== 'GET' && method !== 'HEAD') ||
+      !isLinuxDoRequestUrl(url) ||
+      new URL(url).origin === LINUXDO_CREDIT_URL
+    )
+      return defaultFetcher(input, init);
+    const requestStartGeneration = readNetworkRuntimeGeneration();
+    let direct: DirectRead;
+    try {
+      direct = await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET', allowWebViewFallback);
+    } catch (error) {
+      if (method !== 'GET' || init?.signal?.aborted || !allowWebViewFallback(url, 'transport')) throw error;
+      const intent = browserFetchIntentFromInit(init);
+      const timeout = error instanceof LinuxDoDirectFetchTimeoutError;
+      if (
+        !timeout &&
+        (url !== LINUXDO_CURRENT_SESSION_URL ||
+          intent?.owner !== 'account' ||
+          intent.priority !== 'background' ||
+          normalizeDiagnosticReason(error) !== 'network_error')
+      )
+        throw error;
+      const reason = timeout ? 'timeout' : 'network_error';
+      const response = await fetchWebViewFallback(webViewFetcher, url, init, { source: 'linuxdo', reason });
+      if (response.ok) {
+        const expectedWindow = evidenceWindow;
+        registerForumReadResponseEvidence(init, response, {
+          commit: () =>
+            recordQualifiedReadFallback(reason, ordinal, expectedWindow, requestStartGeneration, recoveryFields),
+          kind: 'fallback',
+          ordinal,
+          source: 'linuxdo'
+        });
+      }
       return response;
     }
-    if (transport.challenge) {
-      if (!allowWebViewFallback(url)) return response;
-      transport.detachAbort?.();
-      return fetchLinuxDoThroughWebView(webViewFetcher, url, init, response, transport.challenge);
+    const { response, challenge, detachAbort } = direct;
+    if (method !== 'GET') return response;
+    if (challenge) {
+      if (!allowWebViewFallback(url, 'response')) return response;
+      detachAbort?.();
+      void response.body?.cancel().catch(() => undefined);
+      try {
+        return await fetchWebViewFallback(webViewFetcher, url, init, {
+          source: 'linuxdo',
+          reason: 'verification_required',
+          evidence: challenge
+        });
+      } catch (error) {
+        const cause = normalizeDiagnosticReason(error);
+        if (
+          (typeof error === 'object' &&
+            error !== null &&
+            'reason' in error &&
+            (error.reason === 'private-access-stale' || error.reason === 'source-disabled')) ||
+          cause === 'canceled' ||
+          cause === 'stale' ||
+          cause === 'superseded' ||
+          (error instanceof LinuxDoHiddenBrowserFailureError && error.reason === 'content-too-large')
+        )
+          throw error;
+        throw Object.assign(new LinuxDoCloudflareError(response), challenge);
+      }
     }
     if (response.ok) {
       registerForumReadResponseEvidence(init, response, {

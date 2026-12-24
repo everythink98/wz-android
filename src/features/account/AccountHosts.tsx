@@ -64,6 +64,7 @@ export type AccountHostsProps = {
   >;
   loginClear: ReturnType<typeof useLoginClearCommands>;
   blockedMessage: string;
+  encryptedDns?: boolean;
   credentials: ReturnType<typeof useAccountCredentialController>;
   customLogin?: CustomLoginController;
   verificationPage?: AccountVerificationPageProps;
@@ -92,6 +93,7 @@ export function AccountHosts({
   loginClear,
   authSurfaceBlockMessages = {},
   blockedMessage,
+  encryptedDns,
   credentials,
   customLogin,
   verificationPage,
@@ -212,6 +214,8 @@ export function AccountHosts({
         onNodeSeekAccountHomeLoaded={session.markNodeSeekAccountHomeLoaded}
       />
       <MemoizedLinuxDoVerifyModal
+        key={view.recoveryPanel.openingGeneration}
+        encryptedDns={encryptedDns}
         userAgent={view.linuxDoWebViewUserAgent}
         onForumDocument={verification.observeLinuxDoForumDocument}
         onDocumentNavigation={verification.beginLinuxDoDocumentNavigation}

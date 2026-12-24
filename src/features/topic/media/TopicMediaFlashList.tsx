@@ -41,6 +41,8 @@ export function TopicMediaFlashList({
   const viewability = useContext(TopicMediaViewability);
   const observe = viewability?.observeViewableItems;
   const observeScroll = useTopicBodyMediaScroll();
+  const begin = useTopicBodyMediaScroll('begin');
+  const end = useTopicBodyMediaScroll('end');
   const handleScroll = useCallback<NonNullable<typeof onScroll>>(
     (event) => {
       observeScroll();
@@ -62,6 +64,22 @@ export function TopicMediaFlashList({
       {...props}
       drawDistance={drawDistance}
       onScroll={handleScroll}
+      onScrollBeginDrag={(event) => {
+        begin();
+        props.onScrollBeginDrag?.(event);
+      }}
+      onMomentumScrollBegin={(event) => {
+        end();
+        props.onMomentumScrollBegin?.(event);
+      }}
+      onMomentumScrollEnd={(event) => {
+        end();
+        props.onMomentumScrollEnd?.(event);
+      }}
+      onScrollEndDrag={(event) => {
+        end();
+        props.onScrollEndDrag?.(event);
+      }}
       viewabilityConfigCallbackPairs={mediaCallbacks}
     />
   );

@@ -15,10 +15,12 @@ import {
   applyNetworkProxy,
   createEmptyNetworkProxyState,
   createNetworkProxyProfile,
-  enabledNetworkProxyProfile,
+  activeNetworkRoute,
   loadNetworkProxyState,
+  networkMode,
   networkProxySummary,
   networkProxyAdmission,
+  normalizeDohUrl,
   normalizeNetworkProxyState,
   removeNetworkProxyProfile,
   releaseReadNetworkRuntimeGeneration,
@@ -55,6 +57,34 @@ describe('network proxy settings', () => {
   beforeEach(() => {
     vi.mocked(SecureStore.getItemAsync).mockReset();
     vi.mocked(SecureStore.setItemAsync).mockReset();
+  });
+
+  it('limits the serialized endpoint and describes unconfirmed DoH failures', () => {
+    const path = 'https://dns.example/';
+    expect(() => normalizeDohUrl(path + '测'.repeat(60))).toThrow();
+    const endpoint = normalizeDohUrl(path + '测'.repeat(50));
+    expect(normalizeDohUrl(endpoint)).toBe(endpoint);
+    expect(networkProxySummary({ ...createEmptyNetworkProxyState(), dohUrl: endpoint }, 'failed')).toContain('DoH');
+  });
+  it('restores encrypted DNS separately from a saved, inactive proxy and rejects ambiguous routes', async () => {
+    const dohUrl = 'https://resolver.example/dns-query';
+    const state = { enabled: false, activeId: socksProfile.id, profiles: [socksProfile], dohUrl };
+    vi.mocked(SecureStore.getItemAsync).mockResolvedValue(JSON.stringify(state));
+    const restored = await loadNetworkProxyState();
+    expect(networkMode(restored)).toBe('doh');
+    expect(networkProxyAdmission(restored, 'applied').reason).toBeNull();
+    expect(networkProxyAdmission(restored, 'disabled').reason).toBe('not_ready');
+    expect(networkMode(removeNetworkProxyProfile(restored, socksProfile.id))).toBe('doh');
+    for (const invalid of [
+      { ...state, enabled: true },
+      { ...state, dohUrl: 'http://resolver.example/' },
+      { ...state, dohUrl: 'https://user@resolver.example/' },
+      { ...state, dohUrl: 'https://resolver.example/path?dns=x' },
+      { ...state, dohUrl: '' }
+    ]) {
+      vi.mocked(SecureStore.getItemAsync).mockResolvedValue(JSON.stringify(invalid));
+      await expect(loadNetworkProxyState()).rejects.toThrow(/损坏/);
+    }
   });
 
   it('validates HTTP and SOCKS5 proxy profiles with optional credentials', () => {
@@ -119,6 +149,7 @@ describe('network proxy settings', () => {
 
     const next = removeNetworkProxyProfile(state, socksProfile.id);
 
+    expect(networkProxySummary(state)).toBe('SOCKS5 · proxy.example.com:1080');
     expect(next.enabled).toBe(false);
     expect(next.activeId).toBeNull();
     expect(next.profiles).toEqual([]);
@@ -127,9 +158,9 @@ describe('network proxy settings', () => {
 
   it('selects only a matching profile while proxy mode is enabled', () => {
     const state = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile] };
-    expect(enabledNetworkProxyProfile(state)).toEqual(socksProfile);
-    expect(enabledNetworkProxyProfile({ ...state, enabled: false })).toBeNull();
-    expect(enabledNetworkProxyProfile({ ...state, activeId: 'missing' })).toBeNull();
+    expect(activeNetworkRoute(state)).toEqual(socksProfile);
+    expect(activeNetworkRoute({ ...state, enabled: false })).toBeNull();
+    expect(activeNetworkRoute({ ...state, activeId: 'missing' })).toBeNull();
   });
 
   it('does not leave enabled state without an active profile', () => {

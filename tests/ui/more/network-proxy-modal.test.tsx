@@ -10,6 +10,7 @@ import { morePanelFixture } from './morePanelFixture';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
 import { createTheme } from '@/ui/theme/tokens';
 import { expectTexts } from '../checks';
+import { capturePress } from '../../helpers/nativeEvents';
 
 let mockBottomInset = 0;
 jest.mock('react-native-safe-area-context', () => ({
@@ -77,6 +78,7 @@ describe('Network proxy settings', () => {
         onSelectProfile
       })
     );
+    expect(view.getByText('代理异常')).toBeTruthy();
     await fireEvent.press(view.getByText(primaryProfile.name));
     expect(onSelectProfile).toHaveBeenCalledWith(primaryProfile.id);
   });
@@ -200,6 +202,25 @@ describe('Network proxy settings', () => {
     }
   );
 
+  it.each(['reopen', 'edit'])('ignores an outdated proxy confirmation after %s on the same page', async (action) => {
+    const onUpsertProfile = jest.fn(async (_profile: NetworkProxyProfile) => undefined);
+    const view = await render(proxyScreen({ onUpsertProfile }));
+    await enterProxy(view, '旧表单');
+    const stale = capturePress(view.getByLabelText('确定'));
+    const oldInput = view.getByLabelText('名称').props.onChangeText;
+    if (action === 'reopen') {
+      await fireEvent.press(view.getByLabelText('关闭代理编辑'));
+      await enterProxy(view, '新表单');
+    }
+    await act(async () => {
+      oldInput(action === 'edit' ? '新表单' : '过期输入');
+      stale();
+    });
+    expect(onUpsertProfile).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByLabelText('确定'));
+    expect(onUpsertProfile).toHaveBeenCalledWith(expect.objectContaining({ name: '新表单' }));
+  });
+
   it('keeps a reopened proxy save busy when the previous route session finishes saving', async () => {
     const oldSave = Promise.withResolvers<void>();
     const currentSave = Promise.withResolvers<void>();
@@ -219,9 +240,13 @@ describe('Network proxy settings', () => {
       expect(onUpsertProfile).toHaveBeenCalledTimes(2);
 
       await act(async () => oldSave.resolve());
-      expect(view.getByLabelText('名称').props.value).toBe('本次表单');
-      expect(view.getByLabelText('保存中').props.accessibilityState.disabled).toBe(true);
-      await fireEvent.press(view.getByLabelText('保存中'));
+      const name = view.getByLabelText('名称');
+      expect(name.props.value).toBe('本次表单');
+      expect(name).toBeDisabled();
+      expect(view.getByRole('radio', { name: '类型，HTTP' })).toBeDisabled();
+      const saving = view.getByLabelText('保存中');
+      expect(saving.props.accessibilityState.disabled).toBe(true);
+      await fireEvent.press(saving);
       expect(onUpsertProfile).toHaveBeenCalledTimes(2);
 
       await act(async () => currentSave.resolve());
@@ -327,7 +352,9 @@ describe('Network proxy settings', () => {
     );
     const view = await render(tree(true));
 
+    expect(view.getByRole('button', { selected: true })).toHaveTextContent(/^公司代理/);
     await fireEvent(view.getByText('备用代理'), 'longPress');
+    expect(view.getByRole('button', { selected: true })).toHaveTextContent(/^备用代理/);
     expect(view.getByLabelText('删除选中的代理')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('删除选中的代理'));
     expect(view.getByText('确定删除选中的 1 个代理？')).toBeTruthy();
@@ -343,5 +370,6 @@ describe('Network proxy settings', () => {
     await fireEvent.press(view.getByLabelText('删除选中的代理'));
     await fireEvent.press(view.getByRole('button', { name: '删除' }));
     await waitFor(() => expect(onDeleteProfile).toHaveBeenCalledWith(backupProfile.id));
+    expect(onDeleteProfile).toHaveBeenCalledTimes(1);
   });
 });

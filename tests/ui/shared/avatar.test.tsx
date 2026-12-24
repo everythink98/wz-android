@@ -46,6 +46,13 @@ afterEach(() => {
 const includeHidden = { includeHiddenElements: true };
 
 describe('Avatar image fallback', () => {
+  it('stays on the default bitmap path for scrolling avatars, including retries', async () => {
+    const view = await render(<Avatar name="A" uri="https://example.com/avatar" contentSource="linuxdo" tiny />);
+    expect(view.getByTestId('native-avatar', includeHidden).props.svgPreview).toBeUndefined();
+    await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
+    expect(view.getByTestId('native-avatar', includeHidden).props.svgPreview).toBeUndefined();
+  });
+
   it('retains the native source across name changes and skips repeated work for an identical avatar', async () => {
     const tree = (name: string) => <Avatar name={name} uri="https://img.example.com/stable.png" contentSource="v2ex" />;
     const view = await render(tree('李'));
@@ -188,6 +195,23 @@ describe('Avatar request ownership', () => {
     </ForumSessionEpochProvider>
   );
 
+  it('reuses decoded avatars on return while isolating different images, sessions and failed attempts', async () => {
+    const view = await render(avatar(firstUri, 0));
+    const native = () => view.getByTestId('native-avatar', includeHidden);
+    const key = native().props.source.cacheKey;
+    expect(key).toBeTruthy();
+    await view.rerender(avatar(secondUri, 0));
+    expect(native().props.source.cacheKey).not.toBe(key);
+    await view.rerender(avatar(firstUri, 0));
+    expect(native().props.source.cacheKey).toBe(key);
+    expect(native().props.cachePolicy).toBe('memory-disk');
+    await fireEvent(native(), 'error');
+    expect(native().props.cachePolicy).toBe('none');
+    await view.rerender(avatar(firstUri, 1));
+    expect(native().props.source.cacheKey).not.toBe(key);
+    expect(native().props.cachePolicy).toBe('memory-disk');
+  });
+
   it('consumes each native attempt once before retrying or starting a fallback', async () => {
     const pending = Promise.withResolvers<string | null>();
     mockLoadRemoteAvatarSvgText.mockReturnValue(pending.promise);
@@ -235,7 +259,7 @@ describe('Avatar request ownership', () => {
     const retiredError = view.getByTestId('native-avatar', includeHidden).props.onError;
     await view.rerender(<Avatar contentSource="v2ex" name="Alice" uri={firstUri} />);
     await act(async () => retiredError());
-    expect(view.getByTestId('native-avatar', includeHidden).props.cachePolicy).toBeUndefined();
+    expect(view.getByTestId('native-avatar', includeHidden).props.cachePolicy).toBe('memory-disk');
     expect(mockLoadRemoteAvatarSvgText).not.toHaveBeenCalled();
   });
 
@@ -296,7 +320,7 @@ describe('Avatar request ownership', () => {
     const retiredError = view.getByTestId('native-avatar', includeHidden).props.onError;
     await view.rerender(avatar(secondUri, 0));
     await act(async () => retiredError());
-    expect(view.getByTestId('native-avatar', includeHidden).props.cachePolicy).toBeUndefined();
+    expect(view.getByTestId('native-avatar', includeHidden).props.cachePolicy).toBe('memory-disk');
     expect(mockLoadRemoteAvatarSvgText).not.toHaveBeenCalled();
     await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
     expect(view.getByTestId('native-avatar', includeHidden).props.cachePolicy).toBe('none');

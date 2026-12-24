@@ -17,8 +17,11 @@ import com.bumptech.glide.load.data.DataFetcher
 import com.bumptech.glide.load.model.GlideUrl
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.asResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import okio.buffer
 import java.io.IOException
 import java.io.DataInputStream
@@ -47,6 +50,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -161,6 +165,44 @@ class NetworkProxyProfileTest {
 
   @After fun tearDown() {
     module.invalidate()
+  }
+
+  @Test fun dohCacheExpiresPositiveAndNegativeAnswersDuringDeepSleep() {
+    val host = "forum.example"
+    val query = DohMessage.query(host, DohMessage.HTTPS)
+    fun reply(positive: Boolean): ByteArray {
+      val packet = Buffer().writeShort(0).writeShort(0x8180).writeShort(1)
+        .writeShort(if (positive) 1 else 0).writeShort(if (positive) 0 else 1).writeShort(0)
+        .write(query, 12, query.size - 12).writeShort(0xc00c)
+      if (positive) {
+        packet.writeShort(65).writeShort(1).writeInt(90).writeShort(13)
+          .writeShort(1).writeByte(0).writeShort(5).writeShort(6).writeShort(4).writeInt(0)
+      } else {
+        packet.writeShort(6).writeShort(1).writeInt(90).writeShort(24)
+          .writeShort(0xc00c).writeShort(0xc00c).write(ByteArray(16)).writeInt(90)
+      }
+      return packet.readByteArray()
+    }
+    for (positive in listOf(true, false)) {
+      var requests = 0
+      val client = OkHttpClient.Builder().addInterceptor { chain ->
+        okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_2).code(200).message("OK")
+          .header("Content-Type", "application/dns-message")
+          .body(reply((requests++ == 0) == positive).toResponseBody()).build()
+      }.build()
+      val dns = DohResolver(EncryptedDnsProfile("https://resolver.example/dns-query".toHttpUrl()), client)
+      try {
+        assertEquals(positive, dns.echConfig(host) != null)
+        ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(3))
+        assertEquals(positive, dns.echConfig(host) != null)
+        assertEquals(1, requests)
+        ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMinutes(10))
+        assertEquals(!positive, dns.echConfig(host) != null)
+        assertEquals(2, requests)
+      } finally {
+        dns.close()
+      }
+    }
   }
 
   @Test fun invalidatedBridgeRejectsNewWorkerOperationsThroughTheirPromises() {

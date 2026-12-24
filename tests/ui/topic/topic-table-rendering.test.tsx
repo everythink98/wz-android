@@ -9,6 +9,7 @@ import { TopicSelectionSurface, TopicSelectionRowProvider } from '@/features/top
 import {
   createTopicTableRenderers,
   TopicHorizontalScroll,
+  TopicTableRowKeyContext,
   TopicTableScrollProvider,
   TopicTableSemanticBoundary
 } from '@/features/topic/rendering/topicTableRenderers';
@@ -19,8 +20,13 @@ import {
   topicSemanticRowVisible,
   useTopicSplitDisclosureStore
 } from '@/features/topic/rendering/TopicSplitDisclosure';
-import { fireEvent, render, within } from '../render';
+import { act, fireEvent, render, within } from '../render';
+import {
+  TopicBodyMediaCoordinatorProvider,
+  useTopicSvgPlayback
+} from '@/features/topic/media/TopicBodyMediaCoordinator';
 import { expectCalledOnce, expectNoCalls } from '../checks';
+import { withFakeMediaTimers } from './mediaFixture';
 
 type MockPanGesture = {
   config: Record<string, unknown>;
@@ -539,6 +545,55 @@ describe('native topic structured rendering', () => {
     expect(styleOf(screen, 'first-cell')).toMatchObject({ width: 240 });
     expect(styleOf(screen, 'last-cell')).toMatchObject({ width: 120 });
   });
+
+  it.each(['release', 'cancel', 'unmount', 'recycle'] as const)(
+    'pauses SVG playback while a wide table drag is held until %s',
+    (end) =>
+      withFakeMediaTimers(async () => {
+        const select = jest.fn();
+        function Candidate() {
+          const playback = useTopicSvgPlayback();
+          React.useLayoutEffect(() => playback?.register({ distance: () => 0, select }), [playback]);
+          return null;
+        }
+        const { Table } = testTableRenderers();
+        const source = table([[cell(), cell(), cell(), cell(), cell(), cell()]]);
+        const tree = (rowKey?: string) => (
+          <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['body']}>
+            <Candidate />
+            {rowKey && (
+              <TableScope>
+                <TopicTableRowKeyContext.Provider value={rowKey}>
+                  {semanticBoundary(<Table {...rendererProps(source, View)} />, { columns: 6 })}
+                </TopicTableRowKeyContext.Provider>
+              </TableScope>
+            )}
+          </TopicBodyMediaCoordinatorProvider>
+        );
+        const screen = await render(tree('part-1'));
+        const scroll = screen.getByTestId('topic-html-table-scroll');
+        const settle = () => act(() => jest.advanceTimersByTimeAsync(430));
+        await settle();
+        expect(select).toHaveBeenLastCalledWith(true);
+        const pan = beginDrag(scroll);
+        pan.move(touch(80, 200));
+        expect(pan.activate).toHaveBeenCalledTimes(1);
+        scroll.props.onActivate({ absoluteX: 80 });
+        scroll.props.onScroll();
+        expect(select).toHaveBeenLastCalledWith(false);
+        await settle();
+        expect(select).toHaveBeenLastCalledWith(false);
+        if (end === 'unmount') await screen.rerender(tree());
+        else if (end === 'recycle') {
+          const staleActivate = scroll.props.onActivate;
+          await screen.rerender(tree('part-2'));
+          staleActivate({ absoluteX: 80 });
+        } else scroll.props.onDeactivate({ canceled: end === 'cancel', velocityX: 0 });
+        await settle();
+        expect(select).toHaveBeenLastCalledWith(true);
+        await screen.unmount();
+      })
+  );
 
   it('gives table overflow one thresholded horizontal pan and a passive scroll owner', async () => {
     const scroll = await renderOverflowTable('gesture-table', 'gesture-table');

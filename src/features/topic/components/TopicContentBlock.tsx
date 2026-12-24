@@ -51,6 +51,7 @@ type TopicContentBlockProps = {
   row: TopicRenderableContentRow;
   selectable?: boolean;
   trimTrailingBlockSpacing?: boolean;
+  presentation?: 'reader' | 'paper';
 };
 
 function frameLayout(part: ForumContentPart) {
@@ -76,11 +77,13 @@ const frameLayouts = {
 };
 
 function CodeBlock({
+  paper,
   contentWidth,
   query,
   row,
   selectable
 }: {
+  paper: boolean;
   contentWidth: number;
   query: string;
   row: Extract<CompiledForumContentRow, { type: 'codeBlock' }>;
@@ -101,6 +104,47 @@ function CodeBlock({
   const { first, last, code } = frameLayouts[row.part];
   const paddingHorizontal = terminal ? 14 : 12;
   const paddingTop = first ? 12 : 0;
+  const body = (
+    <View
+      style={{
+        minWidth: paper ? undefined : contentWidth,
+        paddingHorizontal,
+        paddingTop,
+        paddingBottom: last ? 12 : 0
+      }}
+      testID="topic-code-frame"
+    >
+      {!paper && terminal && TerminalText ? (
+        <TerminalText
+          fontScale={settings.fontScale}
+          highlightColor={theme.primarySoft}
+          insetLeft={paddingHorizontal}
+          insetTop={paddingTop}
+          query={query}
+          row={row}
+          report={presentation}
+          tabId={tab?.kind === 'terminalTab' ? tab.tabId : undefined}
+          selectable={selectable}
+        />
+      ) : (
+        <Text
+          selectable={selectable}
+          style={{
+            color: terminal ? '#d1d5db' : theme.ink,
+            fontFamily: 'monospace',
+            fontSize,
+            lineHeight
+          }}
+        >
+          {runs.map((run, index) => (
+            <Text key={index} style={run.style}>
+              {run.text}
+            </Text>
+          ))}
+        </Text>
+      )}
+    </View>
+  );
   const copy = () => {
     if (row.copyText === undefined) return;
     void Clipboard.setStringAsync(presentation?.copyText ?? row.copyText)
@@ -122,7 +166,7 @@ function CodeBlock({
         code
       ]}
     >
-      {row.copyText !== undefined ? (
+      {!paper && row.copyText !== undefined ? (
         <View
           style={{
             alignItems: 'center',
@@ -153,55 +197,21 @@ function CodeBlock({
           </Pressable>
         </View>
       ) : null}
-      <TopicHorizontalScroll
-        accessibilityHint="横向滑动查看完整代码"
-        accessibilityLabel="代码块"
-        contentContainerStyle={{ minWidth: contentWidth }}
-        semanticId={row.semanticId}
-        showsHorizontalScrollIndicator={last}
-        testID="topic-code-scroll"
-        viewportWidth={contentWidth}
-      >
-        <View
-          style={{
-            minWidth: contentWidth,
-            paddingHorizontal,
-            paddingTop,
-            paddingBottom: last ? 12 : 0
-          }}
-          testID="topic-code-frame"
+      {paper ? (
+        body
+      ) : (
+        <TopicHorizontalScroll
+          accessibilityHint="横向滑动查看完整代码"
+          accessibilityLabel="代码块"
+          contentContainerStyle={{ minWidth: contentWidth }}
+          semanticId={row.semanticId}
+          showsHorizontalScrollIndicator={last}
+          testID="topic-code-scroll"
+          viewportWidth={contentWidth}
         >
-          {terminal && TerminalText ? (
-            <TerminalText
-              fontScale={settings.fontScale}
-              highlightColor={theme.primarySoft}
-              insetLeft={paddingHorizontal}
-              insetTop={paddingTop}
-              query={query}
-              row={row}
-              report={presentation}
-              tabId={tab?.kind === 'terminalTab' ? tab.tabId : undefined}
-              selectable={selectable}
-            />
-          ) : (
-            <Text
-              selectable={selectable}
-              style={{
-                color: terminal ? '#d1d5db' : theme.ink,
-                fontFamily: 'monospace',
-                fontSize,
-                lineHeight
-              }}
-            >
-              {runs.map((run, index) => (
-                <Text key={index} style={run.style}>
-                  {run.text}
-                </Text>
-              ))}
-            </Text>
-          )}
-        </View>
-      </TopicHorizontalScroll>
+          {body}
+        </TopicHorizontalScroll>
+      )}
     </View>
   );
 }
@@ -342,16 +352,11 @@ function DisclosureHeader({
 
 function ContentFrame({ children, style, ...props }: ViewProps) {
   const width = useForumContentWidth();
-  const box = StyleSheet.flatten(style) || {};
-  const left =
-    Number(box.paddingLeft ?? box.paddingHorizontal ?? box.padding ?? 0) +
-    Number(box.borderLeftWidth ?? box.borderWidth ?? 0);
-  const right =
-    Number(box.paddingRight ?? box.paddingHorizontal ?? box.padding ?? 0) +
-    Number(box.borderRightWidth ?? box.borderWidth ?? 0);
   return (
     <View {...props} style={style}>
-      <ForumContentWidthBoundary width={Math.max(1, width - left - right)}>{children}</ForumContentWidthBoundary>
+      <ForumContentWidthBoundary width={width} frameStyle={style}>
+        {children}
+      </ForumContentWidthBoundary>
     </View>
   );
 }
@@ -477,6 +482,7 @@ function wrapAncestorFrames(children: ReactNode, frames: readonly ForumContentAn
 }
 
 function ContentLeaf({
+  presentation,
   query = '',
   row,
   selectable,
@@ -489,7 +495,15 @@ function ContentLeaf({
   const html = useMemo(() => (markup && query ? highlightHtml(markup, query) : markup), [markup, query]);
   const source = useMemo(() => ({ html }), [html]);
   if (row.type === 'codeBlock') {
-    return <CodeBlock contentWidth={contentWidth} query={query} row={row} selectable={textSelectable} />;
+    return (
+      <CodeBlock
+        paper={presentation === 'paper'}
+        contentWidth={contentWidth}
+        query={query}
+        row={row}
+        selectable={textSelectable}
+      />
+    );
   }
   if (row.type === 'imageGallery') return <TopicImageGallery contentWidth={contentWidth} row={row} />;
   if (row.type === 'disclosureHeader') return <DisclosureHeader row={row} selectable={textSelectable} />;
@@ -518,7 +532,7 @@ const MemoizedPanelLeaf = memo(ContentLeaf);
 
 export function TopicContentBlock({ contentWidth, ...props }: TopicContentBlockProps) {
   const scope = useTopicSplitDisclosureScopeKey();
-  const frame = terminalImagePanelFrame(props.row);
+  const frame = props.presentation === 'paper' ? undefined : terminalImagePanelFrame(props.row);
   const leaf = frame ? (
     <TerminalImagePanel
       key={`${scope}:${frame.reportSemanticId}`}

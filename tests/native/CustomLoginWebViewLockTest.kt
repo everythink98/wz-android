@@ -103,9 +103,40 @@ class CustomLoginWebViewLockTest {
 
   @After
   fun tearDown() {
+    RNCWebView.setResourceHandlerFactory(null)
     WebViewCompatShadow.listeners.clear()
     if (::webView.isInitialized) webView.destroy()
     if (::activity.isInitialized) activity.pause().stop().destroy()
+  }
+
+  @Test
+  fun verificationHandlerIsOptInRespectsNavigationAndClosesWithTheView() {
+    val target = Request("https://cdk.linux.do/", mainFrame = true)
+    val reached = mutableListOf<String>()
+    var closed = 0
+    RNCWebView.setResourceHandlerFactory {
+      object : RNCWebView.ResourceHandler {
+        override fun intercept(request: WebResourceRequest): WebResourceResponse {
+          reached.add(request.url.host!!)
+          return WebResourceResponse("text/html", "UTF-8", "ok".byteInputStream())
+        }
+
+        override fun close() { closed++ }
+      }
+    }
+    assertNull(client.shouldInterceptRequest(webView, target))
+    webView.setAndroidUseAppRequestHandler(true)
+    manager.setAndroidNavigationAllowedOrigins(wrapper, JavaOnlyArray.of("https://cdk.linux.do"))
+    val blocked = Request("https://outside.example/", mainFrame = true)
+    assertEquals(403, client.shouldInterceptRequest(webView, blocked)?.statusCode)
+    assertEquals("ok", client.shouldInterceptRequest(webView, target)?.data?.bufferedReader()?.use { it.readText() })
+    assertEquals(listOf("cdk.linux.do"), reached)
+    webView.setAndroidUseAppRequestHandler(false)
+    assertEquals(1, closed)
+    assertNull(client.shouldInterceptRequest(webView, target))
+    webView.setAndroidUseAppRequestHandler(true)
+    webView.destroy()
+    assertEquals(2, closed)
   }
 
   @Test

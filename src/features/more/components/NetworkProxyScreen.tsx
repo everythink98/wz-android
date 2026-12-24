@@ -1,10 +1,11 @@
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { MoreScreenStyles } from '../styles';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { NavigationContext } from '@react-navigation/native';
 import { BackHandler, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
+import { useDraftState } from '@/ui/hooks/useDraftState';
 import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SettingsFormActions } from './SettingsControls';
@@ -24,22 +25,8 @@ import {
 import { errorMessage } from '@/platform/network/errors';
 import { proxyStyles } from '../networkStyles';
 
-type ProxyOpeningState = { phase: 'closed' } | { phase: 'ready' | 'running'; opening: object };
-
-type Draft = {
-  id?: string;
-  name: string;
-  protocol: NetworkProxyProtocol;
-  host: string;
-  port: string;
-  username: string;
-  password: string;
-};
-
-type ProxyDraftState =
-  | { mode: 'closed' }
-  | { mode: 'create'; draft: Draft; submitted: boolean }
-  | { mode: 'edit'; draft: ReturnType<typeof draftFromProfile>; submitted: boolean };
+type Draft = Omit<Required<NetworkProxyProfile>, 'id' | 'port'> & { port: string };
+type ProxyForm = { target: { mode: 'create' | 'edit'; id: string }; draft: Draft; submitted?: boolean };
 
 const emptyDraft: Draft = {
   name: '',
@@ -49,34 +36,6 @@ const emptyDraft: Draft = {
   username: '',
   password: ''
 };
-
-function draftFromProfile(profile: NetworkProxyProfile): Draft {
-  return {
-    id: profile.id,
-    name: profile.name,
-    protocol: profile.protocol,
-    host: profile.host,
-    port: String(profile.port),
-    username: profile.username || '',
-    password: profile.password || ''
-  };
-}
-
-function profileFromDraft(draft: Draft) {
-  return createNetworkProxyProfile({
-    id: draft.id,
-    name: draft.name,
-    protocol: draft.protocol,
-    host: draft.host,
-    port: Number(draft.port),
-    username: draft.username,
-    password: draft.password
-  });
-}
-
-function protocolLabel(protocol: NetworkProxyProtocol) {
-  return protocol === 'socks5' ? 'SOCKS5' : 'HTTP';
-}
 
 export function NetworkProxyScreen({
   active,
@@ -106,19 +65,21 @@ export function NetworkProxyScreen({
   const navigation = useContext(NavigationContext);
   const { height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const [draftState, setDraftState] = useState<ProxyDraftState>({ mode: 'closed' });
-  const draft = draftState.mode === 'closed' ? emptyDraft : draftState.draft;
-  const draftMode = draftState.mode === 'closed' ? null : draftState.mode;
-  const submitted = draftState.mode !== 'closed' && draftState.submitted;
-  const [busy, setBusy] = useState(false);
+  const [form, latestForm, setForm] = useDraftState<ProxyForm | null>(null);
+  const draft = form?.draft ?? emptyDraft;
+  const target = form?.target;
+  const [running, currentTask, setRunning] = useDraftState<AbortSignal | null>(null);
+  const busy = !!running && !running.aborted;
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const keyboardHeight = useKeyboardState((keyboard) => (keyboard.isVisible ? keyboard.height : 0));
   const opening = useMemo(() => (active ? {} : null), [active]);
   const dialogSignal = useDialogSignal(opening);
-  const activeOpening = useRef<ProxyOpeningState>(opening ? { phase: 'ready', opening } : { phase: 'closed' });
-  const draftProfile = useMemo(() => profileFromDraft(draft), [draft]);
-  const errors = useMemo(() => validateNetworkProxyProfile(draftProfile), [draftProfile]);
-  const visibleErrors = submitted ? errors : {};
+  const draftProfile = useMemo(
+    () => target && createNetworkProxyProfile({ ...draft, id: target.id, port: Number(draft.port) }),
+    [draft, target]
+  );
+  const errors = useMemo(() => (draftProfile ? validateNetworkProxyProfile(draftProfile) : {}), [draftProfile]);
+  const visibleErrors = form?.submitted ? errors : {};
   const selecting = selectedIds.length > 0;
   const applying = applyStatus === 'applying';
   const shownState = applying ? (confirmedState ?? proxyState) : proxyState;
@@ -127,30 +88,22 @@ export function NetworkProxyScreen({
   const accentBorderColor = alphaColor(theme.primary, theme.dark ? 0.28 : 0.16);
   const cardColor = theme.surface;
   const pageColor = theme.background;
-  const updateDraft = (patch: Partial<Omit<Draft, 'id'>>) => {
-    setDraftState((current) => {
-      if (current.mode === 'closed') return current;
-      const draft = { ...current.draft, ...patch };
-      return current.mode === 'edit'
-        ? { ...current, draft: { ...draft, id: current.draft.id } }
-        : { ...current, draft };
-    });
+  const readySignal = () => {
+    const signal = dialogSignal();
+    return signal !== currentTask.current && navigation?.isFocused() !== false ? signal : null;
   };
-
-  useLayoutEffect(() => {
-    activeOpening.current = opening ? { phase: 'ready', opening } : { phase: 'closed' };
-    return () => {
-      activeOpening.current = { phase: 'closed' };
-    };
-  }, [opening]);
+  const updateDraft = (patch: Partial<Draft>) => {
+    const current = latestForm.current;
+    if (!current || current.target !== target || !readySignal()) return;
+    setForm({ ...current, draft: { ...current.draft, ...patch } });
+  };
 
   useEffect(() => {
     if (!active) {
-      setDraftState({ mode: 'closed' });
-      setBusy(false);
+      setForm(null);
       setSelectedIds([]);
     }
-  }, [active]);
+  }, [active, setForm]);
 
   useEffect(() => {
     if (!active || !selecting) return;
@@ -163,89 +116,60 @@ export function NetworkProxyScreen({
   }, [active, navigation, selecting]);
 
   useEffect(() => {
-    if (draftMode === null) return;
+    if (!target) return;
     const hide = KeyboardEvents.addListener('keyboardDidHide', () => Keyboard.dismiss());
     return () => hide.remove();
-  }, [draftMode]);
+  }, [target]);
 
   useEffect(() => {
     setSelectedIds((current) => current.filter((id) => proxyState.profiles.some((profile) => profile.id === id)));
   }, [proxyState.profiles]);
 
   const executeProxyTask = async (task: () => Promise<void>) => {
-    if (
-      navigation?.isFocused() === false ||
-      !opening ||
-      activeOpening.current.phase !== 'ready' ||
-      activeOpening.current.opening !== opening
-    ) {
-      return false;
-    }
-    const request = { phase: 'running' as const, opening };
-    activeOpening.current = request;
-    setBusy(true);
+    const signal = readySignal();
+    if (!signal || latestForm.current !== form) return false;
+    setRunning(signal);
     try {
       await task();
-      return activeOpening.current === request;
+      return !signal.aborted;
     } catch (error) {
-      if (activeOpening.current !== request) return false;
-      const signal = dialogSignal();
-      if (signal) AppDialog.show('服务器代理', errorMessage(error), undefined, { signal });
+      if (!signal.aborted) AppDialog.show('服务器代理', errorMessage(error), undefined, { signal });
       return false;
     } finally {
-      if (activeOpening.current === request) {
-        activeOpening.current = { phase: 'ready', opening };
-        setBusy(false);
-      }
+      if (!signal.aborted) setRunning(null);
     }
   };
 
   const closeDraft = () => {
-    if (busy) {
-      return;
-    }
+    if (!target || latestForm.current?.target !== target || !readySignal()) return;
     Keyboard.dismiss();
-    setDraftState({ mode: 'closed' });
+    setForm(null);
   };
 
   const saveDraft = async () => {
-    setDraftState((current) => (current.mode === 'closed' ? current : { ...current, submitted: true }));
-    if (Object.keys(errors).length) {
-      return;
-    }
-    const result = await executeProxyTask(() => onUpsertProfile(draftProfile));
-    if (!result) {
-      return;
-    }
-    Keyboard.dismiss();
-    setDraftState({ mode: 'closed' });
+    if (!form || !draftProfile || latestForm.current !== form || !readySignal()) return;
+    if (Object.keys(errors).length) return setForm({ ...form, submitted: true });
+    if (await executeProxyTask(() => onUpsertProfile(draftProfile))) closeDraft();
   };
 
   const openCreate = () => {
-    setDraftState({ mode: 'create', draft: { ...emptyDraft, id: createNetworkProxyProfile({}).id }, submitted: false });
+    if (!latestForm.current && readySignal())
+      setForm({ target: { mode: 'create', id: createNetworkProxyProfile({}).id }, draft: emptyDraft });
   };
 
   const openEdit = (profile: NetworkProxyProfile) => {
-    setDraftState({ mode: 'edit', draft: draftFromProfile(profile), submitted: false });
+    if (latestForm.current || !readySignal()) return;
+    const { id, port, username = '', password = '', ...fields } = profile;
+    setForm({ target: { mode: 'edit', id }, draft: { ...fields, port: String(port), username, password } });
   };
 
   const toggleSelected = (id: string) => {
     setSelectedIds((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
   };
 
-  const chooseProfile = (profile: NetworkProxyProfile) => {
-    if (selecting) {
-      toggleSelected(profile.id);
-      return;
-    }
-    if (profile.id !== proxyState.activeId || applyStatus === 'failed') {
-      void executeProxyTask(() => onSelectProfile(profile.id));
-    }
-  };
-
   const confirmDeleteProfiles = (ids: readonly string[], message: string, onDeleted: () => void) => {
-    const signal = dialogSignal();
-    if (!signal) return;
+    const signal = readySignal();
+    if (!signal || latestForm.current !== form) return;
     AppDialog.confirm(
       '删除代理',
       message,
@@ -267,15 +191,11 @@ export function NetworkProxyScreen({
     confirmDeleteProfiles(selectedIds, `确定删除选中的 ${selectedIds.length} 个代理？`, () => setSelectedIds([]));
 
   const deleteDraftProfile = () => {
-    if (draftState.mode !== 'edit' || !draftState.draft.id) return;
-    confirmDeleteProfiles([draftState.draft.id], `确定删除代理「${draftState.draft.name}」？`, () => {
-      Keyboard.dismiss();
-      setDraftState({ mode: 'closed' });
-    });
+    if (target?.mode === 'edit') confirmDeleteProfiles([target.id], `确定删除代理「${draft.name}」？`, closeDraft);
   };
 
   const renderProxyField = (
-    field: Exclude<keyof Draft, 'id' | 'protocol'>,
+    field: Exclude<keyof Draft, 'protocol'>,
     label: string,
     extra: {
       autoCapitalize?: 'none';
@@ -290,6 +210,7 @@ export function NetworkProxyScreen({
       <View style={[styles.stack, extra.style]}>
         <TextInput
           accessibilityLabel={label}
+          editable={!busy}
           autoCapitalize={extra.autoCapitalize}
           autoComplete={extra.secureTextEntry ? 'off' : undefined}
           importantForAutofill={extra.secureTextEntry ? 'no' : undefined}
@@ -352,27 +273,29 @@ export function NetworkProxyScreen({
         <View style={[proxyStyles.card, { backgroundColor: cardColor }]}>
           {!proxyState.profiles.length ? <EmptyText text="还没有代理配置" /> : null}
           {proxyState.profiles.map((profile) => {
-            const active = profile.id === shownState.activeId;
-            const selected = selectedIds.includes(profile.id);
-            const activeApplying = applying && profile.id === proxyState.activeId;
-            const activeDisplayedEnabled = active && shownState.enabled;
-            let status = `${protocolLabel(profile.protocol)}${profile.username ? ' · 已填写账号' : ''}`;
-            if (activeDisplayedEnabled) status = applyStatus === 'failed' ? '代理异常' : '已应用';
-            if (activeApplying) status = '正在应用代理';
-            const activeFailed = activeDisplayedEnabled && applyStatus === 'failed' && !activeApplying;
-            const statusText =
-              activeDisplayedEnabled && !selecting && !applying && !activeFailed ? `✓ ${status}` : status;
+            const current = profile.id === shownState.activeId;
+            const selected = selecting ? selectedIds.includes(profile.id) : current;
+            const pending = applying && proxyState.enabled && profile.id === proxyState.activeId;
+            const enabled = current && shownState.enabled;
+            const failed = enabled && applyStatus === 'failed';
+            let status = `${profile.protocol.toUpperCase()}${profile.username ? ' · 已填写账号' : ''}`;
+            if (pending) status = '正在应用代理';
+            else if (failed) status = '代理异常';
+            else if (enabled) status = selecting || applying ? '已应用' : '✓ 已应用';
             return (
               <Pressable
                 key={profile.id}
                 accessibilityRole="button"
-                accessibilityState={{ selected: active || selected }}
+                accessibilityState={{ selected }}
                 style={({ pressed }) => [
                   proxyStyles.proxyRow,
-                  ((active && !selecting) || pressed) && { backgroundColor: accentSoftColor }
+                  ((current && !selecting) || pressed) && { backgroundColor: accentSoftColor }
                 ]}
                 onLongPress={() => setSelectedIds([profile.id])}
-                onPress={() => chooseProfile(profile)}
+                onPress={() => {
+                  if (selecting) toggleSelected(profile.id);
+                  else void executeProxyTask(() => onSelectProfile(profile.id));
+                }}
               >
                 {selecting ? (
                   <View
@@ -390,12 +313,12 @@ export function NetworkProxyScreen({
                     <Text style={[styles.menuLabel, proxyStyles.proxyAddress, { color: theme.ink }]} numberOfLines={1}>
                       {profile.name}
                     </Text>
-                    {active ? (
+                    {current ? (
                       <View
                         style={[
                           proxyStyles.currentBadge,
                           {
-                            backgroundColor: active && !selecting ? cardColor : accentSoftColor,
+                            backgroundColor: selecting ? accentSoftColor : cardColor,
                             borderColor: accentBorderColor
                           }
                         ]}
@@ -412,14 +335,10 @@ export function NetworkProxyScreen({
                       style={[
                         styles.meta,
                         proxyStyles.proxyStatus,
-                        activeFailed
-                          ? { color: theme.danger }
-                          : activeApplying || activeDisplayedEnabled
-                            ? { color: accentColor }
-                            : null
+                        (pending || enabled) && { color: failed ? theme.danger : accentColor }
                       ]}
                     >
-                      {statusText}
+                      {status}
                     </Text>
                   </View>
                 </View>
@@ -459,11 +378,11 @@ export function NetworkProxyScreen({
         backdropLabel="关闭代理表单"
         bottomInset={Math.max(0, keyboardHeight - insets.bottom)}
         keyboardAvoiding={false}
-        visible={active && draftMode !== null}
+        visible={active && !!form}
         onRequestClose={closeDraft}
       >
         <ModalSheetHeader
-          title={draftMode === 'edit' ? '编辑代理' : '新增代理'}
+          title={target?.mode === 'edit' ? '编辑代理' : '新增代理'}
           closeLabel="关闭代理编辑"
           closeDisabled={busy}
           onClose={closeDraft}
@@ -476,6 +395,7 @@ export function NetworkProxyScreen({
         >
           <SettingRail
             title="类型"
+            disabled={busy}
             items={[
               { value: 'http', label: 'HTTP' },
               { value: 'socks5', label: 'SOCKS5' }
@@ -505,7 +425,7 @@ export function NetworkProxyScreen({
         <SettingsFormActions
           busy={busy}
           confirmLabel="确定"
-          onDelete={draftMode === 'edit' ? deleteDraftProfile : undefined}
+          onDelete={target?.mode === 'edit' ? deleteDraftProfile : undefined}
           onCancel={closeDraft}
           onConfirm={saveDraft}
         />

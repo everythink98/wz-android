@@ -6,6 +6,7 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useState,
   useRef
 } from 'react';
 import { StyleSheet, View, type AccessibilityActionEvent, type StyleProp, type ViewStyle } from 'react-native';
@@ -21,11 +22,12 @@ import Animated, {
   type SharedValue
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
-import type { CustomBlockRenderer } from 'react-native-render-html';
+import { TChildrenRenderer, type CustomBlockRenderer } from 'react-native-render-html';
 import type { ForumContentPart } from '@/domain/forum/topicContentSplit';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
+import { useTopicBodyMediaScroll, useTopicHorizontalMediaDrag } from '../media/TopicBodyMediaCoordinator';
+import { TopicSvgViewport } from '../media/TopicSvgOverlay';
 import { useTopicSelectionCancel, useTopicSelectionHorizontalTarget } from '../selection/TopicSelectionSurface';
-import type { HtmlRenderers } from './types';
 import { useTopicSplitDisclosureScopeKey } from './TopicSplitDisclosure';
 
 const MAX_TABLE_COLUMNS = 80;
@@ -55,6 +57,7 @@ const TopicTableLayoutContext = createContext<{
   cellSpan: (node: TopicTableNode) => number;
   terminalRow: TopicTableNode | null;
   unitWidth: number;
+  wrap: boolean;
 } | null>(null);
 const TopicTableSemanticContext = createContext<TopicTableSemanticIdentity | null>(null);
 const TopicTableScrollContext = createContext<TopicTableScrollStore | null>(null);
@@ -130,24 +133,6 @@ function createCellSpanLookup(columns: number) {
   };
 }
 
-function firstFiniteStyleValue(...values: unknown[]) {
-  for (const value of values) {
-    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value);
-  }
-  return 0;
-}
-
-function tableCellContentWidth(width: number, style: StyleProp<ViewStyle>) {
-  const flat = StyleSheet.flatten(style) || {};
-  const leftInset =
-    firstFiniteStyleValue(flat.paddingLeft, flat.paddingHorizontal, flat.padding) +
-    firstFiniteStyleValue(flat.borderLeftWidth, flat.borderWidth);
-  const rightInset =
-    firstFiniteStyleValue(flat.paddingRight, flat.paddingHorizontal, flat.padding) +
-    firstFiniteStyleValue(flat.borderRightWidth, flat.borderWidth);
-  return Math.max(1, width - leftInset - rightInset);
-}
-
 function frameContinuationStyle(part: ForumContentPart, style: ViewStyle): ViewStyle {
   if (part === 'only') return {};
   const border = style.borderWidth ?? StyleSheet.hairlineWidth;
@@ -177,12 +162,14 @@ function useTopicHorizontalOffset(semanticId: string) {
     cancelAnimation(localOffset);
     localOffset.set(0);
   }, [localOffset, scopeKey, rowKey, syncKey, semanticId]);
-  return useMemo(() => {
+  const offset = useMemo(() => {
     if (!store || !syncKey) return localOffset;
     const current = store.offsets.get(syncKey) || makeMutable(0);
     store.offsets.set(syncKey, current);
     return current;
   }, [localOffset, store, syncKey]);
+  // Split rows share their scroll offset but may be recycled independently.
+  return { offset, dragKey: `${scopeKey}\u0000${rowKey}\u0000${semanticId}` };
 }
 
 export function TopicHorizontalScroll({
@@ -210,7 +197,7 @@ export function TopicHorizontalScroll({
   testID: string;
   viewportWidth: number;
 }) {
-  const offset = useTopicHorizontalOffset(semanticId);
+  const { offset, dragKey } = useTopicHorizontalOffset(semanticId);
   const initialMaximum = contentWidth === undefined ? 0 : Math.max(0, contentWidth - viewportWidth);
   const maximumOffset = useSharedValue(initialMaximum);
   const measuredWidth = useRef<number | null>(null);
@@ -219,6 +206,12 @@ export function TopicHorizontalScroll({
   const lastTouchX = useSharedValue(0);
   const startTouchY = useSharedValue(0);
   const scrollViewRef = useAnimatedRef<ComponentRef<typeof Animated.ScrollView>>();
+  const viewport = useCallback(
+    () => scrollViewRef.current?.getNativeScrollRef?.()?.getBoundingClientRect?.(),
+    [scrollViewRef]
+  );
+  const observeScroll = useTopicBodyMediaScroll();
+  const { begin, end } = useTopicHorizontalMediaDrag(dragKey, enabled);
   const nativeContentGesture = useNativeGesture();
   const cancelNativeSelection = useTopicSelectionCancel();
 
@@ -281,10 +274,15 @@ export function TopicHorizontalScroll({
       'worklet';
       cancelAnimation(offset);
     },
-    onActivate: followTouch,
+    onActivate: (event) => {
+      'worklet';
+      scheduleOnRN(begin);
+      followTouch(event);
+    },
     onUpdate: followTouch,
     onDeactivate: (event) => {
       'worklet';
+      scheduleOnRN(end);
       if (event.canceled) return;
       offset.value = withDecay({ clamp: [0, maximumOffset.value], velocity: -event.velocityX });
     }
@@ -335,22 +333,37 @@ export function TopicHorizontalScroll({
         testID={testID}
         onAccessibilityAction={handleAccessibilityAction}
         onContentSizeChange={handleContentSizeChange}
+        onScroll={enabled ? observeScroll : undefined}
       >
-        <GestureDetector gesture={nativeContentGesture}>
-          <View collapsable={false}>{children}</View>
-        </GestureDetector>
+        <TopicSvgViewport.Provider value={viewport}>
+          <GestureDetector gesture={nativeContentGesture}>
+            <View collapsable={false}>{children}</View>
+          </GestureDetector>
+        </TopicSvgViewport.Provider>
       </Animated.ScrollView>
     </GestureDetector>
   );
 }
 
+function FittedCellContent({ children }: { children: ReactNode }) {
+  const [measured, setMeasured] = useState(0);
+  const planned = useForumContentWidth();
+  return (
+    <View testID="topic-share-cell-content" onLayout={({ nativeEvent }) => setMeasured(nativeEvent.layout.width)}>
+      <ForumContentWidthBoundary width={measured || planned}>{children}</ForumContentWidthBoundary>
+    </View>
+  );
+}
+
 export function createTopicTableRenderers({
   minColumnWidth,
+  tableLayout = 'scroll',
   styles
 }: {
   minColumnWidth: number;
+  tableLayout?: 'scroll' | 'fit';
   styles: TopicTableRendererStyles;
-}): Pick<HtmlRenderers, 'table' | 'td' | 'th'> {
+}) {
   const CellRenderer: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => {
     const layout = useContext(TopicTableLayoutContext);
     if (!layout) return <TDefaultRenderer {...props} />;
@@ -363,23 +376,51 @@ export function createTopicTableRenderers({
       props.renderIndex === props.renderLength - 1 ? { borderRightWidth: 0 } : undefined
     ];
     return (
-      <ForumContentWidthBoundary width={tableCellContentWidth(width, cellStyle)}>
-        <TDefaultRenderer {...props} style={cellStyle} />
+      <ForumContentWidthBoundary width={width} frameStyle={cellStyle}>
+        <TDefaultRenderer {...props} style={cellStyle}>
+          {tableLayout === 'fit' ? (
+            <FittedCellContent>
+              <TChildrenRenderer tchildren={props.tnode.children} />
+            </FittedCellContent>
+          ) : undefined}
+        </TDefaultRenderer>
       </ForumContentWidthBoundary>
     );
   };
 
   const TableRenderer: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => {
     const contentWidth = useForumContentWidth();
-    const semantic = useContext(TopicTableSemanticContext);
+    const planned = useContext(TopicTableSemanticContext);
+    const semantic = useContext(TopicTableLayoutContext) ? null : planned;
     const part = semantic?.part || 'only';
     const tableNode = props.tnode as TopicTableNode;
     const { columns, terminalRow } = tableDimensions(tableNode, part, semantic?.columns);
     const safeContentWidth = Number.isFinite(contentWidth) && contentWidth > 0 ? contentWidth : minColumnWidth;
-    const tableWidth = Math.max(safeContentWidth, columns * Math.max(1, minColumnWidth));
+    const tableWidth =
+      tableLayout === 'fit' ? safeContentWidth : Math.max(safeContentWidth, columns * Math.max(1, minColumnWidth));
+    // A printed row can shrink to half the reading width (3 em per cell including padding), then must wrap.
+    const lineColumns = Math.min(columns, Math.max(1, Math.floor(tableWidth / (minColumnWidth / 2))));
     const overflow = tableWidth > safeContentWidth + StyleSheet.hairlineWidth;
     const frameStyle = StyleSheet.flatten(styles.htmlTableFrame) as ViewStyle;
 
+    const table = (
+      <View
+        style={[styles.htmlTableFrame, frameContinuationStyle(part, frameStyle), { width: tableWidth }]}
+        testID="topic-html-table-frame"
+      >
+        <TopicTableLayoutContext.Provider
+          value={{
+            cellSpan: createCellSpanLookup(lineColumns),
+            terminalRow,
+            unitWidth: tableWidth / lineColumns,
+            wrap: lineColumns < columns
+          }}
+        >
+          <TDefaultRenderer {...props} style={[props.style, { width: tableWidth }]} />
+        </TopicTableLayoutContext.Provider>
+      </View>
+    );
+    if (tableLayout === 'fit') return table;
     return (
       <TopicHorizontalScroll
         accessibilityLabel="表格"
@@ -392,23 +433,16 @@ export function createTopicTableRenderers({
         testID="topic-html-table-scroll"
         viewportWidth={safeContentWidth}
       >
-        <View
-          style={[styles.htmlTableFrame, frameContinuationStyle(part, frameStyle), { width: tableWidth }]}
-          testID="topic-html-table-frame"
-        >
-          <TopicTableLayoutContext.Provider
-            value={{
-              cellSpan: createCellSpanLookup(columns),
-              terminalRow,
-              unitWidth: tableWidth / columns
-            }}
-          >
-            <TDefaultRenderer {...props} style={[props.style, { width: tableWidth }]} />
-          </TopicTableLayoutContext.Provider>
-        </View>
+        {table}
       </TopicHorizontalScroll>
     );
   };
 
-  return { table: TableRenderer, td: CellRenderer, th: CellRenderer };
+  const renderers = { table: TableRenderer, td: CellRenderer, th: CellRenderer };
+  if (tableLayout === 'scroll') return renderers;
+  const RowRenderer: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => {
+    const wrap = useContext(TopicTableLayoutContext)?.wrap;
+    return <TDefaultRenderer {...props} style={wrap ? [props.style, { flexWrap: 'wrap' }] : props.style} />;
+  };
+  return { ...renderers, tr: RowRenderer };
 }

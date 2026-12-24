@@ -6,6 +6,22 @@ import {
   inlineForumImageAttachmentSize,
   inlineForumImageDisplaySize
 } from './inlineMedia';
+import { forumBlockImageDisplaySize } from './imageDisplayDimensions';
+
+it('preserves rounded icon dimensions but ignores a cropped thumbnail', () => {
+  const size = (width: number, height: number, naturalWidth: number, naturalHeight: number) =>
+    forumBlockImageDisplaySize(
+      { width: String(width), height: String(height) },
+      { width: naturalWidth, height: naturalHeight },
+      360
+    );
+  expect(size(200, 113, 1920, 1080).width).toBe(200);
+  expect(size(120, 80, 241, 161).width).toBe(120);
+  expect(size(120, 80, 1200, 1600)).toEqual({ width: 360, height: 480 });
+  for (const invalid of [0, -1, Number.NaN, Infinity])
+    expect(size(120, 80, invalid, invalid)).toEqual({ width: 120, height: 80 });
+});
+
 const joy = {
   class: 'emoji',
   src: 'https://cdn.ldstatic.com/images/emoji/twemoji/joy.png?v=15',
@@ -30,7 +46,7 @@ describe('inline media layout', () => {
   it.each([
     ['small forum emoji', joy, 20, 20],
     ['xhj without dimensions', xhj, 48, 48],
-    ['known NodeSeek sticker', sticker, 64, 55],
+    ['known NodeSeek sticker', sticker, 100, 87],
     ['xhj placeholder', xhjSticker('001'), 48, 48],
     ['readable sticker', { ...sticker, width: '30', height: '26' }, 30, 26],
     ['oversized xhj', { ...xhj, title: 'xhj032', width: '120', height: '99' }, 64, 53],
@@ -52,14 +68,18 @@ describe('inline media layout', () => {
   });
 
   it('centers a Fabric image attachment in the text line', () => {
-    expect(inlineForumImageAlignmentStyle(joy, 1, 26)).toEqual({ transform: [{ translateY: 3 }] });
+    expect(inlineForumImageAlignmentStyle(joy, inlineForumImageDisplaySize(joy), 1, 26)).toEqual({
+      transform: [{ translateY: 3 }]
+    });
     const large = { class: 'sticker', src: 'https://cdn.example.com/sticker.png', width: '48', height: '48' };
-    expect(inlineForumImageAlignmentStyle(large, 1, 26)).toEqual({});
+    expect(inlineForumImageAlignmentStyle(large, inlineForumImageDisplaySize(large), 1, 26)).toEqual({});
   });
 
   it('gives inline text real horizontal attachment space without changing alignment', () => {
     expect(inlineForumImageAttachmentSize(joy)).toEqual({ height: 20, width: 24 });
-    expect(inlineForumImageAlignmentStyle(joy, 1, 26)).toEqual({ transform: [{ translateY: 3 }] });
+    expect(inlineForumImageAlignmentStyle(joy, inlineForumImageAttachmentSize(joy), 1, 26)).toEqual({
+      transform: [{ translateY: 3 }]
+    });
   });
 
   it('keeps ordinary flow images at natural size independent of reader font scale', () => {
@@ -102,6 +122,7 @@ describe('inline media layout', () => {
           width: '24',
           height: '24'
         },
+        { width: 24, height: 24 },
         1,
         26
       )
@@ -116,7 +137,7 @@ describe('inline media layout', () => {
   });
 
   it('uses NodeSeek sticker source dimensions as the fallback row size', () => {
-    expect(inlineForumImageDisplaySize(stickerRow)).toEqual({ width: 150, height: 130 });
+    expect(inlineForumImageDisplaySize(stickerRow)).toEqual({ width: 100, height: 87 });
     for (const [pack, id] of [
       ['emoji', '35'],
       ['duck', '01']

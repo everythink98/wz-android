@@ -25,19 +25,22 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
 import { ArrowLeft, Check, Download, Share2, X } from 'lucide-react-native';
 import { Image, type ImageRef } from 'expo-image';
-import RenderHTML, {
-  defaultHTMLElementModels,
-  TChildrenRenderer,
-  type CustomBlockRenderer,
-  type TNode
-} from 'react-native-render-html';
-
-import { FORUM_STICKER_TAG, INLINE_FORUM_IMAGE_TAG } from '@/domain/forum/forumContentMedia';
+import type { TNode } from 'react-native-render-html';
+import { MemoizedTopicContentBlock } from './TopicContentBlock';
+import { topicBodyRendererProps } from '../rendering/htmlStyles';
+import { TopicBodyEngine, TopicBodyConfig, useTopicBodyRenderers } from '../rendering/TopicBodyRenderer';
+import { FORUM_STICKER_TAG, INLINE_FORUM_IMAGE_TAG, isInlineForumImage } from '@/domain/forum/forumContentMedia';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type { TopicDetail } from '@/domain/forum/models';
 import { normalizeMediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
+import { forumBlockImageDisplaySize } from '@/platform/media/imageDisplayDimensions';
+import {
+  inlineExpressionNeedsDimensions,
+  inlineForumImageAlignmentStyle,
+  inlineForumImageDisplaySize
+} from '@/platform/media/inlineMedia';
 import {
   cachedCompatibleSvgArtifact,
   recoverCompatibleSvgArtifact,
@@ -48,42 +51,51 @@ import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestCont
 import { errorMessage } from '@/platform/network/errors';
 import { RequestTimeoutError } from '@/platform/network/request';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { buildHtmlRenderingStyles, HTML_ALLOWED_INLINE_STYLES, useForumHtmlFonts } from '@/ui/content/forumHtmlStyles';
+import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
-import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
-import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
-import { prepareTopicShareContent } from '../topicShareContent';
+import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
+import { ReaderStyleScope, useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { readerContentInset } from '@/ui/theme/layout';
+
+import {
+  forumImageRowAlignment,
+  useContentBoundarySpacing,
+  useContentImageSpacing
+} from '../rendering/TopicContentPresentation';
+import {
+  MAX_SHARE_IMAGE_HEIGHT,
+  MAX_SHARE_IMAGE_WIDTH,
+  prepareTopicShareContent,
+  type ShareImageSource
+} from '../topicShareContent';
 import { shareTopicImageFile } from '../shareTopicImageFile';
-import { createTopicShareSheetStyles, shareImageStyles, sharePaper, sharePaperInset } from '../shareStyles';
+import { createTopicShareSheetStyles, shareImageStyles, sharePaper } from '../shareStyles';
 import { TopicShareFooter, TopicShareHeader, TopicShareMeta, useShareAvatar } from './TopicSharePaper';
 
 type ShareImageOptions = {
+  sources: readonly ShareImageSource[];
+  fontScale: number;
+  lineHeight?: number;
+  loading: ShareImageLoading;
+};
+
+type ShareImageLoading = {
   decodeSize: { maxWidth: number; maxHeight: number };
   packOriginal: boolean;
   capture: TopicShareCaptureSession;
   mediaContext: ForumMediaRequestContext;
   nodeSeekUserAgent?: string;
-  onComplete: (index: number) => void;
-  onStart: (index: number) => void;
+  onDisplayChange: (index: number, displayed: boolean) => void;
   onError: (problem?: 'failed' | 'timeout') => void;
-  width: number;
 };
 
 const ShareImagesContext = createContext<{ limit: number; options: ShareImageOptions } | null>(null);
-const tableModels = {
-  table: defaultHTMLElementModels.table.extend({ getUADerivedStyleFromAttributes: () => ({}) }),
-  th: defaultHTMLElementModels.th.extend({ getUADerivedStyleFromAttributes: () => ({}) }),
-  td: defaultHTMLElementModels.td.extend({ getUADerivedStyleFromAttributes: () => ({}) })
-};
-
-const MAX_SHARE_IMAGE_HEIGHT = 10_000;
-const MAX_SHARE_IMAGE_WIDTH = 1440;
+const MAX_SHARE_PAPER_WIDTH = 480;
 const SHARE_IMAGE_BATCH_SIZE = 4;
 // Keep the original decode budget even if every image needs to stay decoded (192 MiB at four bytes per pixel).
 const MAX_SHARE_DECODE_PIXELS = 48 * 1024 * 1024;
 
-function shareImageDecodeSize(imageCount: number): ShareImageOptions['decodeSize'] {
+function shareImageDecodeSize(imageCount: number): ShareImageLoading['decodeSize'] {
   const pixelsPerImage = Math.max(1, Math.floor(MAX_SHARE_DECODE_PIXELS / Math.max(1, imageCount)));
   const maxWidth = Math.min(MAX_SHARE_IMAGE_WIDTH, Math.floor(Math.sqrt(pixelsPerImage)));
   return { maxWidth, maxHeight: Math.min(MAX_SHARE_IMAGE_HEIGHT, Math.floor(pixelsPerImage / maxWidth)) };
@@ -94,7 +106,7 @@ type ShareImageAsset = { image: ImageRef | ImageURISource; dimensions?: { width:
 async function decodeShareImage(
   source: ImageURISource & { uri: string },
   declaredSvg: boolean,
-  { decodeSize, packOriginal, onError }: Pick<ShareImageOptions, 'decodeSize' | 'packOriginal' | 'onError'>,
+  { decodeSize, packOriginal, onError }: ShareImageLoading,
   signal: AbortSignal
 ): Promise<ShareImageAsset> {
   const svgOptions = { signal, onTimeout: () => onError('timeout') };
@@ -147,15 +159,9 @@ async function decodeShareImage(
 
 function ShareImage({ tnode }: { tnode: TNode }) {
   const images = useContext(ShareImagesContext);
-  const index = Number(tnode.attributes['data-share-image-index']);
-  const eligible = images !== null && index < images.limit;
-  const [enabled, setEnabled] = useState(false);
-  // Redisplay can move the limit backwards. Keep each admitted image until this preview unmounts.
-  useEffect(() => {
-    if (eligible) setEnabled(true);
-  }, [eligible]);
   if (!images) return null;
-  return <ShareImageContent enabled={enabled} index={index} options={images.options} tnode={tnode} />;
+  const index = Number(tnode.attributes['data-share-image-index']);
+  return <ShareImageContent enabled={index < images.limit} index={index} options={images.options} tnode={tnode} />;
 }
 
 const ShareImageContent = memo(function ShareImageContent({
@@ -169,28 +175,28 @@ const ShareImageContent = memo(function ShareImageContent({
   options: ShareImageOptions;
   tnode: TNode;
 }) {
-  const { capture, decodeSize, packOriginal, mediaContext, nodeSeekUserAgent, onComplete, onError, onStart } = options;
+  const { loading } = options;
   const contentWidth = useForumContentWidth();
   const [asset, setAsset] = useState<ShareImageAsset | null>(null);
   const observed = useRef({ loaded: false, displayed: false });
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [containerWidth, setContainerWidth] = useState(0);
-  const uri = tnode.attributes.src;
-  const declaredSvg =
-    tnode.attributes['data-share-svg'] === 'true' || /\.svg(?:[?#]|$)/i.test(uri) || isLinuxDoPacketCover(uri);
+  const { uri, attributes, svg } = options.sources[index];
+  const declaredSvg = svg || /\.svg(?:[?#]|$)/i.test(uri) || isLinuxDoPacketCover(uri);
   const referrerPolicy = normalizeMediaReferrerPolicy(tnode.attributes.referrerpolicy);
   useEffect(() => {
-    if (!enabled || !mediaContext || !decodeSize) return;
+    const { capture, mediaContext, nodeSeekUserAgent } = loading;
+    if (!enabled) return;
     const controller = capture.beginImageLoad();
     if (!controller) return;
     let decoded: ImageRef | undefined;
     observed.current = { loaded: false, displayed: false };
     setAsset(null);
-    onStart(index);
+    loading.onDisplayChange(index, false);
     void decodeShareImage(
       { uri, ...imageSourceFromUrl(uri, { mediaContext, nodeSeekUserAgent, referrerPolicy }) },
       declaredSvg,
-      { decodeSize, packOriginal, onError },
+      loading,
       controller.signal
     )
       .then(
@@ -203,7 +209,7 @@ const ShareImageContent = memo(function ShareImageContent({
           setAsset(loaded);
         },
         (error) => {
-          if (!controller.signal.aborted) onError(error instanceof RequestTimeoutError ? 'timeout' : 'failed');
+          if (!controller.signal.aborted) loading.onError(error instanceof RequestTimeoutError ? 'timeout' : 'failed');
         }
       )
       .finally(() => capture.finishImageLoad(controller));
@@ -212,50 +218,53 @@ const ShareImageContent = memo(function ShareImageContent({
       capture.finishImageLoad(controller);
       decoded?.release();
     };
-  }, [
-    declaredSvg,
-    decodeSize,
-    enabled,
-    index,
-    capture,
-    packOriginal,
-    mediaContext,
-    nodeSeekUserAgent,
-    onError,
-    onStart,
-    referrerPolicy,
-    uri
-  ]);
-  const heightLimit = Math.min(Number(tnode.attributes['data-share-height']) || Infinity, MAX_SHARE_IMAGE_HEIGHT);
+  }, [declaredSvg, enabled, index, loading, referrerPolicy, uri]);
+  const { decodeSize, onDisplayChange, onError } = loading;
+  const spacing = useContentImageSpacing(tnode);
+  const inline = tnode.tagName === INLINE_FORUM_IMAGE_TAG;
+  const sticker = tnode.tagName === FORUM_STICKER_TAG;
   const aspect = size.width ? size.height / size.width : 0;
   const decodedToBudget =
     !asset?.dimensions &&
     ((decodeSize.maxWidth < MAX_SHARE_IMAGE_WIDTH && size.width >= decodeSize.maxWidth - 1) ||
       (decodeSize.maxHeight < MAX_SHARE_IMAGE_HEIGHT && size.height >= decodeSize.maxHeight - 1));
-  // A raster resized by the decoder still fills its allotted column using the original aspect ratio.
-  const layoutWidth = Number(tnode.attributes['data-share-width']) || (decodedToBudget ? 0 : size.width);
-  const width = Math.min(
-    containerWidth || contentWidth,
-    contentWidth,
-    layoutWidth || options.width,
-    aspect > 0 ? heightLimit / aspect : Infinity
-  );
-  const height = aspect > 0 ? Math.min(width * aspect, heightLimit) : 120;
-  const inline = tnode.tagName === INLINE_FORUM_IMAGE_TAG;
-  const sticker = tnode.tagName === FORUM_STICKER_TAG;
+  let displaySize: typeof size;
+  if (inline || sticker) {
+    let intrinsic: typeof size | undefined = size;
+    if (!sticker && isInlineForumImage(attributes)) {
+      if (!inlineExpressionNeedsDimensions(attributes)) intrinsic = undefined;
+    } else if (!sticker && decodedToBudget && aspect) {
+      intrinsic = { width: contentWidth, height: contentWidth * aspect };
+    }
+    displaySize = inlineForumImageDisplaySize(attributes, options.fontScale, contentWidth, intrinsic);
+    if (displaySize.height > MAX_SHARE_IMAGE_HEIGHT) {
+      displaySize = {
+        width: Math.max(1, (displaySize.width * MAX_SHARE_IMAGE_HEIGHT) / displaySize.height),
+        height: MAX_SHARE_IMAGE_HEIGHT
+      };
+    }
+  } else {
+    // A raster resized by the decoder still fills its allotted column using the original aspect ratio.
+    const width = Math.min(containerWidth || contentWidth, contentWidth);
+    const intrinsic = decodedToBudget ? { width, height: width * aspect } : size;
+    displaySize =
+      aspect > 0
+        ? forumBlockImageDisplaySize(attributes, intrinsic, width, MAX_SHARE_IMAGE_HEIGHT)
+        : { width: Math.min(width, Number(attributes.width) || width), height: 120 };
+  }
   const renderedImage = (
     <Image
       accessibilityLabel={tnode.attributes.alt || '正文图片'}
       source={asset?.image ?? null}
       cachePolicy={asset && !('release' in asset.image) ? 'none' : 'disk'}
-      style={{ width, height }}
+      style={displaySize}
       contentFit="contain"
       transition={0}
       autoplay={false}
       onLoadStart={() => {
         // A native relayout can redisplay the same decoded image without reporting its dimensions again.
         observed.current.displayed = false;
-        onStart(index);
+        onDisplayChange(index, false);
       }}
       onLoad={({ source }) => {
         if (!asset) return;
@@ -271,42 +280,38 @@ const ShareImageContent = memo(function ShareImageContent({
         }
         setSize(dimensions);
         observed.current.loaded = true;
-        if (observed.current.displayed) onComplete(index);
+        if (observed.current.displayed) onDisplayChange(index, true);
       }}
       onDisplay={() => {
         if (!asset) return;
         observed.current.displayed = true;
-        if (observed.current.loaded) onComplete(index);
+        if (observed.current.loaded) onDisplayChange(index, true);
       }}
       onError={() => onError()}
     />
   );
-  if (inline) return renderedImage;
+  if (inline) {
+    return (
+      <View
+        style={[
+          shareImageStyles.inline,
+          inlineForumImageAlignmentStyle(attributes, displaySize, options.fontScale, options.lineHeight)
+        ]}
+      >
+        {renderedImage}
+      </View>
+    );
+  }
+  if (sticker) return <View style={shareImageStyles.sticker}>{renderedImage}</View>;
   return (
     <View
-      style={sticker ? shareImageStyles.sticker : shareImageStyles.block}
+      style={[shareImageStyles.block, { alignItems: forumImageRowAlignment(tnode) }, spacing]}
       onLayout={({ nativeEvent }) => setContainerWidth(nativeEvent.layout.width)}
     >
       {renderedImage}
     </View>
   );
 });
-
-const ShareTableCell: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => {
-  const [width, setWidth] = useState(0);
-  return (
-    <TDefaultRenderer {...props}>
-      <View testID="topic-share-cell-content" onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
-        <ForumContentWidthBoundary width={width}>
-          <TChildrenRenderer tchildren={props.tnode.children} />
-        </ForumContentWidthBoundary>
-      </View>
-    </TDefaultRenderer>
-  );
-};
-
-const defaultTextProps = { selectable: false, textBreakStrategy: 'balanced' } as const;
-const renderersProps = { a: { onPress: () => undefined } };
 
 /** Admission and cancellation belong to one export; preview readiness remains an independent native observation. */
 class TopicShareCaptureSession {
@@ -349,6 +354,7 @@ class TopicShareCaptureSession {
   }
   observeReady(ready: boolean) {
     this.ready = ready;
+    if (!ready) this.invalidateCapture();
   }
   invalidateCapture() {
     this.run?.abort();
@@ -398,9 +404,17 @@ export function TopicShareSheet(props: TopicShareSheetProps) {
 }
 
 type TopicSharePreviewProps = TopicShareSheetProps & { showQrCode: boolean };
+type ShareDocument = ReturnType<typeof prepareTopicShareContent> | { rows: null; images: []; error: string };
 
 export function TopicSharePreview(props: TopicSharePreviewProps) {
   const { theme } = useReaderThemeStyles(createTopicShareSheetStyles);
+  const document = useMemo<ShareDocument>(() => {
+    try {
+      return prepareTopicShareContent(props.topic);
+    } catch (error) {
+      return { rows: null, images: [], error: errorMessage(error) };
+    }
+  }, [props.topic]);
   const [operation, setOperation] = useState<'share' | 'save' | null>(null);
   const [capture, setCapture] = useState(() => new TopicShareCaptureSession(0, setOperation));
   useLayoutEffect(() => {
@@ -426,6 +440,7 @@ export function TopicSharePreview(props: TopicSharePreviewProps) {
         <TopicShareAttempt
           key={capture.attempt}
           {...props}
+          document={document}
           onClose={close}
           onBack={props.onBack && back}
           capture={capture}
@@ -440,6 +455,7 @@ export function TopicSharePreview(props: TopicSharePreviewProps) {
 // Layout, avatar display and decoded images all belong to this mounted preview.
 function TopicShareAttempt({
   capture,
+  document,
   operation,
   retry,
   topic,
@@ -450,6 +466,7 @@ function TopicShareAttempt({
   showQrCode
 }: TopicSharePreviewProps & {
   capture: TopicShareCaptureSession;
+  document: ShareDocument;
   operation: 'share' | 'save' | null;
   retry: () => void;
 }) {
@@ -457,10 +474,10 @@ function TopicShareAttempt({
   const { width: windowWidth, fontScale: systemFontScale } = useWindowDimensions();
   const { fontFamily, fontScale, lineHeight } = settings;
   const avatar = useShareAvatar(topic);
-  const forumHtmlFonts = useForumHtmlFonts(fontFamily);
-  const width = Math.min(windowWidth - 32, 480);
-  const contentWidth = width - 2 * sharePaperInset;
-  const { htmlBaseStyle, htmlClassesStyles, htmlIgnoredStyles, htmlTagsStyles } = useMemo(
+
+  const width = Math.min(windowWidth, MAX_SHARE_PAPER_WIDTH);
+  const contentWidth = width - 2 * readerContentInset;
+  const htmlStyles = useMemo(
     () =>
       buildHtmlRenderingStyles({
         settings: { fontFamily, fontScale, lineHeight },
@@ -469,153 +486,106 @@ function TopicShareAttempt({
       }),
     [fontFamily, fontScale, lineHeight, topic.source]
   );
-  const tagsStyles = useMemo(
-    () => ({
-      ...htmlTagsStyles,
-      p: { ...htmlTagsStyles.p, marginBottom: 12 },
-      a: { ...htmlTagsStyles.a, color: sharePaper.accent },
-      blockquote: { ...htmlTagsStyles.blockquote, borderLeftColor: sharePaper.primary, color: sharePaper.muted },
-      pre: { ...htmlTagsStyles.pre, fontFamily: 'monospace', whiteSpace: 'pre' as const },
-      table: {
-        ...htmlTagsStyles.table,
-        borderLeftWidth: 1,
-        borderTopWidth: 1,
-        borderColor: sharePaper.line,
-        marginBottom: 12
-      },
-      td: { ...htmlTagsStyles.td, flex: 1, flexShrink: 1, minWidth: 0 },
-      th: { ...htmlTagsStyles.th, flex: 1, flexShrink: 1, minWidth: 0 }
-    }),
-    [htmlTagsStyles]
+  const { htmlBaseStyle } = htmlStyles;
+  const renderersProps = useMemo(
+    () => topicBodyRendererProps({ fontFamily, fontScale, lineHeight }, sharePaper.ink, () => undefined),
+    [fontFamily, fontScale, lineHeight]
   );
-  const models = useMemo(
-    () => ({ ...createHtmlCustomElementModels(settings.lineHeight), ...tableModels }),
-    [settings.lineHeight]
-  );
-  const renderers = useMemo(
+  const staticRenderers = useMemo(
     () => ({
       ...createForumStickerRenderers({
         fontScale: settings.fontScale,
         mediaContext,
-        nodeSeekMediaUserAgent: nodeSeekUserAgent
+        nodeSeekMediaUserAgent: nodeSeekUserAgent,
+        useContentBoundarySpacing
       }),
-      td: ShareTableCell,
-      th: ShareTableCell,
       img: ShareImage,
       [INLINE_FORUM_IMAGE_TAG]: ShareImage,
       [FORUM_STICKER_TAG]: ShareImage
     }),
     [mediaContext, nodeSeekUserAgent, settings.fontScale]
   );
+  const renderers = useTopicBodyRenderers(staticRenderers, sharePaper, htmlBaseStyle.fontSize, 'fit');
   const stackActions = windowWidth < 360 || settings.uiFontScale * systemFontScale > 1.3;
   const compactAuthor = windowWidth < 360 || fontScale * systemFontScale > 1.3;
   const scrollRef = useRef<ScrollViewInstance>(null);
   const [saved, setSaved] = useState(false);
   const [topBarHeight, setTopBarHeight] = useState(0);
-  const [completed, setCompleted] = useState<ReadonlySet<number>>(() => new Set());
+  const [{ completed, limit }, setBatch] = useState(() => ({
+    completed: new Set<number>(),
+    limit: SHARE_IMAGE_BATCH_SIZE
+  }));
   const [height, setHeight] = useState(0);
-  const [imageProblem, setImageProblem] = useState<'failed' | 'timeout' | null>(null);
+  const [imageError, setImageError] = useState('');
   const [shareError, setShareError] = useState('');
-  const document = useMemo(() => {
-    try {
-      return { kind: 'ready' as const, ...prepareTopicShareContent(topic) };
-    } catch (error) {
-      return { kind: 'error' as const, message: errorMessage(error) };
-    }
-  }, [topic]);
-  const imageCount = document.kind === 'ready' ? document.imageCount : 0;
-  const decodeSize = useMemo(() => shareImageDecodeSize(imageCount), [imageCount]);
-  const source = useMemo(() => ({ html: document.kind === 'ready' ? document.html : '' }), [document]);
-  const onImageComplete = useCallback(
-    (index: number) => {
-      if (!capture.active) return;
-      setCompleted((current) => (current.has(index) ? current : new Set(current).add(index)));
-    },
-    [capture]
-  );
-  const onImageStart = useCallback(
-    (index: number) => {
-      if (!capture.active) return;
-      capture.invalidateCapture();
-      setCompleted((current) => {
-        if (!current.has(index)) return current;
-        const next = new Set(current);
-        next.delete(index);
-        return next;
-      });
-    },
-    [capture]
-  );
+  const sources = document.images;
+  const imageCount = sources.length;
   const onImageError = useCallback(
     (problem: 'failed' | 'timeout' = 'failed') => {
-      if (capture.stopPreview()) setImageProblem(problem);
+      if (capture.stopPreview()) {
+        setImageError(problem === 'timeout' ? '图片加载超时，请重试。' : '有图片未能加载，请重试。');
+      }
     },
     [capture]
   );
-  const imageOptions = useMemo(
+  // A font or line-height change reflows decoded images without starting a new load.
+  const loading = useMemo<ShareImageLoading>(
     () => ({
-      decodeSize,
+      decodeSize: shareImageDecodeSize(imageCount),
       // For one batch, comparing a second decode can cost more memory than it saves.
       packOriginal: imageCount > SHARE_IMAGE_BATCH_SIZE,
       capture,
       mediaContext,
       nodeSeekUserAgent,
-      onComplete: onImageComplete,
-      onStart: onImageStart,
-      onError: onImageError,
-      width: contentWidth
+      onDisplayChange(index, displayed) {
+        if (!capture.active) return;
+        if (!displayed) capture.invalidateCapture();
+        setBatch((current) => {
+          if (current.completed.has(index) === displayed) return current;
+          const next = new Set(current.completed);
+          if (displayed) next.add(index);
+          else next.delete(index);
+          // A redisplay suspends capture without revoking an earlier admission.
+          const nextLimit = Math.min(imageCount, next.size + SHARE_IMAGE_BATCH_SIZE);
+          return { completed: next, limit: Math.max(current.limit, nextLimit) };
+        });
+      },
+      onError: onImageError
     }),
-    [
-      capture,
-      contentWidth,
-      decodeSize,
-      imageCount,
-      mediaContext,
-      nodeSeekUserAgent,
-      onImageComplete,
-      onImageError,
-      onImageStart
-    ]
+    [capture, imageCount, mediaContext, nodeSeekUserAgent, onImageError]
   );
-  const images = useMemo(
-    () => ({ limit: completed.size + SHARE_IMAGE_BATCH_SIZE, options: imageOptions }),
-    [completed.size, imageOptions]
+  const imageOptions = useMemo(
+    () => ({ sources, fontScale, lineHeight: htmlBaseStyle.lineHeight, loading }),
+    [sources, fontScale, htmlBaseStyle.lineHeight, loading]
   );
+  const images = useMemo(() => ({ limit, options: imageOptions }), [limit, imageOptions]);
   const imagesReady = completed.size === imageCount && avatar.ready;
   useEffect(() => {
-    if (document.kind === 'error' || imagesReady || imageProblem) return;
+    if (!document.rows || imagesReady || imageError) return;
     const timeout = setTimeout(() => onImageError('timeout'), 30_000);
     return () => clearTimeout(timeout);
-  }, [completed.size, document.kind, imagesReady, imageProblem, onImageError]);
+  }, [completed.size, document.rows, imagesReady, imageError, onImageError]);
 
-  const imageError =
-    imageProblem === 'failed' ? '有图片未能加载，请重试。' : imageProblem === 'timeout' ? '图片加载超时，请重试。' : '';
-  const error = document.kind === 'error' ? document.message : imageError;
+  const error = document.rows ? imageError : document.error;
   const ready = !error && height > 0 && imagesReady;
-  useLayoutEffect(() => {
-    capture.observeReady(ready);
-    if (!ready) capture.invalidateCapture();
-  }, [capture, ready]);
+  useLayoutEffect(() => capture.observeReady(ready), [capture, ready]);
   const exportImage = async (action: 'share' | 'save') => {
     const run = capture.claim(action);
     if (!run) return;
     setShareError('');
-    let uri: string | undefined;
-    let release: (() => void) | undefined;
+    let captured: Awaited<ReturnType<typeof captureLongTopicImage>> | undefined;
     try {
       // Wait for the layout after the final decoded image before reading native pixels.
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       if (!capture.canCapture(run)) return;
-      const captured = await captureLongTopicImage(scrollRef.current, run.signal);
-      uri = captured.uri;
-      release = captured.release;
+      captured = await captureLongTopicImage(scrollRef.current, run.signal);
       if (!capture.owns(run)) return;
-      if (action === 'share') await shareTopicImageFile(uri, topic.title, () => capture.owns(run));
+      if (action === 'share') await shareTopicImageFile(captured.uri, topic.title, () => capture.owns(run));
       else {
         // Load the gallery module only when the user chooses to save.
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const imageSave: typeof import('@/platform/media/imageSave') = require('@/platform/media/imageSave');
-        await imageSave.saveLocalImageFileToLibrary(uri, () => {
+        await imageSave.saveLocalImageFileToLibrary(captured.uri, () => {
           if (!capture.owns(run)) throw new Error('图片保存已取消');
         });
         if (capture.owns(run)) {
@@ -626,7 +596,7 @@ function TopicShareAttempt({
     } catch (cause) {
       if (capture.owns(run)) setShareError(`${action === 'share' ? '分享' : '保存'}失败：${errorMessage(cause)}`);
     } finally {
-      release?.();
+      captured?.release();
       capture.finish(run);
     }
   };
@@ -659,7 +629,7 @@ function TopicShareAttempt({
       <NavigationBackdropTarget active testID="share-glass-content" topInset={topBarHeight}>
         {/* Cache just the viewport while the progress indicator animates. Export draws the full content separately. */}
         <View style={styles.preview} renderToHardwareTextureAndroid={operation !== null}>
-          {document.kind === 'ready' ? (
+          {document.rows ? (
             <ScrollView
               overScrollMode="never"
               ref={scrollRef}
@@ -675,21 +645,21 @@ function TopicShareAttempt({
                 <View style={styles.card}>
                   <TopicShareHeader topic={topic} photo={avatar.photo} compact={compactAuthor} />
                   <ShareImagesContext.Provider value={images}>
-                    <RenderHTML
-                      {...forumHtmlFonts}
-                      contentWidth={contentWidth}
-                      source={source}
-                      baseStyle={htmlBaseStyle}
-                      emSize={typeof htmlBaseStyle.fontSize === 'number' ? htmlBaseStyle.fontSize : 16}
-                      tagsStyles={tagsStyles}
-                      classesStyles={htmlClassesStyles}
-                      allowedStyles={HTML_ALLOWED_INLINE_STYLES}
-                      ignoredStyles={htmlIgnoredStyles}
-                      customHTMLElementModels={models}
-                      renderers={renderers}
-                      defaultTextProps={defaultTextProps}
-                      renderersProps={renderersProps}
-                    />
+                    <ReaderStyleScope value={{ settings, theme: sharePaper }}>
+                      <TopicBodyEngine settings={settings} styles={htmlStyles}>
+                        <TopicBodyConfig renderers={renderers} renderersProps={renderersProps}>
+                          {document.rows.map((row) => (
+                            <MemoizedTopicContentBlock
+                              key={row.keySuffix}
+                              row={row}
+                              contentWidth={contentWidth}
+                              presentation="paper"
+                              selectable={false}
+                            />
+                          ))}
+                        </TopicBodyConfig>
+                      </TopicBodyEngine>
+                    </ReaderStyleScope>
                   </ShareImagesContext.Provider>
                   <TopicShareMeta topic={topic} />
                 </View>

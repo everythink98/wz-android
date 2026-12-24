@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.util.Base64
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
@@ -31,6 +32,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.module.model.ReactModuleInfo
 import com.facebook.react.module.model.ReactModuleInfoProvider
+import com.facebook.react.uimanager.UIManagerHelper
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -663,7 +665,7 @@ private object SvgDocumentFetcherRuntime {
     fun rejectFetch(error: IOException) {
       mainHandler.post {
         if (!job.complete()) return@post
-        if (error.isImageNetworkTimeout()) promise.reject("svg_fetch_timeout", "SVG 读取超时。", error)
+        if (error.isNetworkTimeout()) promise.reject("svg_fetch_timeout", "SVG 读取超时。", error)
         else promise.reject("svg_fetch_failed", "SVG 读取失败。", error)
       }
     }
@@ -1098,6 +1100,39 @@ internal fun enqueueSvgPosterForTest(
   timeoutMs: Long = TOTAL_RENDER_TIMEOUT_MS
 ) = svgPosterRenderer.enqueue(context.applicationContext, svgBase64, cacheKey, timeoutMs, promise)
 
+internal fun awaitSvgFrame(view: WebView, tag: Int, lifetime: Job, promise: Promise) {
+  val handler = Handler(Looper.getMainLooper())
+  val pending = Job(lifetime)
+  val timeout = Runnable { pending.cancel() }
+  val listener = object : View.OnAttachStateChangeListener {
+    override fun onViewAttachedToWindow(v: View) = Unit
+    override fun onViewDetachedFromWindow(v: View) = pending.cancel()
+  }
+  view.addOnAttachStateChangeListener(listener)
+  handler.postDelayed(timeout, VISUAL_STATE_CALLBACK_TIMEOUT_MS)
+  pending.invokeOnCompletion { cause ->
+    val finish = Runnable {
+      handler.removeCallbacks(timeout)
+      view.removeOnAttachStateChangeListener(listener)
+      promise.resolve(cause == null && lifetime.isActive && view.isAttachedToWindow)
+    }
+    if (Looper.myLooper() == handler.looper) finish.run() else handler.post(finish)
+  }
+  if (!pending.isActive) return
+  try {
+    view.settings.offscreenPreRaster = true
+    // Chromium may deliver this after detach. The completed job no longer
+    // holds the listener, promise or WebView.
+    view.postVisualStateCallback(tag.toLong(), object : WebView.VisualStateCallback() {
+      override fun onComplete(requestId: Long) {
+        if (requestId == tag.toLong()) pending.complete() else pending.cancel()
+      }
+    })
+  } catch (_: RuntimeException) {
+    pending.cancel()
+  }
+}
+
 class SvgRendererModule internal constructor(
   private val reactContext: ReactApplicationContext,
   private val calls: Call.Factory = NetworkProxyRuntime.imageCallFactory,
@@ -1107,6 +1142,24 @@ class SvgRendererModule internal constructor(
   private val requests = ConcurrentHashMap<String, CompletableJob>()
 
   override fun getName(): String = "SvgRendererModule"
+
+  // The DOM load message can precede Chromium's first composited frame. The
+  // message target is the React Native WebView wrapper, never a document URL.
+  @ReactMethod
+  fun waitForAnimationFrame(target: Double, promise: Promise) {
+    reactContext.runOnUiQueueThread {
+      val tag = target.toInt()
+      val view = runCatching {
+        val wrapper = UIManagerHelper.getUIManagerForReactTag(reactContext, tag)?.resolveView(tag) as? ViewGroup
+        wrapper?.getChildAt(0) as? WebView
+      }.getOrNull()
+      if (view == null || !view.isAttachedToWindow || !lifetime.isActive) {
+        promise.resolve(false)
+        return@runOnUiQueueThread
+      }
+      awaitSvgFrame(view, tag, lifetime, promise)
+    }
+  }
 
   override fun invalidate() {
     lifetime.cancel()

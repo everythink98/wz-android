@@ -4,7 +4,6 @@ import android.content.Context
 import com.facebook.react.modules.network.NetworkingModule
 import com.facebook.react.modules.network.OkHttpClientProvider
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
 import java.util.concurrent.ConcurrentHashMap
@@ -20,13 +19,6 @@ import okhttp3.Request
 import okhttp3.Response
 import okio.ForwardingTimeout
 import okio.Timeout
-
-private const val BLOCKED_PROXY_PORT = 9
-
-// OkHttp 4 reports a call deadline as InterruptedIOException("timeout"). Other
-// interruptions include rejected executors and intentional account rechecks.
-internal fun Throwable.isImageNetworkTimeout(): Boolean =
-  this is java.net.SocketTimeoutException || this is java.io.InterruptedIOException && message == "timeout"
 
 internal data class ForumReadChannelRecovery(
   val rotated: Boolean,
@@ -99,18 +91,8 @@ object NetworkProxyRuntime {
   private val lock = Any()
   private val rotationLock = Any()
   private val selector = NetworkProxySelector()
-  private val blockedProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", BLOCKED_PROXY_PORT))
-  private sealed interface RouteOverride {
-    data object Blocked : RouteOverride
-    data object NoAppOverride : RouteOverride
-    class LocalRelay(val proxy: Proxy) : RouteOverride
-  }
-  @Volatile private var routeOverride: RouteOverride = RouteOverride.Blocked
-  private val localProxy: Proxy? get() = when (val current = routeOverride) {
-    RouteOverride.Blocked -> blockedProxy
-    RouteOverride.NoAppOverride -> null
-    is RouteOverride.LocalRelay -> current.proxy
-  }
+  @Volatile internal var routeConnections: RouteConnections = RouteConnections.Blocked()
+    private set
   private val cronetLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
     Thread(runnable, "WzMediaCronetLifecycle").apply { isDaemon = true }
   }.apply { removeOnCancelPolicy = true }
@@ -295,6 +277,7 @@ object NetworkProxyRuntime {
       }
       installAdmission = InstallAdmission.CLOSED
     }
+    com.reactnativecommunity.webview.RNCWebView.setResourceHandlerFactory(LinuxDoVerificationRequests::create)
     installNetworkImageLoaders(appContext, frescoCallFactory, imageCallFactory)
     DiagnosticJournal.recordStartupPhase("network-ready")
     previous.finishRetirement()
@@ -306,12 +289,14 @@ object NetworkProxyRuntime {
     )
   }
 
-  fun setLocalProxyPort(port: Int?) = synchronized(rotationLock) {
-    val next = port?.let { Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", it)) }
+  internal fun setLocalProxyPort(port: Int?, ech: EchTransport? = null) = synchronized(rotationLock) {
+    val next = port?.let { RouteConnections.LocalRelay(it, ech) } ?: RouteConnections.NoAppOverride()
+    val previous = routeConnections
     val retired = synchronized(lock) {
-      routeOverride = next?.let { RouteOverride.LocalRelay(it) } ?: RouteOverride.NoAppOverride
+      routeConnections = next
       allGenerationsLocked().mapNotNull { generation -> generation.resetCronetMediaTransport() }
     }
+    previous.retire()
     retired.forEach { transport -> transport.retire() }
     Log.i(NETWORK_PROXY_LOG_TAG, if (port == null) "disabled app proxy" else "enabled app proxy")
   }
@@ -319,16 +304,18 @@ object NetworkProxyRuntime {
   fun blockNetworkRequests() = synchronized(rotationLock) {
     val generations: List<ReadNetworkRuntimeGeneration>
     val retired: List<CronetMediaTransportHandle>
+    val previous = routeConnections
     synchronized(lock) {
-      routeOverride = RouteOverride.Blocked
+      routeConnections = RouteConnections.Blocked()
       generations = allGenerationsLocked()
       retired = generations.mapNotNull { generation -> generation.resetCronetMediaTransport() }
     }
     retired.forEach { transport -> transport.retire() }
     val calls = synchronized(lock) { imageCalls.keys.toList() }
     calls.forEach(Call::cancel)
+    generations.forEach { it.dispatcher.cancelAll() }
+    previous.retire()
     generations.forEach { generation ->
-      generation.dispatcher.cancelAll()
       generation.forumConnectionPool.evictAll()
       generation.mediaConnectionPool.evictAll()
     }
@@ -362,6 +349,7 @@ object NetworkProxyRuntime {
     request: Request,
     outerCall: Call
   ): Response? {
+    if (currentEchTransport() != null) return null
     val context = applicationContext ?: throw IllegalStateException("网络运行时尚未安装")
     return cronetMediaTransport(runtimeGeneration) { revision, proxy ->
       createCronetMediaTransport(context, revision, proxy, cronetLifecycleExecutor)
@@ -377,7 +365,7 @@ object NetworkProxyRuntime {
     create: (Long, Proxy?) -> CronetMediaTransportHandle
   ): CronetMediaTransportHandle {
     val generation = generation(runtimeGeneration) ?: throw IllegalStateException("媒体网络 generation 已退休")
-    return generation.currentCronetMediaTransport { revision -> create(revision, localProxy) }
+    return generation.currentCronetMediaTransport { revision -> create(revision, routeConnections.proxy) }
   }
 
   internal fun imageClientForTests(): OkHttpClient = currentGeneration.imageClient
@@ -623,8 +611,15 @@ object NetworkProxyRuntime {
   internal fun readNetworkDiagnosticEvents(): List<ReadNetworkDiagnosticEvent> =
     ReadNetworkDiagnostics.snapshot()
 
-  fun currentLocalProxy(): Proxy? = localProxy
+  fun currentLocalProxy(): Proxy? = routeConnections.proxy
 
-  fun currentLocalProxyPort(): Int? =
-    (localProxy?.address() as? InetSocketAddress)?.port
+  internal fun encryptedTransport(dns: DohResolver): EchTransport = try {
+    EchTransport(dns, requireNotNull(baseClientTemplate.x509TrustManager))
+  } catch (error: LinkageError) {
+    throw IOException("当前设备无法加载 ECH 组件", error)
+  }
+
+  internal fun currentEchTransport(): EchTransport? = routeConnections.ech
+
+  fun currentLocalProxyPort(): Int? = routeConnections.port
 }

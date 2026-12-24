@@ -4,6 +4,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { useEffect, useRef, useState } from 'react';
 import { Button, PixelRatio, ScrollView, Text, View, type ScrollViewInstance } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { TopicShareSheet } from '@/features/topic/components/TopicShareSheet';
 import { captureLongTopicImage } from '@/platform/media/topicShareCapture';
@@ -16,6 +17,15 @@ const receiptUri = FileSystem.cacheDirectory ? `${FileSystem.cacheDirectory}topi
 const body = '完整正文\n'.repeat(400);
 const detailPng =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABaAAAACgCAIAAAB1+lw4AAAJqUlEQVR4nO3PsQkAMQADsey/dH6BXP8GgatDjc8957nIl+d5nud5nud5nud5/m++8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53merzxzgOd5nud5nud5nud5vvLMAZ7neZ7neZ7neZ7n+cozB3ie53me53me53me5yvPHOB5nud5nud5nud5nq88c4DneZ7neZ7neZ7neb7yzAGe53me53me53me5/nKMwd4nud5nud5nud5nucrzxzgeZ7neZ7neZ7neZ6vPHOA53me53me53me53m+8swBnud5nud5nud5nuf5yjMHeJ7neZ7neZ7neZ7nK88c4Hme53me53me53me/wBFFbCBAETWaAAAAABJRU5ErkJggg==';
+const preparedContent = prepareSanitizedForumContent(
+  `<h2>正文标题</h2><p style="text-align:right;color:#bb2222"><span class="bbcode-s">右对齐删除线</span></p><p style="text-align:right"><img src="${bluePng}" width="48" height="48" alt="右对齐方块"></p><img src="${bluePng}" data-original="${detailPng}" alt="高清条纹"><p>正文结尾</p>`,
+  {
+    baseUrl: 'https://www.v2ex.com/t/share-detail-proof',
+    role: 'opening',
+    source: 'v2ex',
+    topicId: 'share-detail-proof'
+  }
+);
 const settings = createEmptyReaderData().settings;
 const styleContext = { settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) };
 
@@ -99,7 +109,8 @@ function TopicShareCaptureProof() {
             author: '阅坛',
             createdAt: '2026-10-16T00:00:00Z',
             url: 'https://www.v2ex.com/t/share-detail-proof',
-            contentHtml: `<h2>正文标题</h2><p style="text-align:right;color:#bb2222"><span class="bbcode-s">右对齐删除线</span></p><img src="${bluePng}" data-original="${detailPng}" alt="高清条纹"><p>正文结尾</p>`,
+            preparedContent,
+            contentHtml: preparedContent.contentHtml,
             replies: []
           }}
           mediaContext={{ contentSource: 'v2ex', readLane: 'public' as const, sessionIdentity: 'public:share-proof' }}

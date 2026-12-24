@@ -5,6 +5,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.ScrollView;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentActivity;
@@ -120,6 +122,43 @@ public class RetainedFeedStackTest {
       assertEquals(1, fixture.stack.getScreenCount());
       assertSame(original, home.requireView());
       assertSame(fixture.tabs, fixture.stack.getTopScreen());
+    }
+  }
+
+  @Test public void onlyConfirmedBackReplacesThePlayingSvgWithItsPoster() {
+    try (ActivityController<FragmentActivity> controller = activity()) {
+      Fixture fixture = new Fixture(controller.get(), true);
+      fixture.push("Topic-first");
+      Screen topic = fixture.stack.getTopScreen();
+      FrameLayout row = new FrameLayout(fixture.context);
+      ImageView poster = new ImageView(fixture.context);
+      poster.setTag(com.facebook.react.R.id.view_tag_native_id, "topic-svg-poster");
+      poster.setAlpha(0f);
+      FrameLayout overlay = new FrameLayout(fixture.context);
+      overlay.setTag(com.facebook.react.R.id.view_tag_native_id, "topic-svg-overlay");
+      ImageView unrelated = new ImageView(fixture.context);
+      unrelated.setAlpha(0f);
+      row.addView(poster);
+      row.addView(overlay);
+      row.addView(unrelated);
+      topic.addView(row);
+      fixture.settle();
+
+      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-other");
+      assertSame(topic, fixture.stack.getTopScreen());
+      assertEquals(View.VISIBLE, overlay.getVisibility());
+      assertEquals(0f, poster.getAlpha(), 0f);
+
+      fixture.stack.startRetainedFeedReturn(topic, "MainTabs-root");
+      assertSame(fixture.tabs, fixture.stack.getTopScreen());
+      assertEquals(View.INVISIBLE, overlay.getVisibility());
+      assertEquals(View.VISIBLE, poster.getVisibility());
+      assertEquals(1f, poster.getAlpha(), 0f);
+      assertEquals(View.VISIBLE, unrelated.getVisibility());
+      assertEquals(0f, unrelated.getAlpha(), 0f);
+      fixture.stack.removeScreenAt(1);
+      fixture.stack.performUpdates();
+      fixture.settle();
     }
   }
 

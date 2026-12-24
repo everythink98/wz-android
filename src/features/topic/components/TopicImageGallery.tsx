@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { Text, View } from 'react-native';
 import { Carousel, type CarouselRef } from 'react-native-reanimated-carousel';
+import { scheduleOnRN } from 'react-native-worklets';
 import { RenderHTMLSource } from 'react-native-render-html';
 import { ChevronLeft, ChevronRight } from 'lucide-react-native';
 import type { CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
@@ -9,6 +10,7 @@ import { IconButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { TopicContentPresentationProvider } from '../rendering/TopicContentPresentation';
 import { useTopicImageGallery, useTopicSplitDisclosureScopeKey } from '../rendering/TopicSplitDisclosure';
+import { useTopicBodyMediaScroll, useTopicHorizontalMediaDrag } from '../media/TopicBodyMediaCoordinator';
 import { useTopicSelectionCancel } from '../selection/TopicSelectionSurface';
 import { createTopicImageGalleryStyles } from '../postStyles';
 
@@ -33,13 +35,16 @@ export function TopicImageGallery({
   const sources = useMemo(() => row.slides.map((html) => ({ html })), [row.slides]);
   const carousel = useRef<CarouselRef>(null);
   const cancelSelection = useTopicSelectionCancel();
+  const galleryKey = `${scopeKey}\u0000${row.semanticId}\u0000${row.slides.length}`;
+  const { begin, end } = useTopicHorizontalMediaDrag(galleryKey, row.slides.length > 1);
+  const observeScroll = useTopicBodyMediaScroll();
   const showDots = row.slides.length > 1 && row.slides.length <= MAX_GALLERY_DOTS;
 
   return (
     <View style={styles.gallery} testID="topic-image-gallery">
       <View style={[styles.viewport, { height, width: contentWidth }]}>
         <Carousel
-          key={`${scopeKey}\u0000${row.semanticId}\u0000${row.slides.length}`}
+          key={galleryKey}
           defaultIndex={current}
           ref={carousel}
           data={sources}
@@ -51,9 +56,23 @@ export function TopicImageGallery({
           style={{ height, width: contentWidth }}
           testID="topic-image-gallery-carousel"
           onConfigurePanGesture={(gesture) => {
-            gesture.activeOffsetX([-10, 10]).failOffsetY([-10, 10]).maxPointers(1);
+            gesture
+              .activeOffsetX([-10, 10])
+              .failOffsetY([-10, 10])
+              .maxPointers(1)
+              .onStart(() => {
+                'worklet';
+                scheduleOnRN(begin);
+              })
+              .onEnd(() => {
+                'worklet';
+                scheduleOnRN(end);
+              });
           }}
-          onScrollStart={cancelSelection ?? undefined}
+          onScrollStart={() => {
+            cancelSelection?.();
+            observeScroll();
+          }}
           onSnapToItem={(slide) => {
             if (carousel.current?.getCurrentIndex() === slide) select(slide);
           }}

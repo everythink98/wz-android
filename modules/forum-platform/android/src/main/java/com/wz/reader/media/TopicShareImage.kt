@@ -109,7 +109,7 @@ internal class ShareRaster private constructor(private val original: Original) :
       val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
       try {
         if (bitmap.colorSpace != decoded.colorSpace || !bitmap.sameAs(decoded)) return null
-        return Original(bytes, reference.intrinsicWidth, reference.intrinsicHeight, Paint(reference.paint)).newDrawable()
+        return Original(bytes, bitmap.width, bitmap.height, Paint(reference.paint)).newDrawable()
       } finally {
         decoded.recycle()
       }

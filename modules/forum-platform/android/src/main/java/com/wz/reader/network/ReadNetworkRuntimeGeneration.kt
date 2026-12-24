@@ -2,15 +2,19 @@ package com.wz.reader
 
 import expo.modules.video.ReadNetworkVideoClientRegistry
 import java.io.IOException
+import java.net.InetAddress
 import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.URI
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import android.util.Log
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,9 +40,32 @@ internal fun hasOutstandingReadRuntimeWork(
 ): Boolean = queued > 0 || running > 0 || leases > 0 || cronetActive > 0
 
 internal class ReadNetworkGenerationProxySelector(
-  private val delegate: ProxySelector
-) : ProxySelector() {
-  override fun select(uri: URI?): MutableList<Proxy> = delegate.select(uri)
+  private val delegate: ProxySelector,
+  private val systemDns: Dns
+) : ProxySelector(), Dns {
+  // OkHttp needs the full address list to recover from a failed TLS connection. WebView and
+  // other clients without a Dns hook continue through the relay using the same resolver.
+  override fun select(uri: URI?): MutableList<Proxy> {
+    val host = uri?.host
+    // A literal proxy IP skips Dns.lookup. CONNECT also precedes the network interceptors.
+    DohCallScope.checkProxy(host, uri?.port ?: -1)
+    val direct = host != null && uri.scheme == "https" &&
+      NetworkProxyRuntime.currentEchTransport() != null && !isLocalDevHost(host) &&
+      runCatching { normalizePublicTargetHost(host) }.isSuccess
+    val proxies = if (direct) mutableListOf(Proxy.NO_PROXY) else delegate.select(uri)
+    DohCallScope.checkProxy(host, uri?.port ?: -1)
+    return proxies
+  }
+
+  // Route selection and DNS are separate OkHttp callbacks. A cancelled direct
+  // call can still reach DNS after the route has switched to a relay or a block.
+  override fun lookup(hostname: String): List<InetAddress> {
+    val route = NetworkProxyRuntime.routeConnections
+    DohCallScope.checkRoute(route)
+    if (route is RouteConnections.NoAppOverride || isLocalDevHost(hostname)) return systemDns.lookup(hostname)
+    val dns = route.ech?.dns ?: throw UnknownHostException("当前线路禁止直接解析目标域名")
+    return DohCallScope.lookup(dns, hostname)
+  }
 
   override fun connectFailed(uri: URI?, sa: java.net.SocketAddress?, ioe: IOException?) {
     delegate.connectFailed(uri, sa, ioe)
@@ -52,11 +79,18 @@ internal class ReadNetworkRuntimeGeneration(
   proxySelectorDelegate: ProxySelector
 ) {
   private val baseEventListenerFactory = baseClient.eventListenerFactory
-  private val mediaHealth = MediaConnectionHealth(baseClient)
+  private val originVerifier = DohCallScope.originVerifier(baseClient.hostnameVerifier)
+  private val trustManager = requireNotNull(baseClient.x509TrustManager)
+  // Both pools need the TCP socket so a route change cannot wait on a TLS writer.
+  private val mediaHealth = MediaConnectionHealth()
+  private val tls = EchSocketFactory(
+    baseClient.sslSocketFactory, ::recordEchHandshake, mediaHealth = mediaHealth,
+    transport = NetworkProxyRuntime::currentEchTransport
+  )
   val dispatcher = Dispatcher()
   val forumConnectionPool = ConnectionPool()
   val mediaConnectionPool = ConnectionPool()
-  val proxySelector: ProxySelector = ReadNetworkGenerationProxySelector(proxySelectorDelegate)
+  val proxySelector = ReadNetworkGenerationProxySelector(proxySelectorDelegate, baseClient.dns)
   private val cronetLock = Any()
   private var mediaTransportRevision = 0L
   private sealed class TransportCache(val handle: CronetMediaTransportHandle?) {
@@ -88,7 +122,9 @@ internal class ReadNetworkRuntimeGeneration(
     configureClient(builder, forumConnectionPool, "forum")
 
   fun configureMediaClient(builder: OkHttpClient.Builder): OkHttpClient.Builder =
-    mediaHealth.configure(configureClient(builder, mediaConnectionPool, "media"))
+    configureClient(builder, mediaConnectionPool, "media")
+      // A lost pong is detected in <= 8s, leaving scheduling slack inside the 10s controlled budget.
+      .pingInterval(4, TimeUnit.SECONDS)
 
   fun currentMediaTransportGeneration(): Long = synchronized(cronetLock) {
     generation * 1_000_000L + mediaTransportRevision
@@ -212,29 +248,34 @@ internal class ReadNetworkRuntimeGeneration(
     lane: String
   ): OkHttpClient.Builder {
     builder.cookieJar(cookieJar)
+      .sslSocketFactory(tls, trustManager)
+      .hostnameVerifier(originVerifier)
+      .dns(proxySelector)
       .proxySelector(proxySelector)
       .connectionPool(connectionPool)
       .dispatcher(dispatcher)
       .eventListenerFactory(ReadNetworkEventListenerFactory(
         baseEventListenerFactory, generation, lane, Any(), connectionPool, dispatcher,
-        if (lane == "media") mediaHealth else null
+        mediaHealth
       ))
     builder.interceptors().removeAll {
       it is ForumReadRequestInterceptor || it is ForumMediaRequestInterceptor ||
         it is RequestDiagnosticInterceptor || it is SingleShotUploadInterceptor ||
-        it is CookieResponseContextInterceptor
+        it is CookieResponseContextInterceptor || it === DohCallScope
     }
     builder.networkInterceptors().removeAll {
       it is CookieResponseInterceptor || it is ForumReadClearanceInterceptor || it === ForumMediaReferrerInterceptor ||
         it === HoldYaohuoHistoryRedirect || it is SingleShotUploadNetworkGuard ||
-        it is ImageRuntimeGuardInterceptor
+        it is ImageRuntimeGuardInterceptor || it === DohCallScope.beforeSend
     }
     builder.addInterceptor(RequestDiagnosticInterceptor())
+      .addInterceptor(DohCallScope)
       .addInterceptor(ForumReadRequestInterceptor())
       .addInterceptor(ForumMediaRequestInterceptor())
       .addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
     if (lane == "forum") builder.addInterceptor(SingleShotUploadInterceptor())
-    builder.addNetworkInterceptor(ForumMediaReferrerInterceptor)
+    builder.addNetworkInterceptor(DohCallScope.beforeSend)
+      .addNetworkInterceptor(ForumMediaReferrerInterceptor)
       .addNetworkInterceptor(ForumReadClearanceInterceptor())
     if (lane == "forum") {
       builder.addNetworkInterceptor(HoldYaohuoHistoryRedirect)

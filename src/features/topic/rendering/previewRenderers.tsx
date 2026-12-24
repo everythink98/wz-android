@@ -17,7 +17,6 @@ import {
   DeviceEventEmitter,
   Image as NativeImage,
   PixelRatio,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -48,12 +47,12 @@ import {
   type ImageDisplaySize,
   type OpenImagePreview
 } from '@/platform/media/imagePreviewCatalog';
+import { INLINE_FORUM_IMAGE_TAG, parseForumImageDimension } from '@/domain/forum/forumContentMedia';
 import {
-  INLINE_FORUM_IMAGE_TAG,
-  isBoundedInlineForumImage,
-  parseForumImageDimension
-} from '@/domain/forum/forumContentMedia';
-import { inlineForumImageAlignmentStyle, inlineForumImageAttachmentSize } from '@/platform/media/inlineMedia';
+  inlineExpressionNeedsDimensions,
+  inlineForumImageAlignmentStyle,
+  inlineForumImageAttachmentSize
+} from '@/platform/media/inlineMedia';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -61,15 +60,15 @@ import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { LinuxDoPacketCover, LinuxDoPacketViewer, useLinuxDoPacketRevision } from '@/ui/content/LinuxDoPacketCover';
 import type { HtmlRenderers } from './types';
 import { createHtmlRendererStyles } from './htmlStyles';
-import { useContentImageSpacing, useContentImageSizing } from './TopicContentPresentation';
+import { forumImageRowAlignment, useContentImageSpacing, useContentImageSizing } from './TopicContentPresentation';
 import {
   cachedCompatibleSvgArtifactForIdentity,
   compatibleImageRequestIdentity,
+  nativeSvgAnimationUri,
   promoteCachedCompatibleSvgArtifact,
   recoverCompatibleSvgArtifact,
   refreshCompatibleSvgPoster,
-  stableImageRequestKey,
-  type CompatibleSvgArtifact
+  stableImageRequestKey
 } from '@/platform/media/compatibleImageSources';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import {
@@ -80,10 +79,12 @@ import {
 } from '@/platform/media/originalImageLoading';
 import {
   cachedImageDisplayDimensions,
+  forumBlockImageDisplaySize,
   rememberImageDisplayDimensions,
   type CachedImageDimensions
 } from '@/platform/media/imageDisplayDimensions';
 import { useTopicBodyMediaLease } from '../media/TopicBodyMediaCoordinator';
+import { TopicSvgOverlay } from '../media/TopicSvgOverlay';
 import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 
 export const PictureDestinationContext = createContext(false);
@@ -175,12 +176,14 @@ function useBodyImageAttempt({
   const resetConsumption = useCommittedRef(setConsumption);
   const settledAttemptIdentityRef = useRef('');
   const posterRefreshIdentityRef = useRef('');
-  const [artifact, setArtifact] = useRecyclingState<CompatibleSvgArtifact | null>(null, [requestIdentity]);
-  const cachedArtifact = cachedCompatibleSvgArtifactForIdentity(requestIdentity);
+  // Sharing may populate the cache after display. Only this attempt's own recovery can replace its source.
+  const [activeArtifact, setArtifact] = useRecyclingState(
+    () => (permittedAttempt ? cachedCompatibleSvgArtifactForIdentity(requestIdentity) : null),
+    [permittedAttempt]
+  );
   useEffect(() => {
-    if (cachedArtifact) promoteCachedCompatibleSvgArtifact(requestIdentity);
-  }, [cachedArtifact, requestIdentity]);
-  const activeArtifact = artifact?.requestIdentity === requestIdentity ? artifact : cachedArtifact;
+    if (activeArtifact) promoteCachedCompatibleSvgArtifact(requestIdentity);
+  }, [activeArtifact, requestIdentity]);
   const diagnostic = useImageLoadDiagnostics(
     activeArtifact?.posterSource || source,
     attemptIdentity,
@@ -208,40 +211,33 @@ function useBodyImageAttempt({
     settledAttemptIdentityRef.current = attemptIdentity;
     return true;
   }, [attemptIdentity, isCurrent]);
-  const fail = useCallback(() => {
-    if (!settle()) return;
-    setFailedAttempt(attemptIdentity, true);
-  }, [attemptIdentity, setFailedAttempt, settle]);
-  const resolveArtifact = useCallback(
-    async (load: (signal: AbortSignal) => Promise<CompatibleSvgArtifact | null>) => {
-      if (!consumption) return;
-      try {
-        const next = await load(consumption.signal);
-        if (!isCurrent()) return;
-        if (next) setArtifact(next, true);
-        else fail();
-      } catch {
-        fail();
-      }
-    },
-    [consumption, fail, isCurrent, setArtifact]
-  );
   const handleError = useCallback(
     (error?: unknown) => {
-      if (!isCurrent()) return;
+      if (!consumption || !isCurrent()) return;
       diagnostic.failed(error);
-      if (!activeArtifact) {
-        void resolveArtifact((signal) => recoverCompatibleSvgArtifact(diagnostic.source, { signal }));
-        return;
+      function fail() {
+        if (settle()) setFailedAttempt(attemptIdentity, true);
       }
-      if (posterRefreshIdentityRef.current === attemptIdentity) {
-        fail();
-        return;
+      if (activeArtifact) {
+        if (posterRefreshIdentityRef.current === attemptIdentity) return fail();
+        posterRefreshIdentityRef.current = attemptIdentity;
       }
-      posterRefreshIdentityRef.current = attemptIdentity;
-      void resolveArtifact((signal) => refreshCompatibleSvgPoster(activeArtifact, { signal }));
+      const { signal } = consumption;
+      async function recover() {
+        try {
+          const next = activeArtifact
+            ? await refreshCompatibleSvgPoster(activeArtifact, { signal })
+            : await recoverCompatibleSvgArtifact(diagnostic.source, { signal });
+          if (!isCurrent()) return;
+          if (next) setArtifact(next, true);
+          else fail();
+        } catch {
+          fail();
+        }
+      }
+      void recover();
     },
-    [activeArtifact, attemptIdentity, diagnostic, fail, isCurrent, resolveArtifact]
+    [activeArtifact, attemptIdentity, consumption, diagnostic, isCurrent, setArtifact, setFailedAttempt, settle]
   );
   const variant = activeArtifact ? `compatible:${activeArtifact.posterRevision}` : 'native';
   return {
@@ -283,27 +279,52 @@ type PreviewImageBlockProps = PreviewImageRequest & {
   mediaGroup?: boolean;
 };
 
+function decodedDimensions({ source }: ImageLoadEventData) {
+  const width = Number(source.width);
+  const height = Number(source.height);
+  return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { height, width } : null;
+}
+
+function sameDimensions(a: CachedImageDimensions, b?: CachedImageDimensions | null) {
+  return a.width === b?.width && a.height === b.height;
+}
+
+type OriginalDisplay = {
+  attemptId: string;
+  animationUri?: string;
+  priority: 'user' | 'upgrade';
+  dimensions?: CachedImageDimensions;
+};
+
 function ManagedOriginalImageLayer({
+  hidden,
   children,
+  display,
   forced,
   imageRequestIdentity,
+  onDisplay,
   onTerminalFailure,
   originalRequestIdentity,
   source
 }: {
+  hidden: boolean;
   children: ReactNode;
+  display: OriginalDisplay | null;
   forced: boolean;
   imageRequestIdentity: string;
+  onDisplay: (display: OriginalDisplay | null) => void;
   onTerminalFailure: () => void;
   originalRequestIdentity: string;
   source: ImageURISource;
 }) {
   // Tapping an already displayed original must not replace its successful lease.
-  const [display, setDisplay] = useState<{ attemptId: string; priority: 'user' | 'upgrade' } | null>(null);
   const priority = display?.priority ?? (forced ? 'user' : 'upgrade');
   const lease = useTopicBodyMediaLease({ kind: 'original', priority, requestIdentity: imageRequestIdentity });
-  const displayed = display?.attemptId === lease.attemptId;
-  const activeAttempt = useActiveImageIdentity(lease.admitted && !displayed ? lease.attemptId : null);
+  const displayed = lease.admitted && display?.attemptId === lease.attemptId;
+  const attempt = useOriginalAttempt(lease.admitted ? lease.attemptId : null, priority, onDisplay);
+  useLayoutEffect(() => {
+    if (display && !displayed) onDisplay(null);
+  }, [display, displayed, onDisplay]);
   useEffect(() => {
     if (lease.failure) onTerminalFailure();
   }, [lease.failure, onTerminalFailure]);
@@ -314,24 +335,27 @@ function ManagedOriginalImageLayer({
     <>
       <ExpoImage
         testID="topic-image-original"
+        nativeID={displayed && hidden ? 'topic-svg-poster' : undefined}
+        collectSvgAnimation
         allowDownscaling
-        cacheSvgInHardwareLayer={Platform.OS === 'android' ? true : undefined}
         cachePolicy="disk"
         contentFit="contain"
         priority={priority === 'user' ? 'high' : 'low'}
         recyclingKey={`${imageRequestIdentity}:body-original`}
         source={diagnostic.source}
-        style={StyleSheet.absoluteFill}
-        transition={150}
+        style={[StyleSheet.absoluteFill, (!displayed || hidden) && { opacity: 0 }]}
+        onLoad={(event) => {
+          if (!attempt.loaded(decodedDimensions(event), nativeSvgAnimationUri(event.source))) return;
+          diagnostic.loaded(event.cacheType);
+        }}
         onDisplay={() => {
-          if (!activeAttempt.settle()) return;
+          if (!attempt.settle('displayed')) return;
           diagnostic.displayed();
           lease.settle('displayed');
-          setDisplay({ attemptId: lease.attemptId, priority });
           markOriginalImageDisplayed(originalRequestIdentity);
         }}
         onError={(error) => {
-          if (!activeAttempt.settle()) return;
+          if (!attempt.settle('failed')) return;
           diagnostic.failed(error);
           lease.settle('error');
           if (lease.attemptId === 'unmanaged') onTerminalFailure();
@@ -343,6 +367,49 @@ function ManagedOriginalImageLayer({
   );
 }
 
+// The native decoder and view may notify in either order. Only the current
+// displayed attempt owns the frame, including when its dimensions arrive late.
+function useOriginalAttempt(
+  attemptId: string | null,
+  priority: OriginalDisplay['priority'],
+  onDisplay: (display: OriginalDisplay) => void
+) {
+  const current = useRef<{
+    id: string;
+    phase: 'pending' | 'displayed' | 'failed';
+    animationUri?: string;
+    dimensions?: CachedImageDimensions;
+  } | null>(null);
+  useLayoutEffect(() => {
+    current.current = attemptId ? { id: attemptId, phase: 'pending' } : null;
+    return () => {
+      current.current = null;
+    };
+  }, [attemptId]);
+  return {
+    loaded: (dimensions: CachedImageDimensions | null, animationUri?: string) => {
+      const attempt = current.current;
+      if (!attempt || attempt.id !== attemptId || attempt.phase === 'failed') return false;
+      if (animationUri === attempt.animationUri && (!dimensions || sameDimensions(dimensions, attempt.dimensions))) {
+        return true;
+      }
+      if (dimensions) attempt.dimensions = dimensions;
+      attempt.animationUri = animationUri;
+      if (attempt.phase === 'displayed')
+        onDisplay({ attemptId, priority, dimensions: attempt.dimensions, animationUri });
+      return true;
+    },
+    settle: (phase: 'displayed' | 'failed') => {
+      const attempt = current.current;
+      if (!attempt || attempt.id !== attemptId || attempt.phase !== 'pending') return false;
+      attempt.phase = phase;
+      if (phase === 'displayed')
+        onDisplay({ attemptId, priority, dimensions: attempt.dimensions, animationUri: attempt.animationUri });
+      return true;
+    }
+  };
+}
+
 function useActiveImageIdentity(identity: string | null) {
   const ref = useRef(identity);
   useLayoutEffect(() => {
@@ -351,20 +418,25 @@ function useActiveImageIdentity(identity: string | null) {
       ref.current = null;
     };
   }, [identity]);
-  const isCurrent = () => identity !== null && ref.current === identity;
-  const settle = () => {
-    if (!isCurrent()) return false;
-    ref.current = null;
-    return true;
-  };
-  return { isCurrent, settle };
+  return { isCurrent: () => identity !== null && ref.current === identity };
 }
 
 function useOriginalImageUpgrade(
-  { attributes, mediaContext, nodeSeekMediaUserAgent, onOpenImagePreview, originalUri, src }: PreviewImageRequest,
+  {
+    attributes,
+    mediaContext,
+    nodeSeekMediaUserAgent,
+    onOpenImagePreview,
+    originalUri,
+    src,
+    contentWidth,
+    maxHeight,
+    scale
+  }: PreviewImageRequest & { contentWidth: number; maxHeight?: number; scale?: number },
   requestIdentity: string,
   baseSource: unknown,
-  imageDisplayed: boolean
+  imageDisplayed: boolean,
+  previewDimensions?: CachedImageDimensions
 ) {
   const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
   const originalSource = useMemo(() => {
@@ -393,24 +465,62 @@ function useOriginalImageUpgrade(
     [originalRequestIdentity, posterSource]
   );
   const [failedRevision, setFailedRevision] = useRecyclingState<number | null>(null, [requestIdentity, identity]);
-  const active =
-    source !== null &&
-    (failedRevision === null || displayRevision > failedRevision) &&
-    (forced || (upgradeEnabled && (displayRevision > 0 || imageDisplayed)));
+  const available = source !== null && (failedRevision === null || displayRevision > failedRevision);
+  const active = available && (forced || (upgradeEnabled && (displayRevision > 0 || imageDisplayed)));
+  const [display, setDisplay] = useRecyclingState<OriginalDisplay | null>(null, [
+    requestIdentity,
+    active ? identity : null
+  ]);
+  const dimensions =
+    cachedArtifact?.dimensions ??
+    display?.dimensions ??
+    (available && displayRevision > 0 ? cachedImageDisplayDimensions(identity) : undefined);
+  const onDisplay = useCallback(
+    (next: OriginalDisplay | null) => {
+      // The viewport can release the original. Retain its geometry under its own
+      // identity, since different originals may share the same preview.
+      const measured = cachedArtifact?.dimensions ?? next?.dimensions;
+      const previous = dimensions ?? previewDimensions;
+      if (measured) rememberImageDisplayDimensions(identity, measured);
+      // A higher resolution can still fit the exact same row. Only a change
+      // to the rendered frame requires a parent layout.
+      const fit = (size: CachedImageDimensions) =>
+        scale === undefined
+          ? forumBlockImageDisplaySize(attributes, size, contentWidth, maxHeight)
+          : inlineForumImageAttachmentSize(attributes, scale, contentWidth, size);
+      const before = previous && fit(previous);
+      const after = measured && fit(measured);
+      setDisplay(next, !after || sameDimensions(after, before));
+    },
+    [attributes, cachedArtifact, contentWidth, dimensions, identity, maxHeight, previewDimensions, scale, setDisplay]
+  );
   return {
     active,
+    display,
+    animationUri: display && cachedArtifact?.animated ? cachedArtifact.documentDataUri : display?.animationUri,
+    identity,
+    dimensions,
     open: (displaySize?: ImageDisplaySize, poster?: string) => {
       if (originalRequestIdentity) setForced(true, true);
-      onOpenImagePreview(src, displaySize, poster, referrerPolicy, originalSource?.uri);
+      onOpenImagePreview(
+        src,
+        display && dimensions ? dimensions : displaySize,
+        display ? posterSource?.uri : poster,
+        referrerPolicy,
+        originalSource?.uri
+      );
     },
-    layer: (placeholder: ReactNode) =>
+    layer: (placeholder: ReactNode, hidden = false) =>
       active ? (
         <ManagedOriginalImageLayer
           key={identity}
+          hidden={hidden}
+          display={display}
           forced={forced}
           imageRequestIdentity={identity}
           originalRequestIdentity={originalRequestIdentity}
           source={source}
+          onDisplay={onDisplay}
           onTerminalFailure={() => setFailedRevision(displayRevision, true)}
         >
           {placeholder}
@@ -441,6 +551,7 @@ function groupPhotoHeight(width: number) {
 function usePreviewImageLayout(
   {
     alignment,
+    attributes,
     boundarySpacing,
     contentWidth: availableWidth,
     frameBackgroundColor,
@@ -461,7 +572,9 @@ function usePreviewImageLayout(
   const { height: _height, width: _width, ...naturalImageStyle } = StyleSheet.flatten(imageProps.style) || {};
   const imageState = useIMGElementStateWithCache({
     ...imageProps,
-    cachedNaturalDimensions: naturalDimensions,
+    cachedNaturalDimensions: dimensions
+      ? forumBlockImageDisplaySize(attributes, dimensions, contentWidth, maxHeight)
+      : naturalDimensions,
     contentWidth,
     height: undefined,
     source: imageSource,
@@ -503,6 +616,7 @@ function PreviewImageLayers({
   } = props;
   const cacheKey = imageDisplayCacheIdentity(imageSource, requestIdentity);
   const [loadedImage, setLoadedImage] = useRecyclingState<{
+    animationUri?: string;
     dimensions: CachedImageDimensions | null;
     imageLoadIdentity: string;
   } | null>(null, [requestIdentity]);
@@ -549,31 +663,21 @@ function PreviewImageLayers({
     (event: ImageLoadEventData) => {
       if (!isCurrent(displayedIdentity.current === imageLoadIdentity)) return;
       diagnostic.loaded(event.cacheType);
-      const width = Number(event.source.width);
-      const height = Number(event.source.height);
-      const dimensions =
-        Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { height, width } : null;
+      const dimensions = decodedDimensions(event);
+      const animationUri = nativeSvgAnimationUri(event.source);
       if (dimensions) rememberImageDisplayDimensions(cacheKey, dimensions);
       setLoadedImage(
         (current) =>
           current?.imageLoadIdentity === imageLoadIdentity &&
-          (!dimensions || (current.dimensions?.width === width && current.dimensions.height === height))
+          current.animationUri === animationUri &&
+          (!dimensions || sameDimensions(dimensions, current.dimensions))
             ? current
-            : { dimensions, imageLoadIdentity },
+            : { dimensions, imageLoadIdentity, animationUri },
         // Another mounted image may have populated the shared cache without resizing this row.
-        naturalDimensions.height === height && naturalDimensions.width === width
+        sameDimensions(naturalDimensions, dimensions)
       );
     },
-    [
-      cacheKey,
-      diagnostic,
-      displayedIdentity,
-      imageLoadIdentity,
-      isCurrent,
-      naturalDimensions.height,
-      naturalDimensions.width,
-      setLoadedImage
-    ]
+    [cacheKey, diagnostic, displayedIdentity, imageLoadIdentity, isCurrent, naturalDimensions, setLoadedImage]
   );
   const handleImageDisplay = useCallback(() => {
     if (!isCurrent()) return;
@@ -588,9 +692,30 @@ function PreviewImageLayers({
     [bodyMediaLease, isCurrent]
   );
   const layer = useContext(TerminalImageLayer);
-  const imageLoadingOverlayStyle = [StyleSheet.absoluteFill, imageStateFrameStyle];
   const imageDisplayed = Boolean(activeLoadedImage) && displayedImageLoadIdentity === imageLoadIdentity;
-  const original = useOriginalImageUpgrade(props, requestIdentity, imageProps.source, imageDisplayed);
+  const original = useOriginalImageUpgrade(
+    props,
+    requestIdentity,
+    imageProps.source,
+    imageDisplayed,
+    knownSize || header
+  );
+  const [playing, setPlaying] = useState(false);
+  const animationUri = original.display
+    ? original.animationUri
+    : imageDisplayed && bodyMediaLease.admitted && !loadFailed
+      ? activeArtifact?.animated
+        ? activeArtifact.documentDataUri
+        : activeLoadedImage?.animationUri
+      : undefined;
+  const animationIdentity = original.display ? original.identity : imageLoadIdentity;
+  const hidePoster = Boolean(animationUri && playing);
+  // Leave the hidden thumbnail at its own decode size. Resizing it to match a
+  // taller original would start another load of the cropped preview.
+  const frameDimensions = original.dimensions
+    ? forumBlockImageDisplaySize(props.attributes, original.dimensions, props.contentWidth, props.maxHeight)
+    : imageState.dimensions;
+  const frameStyle = [imageStateFrameStyle, frameDimensions];
   useEffect(() => {
     if (!imageDisplayed || !settleImageAttempt()) return;
     bodyMediaLease.settle('displayed');
@@ -598,26 +723,32 @@ function PreviewImageLayers({
   if (!bodyMediaLease.admitted && !original.active) {
     return (
       <View style={sharedContainerStyle}>
-        <PendingImageFrame errorTextStyle={errorTextStyle} lease={bodyMediaLease} style={imageStateFrameStyle} />
+        <PendingImageFrame errorTextStyle={errorTextStyle} lease={bodyMediaLease} style={frameStyle} />
       </View>
     );
   }
   const frame = (
     <View
       testID="topic-image-frame"
-      style={[{ borderRadius: readerRadii.content, overflow: 'hidden' as const }, imageState.dimensions]}
+      style={[{ borderRadius: readerRadii.content, overflow: 'hidden' as const }, frameDimensions]}
     >
       {bodyMediaLease.admitted && !loadFailed ? (
         <ExpoImage
           allowDownscaling
-          cacheSvgInHardwareLayer={Platform.OS === 'android' ? true : undefined}
           cachePolicy={activeArtifact?.noStore ? 'none' : 'disk'}
+          collectSvgAnimation={'rowKey' in bodyMediaLease}
+          nativeID={hidePoster && !original.display ? 'topic-svg-poster' : undefined}
           contentFit="contain"
           contentPosition={keepGroupTarget ? 'top' : undefined}
           priority="normal"
           recyclingKey={imageVisualIdentity}
           source={attemptedImageSource}
-          style={[imageState.dimensions, imageState.type === 'success' ? imageState.imageStyle : null, decodeTarget]}
+          style={[
+            imageState.dimensions,
+            imageState.type === 'success' ? imageState.imageStyle : null,
+            decodeTarget,
+            (original.display || hidePoster) && { opacity: 0 }
+          ]}
           onDisplay={handleImageDisplay}
           onError={handleImageError}
           onLoad={handleImageLoad}
@@ -626,7 +757,7 @@ function PreviewImageLayers({
       ) : null}
       {original.layer(
         !imageDisplayed && !layer?.hiddenWhileLoading && (
-          <View style={imageLoadingOverlayStyle}>
+          <View style={[StyleSheet.absoluteFill, frameStyle]}>
             {loadFailed && !original.active ? (
               <Text numberOfLines={2} style={errorTextStyle}>
                 {imageState.alt || '图片加载失败'}
@@ -635,11 +766,20 @@ function PreviewImageLayers({
               <ActivityIndicator color={loadingColor} size="small" />
             )}
           </View>
-        )
+        ),
+        hidePoster
       )}
+      {animationUri && 'rowKey' in bodyMediaLease ? (
+        <TopicSvgOverlay
+          key={animationIdentity}
+          requestIdentity={animationIdentity}
+          documentDataUri={animationUri}
+          onPlaying={setPlaying}
+        />
+      ) : null}
       {/* A managed attempt can still be retried automatically. Only its final failure reaches PendingImageFrame. */}
       {layer?.finish && (imageDisplayed || (loadFailed && !('rowKey' in bodyMediaLease))) ? (
-        <TerminalImageResult dimensions={imageDisplayed ? imageState.dimensions : undefined} />
+        <TerminalImageResult dimensions={imageDisplayed ? frameDimensions : undefined} />
       ) : null}
     </View>
   );
@@ -841,8 +981,8 @@ function useInlineImage(source: ImageURISource) {
       const measured = { height, width };
       rememberImageDisplayDimensions(cacheKey, measured);
       setDimensions(
-        (current) => (current?.height === height && current.width === width ? current : measured),
-        header?.width === width && header.height === height
+        (current) => (sameDimensions(measured, current) ? current : measured),
+        sameDimensions(measured, header)
       );
     },
     [cacheKey, setDimensions]
@@ -900,9 +1040,14 @@ function ManagedSemanticInlineForumImage({
     [requestIdentity, source]
   );
   const diagnostic = useImageLoadDiagnostics(nativeSource, lease.attemptId, 'fresco', lease.admitted);
-  const bounded = isBoundedInlineForumImage(attributes);
-  const header = useImageHeaderDimensions(bounded && !naturalDimensions ? diagnostic.nativeRequest : undefined);
-  const attachmentSize = inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || header);
+  const needsDimensions = inlineExpressionNeedsDimensions(attributes);
+  const header = useImageHeaderDimensions(needsDimensions && !naturalDimensions ? diagnostic.nativeRequest : undefined);
+  const attachmentSize = inlineForumImageAttachmentSize(
+    attributes,
+    scale,
+    contentWidth,
+    needsDimensions ? naturalDimensions || header : undefined
+  );
   const image = inlineImageProps(
     lease,
     diagnostic.source,
@@ -910,7 +1055,7 @@ function ManagedSemanticInlineForumImage({
     currentRequest.isCurrent,
     (event) => {
       diagnostic.displayed();
-      if (bounded) measure(event, header);
+      if (needsDimensions) measure(event, header);
       lease.settle('displayed');
     },
     (event) => {
@@ -918,7 +1063,10 @@ function ManagedSemanticInlineForumImage({
       lease.settle('error');
     }
   );
-  const attachmentStyle = [attachmentSize, inlineForumImageAlignmentStyle(attributes, scale, lineHeight)];
+  const attachmentStyle = [
+    attachmentSize,
+    inlineForumImageAlignmentStyle(attributes, attachmentSize, scale, lineHeight)
+  ];
   const label = attributes.alt?.trim() || attributes.title?.trim();
   return (
     <View style={attachmentStyle} testID="topic-inline-image-attachment">
@@ -987,11 +1135,16 @@ function ManagedMixedForumImage(
   const header = useImageHeaderDimensions(
     naturalDimensions || (width && height) || activeArtifact || loadFailed ? undefined : diagnostic.nativeRequest
   );
-  const original = useOriginalImageUpgrade(props, requestIdentity, source, imageDisplayed);
+  const original = useOriginalImageUpgrade(props, requestIdentity, source, imageDisplayed, naturalDimensions || header);
   const dimensions =
     lease.failure && !original.active && !naturalDimensions && !width && !height
       ? { width: Math.floor(contentWidth), height: IMAGE_CONTROL_HEIGHT * Math.max(1, scale) }
-      : inlineForumImageAttachmentSize(attributes, scale, contentWidth, naturalDimensions || header);
+      : inlineForumImageAttachmentSize(
+          attributes,
+          scale,
+          contentWidth,
+          original.dimensions || naturalDimensions || header
+        );
   const frameStyle = [
     imageFrameBox(frameBackgroundColor, frameBorderColor),
     { position: 'relative' as const },
@@ -1034,7 +1187,7 @@ function ManagedMixedForumImage(
           handleError
         )}
         key={`${lease.attachmentKey}:${activeArtifact?.posterRevision || 'native'}`}
-        style={dimensions}
+        style={[dimensions, original.display && { opacity: 0 }]}
       />
       {original.layer(
         (lease.admitted || original.active) && !imageDisplayed ? (
@@ -1192,12 +1345,4 @@ export function createPreviewRenderers({
     img: PreviewImageRenderer,
     [INLINE_FORUM_IMAGE_TAG]: InlineForumImageRenderer
   };
-}
-
-function forumImageRowAlignment(tnode: unknown): 'center' | 'flex-end' | 'flex-start' {
-  const textAlign = (tnode as { styles?: { nativeBlockFlow?: { textAlign?: unknown } } } | null)?.styles
-    ?.nativeBlockFlow?.textAlign;
-  if (textAlign === 'center') return 'center';
-  if (textAlign === 'right' || textAlign === 'end') return 'flex-end';
-  return 'flex-start';
 }

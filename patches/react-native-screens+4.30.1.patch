@@ -414,3 +414,32 @@ index d95e19c5..8cbf9501 100644
 +}
  
  export default TurboModuleRegistry.get<Spec>('RNSModule');
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
+index 2f2133bf..a4f8bfb7 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/Screen.kt
+@@ -500,7 +500,23 @@ class Screen(
+                     // TODO: find a better way to handle this scenario
+                     it.addView(View(context))
+                 } else {
+-                    child?.let { view -> it.startViewTransition(view) }
++                    child?.let { view ->
++                        // Removal is committed. Stop compositing the animated SVG before
++                        // the outgoing frame is retained, even if Fabric is still mounting.
++                        when (view.getTag(com.facebook.react.R.id.view_tag_native_id)) {
++                            "topic-svg-overlay" -> {
++                                android.os.Trace.beginSection("WZ.Image.RetireSvgOverlay")
++                                view.visibility = View.INVISIBLE
++                                android.os.Trace.endSection()
++                            }
++                            "topic-svg-poster" -> {
++                                android.os.Trace.beginSection("WZ.Image.ShowSvgPoster")
++                                view.alpha = 1f
++                                android.os.Trace.endSection()
++                            }
++                        }
++                        it.startViewTransition(view)
++                    }
+                 }
+ 
+                 if (child is ScreenStackHeaderConfig) {

@@ -14,6 +14,7 @@ export const centeredTarget = { ...centered, minHeight: 48, minWidth: 48 };
 export const invisible = { opacity: 0 };
 export const transparentBackground = { backgroundColor: 'transparent' };
 export const clipped = { overflow: 'hidden' } as const;
+export const readerContentInset = 20;
 
 export function avatarFrame(size: number) {
   return { width: size, height: size, borderRadius: size / 2 };

@@ -9,6 +9,10 @@ import {
   type SvgPosterRenderResult
 } from './svgPosterRendererResult';
 
+export function waitForSvgAnimationFrame(_target: unknown) {
+  return Promise.resolve(true);
+}
+
 // This transport is selected only on platforms without the Android native renderer.
 export const fetchBoundedSvgDocument: FetchSvgDocument = async (url, headers, timeoutMs, signal, purpose, fetcher) => {
   const limit = purpose === 'avatar' ? MAX_AVATAR_SVG_BYTES : MAX_SVG_DOCUMENT_BYTES;

@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -122,7 +123,12 @@ internal class RequestDiagnosticInterceptor : Interceptor {
   }
 }
 
-private fun putSocketFailureFields(error: IOException, target: MutableMap<String, Any>) {
+// OkHttp 4.x reports its whole-call deadline as InterruptedIOException("timeout").
+// Other interruptions (e.g. a canceled worker) are not a transport timeout.
+internal fun Throwable.isNetworkTimeout(): Boolean =
+  this is SocketTimeoutException || this is InterruptedIOException && message == "timeout"
+
+internal fun putSocketFailureFields(error: IOException, target: MutableMap<String, Any>) {
   var errno: String? = null
   var fallbackFailure: String? = null
   var cause: Throwable? = error
@@ -145,7 +151,7 @@ private fun putSocketFailureFields(error: IOException, target: MutableMap<String
     }
     if (fallbackFailure == null) {
       fallbackFailure = when (cause) {
-        is SocketTimeoutException -> "timeout"
+        is InterruptedIOException -> if (cause.isNetworkTimeout()) "timeout" else null
         is SocketException -> {
           // Inspect only fixed system phrases; never retain an exception's free text.
           val message = cause.message.orEmpty().lowercase(Locale.US)
@@ -211,6 +217,9 @@ internal fun imageDiagnosticRequest(request: Request, imageLane: Boolean): Reque
     .tag(ImageDiagnosticTag::class.java, tag).build()
 }
 
+private fun IOException.diagnosticType() =
+  if (dnsFailure() != null) "UnknownHostException" else javaClass.simpleName
+
 internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): String {
   var cause: Throwable? = error
   repeat(8) {
@@ -219,10 +228,10 @@ internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): S
     cause = cause?.cause
   }
   return when {
-    error.isImageNetworkTimeout() -> "timeout"
+    error.isNetworkTimeout() -> "timeout"
     canceled -> "canceled"
     error is javax.net.ssl.SSLException -> "tls_error"
-    error is java.net.UnknownHostException -> "dns_error"
+    error.dnsFailure() != null -> "dns_error"
     error is IOException -> "network_error"
     else -> "unknown"
   }
@@ -232,8 +241,19 @@ private fun readNetworkDiagnosticSource(request: Request): String? {
   val tagged = request.header(FORUM_MEDIA_SOURCE_HEADER)
     ?: request.tag(ForumMediaRequestTag::class.java)?.source
   if (tagged == "nodeseek" || tagged == "linuxdo" || tagged == "yaohuo" || tagged == "v2ex") return tagged
-  val host = request.url.host.lowercase(Locale.US)
+  return diagnosticSite(request.url.host.lowercase(Locale.US))
+}
+
+private fun diagnosticSite(host: String): String? {
   return managedCookieSourceForHost(host) ?: if (host == "v2ex.com" || host.endsWith(".v2ex.com")) "v2ex" else null
+}
+
+internal fun recordEchHandshake(host: String, encrypted: Boolean) {
+  val source = diagnosticSite(host) ?: return
+  ReadNetworkDiagnostics.record(mapOf(
+    "operation" to "request", "phase" to "ech-end", "source" to source,
+    "outcome" to if (encrypted) "success" else "noop"
+  ))
 }
 
 private fun readNetworkAddressFamily(address: InetAddress?): String = when (address) {
@@ -271,13 +291,14 @@ private class ReadNetworkEventListener(
   private val dispatcherId: String,
   private val dispatcher: Dispatcher,
   private val call: Call,
-  private val mediaHealth: MediaConnectionHealth?
+  private val mediaHealth: MediaConnectionHealth
 ) : EventListener() {
   private val startedAt = SystemClock.elapsedRealtime()
   private val callId = opaqueNetworkIdentity(call)
   private val method = call.request().method
   private val source = readNetworkDiagnosticSource(call.request())
   private val requestTag = requestDiagnosticTag(call.request())
+  private var routeConnections: RouteConnections? = null
   private var acquiredConnection: Connection? = null
   private var headerWriteTimeout: okio.AsyncTimeout? = null
 
@@ -310,6 +331,7 @@ private class ReadNetworkEventListener(
   override fun cacheConditionalHit(call: Call, cachedResponse: Response) = delegate.cacheConditionalHit(call, cachedResponse)
 
   override fun callStart(call: Call) {
+    routeConnections = NetworkProxyRuntime.routeConnections.also { it.register(call) }
     delegate.callStart(call)
     record("call-start") { put("callTimeoutMs", TimeUnit.NANOSECONDS.toMillis(call.timeout().timeoutNanos())) }
   }
@@ -355,12 +377,16 @@ private class ReadNetworkEventListener(
     record("connect-failed") {
       put("addressFamily", readNetworkAddressFamily(inetSocketAddress.address))
       put("protocol", protocol?.toString() ?: "unknown")
-      put("errorType", ioe.javaClass.simpleName)
+      put("errorType", ioe.diagnosticType())
       putSocketFailureFields(ioe, this)
     }
   }
 
   override fun connectionAcquired(call: Call, connection: Connection) {
+    // A late acquire can borrow the new route's multiplexed socket. Cancel only this call.
+    routeConnections?.let { route ->
+      if (!route.track(mediaHealth.rawSocket(connection))) call.cancel()
+    }
     delegate.connectionAcquired(call, connection)
     acquiredConnection = connection
     record("connection-acquired") {
@@ -387,8 +413,8 @@ private class ReadNetworkEventListener(
   override fun requestHeadersStart(call: Call) {
     delegate.requestHeadersStart(call)
     record("request-headers-start")
-    acquiredConnection?.let { connection ->
-      headerWriteTimeout = mediaHealth?.startHeaders(connection) {
+    if (lane == "media") acquiredConnection?.let { connection ->
+      headerWriteTimeout = mediaHealth.startHeaders(connection) {
         record("connection-write-stalled") { put("connectionId", opaqueNetworkIdentity(connection)) }
       }
     }
@@ -411,7 +437,7 @@ private class ReadNetworkEventListener(
     headerWriteTimeout = null
     delegate.requestFailed(call, ioe)
     record("request-failed") {
-      put("errorType", ioe.javaClass.simpleName)
+      put("errorType", ioe.diagnosticType())
       putSocketFailureFields(ioe, this)
     }
   }
@@ -450,21 +476,24 @@ private class ReadNetworkEventListener(
   }
 
   override fun callEnd(call: Call) {
+    routeConnections?.unregister(call)
     delegate.callEnd(call)
     record("call-end") { put("outcome", "success") }
   }
 
   override fun callFailed(call: Call, ioe: IOException) {
+    routeConnections?.unregister(call)
     delegate.callFailed(call, ioe)
     record("call-failed") {
       put("outcome", if (call.isCanceled()) "canceled" else "failure")
       put("imageFailure", imageNetworkFailure(ioe, call.isCanceled()))
-      put("errorType", ioe.javaClass.simpleName)
+      put("errorType", ioe.diagnosticType())
       putSocketFailureFields(ioe, this)
     }
   }
 
   override fun canceled(call: Call) {
+    DohCallScope.cancel(call)
     delegate.canceled(call)
     record("call-canceled") { put("outcome", "canceled") }
   }
@@ -477,7 +506,7 @@ internal class ReadNetworkEventListenerFactory(
   clientIdentity: Any,
   connectionPool: ConnectionPool,
   private val dispatcher: Dispatcher,
-  private val mediaHealth: MediaConnectionHealth?
+  private val mediaHealth: MediaConnectionHealth
 ) : EventListener.Factory {
   private val clientId = opaqueNetworkIdentity(clientIdentity)
   private val poolId = opaqueNetworkIdentity(connectionPool)

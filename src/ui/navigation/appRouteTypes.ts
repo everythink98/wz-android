@@ -22,7 +22,7 @@ export type RootStackParamList = {
   Topic: { topic: Topic; location?: TopicLocationTarget; locationRequestId?: number };
   TopicComposer: TopicComposerIntent;
   ReadingSettings: undefined;
-  NetworkSettings: { page: 'proxies' | 'log' } | undefined;
+  NetworkSettings: { page: 'proxies'; intent: 'manage' | 'enable' } | { page: 'log' } | undefined;
   NodeSeekCredits: { userId: string; currency?: NodeSeekCreditCurrency };
   LinuxDoStore: StoreDestination;
   LinuxDoCredit: { userId: string };

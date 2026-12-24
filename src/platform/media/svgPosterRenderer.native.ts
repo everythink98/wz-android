@@ -11,6 +11,7 @@ import {
 } from './svgPosterRendererResult';
 
 type SvgRendererNativeModule = {
+  waitForAnimationFrame: (target: number) => Promise<boolean>;
   cancelSvgRequest: (requestId: string) => void;
   fetchSvgDocument: (
     url: string,
@@ -28,6 +29,12 @@ type SvgRendererNativeModule = {
 };
 
 let nextRequestId = 0;
+
+export function waitForSvgAnimationFrame(target: unknown) {
+  const renderer = NativeModules.SvgRendererModule as SvgRendererNativeModule | undefined;
+  if (typeof target !== 'number' || !renderer?.waitForAnimationFrame) return Promise.resolve(true);
+  return renderer.waitForAnimationFrame(target);
+}
 
 async function runSvgRequest<T>(
   signal: AbortSignal,

@@ -8,6 +8,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore
 } from 'react';
@@ -17,6 +18,7 @@ import { cachedImageDisplayDimensions } from '@/platform/media/imageDisplayDimen
 import { recordImageBudgetTimeout } from '@/platform/media/imageLoadDiagnostics';
 import { recordMediaBudgetTimeout } from '@/platform/media/mediaPlaybackDiagnostics';
 import { TopicAudioSessionProvider } from './TopicAudioSession';
+import { TopicSvgPlayback } from './TopicSvgPlayback';
 import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/media/mediaPlaybackSession';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -166,6 +168,7 @@ class TopicBodyMediaCoordinator {
   private outsideWindowImageHighWater = 0;
   private sequence = 0;
   private lastScrollAt = -Infinity;
+  readonly svgPlayback = new TopicSvgPlayback(() => this.lastScrollAt + SCROLL_SETTLE_MS - monotonicNowMs());
   private timer: { handle: ReturnType<typeof setTimeout>; deadline: number } | null = null;
   private timeoutCount = 0;
   private timerHighWater = 0;
@@ -264,6 +267,7 @@ class TopicBodyMediaCoordinator {
   updateGate({ active, paused, photoPrefetch, visibleRowKeys, viewportRowKeys }: CoordinatorGate) {
     this.waiting = undefined;
     const visibilityChanged = active !== this.active || paused !== this.paused;
+    if (visibilityChanged && (!active || paused)) this.svgPlayback.interrupt();
     this.active = active;
     this.paused = paused;
     this.photoPrefetch = photoPrefetch;
@@ -300,9 +304,9 @@ class TopicBodyMediaCoordinator {
     return this.active && !this.paused && this.visibleRows.has(key);
   }
 
-  observeScroll() {
-    // A pending wakeup rechecks this deadline. Scrolling itself never queues a render or timer.
+  observeScroll(event: 'begin' | 'scroll' | 'end' = 'scroll', owner?: object) {
     this.lastScrollAt = monotonicNowMs();
+    if (this.active && !this.paused) this.svgPlayback.motion(event, owner);
   }
 
   subscribeViewport(key: string, listener: () => void) {
@@ -437,6 +441,7 @@ class TopicBodyMediaCoordinator {
     this.failedIdentities.clear();
     this.runningByIdentity.clear();
     this.viewportListeners.clear();
+    this.svgPlayback.dispose();
     this.displayedRowsListener = undefined;
   }
 
@@ -1008,9 +1013,35 @@ export function useTopicBodyMediaFirstRowMarker() {
   return useCallback((elapsedMs: number) => coordinator?.markFirstRowElapsed(elapsedMs), [coordinator]);
 }
 
-export function useTopicBodyMediaScroll() {
+export function useTopicBodyMediaScroll(phase: 'begin' | 'scroll' | 'end' = 'scroll') {
   const coordinator = useContext(TopicBodyMediaCoordinatorContext);
-  return useCallback(() => coordinator?.observeScroll(), [coordinator]);
+  return useCallback(() => coordinator?.observeScroll(phase), [coordinator, phase]);
+}
+
+export function useTopicHorizontalMediaDrag(identity: string, enabled: boolean) {
+  const coordinator = useContext(TopicBodyMediaCoordinatorContext);
+  const owner = useMemo(() => ({ coordinator, identity, enabled }), [coordinator, identity, enabled]);
+  const current = useRef<typeof owner | null>(null);
+  useLayoutEffect(() => {
+    if (!coordinator || !enabled) return;
+    current.current = owner;
+    return () => {
+      current.current = null;
+      coordinator.svgPlayback.motion('end', owner);
+    };
+  }, [coordinator, enabled, owner]);
+  // A worklet may deliver a callback after FlashList has recycled the row.
+  const begin = useCallback(() => {
+    if (current.current === owner) coordinator?.observeScroll('begin', owner);
+  }, [coordinator, owner]);
+  const end = useCallback(() => {
+    if (current.current === owner) coordinator?.observeScroll('end', owner);
+  }, [coordinator, owner]);
+  return { begin, end };
+}
+
+export function useTopicSvgPlayback() {
+  return useContext(TopicBodyMediaCoordinatorContext)?.svgPlayback;
 }
 
 const UNMANAGED_MEDIA_LEASE = {

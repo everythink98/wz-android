@@ -1,4 +1,5 @@
 import { StyleSheet } from 'react-native';
+import { INLINE_ATTACHMENT_HORIZONTAL_INSET } from '@/platform/media/inlineMedia';
 import {
   avatarFrame,
   bodyColumn,
@@ -6,6 +7,7 @@ import {
   centeredSquare,
   fillSpace,
   outlinedSurface,
+  readerContentInset,
   row,
   screenSurface,
   wrappedRow
@@ -45,13 +47,13 @@ export function createTopicShareOptionsStyles(theme: ReaderTheme, settings: Read
 }
 
 export const sharePaper = createTheme({ theme: 'light' });
-const frameInset = 12;
-const postInset = 18;
-export const sharePaperInset = frameInset + postInset;
+const frameInset = 8;
+const postInset = readerContentInset - frameInset;
 
 export const shareImageStyles = StyleSheet.create({
-  block: { maxWidth: '100%', alignSelf: 'stretch', alignItems: 'center', marginBottom: 10 },
-  sticker: { maxWidth: '100%', alignSelf: 'flex-start' }
+  block: { maxWidth: '100%', alignSelf: 'stretch' },
+  sticker: { maxWidth: '100%', alignSelf: 'flex-start', marginHorizontal: INLINE_ATTACHMENT_HORIZONTAL_INSET },
+  inline: { paddingHorizontal: INLINE_ATTACHMENT_HORIZONTAL_INSET }
 });
 
 export function createTopicShareSheetStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {

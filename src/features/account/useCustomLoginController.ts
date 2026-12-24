@@ -107,6 +107,7 @@ type PendingRevokeSecret = {
 
 function browserOtpNetworkIssue(status: CurrentNetworkProxyStatus) {
   if (status.blockMessage) return status.blockMessage;
+  if (status.mode === 'doh') return '系统浏览器无法沿用应用内加密 DNS，请使用应用内登录。';
   if (status.mode !== 'system') return '系统浏览器无法使用应用内代理，暂不可用。';
   return status.applyKind === 'applied' || status.applyKind === 'disabled' ? '' : '网络设置尚未就绪，请稍后重试。';
 }
@@ -820,7 +821,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
         if (!secretPresent) return failClosed('浏览器授权凭据已清理，请重新发起登录。', true);
         if (liveProxy.blockMessage !== '') return failClosed(liveProxy.blockMessage, true);
-        if (liveProxy.mode !== 'system') {
+        if (liveProxy.mode === 'doh') return failClosed(browserOtpNetworkIssue(liveProxy), true);
+        if (liveProxy.mode === 'proxy') {
           return failClosed('已启用应用内代理，浏览器授权兑换已取消。请改用应用内 GitHub 登录或账号密码登录。', true);
         }
         dispatch({ type: 'browser-otp-prepare-ready', ...ids });
@@ -1196,7 +1198,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     const current = stateRef.current;
     if (!current || current.phase !== 'custom_form' || current.site !== 'linuxdo') return;
     const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
-    if (proxyEnabled || liveProxy.mode !== 'system') {
+    if (proxyEnabled || liveProxy.mode === 'proxy') {
       dispatch({
         type: 'start-browser-otp',
         sessionId: current.sessionId,
@@ -1826,7 +1828,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   useEffect(() => {
     if (!otpNetworkIssue) flushDeferredRevokes();
   }, [flushDeferredRevokes, otpNetworkIssue]);
-  const effectiveProxyEnabled = liveProxyStatus.mode !== 'system' || proxyEnabled;
+  const effectiveProxyEnabled = liveProxyStatus.mode === 'proxy' || proxyEnabled;
   const liveProxyBlockMessage = liveProxyStatus.blockMessage;
   const activeSiteLoginWebViewClear = getSiteLoginWebViewClear(state, siteLoginWebViewClear);
   const siteLoginWebViewClearing = activeSiteLoginWebViewClear?.phase === 'clearing';

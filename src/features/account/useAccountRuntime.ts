@@ -11,7 +11,7 @@ import {
 import { CancelledError, isCancelledError } from '@tanstack/react-query';
 import type { WebView } from 'react-native-webview';
 import { type Fetcher } from '@/platform/network/request';
-import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
+import type { CurrentNetworkProxyStatus, NetworkReads } from '@/platform/network/useNetworkProxyRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
@@ -105,8 +105,10 @@ export function useAccountRuntime({
   onInitialAuthDeepLinkSettled,
   openBrowserUrl,
   openUser,
+  encryptedDns,
   proxyEnabled,
   readCurrentNetworkProxyStatus,
+  networkReads,
   readerDataLoaded,
   recoveryNavigation,
   hasCommittedSourceSettings,
@@ -130,8 +132,10 @@ export function useAccountRuntime({
     user: Extract<AccountCenterCommand, { type: 'open-user' }>['user'],
     initialTab?: Extract<AccountCenterCommand, { type: 'open-user' }>['initialTab']
   ) => Promise<unknown>;
+  encryptedDns?: boolean;
   proxyEnabled: boolean;
   readCurrentNetworkProxyStatus: () => CurrentNetworkProxyStatus;
+  networkReads?: NetworkReads;
   readerDataLoaded: boolean;
   recoveryNavigation: LinuxDoRecoveryNavigation;
   moreSectionActive: boolean;
@@ -346,6 +350,7 @@ export function useAccountRuntime({
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
     defaultFetcher: fetcher,
+    networkReads,
     forumSessionEpochsRef,
     linuxDoBrowserWebViewRef,
     nodeSeekBrowserWebViewRef,
@@ -1412,6 +1417,7 @@ export function useAccountRuntime({
     handleSessionExpired
   });
   const hostElement = createElement(AccountHosts, {
+    encryptedDns,
     nodeSeekLogin,
     loginClear,
     blockedMessage: webViewBlockMessage,

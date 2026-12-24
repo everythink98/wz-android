@@ -262,14 +262,27 @@ function rememberCompatibleSvgArtifact(identity: string, artifact: CompatibleSvg
 }
 
 // Keep an unterminated tail intact without rescanning it from every opener.
+// AndroidSVG also succeeds on animated documents. Keep the bitmap as the poster
+// and use the bytes from that same decode, without starting a recovery request.
+export function nativeSvgAnimationUri(source: { mediaType: string | null; svgAnimation?: string | null }) {
+  const xml = source.svgAnimation;
+  if (source.mediaType !== 'image/svg+xml' || !xml || xml.length > MAX_SVG_DOCUMENT_BYTES || !isAnimatedSvg(xml))
+    return;
+  const bytes = new TextEncoder().encode(xml);
+  if (bytes.length <= MAX_SVG_DOCUMENT_BYTES) return `data:image/svg+xml;base64,${fromByteArray(bytes)}`;
+}
+
 function isAnimatedSvg(svg: string) {
   const strip = (token: string, end: string) => (end ? '' : token);
   const animationSource = svg.replace(/<!--[\s\S]*?(-->|$)/g, strip).replace(/\/\*[\s\S]*?(\*\/|$)/g, strip);
   if (/<(?:[A-Za-z_][\w.-]*:)?(?:animate(?:color|motion|transform)?|discard|set)(?=[\s/>])/i.test(animationSource)) {
     return true;
   }
-  const cssAnimation = /(?:^|[;{"'])[^\S\r\n\u2028\u2029]*(?:-\w+-)?(animation(?:-name)?)\s*:\s*([^;}"']*)/gim;
-  for (const declaration of animationSource.matchAll(cssAnimation)) {
+  // Delimit inline styles like a rule block so quotes inside CSS names survive,
+  // without consuming the next XML attribute as part of the declaration.
+  const css = animationSource.replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, '{$1$2}');
+  const cssAnimation = /(?:^|[;{])[^\S\r\n\u2028\u2029]*(?:-\w+-)?(animation(?:-name)?)\s*:\s*([^;}]*)/gim;
+  for (const declaration of css.matchAll(cssAnimation)) {
     const property = declaration[1].toLowerCase();
     const value = declaration[2].replace(/!important\s*$/i, '').trim();
     if (property.endsWith('-name')) {
@@ -286,7 +299,7 @@ function isAnimatedSvg(svg: string) {
       /(^|[\s,(])[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?(?:ms|s)?(?=$|[\s,)])/gi,
       '$1'
     );
-    const identifiers = withoutNumbers.match(/-?[A-Za-z_][\w-]*/g) || [];
+    const identifiers = withoutNumbers.match(/"[^"]+"|'[^']+'|-?[A-Za-z_\u0080-\uFFFF][\w\u0080-\uFFFF-]*/g) || [];
     if (identifiers.some((identifier) => !CSS_ANIMATION_NON_NAME_TOKENS.has(identifier.toLowerCase()))) {
       return true;
     }

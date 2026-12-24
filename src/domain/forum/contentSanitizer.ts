@@ -2,6 +2,7 @@ import Anser from 'anser';
 import { TextNode, HTMLElement, type Node } from 'node-html-parser';
 
 import {
+  createForumElementReplacements,
   nodeTagName,
   decodeHtmlAttribute,
   elementText,
@@ -35,6 +36,9 @@ import {
   FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE,
   FORUM_FLOW_AFTER,
   FORUM_FLOW_BEFORE,
+  INLINE_FORUM_IMAGE_TAG,
+  STICKER_JOIN_ATTR,
+  STICKER_SPACE_ATTR,
   forumExpressionLabel,
   parseSrcsetCandidates
 } from './forumContentMedia';
@@ -66,7 +70,7 @@ function imageCandidateList(candidates: readonly PictureCandidate[]) {
   return candidates.map(({ url, descriptor }) => `${url} ${descriptor}`).join(', ');
 }
 
-function resolvePictureSources(root: HTMLElement, baseUrl: string) {
+export function resolvePictureSources(root: HTMLElement, baseUrl: string) {
   const svgCandidates = new WeakMap<HTMLElement, PictureCandidate[]>();
   for (const picture of root.querySelectorAll('picture')) {
     let candidates: PictureCandidate[] = [];
@@ -74,7 +78,7 @@ function resolvePictureSources(root: HTMLElement, baseUrl: string) {
     for (const child of picture.childNodes) {
       if (!(child instanceof HTMLElement)) continue;
       const tag = nodeTagName(child);
-      if (tag === 'img') {
+      if (tag === 'img' || tag === INLINE_FORUM_IMAGE_TAG) {
         if (candidates.length) {
           setHtmlElementAttribute(child, 'srcset', imageCandidateList(candidates));
           if (type === 'image/svg+xml') svgCandidates.set(child, candidates);
@@ -727,7 +731,11 @@ function nodeSeekMagicTabContentHtml(body: HTMLElement) {
 }
 
 function sanitizeNodeSeekMagicTabs(root: HTMLElement) {
-  transformForumElements(root, root.querySelectorAll('.nsk-magic-tabs'), (node) => {
+  // Convert inner reports first so their titles and bodies cannot be paired by an outer report.
+  const changes = createForumElementReplacements();
+  for (const node of root.querySelectorAll('*').reverse()) {
+    changes.apply(node);
+    if (!hasHtmlClass(node, 'nsk-magic-tabs')) continue;
     const titles = node.querySelectorAll('.nsk-magic-tab-title');
     const bodies = node.querySelectorAll('.nsk-magic-tab-body');
     const sections = titles
@@ -741,10 +749,9 @@ function sanitizeNodeSeekMagicTabs(root: HTMLElement) {
         return terminalTabHtml(title, contentHtml);
       })
       .filter(Boolean);
-    if (sections.length) {
-      return replacementNodes(terminalReportHtml(sections));
-    }
-  });
+    if (sections.length) changes.replace(node, replacementNodes(terminalReportHtml(sections)));
+  }
+  changes.apply(root);
 }
 
 function terminalTextFromAnsiCode(root: HTMLElement) {
@@ -860,6 +867,8 @@ function sanitizeElementAttributes(
       lower === FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE ||
       lower === FORUM_FLOW_AFTER ||
       lower === FORUM_FLOW_BEFORE ||
+      lower === STICKER_JOIN_ATTR ||
+      lower === STICKER_SPACE_ATTR ||
       lower === 'data-forum-inline-sized'
     ) {
       node.removeAttribute(name);
@@ -889,7 +898,10 @@ function sanitizeElementAttributes(
         (tagName === FORUM_AUDIO_TAG || tagName === FORUM_VIDEO_TAG) && lower === 'src'
           ? sanitizedHttpMediaUrl(value, attributeBase)
           : sanitizedUrlAttribute(lower === 'href' ? 'href' : 'src', value, attributeBase);
-    } else if (lower === 'srcset' && (tagName === 'img' || tagName === 'source')) {
+    } else if (
+      lower === 'srcset' &&
+      (tagName === 'img' || tagName === INLINE_FORUM_IMAGE_TAG || tagName === 'source')
+    ) {
       next = imageCandidateList(resolvedImageCandidates(decodeHtmlAttribute(rawValue), baseUrl));
     } else if (lower === 'poster') {
       if (tagName === FORUM_VIDEO_TAG) next = sanitizedUrlAttribute('src', decodeHtmlAttribute(rawValue), baseUrl);

@@ -23,7 +23,7 @@ import {
   type ForumTextTape
 } from '@/domain/forum/html';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
-import { FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE } from '@/domain/forum/forumContentMedia';
+import { markYaohuoFaceImages } from '@/domain/forum/forumContentMedia';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { resolveSafeHttpUrl } from '@/domain/forum/safeUrls';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -38,7 +38,6 @@ import {
   yaohuoUserUrl as userUrl
 } from './protocol';
 import { normalizeYaohuoReplyDeletePath, YAOHUO_REPLY_DELETE_PATH, type YaohuoReplyDeletion } from './actionRequest';
-import { isYaohuoExpressionImage } from '@/domain/forum/yaohuoUbbDocument';
 import { parseYaohuoTopicPage, type YaohuoTopicPage } from '@/domain/forum/yaohuoTopicManagement';
 import {
   categoryNames,
@@ -476,15 +475,6 @@ function yaohuoViewerConfig(root: HTMLElement, config = replyDeleteScript(root))
     userId,
     fee: money !== undefined && experience !== undefined && currency ? { money, experience, currency } : undefined
   };
-}
-
-export function markYaohuoFaceImages(root: HTMLElement) {
-  root.querySelectorAll('img').forEach((image) => {
-    const src = image.getAttribute('src');
-    if (src && isYaohuoExpressionImage(src)) {
-      image.setAttribute(FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE, 'true');
-    }
-  });
 }
 
 function readableYaohuoActivityText(value: unknown) {

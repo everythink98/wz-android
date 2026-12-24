@@ -9,6 +9,7 @@ import {
 } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { pressLabels, pressTestIds, act, fireEvent, render, waitFor, within } from '../render';
+import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { renderHook as renderNativeHook } from '@testing-library/react-native';
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
@@ -17,14 +18,15 @@ import * as diagnosticFileStore from '@/platform/diagnostics/diagnosticFileStore
 import * as journal from '@/platform/diagnostics/nativeDiagnosticJournal';
 import React, { type ComponentProps, Profiler, useLayoutEffect, useState } from 'react';
 import { createRoot } from 'test-renderer';
-import { Linking, StyleSheet, Text } from 'react-native';
+import { Keyboard, Linking, StyleSheet, Text } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
 import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { clearNodeImageApiKey, NODEIMAGE_API_KEY_STORAGE_KEY } from '@/platform/storage/nodeImageCredentials';
-import { createEmptyNetworkProxyState } from '@/platform/network/networkProxy';
+import * as networkProxy from '@/platform/network/networkProxy';
+import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import { morePanelFixture } from './morePanelFixture';
 import { MoreScreen as MoreScreenView } from '@/features/more/MoreScreen';
 import { AccountOverviewPanel } from '@/features/more/components/AccountOverviewPanel';
@@ -837,7 +839,7 @@ function createMoreRouteRuntime(overrides: MoreRouteRuntimeOverrides = {}): More
       canResetDamagedConfiguration: false,
       confirmedState: undefined,
       effectiveMode: 'system',
-      proxyState: createEmptyNetworkProxyState(),
+      proxyState: networkProxy.createEmptyNetworkProxyState(),
       summary: props.utilities.proxy.summary,
       deleteProxyProfile: jest.fn(async () => undefined),
       selectProxyProfile: jest.fn(async () => undefined),
@@ -887,7 +889,11 @@ function MoreTabScreen() {
 }
 
 function renderNetworkSettings(runtime = createMoreRouteRuntime(), nav?: typeof navigationRef) {
-  return render(
+  return render(networkSettingsTree(runtime, nav));
+}
+
+function networkSettingsTree(runtime: MoreRouteRuntimeValue, nav?: typeof navigationRef) {
+  return (
     <MoreRouteRuntimeProvider value={runtime}>
       <NavigationContainer ref={nav}>
         <NetworkSettingsStack.Navigator screenOptions={{ headerShown: false }}>
@@ -916,6 +922,8 @@ async function openAndFillNewProxyForm(view: MoreRenderView, name = '测试代�
 }
 
 describe('network settings transitions', () => {
+  const profile = { id: 'office', name: '办公', protocol: 'http' as const, host: 'proxy.example.test', port: 8080 };
+
   function damagedProxyRuntime() {
     return createMoreRouteRuntime({ proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true } });
   }
@@ -956,6 +964,83 @@ describe('network settings transitions', () => {
     expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
   });
 
+  it.each(['system', 'doh'] as const)('allows editing a rejected proxy without leaving %s', async (mode) => {
+    const setNetworkMode = jest
+      .fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>()
+      .mockRejectedValue(new Error('无法应用代理'));
+    const runtime = createMoreRouteRuntime({
+      proxy: {
+        activeProfile: profile,
+        proxyState: {
+          enabled: false,
+          activeId: profile.id,
+          profiles: [profile],
+          dohUrl: mode === 'doh' ? 'https://dns.example/dns-query' : undefined
+        },
+        effectiveMode: mode,
+        applyStatus: mode === 'doh' ? 'applied' : 'disabled',
+        setNetworkMode
+      }
+    });
+    const view = await renderNetworkSettings(runtime);
+    await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
+    expect(await view.findByText('无法应用代理')).toBeTruthy();
+    await fireEvent.press(view.getByText('管理代理'));
+    await fireEvent.press(await view.findByLabelText('编辑代理'));
+    await fireEvent.changeText(view.getByLabelText('端口'), '9080');
+    await fireEvent.press(view.getByLabelText('确定'));
+
+    expect(runtime.proxy.upsertProxyProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ id: profile.id, port: 9080 })
+    );
+    expect(runtime.proxy.selectProxyProfile).not.toHaveBeenCalled();
+    expect(setNetworkMode.mock.calls).toEqual([['proxy']]);
+    expect(view.getByText('添加代理')).toBeTruthy();
+  });
+
+  it.each(['system', 'doh'] as const)('retries the selected profile after rolling back to %s', async (mode) => {
+    const dohUrl = mode === 'doh' ? 'https://dns.example/dns-query' : undefined;
+    jest.spyOn(networkProxy, 'loadNetworkProxyState').mockResolvedValue({
+      enabled: false,
+      activeId: null,
+      profiles: [profile],
+      dohUrl
+    });
+    jest.spyOn(networkProxy, 'saveNetworkProxyState').mockImplementation(async (state) => state);
+    const enabling = Promise.withResolvers<{ ok: boolean }>();
+    const restoring = Promise.withResolvers<{ ok: boolean }>();
+    for (const request of [enabling, restoring]) onCleanup(() => request.resolve({ ok: true }));
+    const apply = jest
+      .spyOn(networkProxy, 'applyNetworkProxy')
+      .mockResolvedValueOnce({ ok: true })
+      .mockReturnValueOnce(enabling.promise)
+      .mockReturnValueOnce(restoring.promise)
+      .mockResolvedValue({ ok: true });
+    const alert = spyAlert();
+    const runtime = createMoreRouteRuntime();
+    function Settings() {
+      const proxy = useNetworkProxyRuntime({ notify: runtime.notify });
+      return networkSettingsTree({ ...runtime, proxy });
+    }
+    const view = await render(<Settings />);
+    const switchMode = () => view.getByRole('radio', { name: /应用代理/ });
+    await waitFor(() => expect(switchMode()).toBeEnabled());
+    await fireEvent.press(switchMode());
+    await fireEvent.press(await view.findByText(profile.name));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(view.getByText('正在应用代理')).toBeTruthy();
+    await act(async () => enabling.reject(new Error('临时失败')));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(3));
+    expect(view.queryByText('正在应用代理')).toBeNull();
+    await act(async () => restoring.resolve({ ok: true }));
+    await waitFor(() => expect(alert.mock.calls.at(-1)?.[1]).toBe('临时失败'));
+    await fireEvent.press(view.getByText(profile.name));
+
+    const initial = dohUrl ? { protocol: 'doh', endpoint: dohUrl } : null;
+    expect(apply.mock.calls).toEqual([[initial], [profile], [initial], [profile]]);
+    expect(await view.findByRole('radio', { name: /应用代理/, checked: true })).toBeTruthy();
+  });
+
   it('selects the saved profile before enabling the application proxy', async () => {
     const actions: string[] = [];
     const runtime = createMoreRouteRuntime({
@@ -991,10 +1076,17 @@ describe('network settings transitions', () => {
     await navigateToExampleTopic('142');
     expect(await view.findByText('新打开的主题')).toBeTruthy();
     await act(async () => save.resolve());
-    expect(runtime.proxy.selectProxyProfile).not.toHaveBeenCalled();
-    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    expectNoCalls({ select: runtime.proxy.selectProxyProfile, mode: runtime.proxy.setNetworkMode });
     expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
   });
+
+  const nativeRequest = { timeMs: 12345, diagnosticKind: 'network', operation: 'request' };
+  const verificationFailure = { ...nativeRequest, source: 'linuxdo', phase: 'verification-failed', outcome: 'failure' };
+
+  function journalSnapshot(native: object[], js: object[] = []): journal.DiagnosticJournalSnapshot {
+    const lines = (events: object[]) => events.map((entry) => JSON.stringify(entry)).join('\n');
+    return { status: 'available', health: {}, crashLines: '', nativeLines: lines(native), jsLines: lines(js) };
+  }
 
   it('opens a network-only log, filters failures, and retries an unavailable journal', async () => {
     const time = '2026-11-22T09:00:00Z';
@@ -1008,17 +1100,21 @@ describe('network settings transitions', () => {
       isCurrent: true,
       verificationPage: 'alternate'
     };
-    const nativeRequest = {
-      timeMs: Date.parse(time),
-      diagnosticKind: 'network',
-      operation: 'request',
-      source: 'nodeseek'
-    };
-    const snapshot: journal.DiagnosticJournalSnapshot = {
-      status: 'available',
-      health: {},
-      crashLines: '',
-      jsLines: [
+    const request = { ...nativeRequest, timeMs: Date.parse(time), source: 'nodeseek' };
+    const snapshot = journalSnapshot(
+      [
+        { ...request, phase: 'response-headers', status: 200, url: 'private-field' },
+        { ...request, phase: 'call-failed', outcome: 'canceled', socketFailure: 'closed' },
+        { ...request, phase: 'call-failed', outcome: 'failure', socketFailure: 'refused' },
+        {
+          ...request,
+          operation: 'cookie-request',
+          source: 'linuxdo',
+          phase: 'finish',
+          cookie: 'private-field'
+        }
+      ],
+      [
         {
           time,
           source: 'yaohuo',
@@ -1049,24 +1145,7 @@ describe('network settings transitions', () => {
         { ...verificationEvent, verificationAction: 'load-error', reason: 'tls_error' },
         { ...verificationEvent, verificationAction: 'load-end', hasLoadError: true }
       ]
-        .map((v) => JSON.stringify(v))
-        .join('\n'),
-      nativeLines: [
-        { ...nativeRequest, phase: 'response-headers', status: 200, url: 'private-field' },
-        { ...nativeRequest, phase: 'call-failed', outcome: 'canceled', socketFailure: 'closed' },
-        { ...nativeRequest, phase: 'call-failed', outcome: 'failure', socketFailure: 'refused' },
-        {
-          timeMs: Date.parse(time),
-          diagnosticKind: 'network',
-          operation: 'cookie-request',
-          source: 'linuxdo',
-          phase: 'finish',
-          cookie: 'private-field'
-        }
-      ]
-        .map((v) => JSON.stringify(v))
-        .join('\n')
-    };
+    );
     const reading = jest
       .spyOn(journal, 'readDiagnosticJournal')
       .mockResolvedValueOnce({ ...snapshot, status: 'timeout' })
@@ -1077,13 +1156,11 @@ describe('network settings transitions', () => {
     expect(await view.findByText('暂时无法读取网络日志，请刷新重试。')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '刷新日志' }));
     expect(await view.findByText('HTTP 200')).toBeTruthy();
-    expect(view.getByText('发布成功 · 主题链接、跳转')).toBeTruthy();
-    expect(view.getByText('回复成功 · HTTP 200 · JSON · OK · 已返回楼层')).toBeTruthy();
+    expectTexts(view, '发布成功 · 主题链接、跳转', '回复成功 · HTTP 200 · JSON · OK · 已返回楼层');
     expect(view.getAllByText(/^\d{2}:\d{2}:\d{2}$/).length).toBeGreaterThan(1);
     expect(view.getAllByRole('header', { name: '2026年11月22日' })).toHaveLength(1);
-    expect(view.getByText('响应格式不符')).toBeTruthy();
+    expectTexts(view, '响应格式不符', 'TLS 握手失败');
     expect(view.getAllByText('页面已加载')).toHaveLength(1);
-    expect(view.getByText('TLS 握手失败')).toBeTruthy();
     expect(view.queryByText(/private-field/)).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '仅看失败' }));
     expectNoTexts(view, 'HTTP 200', '连接已关闭', '回复成功 · HTTP 200 · JSON · OK · 已返回楼层');
@@ -1102,7 +1179,413 @@ describe('network settings transitions', () => {
     expect(await view.findByText('最近没有失败记录。')).toBeTruthy();
   });
 
-  it('offers only system networking and the application proxy, with access to website verification', async () => {
+  it('shows forum verification failures and their transport stage without displaying private details', async () => {
+    const time = '2026-12-23T09:00:00Z';
+    const page = {
+      time,
+      area: 'credential',
+      operation: 'check',
+      phase: 'transport',
+      source: 'linuxdo',
+      isCurrent: true,
+      verificationPage: 'forum',
+      verificationAction: 'http-error',
+      status: 502
+    };
+    const event = { ...verificationFailure, timeMs: Date.parse(time) };
+    jest.spyOn(journal, 'readDiagnosticJournal').mockResolvedValue(
+      journalSnapshot(
+        [
+          { ...event, resource: 'document', verificationFailure: 'dns', socketFailure: 'timeout' },
+          { ...event, resource: 'script', verificationFailure: 'tls' },
+          { ...event, resource: 'style', verificationFailure: 'redirect', status: 302 },
+          { ...event, resource: 'other', verificationFailure: 'body', socketFailure: 'timeout' },
+          { ...event, resource: 'private-field', verificationFailure: 'private-field' }
+        ],
+        [page, { ...page, isCurrent: false }, { ...page, verificationPage: 'login' }]
+      )
+    );
+    const view = await renderNetworkSettings();
+    await fireEvent.press(view.getByText('网络日志'));
+    expect(await view.findAllByText('HTTP 502')).toHaveLength(1);
+    expectTexts(view, 'DNS 解析失败 · 超时', 'TLS 握手失败', '无法处理跳转 · HTTP 302', '读取响应中断 · 超时');
+    expect(view.getByText('linux.do · 验证页脚本')).toBeTruthy();
+    expect(view.queryByText(/private-field/)).toBeNull();
+  });
+
+  it('distinguishes DNS query types on the verification log screen and in copied failures', async () => {
+    const entry = {
+      ...verificationFailure,
+      resource: 'document',
+      verificationFailure: 'dns',
+      socketFailure: 'timeout'
+    };
+    const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    const events = ['address', 'https', 'private.example'].map((dnsQuery) => ({ ...entry, dnsQuery }));
+    jest.spyOn(journal, 'readDiagnosticJournal').mockResolvedValue(journalSnapshot(events));
+    const view = await renderNetworkSettings();
+    await fireEvent.press(view.getByText('网络日志'));
+    await fireEvent.press(await view.findByRole('button', { name: '仅看失败' }));
+    const results = ['DNS 解析失败（IP 地址） · 超时', 'DNS 解析失败（HTTPS 记录） · 超时', 'DNS 解析失败 · 超时'];
+    expectTexts(view, ...results);
+    expect(view.queryByText(/private\.example/)).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '复制日志' }));
+    expect(copy).toHaveBeenCalledWith(
+      results.map((result) => `1970-01-01T00:00:12.345Z · linux.do · 网站验证页 · ${result}`).join('\n')
+    );
+  });
+
+  it('filters and copies ECH results without treating other traffic as a confirmed handshake', async () => {
+    const entry = { ...nativeRequest, phase: 'ech-end' };
+    const writing = Promise.withResolvers<boolean>();
+    const copy = jest.spyOn(Clipboard, 'setStringAsync').mockReturnValue(writing.promise);
+    jest.spyOn(journal, 'readDiagnosticJournal').mockResolvedValue(
+      journalSnapshot([
+        { ...entry, source: 'linuxdo', outcome: 'success' },
+        { ...entry, source: 'nodeseek', outcome: 'noop' },
+        { ...entry, source: 'v2ex', outcome: 'unknown' },
+        { ...entry, source: 'v2ex', phase: 'response-headers', status: 200 }
+      ])
+    );
+    const view = await renderNetworkSettings(createMoreRouteRuntime(), navigationRef);
+    await fireEvent.press(view.getByText('网络日志'));
+    expect(await view.findByText('HTTP 200')).toBeTruthy();
+    await fireEvent.press(view.getByRole('button', { name: 'ECH 握手' }));
+    expect(view.queryByText('HTTP 200')).toBeNull();
+    expectTexts(view, '握手域名已加密', '无 ECH 配置，使用普通 HTTPS');
+    expect(view.queryByText(/V2EX · ECH 握手/)).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '复制日志' }));
+    expect(copy).toHaveBeenCalledWith(
+      [
+        '1970-01-01T00:00:12.345Z · linux.do · ECH 握手 · 握手域名已加密',
+        '1970-01-01T00:00:12.345Z · NodeSeek · ECH 握手 · 无 ECH 配置，使用普通 HTTPS'
+      ].join('\n')
+    );
+    await fireEvent.press(view.getByRole('button', { name: '仅看失败' }));
+    expect(view.getByText('最近没有失败记录。')).toBeTruthy();
+    await act(async () => writing.resolve(true));
+    expect(view.queryByText('已复制当前显示的网络日志。')).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: '全部' }));
+    expect(view.getByText('HTTP 200')).toBeTruthy();
+    const queuedCopy = capturePress(view.getByRole('button', { name: '复制日志' }));
+    await act(() => navigationRef.goBack());
+    await act(async () => queuedCopy());
+    expect(copy).toHaveBeenCalledTimes(1);
+  });
+
+  function savedDoh(dohUrl: string, overrides?: MoreRouteRuntimeOverrides['proxy']) {
+    const proxyState = { ...networkProxy.createEmptyNetworkProxyState(), dohUrl };
+    return createMoreRouteRuntime({
+      proxy: { proxyState, confirmedState: proxyState, effectiveMode: 'doh', applyStatus: 'applied', ...overrides }
+    });
+  }
+
+  async function openDohPicker(proxy?: MoreRouteRuntimeOverrides['proxy']) {
+    const runtime = createMoreRouteRuntime({ proxy });
+    const view = await renderNetworkSettings(runtime);
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/, checked: false }));
+    return { view, runtime };
+  }
+
+  it.each([
+    ['Edge Smart DoH', 'https://edge.1molchuan.top/dns-query'],
+    ['Cloudflare DNS', 'https://cf-doh.yormb.cn/cloudflare/dns-query'],
+    ['Google Public DNS', 'https://cf-doh.yormb.cn/google/dns-query']
+  ])('applies the %s DoH address only after confirmation', async (title, endpoint) => {
+    const { view, runtime } = await openDohPicker();
+    expect(view.getByText('应用')).toBeDisabled();
+    expect(view.queryByText(endpoint)).toBeNull();
+    await fireEvent.press(view.getByText(title));
+    expect(view.getByRole('radio', { name: new RegExp(title), checked: true })).toBeTruthy();
+    expect(view.queryByText(endpoint)).toBeNull();
+    await fireEvent.press(view.getByRole('button', { name: 'DoH 与 ECH 说明' }));
+    expect(view.getByTestId('app-dialog')).toHaveTextContent(new RegExp(endpoint.replaceAll('.', '\\.')));
+    await fireEvent.press(view.getByText('知道了'));
+    expect(view.getByRole('radio', { name: /跟随系统/, checked: true })).toBeTruthy();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledTimes(1);
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', endpoint);
+    expect(view.queryByText('选择 DoH 服务')).toBeNull();
+  });
+
+  it('reopens the active DoH preset without switching when a different service is cancelled', async () => {
+    const runtime = savedDoh('https://cf-doh.yormb.cn/google/dns-query');
+    const view = await renderNetworkSettings(runtime);
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*Google Public DNS/, checked: true }));
+    const selectedGoogle = () =>
+      within(view.getByTestId('modal-sheet')).getByRole('radio', { name: /Google Public DNS.*Yormb/, checked: true });
+    expect(selectedGoogle()).toBeTruthy();
+    expect(view.getByText('应用')).toBeDisabled();
+    await fireEvent.press(view.getByText('自定义'));
+    expect(view.getByText('应用')).toBeDisabled();
+    await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
+    await fireEvent.press(view.getByText('Cloudflare DNS'));
+    await fireEvent.press(view.getByText('取消'));
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*Google Public DNS/, checked: true }));
+    expect(selectedGoogle()).toBeTruthy();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+  });
+
+  it('keeps the custom DoH draft across choices and restores the saved URL on cancel', async () => {
+    const saved = 'https://cloudflare-dns.com/dns-query';
+    const runtime = savedDoh(saved);
+    const view = await renderNetworkSettings(runtime);
+    expect(view.queryByText(saved)).toBeNull();
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH.*cloudflare-dns.com/, checked: true }));
+    expect(view.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
+    expect(view.getByDisplayValue(saved)).toBeTruthy();
+    await fireEvent.changeText(view.getByLabelText('DoH 服务地址'), `  ${saved}  `);
+    expect(view.getByText('应用')).toBeDisabled();
+    const draft = 'https://resolver.example/dns-query';
+    await fireEvent.changeText(view.getByLabelText('DoH 服务地址'), draft);
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    expect(view.queryByDisplayValue(draft)).toBeNull();
+    await fireEvent.press(view.getByText('自定义'));
+    expect(view.getByDisplayValue(draft)).toBeTruthy();
+    await fireEvent(view.getByTestId('modal-sheet'), 'requestClose');
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true }));
+    expect(view.getByDisplayValue(saved)).toBeTruthy();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+  });
+
+  it('shows who handles each preset before selection and keeps full details in the info action', async () => {
+    const { view, runtime } = await openDohPicker();
+    const edge = view.getByRole('radio', { name: /Edge Smart DoH.*调整部分站点的解析结果/, checked: false });
+    expect(view.getByRole('radio', { name: /Cloudflare DNS.*Yormb/, checked: false })).toBeTruthy();
+    expect(view.getByRole('radio', { name: /Google Public DNS.*Yormb/, checked: false })).toBeTruthy();
+    expect(view.queryByText(/服务商能看到域名/)).toBeNull();
+    await fireEvent.press(edge);
+    await fireEvent.press(view.getByRole('button', { name: 'DoH 与 ECH 说明' }));
+    expect(view.getByTestId('app-dialog')).toHaveTextContent(/服务商能看到域名/);
+    await fireEvent.press(view.getByText('知道了'));
+    expect(view.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+  });
+
+  it('keeps the address, validation and actions visible instead of clipping presets above the keyboard', async () => {
+    const dismiss = jest.spyOn(Keyboard, 'dismiss');
+    const { view } = await openDohPicker();
+    await fireEvent.press(view.getByText('自定义'));
+    const input = view.getByLabelText('DoH 服务地址');
+    const sheet = within(view.getByTestId('modal-sheet'));
+    expect(sheet.getByRole('header', { name: '自定义 DoH' })).toBeTruthy();
+    try {
+      await showAndroidKeyboard(357);
+      expect(sheet.queryByRole('radio')).toBeNull();
+      expect(sheet.getByLabelText('DoH 服务地址')).toBe(input);
+      await fireEvent.changeText(input, 'http://example.invalid/');
+      expect(sheet.getByRole('alert', { name: /HTTPS/ })).toBeVisible();
+      expect(sheet.getByRole('button', { name: '应用' })).toBeDisabled();
+      expect(sheet.getByRole('button', { name: '取消' })).toBeEnabled();
+      await fireEvent.press(sheet.getByRole('button', { name: '返回服务列表' }));
+      expect(dismiss).toHaveBeenCalled();
+    } finally {
+      await hideAndroidKeyboard();
+    }
+    expect(sheet.getByDisplayValue('http://example.invalid/')).toBe(input);
+    expect(sheet.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
+    await fireEvent.press(sheet.getByText('Cloudflare DNS'));
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.getByRole('button', { name: '应用' })).toBeEnabled();
+  });
+
+  it('does not reopen the preset list when the keyboard closes during a custom DoH apply', async () => {
+    const pending = Promise.withResolvers<void>();
+    onCleanup(() => pending.resolve());
+    const setNetworkMode = jest.fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>(() => pending.promise);
+    const { view } = await openDohPicker({ setNetworkMode });
+    await fireEvent.press(view.getByText('自定义'));
+    const input = view.getByLabelText('DoH 服务地址');
+    const endpoint = 'https://resolver.example/dns-query';
+    try {
+      await showAndroidKeyboard(357);
+      await fireEvent.changeText(input, endpoint);
+      await fireEvent.press(view.getByText('应用'));
+      expect(setNetworkMode).toHaveBeenCalledWith('doh', endpoint);
+    } finally {
+      await hideAndroidKeyboard();
+    }
+    expect(view.queryByText('选择 DoH 服务')).toBeNull();
+    expect(view.getByDisplayValue(endpoint)).toBe(input);
+    await act(async () => pending.reject(new Error('无法应用该服务')));
+    expect(view.getByRole('alert', { name: '无法应用该服务' })).toBeVisible();
+    expect(view.getByDisplayValue(endpoint)).toBe(input);
+    await fireEvent.press(view.getByRole('button', { name: '返回服务列表' }));
+    expect(view.getByRole('radio', { name: '自定义', checked: true })).toBeTruthy();
+  });
+
+  it('keeps diagnostics in place and the confirmed mode highlighted while switching back to system', async () => {
+    const pending = Promise.withResolvers<void>();
+    onCleanup(() => pending.resolve());
+    jest.spyOn(networkProxy, 'readSystemNetworkLabel').mockResolvedValue('Wi-Fi');
+    const runtime = savedDoh('https://resolver.example/dns-query', { setNetworkMode: jest.fn(() => pending.promise) });
+    const view = await renderNetworkSettings(runtime);
+    const connection = await view.findByText('Wi-Fi');
+    const test = view.getByRole('button', { name: '测试当前网络' });
+    const verify = view.getByRole('button', { name: '打开网站验证页' });
+    const queuedTest = capturePress(test);
+    const queuedVerification = capturePress(verify);
+    const title = view.getByText('DoH + ECH');
+    const color = StyleSheet.flatten(title.props.style).color;
+    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
+    expect(view.getByText('Wi-Fi')).toBe(connection);
+    expect(view.getByRole('button', { name: '测试当前网络' })).toBe(test);
+    expect(view.getByRole('button', { name: '打开网站验证页' })).toBe(verify);
+    expect(test).toBeDisabled();
+    expect(verify).toBeDisabled();
+    expect(view.getByRole('radio', { name: /DoH \+ ECH/, checked: true })).toBeDisabled();
+    expect(title).toHaveStyle({ color });
+    await fireEvent.press(test);
+    await fireEvent.press(verify);
+    await act(async () => {
+      queuedTest();
+      queuedVerification();
+    });
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, verify: runtime.account.center.command });
+    await act(async () => pending.reject(new Error('无法切换网络')));
+    expect(test).toBeEnabled();
+    expect(verify).toBeEnabled();
+    expect(view.getByRole('alert', { name: '无法切换网络' })).toBeVisible();
+  });
+
+  it('validates custom DoH addresses locally and submits only the corrected address', async () => {
+    const { view, runtime } = await openDohPicker();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByText('自定义'));
+    const input = view.getByLabelText('DoH 服务地址');
+    await fireEvent.changeText(input, 'https://');
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.getByText('应用')).toBeDisabled();
+    await fireEvent.changeText(input, 'http://dns.example/dns-query');
+    expect(view.getByRole('alert', { name: /有效的 HTTPS 地址/ })).toBeTruthy();
+    expect(view.getByText('应用')).toBeDisabled();
+    await fireEvent.changeText(input, '  https://dns.example/dns-query  ');
+    expect(view.queryByRole('alert')).toBeNull();
+    expectNoCalls({ fetch: runtime.proxy.networkProxyFetcher, mode: runtime.proxy.setNetworkMode });
+    await fireEvent.press(view.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://dns.example/dns-query');
+  });
+
+  it('explains that applying DoH will disable the proxy and leaves it active on dismiss', async () => {
+    const { view, runtime } = await openDohPicker({
+      activeProfile: profile,
+      proxyState: { enabled: true, activeId: profile.id, profiles: [profile] },
+      effectiveMode: 'proxy',
+      applyStatus: 'applied'
+    });
+    expect(view.getByText('应用后将停用当前代理')).toBeTruthy();
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    await fireEvent.press(view.getByLabelText('关闭 DoH 服务选择'));
+    expect(view.getByRole('radio', { name: /应用代理/, checked: true })).toBeTruthy();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+  });
+
+  it('locks the DoH picker during apply, then keeps the failed choice available for correction', async () => {
+    const pending = Promise.withResolvers<void>();
+    onCleanup(() => pending.resolve());
+    const setNetworkMode = jest
+      .fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>()
+      .mockResolvedValue(undefined)
+      .mockReturnValueOnce(pending.promise);
+    const { view } = await openDohPicker({ setNetworkMode });
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    await fireEvent.press(view.getByText('应用'));
+    expect(view.getByRole('button', { name: '应用', busy: true })).toBeDisabled();
+    expect(view.getByText('取消')).toBeDisabled();
+    await fireEvent(view.getByTestId('modal-sheet'), 'requestClose');
+    expect(view.getByRole('radio', { name: /Google Public DNS/ })).toBeDisabled();
+    await act(() => pending.reject(new Error('无法应用该服务')));
+    expect(within(view.getByTestId('modal-sheet')).getByRole('alert', { name: /无法应用该服务/ })).toBeTruthy();
+    expect(view.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
+    await fireEvent.press(view.getByText('Google Public DNS'));
+    expect(view.queryByText(/无法应用该服务/)).toBeNull();
+    await fireEvent.press(view.getByText('应用'));
+    expect(setNetworkMode).toHaveBeenCalledTimes(2);
+    expect(setNetworkMode).toHaveBeenLastCalledWith('doh', 'https://cf-doh.yormb.cn/google/dns-query');
+    expect(view.queryByText('选择 DoH 服务')).toBeNull();
+  });
+
+  it('allows retrying the saved DoH service when its status is unconfirmed', async () => {
+    const dohUrl = 'https://edge.1molchuan.top/dns-query';
+    const { view, runtime } = await openDohPicker({
+      proxyState: { ...networkProxy.createEmptyNetworkProxyState(), dohUrl },
+      effectiveMode: undefined,
+      applyStatus: 'failed',
+      applyError: '上次应用失败'
+    });
+    const sheet = within(view.getByTestId('modal-sheet'));
+    expect(sheet.getByText('连接状态待确认')).toBeTruthy();
+    expect(sheet.getByRole('radio', { name: /Edge Smart DoH/, checked: true })).toBeTruthy();
+    await fireEvent.press(sheet.getByText('应用'));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', dohUrl);
+  });
+
+  it('accepts one confirmation per visit and keeps the attempted route error visible', async () => {
+    const setNetworkMode = jest
+      .fn<MoreRouteRuntimeValue['proxy']['setNetworkMode']>()
+      .mockRejectedValue(new Error('新线路失败'));
+    const { view } = await openDohPicker({ setNetworkMode, applyStatus: 'failed', applyError: '旧线路失败' });
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    const apply = capturePress(view.getByRole('button', { name: '应用' }));
+    await act(() => {
+      apply();
+      apply();
+    });
+    expect(setNetworkMode).toHaveBeenCalledTimes(1);
+    expect(view.getByText(/新线路失败/)).toBeTruthy();
+  });
+
+  it.each(['取消', 'Cloudflare DNS'])('invalidates the old DoH confirmation immediately on %s', async (action) => {
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    const change = capturePress(
+      action === '取消'
+        ? view.getByRole('button', { name: action })
+        : view.getByRole('radio', { name: /Cloudflare DNS/ })
+    );
+    const apply = capturePress(view.getByRole('button', { name: '应用' }));
+    await act(() => {
+      change();
+      apply();
+    });
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    if (action === '取消') expect(view.queryByTestId('modal-sheet')).toBeNull();
+    else expect(view.getByRole('radio', { name: /Cloudflare DNS/, checked: true })).toBeTruthy();
+  });
+
+  it('keeps the last custom address when edits and an old confirmation arrive together', async () => {
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('自定义'));
+    const address = () => view.getByLabelText('DoH 服务地址');
+    await fireEvent.changeText(address(), 'https://old.example/');
+    const edit = address().props.onChangeText;
+    const apply = capturePress(view.getByRole('button', { name: '应用' }));
+    await act(() => {
+      edit('https://next.example/dns');
+      edit('https://next.example/dns-query');
+      apply();
+    });
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('button', { name: '应用' }));
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('doh', 'https://next.example/dns-query');
+  });
+
+  it('ignores a queued confirmation from a dismissed DoH picker on the same screen', async () => {
+    const { view, runtime } = await openDohPicker();
+    await fireEvent.press(view.getByText('Edge Smart DoH'));
+    const oldApply = capturePress(view.getByRole('button', { name: '应用' }));
+    await fireEvent.press(view.getByLabelText('关闭 DoH 设置'));
+    expect(view.getByRole('radio', { name: /跟随系统/, checked: true })).toBeTruthy();
+    await fireEvent.press(view.getByRole('radio', { name: /DoH \+ ECH/ }));
+    await fireEvent.press(view.getByText('Cloudflare DNS'));
+    await act(() => oldApply());
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    expect(view.getByRole('radio', { name: /Cloudflare DNS/, checked: true })).toBeTruthy();
+  });
+
+  it('tests the four sites over the current route and keeps website verification available', async () => {
     const slow = Promise.withResolvers<Response>();
     onCleanup(() => slow.resolve(new Response('', { status: 503 })));
     const fetcher = jest.fn<Fetcher>(async (url) => {
@@ -1114,7 +1597,6 @@ describe('network settings transitions', () => {
     });
     const runtime = createMoreRouteRuntime({ proxy: { networkProxyFetcher: fetcher } });
     const view = await renderNetworkSettings(runtime);
-    expect(view.getAllByRole('radio')).toHaveLength(2);
     expect(view.getByRole('radio', { name: /跟随系统/, checked: true })).toBeTruthy();
     expect(view.getByRole('radio', { name: /应用代理/, checked: false })).toBeTruthy();
     await fireEvent.press(view.getByText('测试当前网络'));
@@ -1130,6 +1612,10 @@ describe('network settings transitions', () => {
     );
     await fireEvent.press(view.getByText('打开网站验证页'));
     expect(runtime.account.center.command).toHaveBeenCalledWith({ type: 'open-linuxdo-verification' });
+    const queuedTest = capturePress(view.getByRole('button', { name: '测试当前网络' }));
+    await fireEvent.press(view.getByText('网络日志'));
+    await act(async () => queuedTest());
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 });
 
@@ -1621,6 +2107,22 @@ describe('More screen state and actions', () => {
       );
     }
   );
+
+  it('ignores a queued network mode change after returning from a warm topic link', async () => {
+    const runtime = createMoreRouteRuntime({
+      proxy: { proxyState: { enabled: false, activeId: null, profiles: [], dohUrl: 'https://dns.example/dns-query' } }
+    });
+    const { view, followLinkThen, goBack } = await renderWarmMore(runtime);
+    await fireEvent.press(view.getByTestId('more-proxy'));
+    const system = () => view.getByRole('radio', { name: /跟随系统/ });
+    const queued = capturePress(system());
+    await followLinkThen();
+    await goBack();
+    await act(async () => queued());
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    await fireEvent.press(system());
+    expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
+  });
 
   it.each(['selected', 'draft', 'save'] as const)(
     'rejects a late %s proxy action after a warm topic link',

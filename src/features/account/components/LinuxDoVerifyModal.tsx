@@ -13,10 +13,6 @@ import {
   ShieldCheck
 } from 'lucide-react-native';
 import { type InlineLoginWebView, LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
-import {
-  LINUXDO_SESSION_INIT_OBSERVER_SCRIPT,
-  LINUXDO_WEBVIEW_PROBE_SCRIPT
-} from '@/platform/network/loginWebViewScripts';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import type { AccountHostStyles } from '../accountHostStyles';
 import type { LinuxDoRecoveryPanel } from '../useVerificationController';
@@ -31,10 +27,7 @@ type Props = LinuxDoVerificationPageProps & {
   credentialSaved: boolean;
   linuxDoSession: SiteSessionViewModel;
   linuxDoWebViewError: string;
-  mountLinuxDoWebView: boolean;
   styles: AccountHostStyles;
-  webViewBlockMessage: string;
-  onCheckLinuxDoCookie: () => void;
   onClearLinuxDoCookie: () => void;
   onRequestCredentialFill: () => void;
   onShowLinuxDoPanelChange: (value: boolean) => void;
@@ -79,19 +72,14 @@ export function LinuxDoVerifyModal(props: Props) {
     showLinuxDoPanel,
     styles,
     webViewBlockMessage,
-    onCheckLinuxDoCookie,
     onClearLinuxDoCookie,
     onRequestCredentialFill,
     onShowLinuxDoPanelChange
   } = props;
   const recovery = recoveryPanel && recoveryPanel.phase !== 'idle' ? recoveryPanel : undefined;
   const web = !recovery || recovery.phase === 'web';
-  const page = useLinuxDoVerificationPage({
-    ...props,
-    dedicated: recoveryPanel?.dedicated ?? false,
-    web,
-    mounted: mountLinuxDoWebView && !webViewBlockMessage
-  });
+  const page = useLinuxDoVerificationPage({ ...props, dedicated: recoveryPanel?.dedicated ?? false, web });
+  const view = page.webViewProps;
   const verifying = !!recovery || page.stage !== 'account';
   const result = recovery?.phase === 'result';
   const canRetry = recovery?.results.some(
@@ -122,12 +110,12 @@ export function LinuxDoVerifyModal(props: Props) {
           ? '检测并继续'
           : '检测登录';
   const primaryAction = result
-    ? canRetry
-      ? page.openChallenge
+    ? canRetry && props.onRetryRecovery
+      ? page.retryRecovery
       : close
     : needsReopen
       ? page.refresh
-      : onCheckLinuxDoCookie;
+      : page.check;
 
   return (
     <LoginWebViewModal
@@ -145,7 +133,7 @@ export function LinuxDoVerifyModal(props: Props) {
               ? '完成 GitHub 授权后将自动返回主站，支持切后台确认 2FA'
               : linuxDoSession.summaryLabel
       }
-      loading={web && !busy && !webViewBlockMessage && loadingLinuxDoPage}
+      loading={web && !busy && !webViewBlockMessage && loadingLinuxDoPage && !page.slow}
       loadingText={
         page.stage === 'returning'
           ? '正在返回主站…'
@@ -158,7 +146,9 @@ export function LinuxDoVerifyModal(props: Props) {
       error={web && !busy ? webViewBlockMessage || linuxDoWebViewError : ''}
       onClose={close}
       actions={
-        !recovery && !githubAuthMode && page.stage === 'account' ? (
+        web && page.stage === 'forum' && !webViewBlockMessage ? (
+          <LoginWebViewAction icon={ShieldCheck} label="备用验证" disabled={busy} onPress={page.openAlternate} />
+        ) : !recovery && !githubAuthMode && page.stage === 'account' ? (
           <>
             {credentialSaved ? (
               <LoginWebViewAction
@@ -170,7 +160,7 @@ export function LinuxDoVerifyModal(props: Props) {
               />
             ) : null}
             {!loginFormMode ? (
-              <LoginWebViewAction icon={ShieldCheck} label="网站验证" disabled={busy} onPress={page.openChallenge} />
+              <LoginWebViewAction icon={ShieldCheck} label="网站验证" disabled={busy} onPress={page.openWebsite} />
             ) : null}
             <LoginWebViewAction icon={LogOut} label="清除登录" danger disabled={busy} onPress={onClearLinuxDoCookie} />
           </>
@@ -181,9 +171,11 @@ export function LinuxDoVerifyModal(props: Props) {
           <Text style={styles.verificationHint} accessibilityLiveRegion="polite">
             {page.stage === 'challenge'
               ? '请完成网页中的验证，无需登录。完成后会自动检测。'
-              : page.stage === 'returning'
-                ? '正在确认主站访问；若未自动继续，可点击下方检测。'
-                : '完成网页验证后，点击下方检测并继续。'}
+              : page.slow
+                ? '主站加载较慢，可继续等待或刷新页面。'
+                : page.stage === 'returning'
+                  ? '正在确认主站访问；若未自动继续，可点击下方检测。'
+                  : '完成网页验证后，点击下方检测并继续。'}
           </Text>
         ) : undefined
       }
@@ -260,12 +252,13 @@ export function LinuxDoVerifyModal(props: Props) {
             })}
           </View>
         </ScrollView>
-      ) : web && showLinuxDoPanel && mountLinuxDoWebView && !webViewBlockMessage && !page.needsRemount ? (
+      ) : page.active ? (
         <WebView
           userAgent={props.userAgent || undefined}
           key={linuxDoWebViewKey}
           ref={linuxDoWebViewRef}
-          source={page.webViewProps.source}
+          source={view.source}
+          androidUseAppRequestHandler={view.androidUseAppRequestHandler}
           androidLayerType="hardware"
           javaScriptEnabled
           javaScriptCanOpenWindowsAutomatically={false}
@@ -274,17 +267,17 @@ export function LinuxDoVerifyModal(props: Props) {
           sharedCookiesEnabled
           thirdPartyCookiesEnabled
           setSupportMultipleWindows={false}
-          injectedJavaScript={page.stage === 'challenge' ? LINUXDO_WEBVIEW_PROBE_SCRIPT : undefined}
-          injectedJavaScriptBeforeContentLoaded={LINUXDO_SESSION_INIT_OBSERVER_SCRIPT}
-          onLoadProgress={page.webViewProps.onLoadProgress}
-          onMainFrameLoadStart={page.webViewProps.onMainFrameLoadStart}
-          onLoadStart={page.webViewProps.onLoadStart}
-          onLoadEnd={page.webViewProps.onLoadEnd}
-          onMessage={page.webViewProps.onMessage}
-          onError={page.webViewProps.onError}
-          onHttpError={page.webViewProps.onHttpError}
-          onRenderProcessGone={page.webViewProps.onRenderProcessGone}
-          onShouldStartLoadWithRequest={page.webViewProps.onShouldStartLoadWithRequest}
+          injectedJavaScript={view.injectedJavaScript}
+          injectedJavaScriptBeforeContentLoaded={view.injectedJavaScriptBeforeContentLoaded}
+          onShouldStartLoadWithRequest={view.onShouldStartLoadWithRequest}
+          onMainFrameLoadStart={view.onMainFrameLoadStart}
+          onLoadProgress={view.onLoadProgress}
+          onLoadStart={view.onLoadStart}
+          onLoadEnd={view.onLoadEnd}
+          onMessage={view.onMessage}
+          onError={view.onError}
+          onHttpError={view.onHttpError}
+          onRenderProcessGone={view.onRenderProcessGone}
           style={styles.webView}
           renderError={() => <View style={styles.webView} />}
         />

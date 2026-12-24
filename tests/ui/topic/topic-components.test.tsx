@@ -10,6 +10,7 @@ import { Platform, Pressable, StyleSheet, Text, ToastAndroid } from 'react-nativ
 import * as Clipboard from 'expo-clipboard';
 import { RenderHTMLConfigProvider } from 'react-native-render-html';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
+import { useTopicBodyRenderers } from '@/features/topic/rendering/TopicBodyRenderer';
 import {
   readerData,
   theme,
@@ -2272,9 +2273,12 @@ describe('Topic real child components', () => {
       title: 'Callout renderer',
       url: 'https://linux.do/t/topic/callout-topic'
     });
-    const controller = await renderHook(() =>
-      useHtmlRenderingController(htmlControllerOptions(discourseTopic, { onOpenExternalUrl }))
-    );
+    const controller = await renderHook(() => {
+      const { htmlRenderers, htmlRenderersProps } = useHtmlRenderingController(
+        htmlControllerOptions(discourseTopic, { onOpenExternalUrl })
+      );
+      return { htmlRenderers: useTopicBodyRenderers(htmlRenderers, theme, 16, 'scroll'), htmlRenderersProps };
+    });
     const BlockquoteRenderer = controller.result.current.htmlRenderers.blockquote as unknown as React.ComponentType<
       Record<string, unknown>
     >;

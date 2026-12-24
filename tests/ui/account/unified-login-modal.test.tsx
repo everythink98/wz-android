@@ -1160,6 +1160,25 @@ describe('Account confirmation requests', () => {
     }
   );
 
+  it.each(['system', 'doh', 'proxy'] as const)(
+    'reports the active network mode on the login form (%s)',
+    async (mode) => {
+      const { view, runtime } = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, {
+        proxyEnabled: mode === 'proxy',
+        readCurrentNetworkProxyStatus: () => ({
+          mode,
+          applyKind: mode === 'system' ? 'disabled' : 'applied',
+          blockMessage: ''
+        })
+      });
+      await openFixtureLogin(runtime, 'linuxdo');
+      const browser = await view.findByTestId('login-method-browser-otp');
+      expect(Boolean(view.queryByText(/已启用代理/))).toBe(mode === 'proxy');
+      expect(Boolean(browser.props.accessibilityState.disabled)).toBe(mode !== 'system');
+      if (mode === 'doh') expect(view.getByText(/系统浏览器无法沿用应用内加密 DNS/)).toBeTruthy();
+    }
+  );
+
   it.each(['initial', 'during-key-generation'] as const)(
     'requires a healthy system route before external browser handoff (%s)',
     async (when) => {
@@ -1204,15 +1223,57 @@ describe('Account confirmation requests', () => {
     expectCalledOnce({ mockGenerateKeyPair, open });
   });
 
+  async function renderLoginChallenge(site: LoginSite) {
+    const ui = await renderUnifiedRuntime(site);
+    const finish = await submitFixtureLogin(site, ui);
+    await finish({ outcome: 'redirect-site-login', reason: 'cf-challenge', writeSent: false });
+    return { view: ui.view, page: ui.view.getByTestId('account-verification-webview') };
+  }
+
+  it('keeps verification blocked after an HTTP failure until a fresh document loads', async () => {
+    const { view, page } = await renderLoginChallenge('linuxdo');
+    const proceed = () => view.getByTestId('account-verification-continue');
+    const old = page.props;
+    const url = old.source.uri;
+    const response = { nativeEvent: { url, statusCode: 502 } };
+    await act(() => {
+      old.onHttpError?.(response);
+      old.onLoadEnd(response);
+    });
+    expect(proceed()).toBeDisabled();
+    expect(view.getByText(/验证页面.*刷新/)).toBeTruthy();
+
+    await fireEvent.press(view.getByLabelText('刷新页面'));
+    await act(() => old.onLoadEnd(response));
+    expect(proceed()).toBeDisabled();
+    const fresh = view.getByTestId('account-verification-webview').props;
+    await act(() => fresh.onLoadEnd({ nativeEvent: { url } }));
+    await act(() => old.onHttpError?.(response));
+    expect(proceed()).toBeEnabled();
+    expect(view.queryByText(/验证页面.*刷新/)).toBeNull();
+  });
+
+  it.each([
+    ['https://linux.do/', 403, false],
+    ['https://linux.do/', 503, true],
+    ['https://linux.do/assets/application.js', 502, false]
+  ] as const)('keeps a challenge usable after HTTP %s %i', async (url, statusCode, hasCfMitigatedChallenge) => {
+    const { view, page } = await renderLoginChallenge('linuxdo');
+    await act(() => {
+      page.props.onHttpError?.({ nativeEvent: { url, statusCode, hasCfMitigatedChallenge } });
+      page.props.onLoadEnd({ nativeEvent: { url: page.props.source.uri } });
+    });
+    expect(view.getByTestId('account-verification-continue')).toBeEnabled();
+    expect(view.queryByText(/验证页面.*刷新/)).toBeNull();
+  });
+
   it.each([
     ['linuxdo', ['https://linux.do/challenge', 'https://linux.do/latest', 'https://cdk.linux.do/login']],
     ['yaohuo', ['https://www.yaohuo.me/wapindex.aspx?sid=-2', 'https://yaohuo.me/']],
     ['nodeseek', ['https://www.nodeseek.com/', 'https://nodeseek.com/']]
   ] as const)('allows only %s verification destinations and trusted subframes', async (site, urls) => {
-    const ui = await renderUnifiedRuntime(site);
-    const finish = await submitFixtureLogin(site, ui);
-    await finish({ outcome: 'redirect-site-login', reason: 'cf-challenge', writeSent: false });
-    const page = ui.view.getByTestId('account-verification-webview');
+    const { view, page } = await renderLoginChallenge(site);
+    expect(page.props.androidUseAppRequestHandler).toBe(site === 'linuxdo');
     const allow = page.props.onShouldStartLoadWithRequest;
     for (const url of urls) expect(allow({ url })).toBe(true);
     for (const url of [
@@ -1229,9 +1290,9 @@ describe('Account confirmation requests', () => {
       expect(allow({ url, isTopFrame: false })).toBe(true);
     }
     await fireEvent(page, 'renderProcessGone', { nativeEvent: {} });
-    expect(ui.view.getByText(/验证页面.*刷新/)).toBeTruthy();
-    await fireEvent.press(ui.view.getByLabelText('刷新页面'));
-    expect(ui.view.getByTestId('account-verification-webview')).toBeTruthy();
+    expect(view.getByText(/验证页面.*刷新/)).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('刷新页面'));
+    expect(view.getByTestId('account-verification-webview')).toBeTruthy();
   });
 
   it.each(['nodeseek', 'linuxdo'] as const)('uses the restored %s browser identity for verification', async (site) => {
@@ -2690,6 +2751,18 @@ describe('UnifiedLoginModal Section 8.2 #6: slow-start OTP preparation gate, coe
       handoffMarkerDeferred.resolve();
       proxyReadyDeferred.resolve();
     }
+  });
+
+  it('explains why encrypted DNS stops a pending browser authorization without claiming a proxy is active', async () => {
+    await seedPendingOtpCallback({ attemptId: 'callback_doh_001', nonce: 'fixture-nonce', key: 'fixture-key' });
+    const ui = await renderUnifiedRuntime('linuxdo', emptyJsonFetcher, {
+      discourseAuthRedirect: COLD_OTP_REDIRECT,
+      readCurrentNetworkProxyStatus: () => ({ mode: 'doh', applyKind: 'applied', blockMessage: '' })
+    });
+    const notice = await ui.view.findByTestId('custom-login-notice');
+    expect(notice).toHaveTextContent(/加密 DNS/);
+    expect(mockStage2MountCount).toBe(0);
+    expect(mockStage2InjectedScripts).toHaveLength(0);
   });
 
   it('sends no requests while the proxy blocks redemption and revokes once after the login is closed and the route is healthy', async () => {

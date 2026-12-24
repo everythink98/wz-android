@@ -45,8 +45,18 @@
     },
     "FEED-02": {
       "title": "帖子列表与已读状态",
-      "owners": ["src/features/feed/FeedScreen.tsx", "src/features/feed/useFeedController.ts"],
-      "tests": ["tests/ui/feed/feed-screen.test.tsx"]
+      "owners": [
+        "src/features/feed/FeedScreen.tsx",
+        "src/features/feed/useFeedController.ts",
+        "src/ui/avatar/Avatar.tsx",
+        "patches/expo-image+58.0.19.patch"
+      ],
+      "tests": [
+        "tests/ui/feed/feed-screen.test.tsx",
+        "tests/ui/shared/avatar.test.tsx",
+        "tests/androidUnit/expo-image/expo/modules/image/ExpoImageViewWrapperTest.kt",
+        "modules/forum-platform/android/src/hostTest/java/com/wz/reader/svg/SvgRendererInstrumentedTest.kt"
+      ]
     },
     "FEED-03": {
       "title": "收藏与筛选",
@@ -106,6 +116,7 @@
         "src/features/topic/useTopicController.ts",
         "src/features/topic/useTopicReadingEntry.ts",
         "src/features/topic/components/TopicContentList.tsx",
+        "src/features/topic/rendering/TopicBodyRenderer.tsx",
         "src/sources/readGateway.ts",
         "src/sources/readingDelivery.ts",
         "src/platform/query/discourseReadingRuntime.ts",
@@ -115,6 +126,8 @@
       "tests": [
         "tests/ui/topic/topic-reading-entry.test.tsx",
         "tests/ui/topic/topic-components.test.tsx",
+        "tests/ui/topic/topic-rich-text-selection.test.tsx",
+        "src/domain/forum/topicContentSplit.test.ts",
         "src/platform/query/discourseReadingRuntime.test.ts"
       ],
       "aliases": ["阅读恢复", "进度恢复", "主题详情", "阅读进度", "跳楼", "断点续读", "评论区"]
@@ -151,20 +164,38 @@
           ]
         },
         {
-          "aliases": ["图片卸载", "图片释放", "离屏", "回收", "主题图片加载", "图片缓存", "千图"],
+          "aliases": ["图片卸载", "图片释放", "离屏", "回收", "主题图片加载", "图片缓存", "SVG", "动态 SVG", "千图"],
           "owners": [
             "src/features/topic/media/TopicBodyMediaCoordinator.tsx",
+            "src/features/topic/media/TopicSvgPlayback.ts",
+            "src/features/topic/media/TopicSvgOverlay.tsx",
+            "src/features/topic/media/TopicMediaFlashList.tsx",
+            "src/features/topic/components/TopicImageGallery.tsx",
+            "src/features/topic/rendering/topicTableRenderers.tsx",
+            "src/platform/media/compatibleImageSources.ts",
+            "src/ui/content/CompatibleSvgDocumentView.tsx",
             "src/features/topic/media/ManagedTopicMediaImage.tsx",
+            "src/features/topic/rendering/previewRenderers.tsx",
+            "src/platform/media/imageDisplayDimensions.ts",
             "src/features/topic/components/TopicContentList.tsx",
             "src/platform/media/imageObservation.ts",
             "src/platform/media/imageLoadDiagnostics.ts",
-            "patches/expo-image+58.0.19.patch"
+            "patches/expo-image+58.0.19.patch",
+            "patches/react-native-screens+4.30.1.patch"
           ],
           "tests": [
             "tests/ui/topic/topic-media-coordinator.test.tsx",
+            "tests/ui/app/app-navigator.test.tsx",
+            "src/features/topic/media/TopicSvgPlayback.test.ts",
+            "src/platform/media/compatibleImageSources.test.ts",
             "src/platform/media/imageLoadDiagnostics.test.ts",
             "tests/ui/topic/media-pressure.test.tsx",
             "tests/ui/topic/topic-image-loading.test.tsx",
+            "tests/ui/topic/topic-rich-text-selection.test.tsx",
+            "tests/ui/topic/topic-table-rendering.test.tsx",
+            "tests/native/screens/RetainedFeedStackTest.java",
+            "tests/androidUnit/expo-image/expo/modules/image/ExpoImageViewWrapperTest.kt",
+            "modules/forum-platform/android/src/hostTest/java/com/wz/reader/svg/SvgRendererInstrumentedTest.kt",
             "src/platform/diagnostics/diagnostics.test.ts"
           ]
         },
@@ -174,6 +205,8 @@
             "src/ui/media/ImagePreviewModal.tsx",
             "src/features/topic/media/useImagePreviewController.ts",
             "src/ui/media/PreviewPageLoadLayer.tsx",
+            "src/ui/content/CompatibleSvgDocumentView.tsx",
+            "src/platform/media/compatibleImageSources.ts",
             "src/features/topic/components/TopicImageGallery.tsx",
             "src/platform/media/svgPosterRenderer.ts"
           ],
@@ -211,12 +244,15 @@
         "src/features/topic/TopicScreen.tsx",
         "src/features/topic/actions/useTopicActionsController.ts",
         "src/features/topic/shareTopic.ts",
+        "src/features/topic/topicShareContent.ts",
+        "src/features/topic/rendering/TopicBodyRenderer.tsx",
         "src/features/topic/components/TopicShareSheet.tsx",
         "src/features/topic/components/TopicSharePaper.tsx",
         "src/platform/media/topicShareCapture.ts"
       ],
       "tests": [
         "tests/ui/topic/topic-share-options.test.tsx",
+        "src/features/topic/topicShareContent.test.ts",
         "tests/ui/topic/topic-share-sheet.test.tsx",
         "tests/ui/topic/topic-action-bar.test.tsx"
       ]
@@ -306,6 +342,11 @@
             "src/features/account/useVerificationController.ts",
             "src/features/account/useNodeSeekRecoveryIntent.ts",
             "src/features/account/linuxDoCloseHandoff.ts",
+            "src/sources/nodeseek/browserFallback.ts",
+            "src/sources/linuxdo/browserFallback.ts",
+            "src/sources/webViewFallback.ts",
+            "src/features/account/components/LinuxDoVerifyModal.tsx",
+            "modules/forum-platform/android/src/main/java/com/wz/reader/network/LinuxDoVerificationRequests.kt",
             "src/platform/query/readRecovery.ts",
             "src/domain/session/sessionContracts.ts",
             "src/features/account/components/AccountVerificationPage.tsx"
@@ -314,6 +355,9 @@
             "tests/ui/account/account-runtime.test.tsx",
             "src/features/account/verificationRecovery.test.ts",
             "tests/ui/account/verification-handoff.test.tsx",
+            "tests/integration/source-read-contracts/gateway.test.ts",
+            "tests/ui/account/account-site-panels.test.tsx",
+            "tests/native/CustomLoginWebViewLockTest.kt",
             "src/features/account/useVerificationController.test.ts",
             "tests/ui/account/linuxdo-reading-runtime.test.tsx"
           ]
@@ -606,8 +650,33 @@
     },
     "MORE-01": {
       "title": "代理与网络设置",
-      "owners": ["src/platform/network/useNetworkProxyRuntime.ts", "src/features/more/NetworkSettingsRoute.tsx"],
-      "tests": ["tests/ui/more/network-proxy-controller.test.tsx"]
+      "owners": [
+        "src/platform/network/useNetworkProxyRuntime.ts",
+        "src/platform/network/networkProxySession.ts",
+        "src/features/more/NetworkSettingsRoute.tsx",
+        "src/features/more/components/NetworkProxyScreen.tsx",
+        "src/platform/network/networkProxy.ts",
+        "src/platform/diagnostics/networkLog.ts",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyRuntime.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohCallScope.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohResolver.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/DohMessage.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/EchSocketFactory.kt",
+        "modules/forum-platform/android/src/main/java/com/wz/reader/network/LinuxDoVerificationRequests.kt"
+      ],
+      "tests": [
+        "tests/ui/more/network-proxy-controller.test.tsx",
+        "tests/ui/more/network-proxy-modal.test.tsx",
+        "tests/ui/more/more-screen.test.tsx",
+        "src/platform/network/networkProxy.test.ts",
+        "src/platform/network/networkProxyAuthority.test.ts",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohRouteTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohConnectionTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohLifecycleTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/DohVerificationTest.kt",
+        "modules/forum-platform/android/src/test/java/com/wz/reader/network/NetworkProxyProfileTest.kt"
+      ],
+      "aliases": ["DoH", "ECH", "加密 DNS"]
     },
     "MORE-02": {
       "title": "诊断日志",

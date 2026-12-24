@@ -96,7 +96,7 @@ export function TopicShareHeader({ topic, photo, compact }: { topic: Topic; phot
         ) : null}
         {!inlineSite ? <Text style={styles.source}>{site}</Text> : null}
       </View>
-      <Text accessibilityRole="header" textBreakStrategy="balanced" style={styles.title}>
+      <Text accessibilityRole="header" style={styles.title}>
         {topic.title}
       </Text>
     </View>

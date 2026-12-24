@@ -108,6 +108,15 @@ function plannedContentItemsFromCompilation(
   };
 }
 
+export function requireOpeningContent(topic: TopicOpeningSeed) {
+  return requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
+    polls: topic.polls,
+    role: 'opening',
+    source: topic.source,
+    topicId: topic.id
+  });
+}
+
 function topicContent(topic: TopicOpeningSeed, showsAccessNotice: boolean): PlannedTopicContent {
   if (showsAccessNotice) {
     return {
@@ -122,16 +131,7 @@ function topicContent(topic: TopicOpeningSeed, showsAccessNotice: boolean): Plan
       previewImages: []
     };
   }
-  return plannedContentItemsFromCompilation(
-    requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
-      polls: topic.polls,
-      role: 'opening',
-      source: topic.source,
-      topicId: topic.id
-    }),
-    'topic',
-    topic.id
-  );
+  return plannedContentItemsFromCompilation(requireOpeningContent(topic), 'topic', topic.id);
 }
 
 function plannedReplyContentItems(
@@ -231,6 +231,10 @@ export function buildAcceptedAnswerPresentation({
   };
 }
 
+export function hasStandalonePolls(topic: TopicOpeningSeed) {
+  return !isDiscourseSource(topic.source) && topic.source !== 'nodeseek' && Boolean(topic.polls?.length);
+}
+
 export function buildTopicOpeningContent(topic: TopicOpeningSeed | null) {
   if (!topic) {
     return {
@@ -246,8 +250,7 @@ export function buildTopicOpeningContent(topic: TopicOpeningSeed | null) {
   const content = topicContent(topic, showsAccessNotice);
   return {
     contentItems: content.contentItems,
-    legacyPollsVisible:
-      !isDiscourseSource(topic.source) && topic.source !== 'nodeseek' && !showsAccessNotice && polls.length > 0,
+    legacyPollsVisible: !showsAccessNotice && hasStandalonePolls(topic),
     polls,
     previewImages: content.previewImages,
     showsAccessNotice

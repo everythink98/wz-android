@@ -7,11 +7,13 @@ type Deadline = { webViewKey: number; timer: ReturnType<typeof setTimeout> };
 export function useWebViewLoadDeadline({
   enabled,
   loading,
+  timeoutMs = WEB_VIEW_LOAD_TIMEOUT_MS,
   webViewKey,
   onTimeout
 }: {
   enabled: boolean;
   loading: boolean;
+  timeoutMs?: number;
   webViewKey: number;
   onTimeout: (webViewKey: number) => void;
 }) {
@@ -37,14 +39,15 @@ export function useWebViewLoadDeadline({
           if (deadlineRef.current !== deadline || activeKey.current !== key) return;
           deadlineRef.current = null;
           onTimeoutRef.current(key);
-        }, WEB_VIEW_LOAD_TIMEOUT_MS)
+        }, timeoutMs)
       };
       deadlineRef.current = deadline;
     },
-    [activeKey, cancel, onTimeoutRef]
+    [activeKey, cancel, onTimeoutRef, timeoutMs]
   );
 
-  useLayoutEffect(() => () => cancel(webViewKey), [cancel, webViewKey]);
+  // A navigation can change the deadline while reusing the same WebView.
+  useLayoutEffect(() => () => cancel(webViewKey), [cancel, webViewKey, timeoutMs]);
   useLayoutEffect(() => {
     update(webViewKey, enabled && loading);
   }, [enabled, loading, update, webViewKey]);

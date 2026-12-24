@@ -1,17 +1,12 @@
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
-import {
-  enabledNetworkProxyProfile,
-  applyNetworkProxy,
-  loadNetworkProxyState,
-  type NetworkProxyProfile
-} from './networkProxy';
+import { activeNetworkRoute, applyNetworkProxy, loadNetworkProxyState, type NetworkRoute } from './networkProxy';
 
 type ProxyAuthority = { kind: 'headless' } | { kind: 'app'; ready: () => Promise<void> };
 
 let authority: ProxyAuthority = { kind: 'headless' };
 const nativeApplications = createKeyedSerialRunner<null>();
 
-export function applyForegroundNetworkProxy(profile: NetworkProxyProfile | null, assertActive: () => void) {
+export function applyForegroundNetworkProxy(profile: NetworkRoute | null, assertActive: () => void) {
   return nativeApplications.run(null, () => {
     assertActive();
     return applyNetworkProxy(profile);
@@ -37,7 +32,7 @@ export async function restoreBackgroundNetworkProxy(assertActive: () => void) {
       // The foreground owner may have taken over while this operation was queued.
       if (authority !== initial) return;
       try {
-        await applyNetworkProxy(enabledNetworkProxyProfile(state));
+        await applyNetworkProxy(activeNetworkRoute(state));
       } catch (error) {
         if (authority === initial) throw error;
       }

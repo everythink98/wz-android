@@ -136,6 +136,7 @@
 | **linux.do 新帖提示** | 浏览「最新」时，App 向 `ping.ldstatic.com` 发送订阅频道和消息进度，长轮询获取新帖。切到后台后最多继续监听 5 分钟，系统可能提前暂停。回到原列表时会补查新帖。App 在前台将候选帖子编号提交给 linux.do，确认当前分类和账号可见的帖子。游客匿名订阅，登录后通过 `X-Shared-Session-Key` 请求头发送 linux.do 提供的共享会话密钥。订阅请求不携带论坛 Cookie。 |
 | **LD 士多** | 打开商城后向 `api2.ldspro.qzz.io` 请求商品等数据，图片由商家指定的图床提供。本人连接时通过 `connect.linux.do`、`ldcstore.com` 和 `*.ldspro.qzz.io` 完成授权。连接后士多会收到账号对应的查询、收藏、领券和订单等请求。支付页面由 `credit.linux.do` 提供。 |
 | **GitHub** | App 启动后首次前台就绪时向 `api.github.com` 检查新版本。「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时，App 会访问 `github.com` 或 `raw.githubusercontent.com`。选择 linux.do 的应用内 GitHub 登录时，OAuth 授权页由 `github.com` 提供。 |
+| **加密 DNS** | 默认跟随系统。在「我的 → 网络设置 → DoH + ECH」选择服务或自定义 HTTPS 地址，点「应用」后生效。点面板左下角的信息图标可查看服务详情。解析服务会收到查询的域名，服务自身由系统解析。[Edge Smart DoH](https://github.com/1molchuan/edge-smart-doh) 会调整部分站点的解析结果。[Yormb](https://cf-doh.yormb.cn/) 的两项共用入口，分别向 Cloudflare 和 Google 转发 DNS 查询。应用不会自动切换服务，此模式和应用代理互斥。原生请求在取得 ECH 配置时加密握手域名，没有配置时使用普通 HTTPS。内置网页共用 DoH。linux.do 验证先打开主站，可手动切换到备用验证。支持 Cookie 拦截的 WebView 可以通过应用的 ECH 加载验证页和网页资源，Cookie 由 WebView 管理。登录、授权和表单提交仍使用 WebView 自身的 TLS。 |
 | **用户代理** | 仅在用户主动启用应用内 HTTP / SOCKS5 代理时将网络请求经用户指定的代理服务器转发；应用失败 fail-closed，不静默直连。 |
 
 </details>

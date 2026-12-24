@@ -189,7 +189,10 @@ import {
 import { diagnosticRef, type DiagnosticEvent, type DiagnosticFields } from './diagnosticPolicy';
 import { createDiagnosticExport, pruneDiagnosticExports } from './diagnosticExportFiles';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
-import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnostics';
+import {
+  normalizeNativeReadNetworkDiagnosticEvents,
+  readNativeReadNetworkDiagnosticLines
+} from './nativeReadNetworkDiagnostics';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 it('retains socket failure categories and actual request budgets without exporting exception text', async () => {
@@ -308,6 +311,18 @@ beforeEach(() => {
 });
 
 describe('diagnostic file store', () => {
+  it('exports only the allowed DNS query kinds from failed verification events', () => {
+    const events = normalizeNativeReadNetworkDiagnosticEvents(
+      ['address', 'https', 'private.example'].map((dnsQuery) => ({
+        operation: 'request',
+        phase: 'verification-failed',
+        timeMs: 42,
+        verificationFailure: 'dns',
+        dnsQuery
+      }))
+    );
+    expect(events.map((event) => event.dnsQuery)).toEqual(['address', 'https', undefined]);
+  });
   it('does not load native sharing while installing startup diagnostics', () => {
     expect(sharingLoadsAtImport).toBe(0);
   });

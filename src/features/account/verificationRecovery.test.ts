@@ -26,10 +26,11 @@ it('allows anonymous Linux.do recovery only for the original public read and ret
       sessionTransitionPending: false
     })
   ];
-  expect(linuxDoReadDecision(read, true, true, () => true)).toBe('resume');
+  expect(linuxDoReadDecision(read, true, true)).toBe('resume');
   read.plans = [...read.plans, resolveForumReadPlan('linuxdo', 'account-data', true)];
-  expect(linuxDoReadDecision(read, true, true, () => true)).toBe('login-required');
-  expect(linuxDoReadDecision(read, false, true, () => false)).toBe('stale');
+  expect(linuxDoReadDecision(read, true, true)).toBe('login-required');
+  read.isCurrent = () => false;
+  expect(linuxDoReadDecision(read, false, true)).toBe('stale');
   expect(
     linuxDoReadDecision(
       {
@@ -41,8 +42,7 @@ it('allows anonymous Linux.do recovery only for the original public read and ret
         resume: async () => 'completed' as const
       },
       false,
-      true,
-      () => true
+      true
     )
   ).toBe('stale');
   const scope = { sourceEnabled: true, identityKey: 'one', identityTrust: 'confirmed', sessionEpoch: 1 } as const;

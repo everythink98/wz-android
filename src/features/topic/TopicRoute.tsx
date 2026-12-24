@@ -39,7 +39,7 @@ import { TopicScreen } from './TopicScreen';
 import { TopicShareSheet } from './components/TopicShareSheet';
 import { TopicShareOptions, type TopicShareCopyResult } from './components/TopicShareOptions';
 import type { TopicListItem } from './model/topicListModel';
-import { isTopicAccessNotice } from './model/topicOpeningPresentation';
+import { hasStandalonePolls, isTopicAccessNotice } from './model/topicOpeningPresentation';
 import { topicEntryVisibility } from './model/topicEntryVisit';
 import { hasSameYaohuoTopicLayout } from './model/topicContentIdentity';
 import { useTopicController } from './useTopicController';
@@ -324,7 +324,8 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const shareScope =
     focused && canShareTopic ? JSON.stringify([topic.source, topic.id, readScope, mediaSessionIdentity]) : null;
   const [shareSelection, setShareSelection] = useState<TopicShareState | null>(null);
-  const imageShareDetail = readableDetail?.contentHtml.trim() ? readableDetail : null;
+  const imageShareDetail =
+    readableDetail && (readableDetail.contentHtml.trim() || hasStandalonePolls(readableDetail)) ? readableDetail : null;
   const canShareImage = Boolean(imageShareDetail);
   const sharingTopic =
     shareSelection?.scope === shareScope && (shareSelection.kind === 'options' || canShareImage)

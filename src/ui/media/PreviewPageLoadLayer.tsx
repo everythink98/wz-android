@@ -8,13 +8,14 @@ import { compatibleImageRequestIdentity, type CompatibleSvgArtifact } from '@/pl
 import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
 import { type PreviewBitmapDecodeTarget, withPreviewBitmapDecodeTarget } from '@/platform/media/previewBitmapBudget';
+import type { PreviewRegion } from './PreviewRegionImage';
 import { previewLoadStyles as styles } from './styles';
 
 export function PreviewPageLoadLayer({
   active,
   showSvgDocument,
   showContinuityPoster,
-  cacheSvgInHardwareLayer,
+  svgRegion,
   displaySource,
   item,
   decodeTarget,
@@ -29,14 +30,12 @@ export function PreviewPageLoadLayer({
   onError,
   onLoad,
   onLoadStart,
-  onPosterDisplay,
-  onPosterError,
   onProgress
 }: {
   active: boolean;
   showSvgDocument: boolean;
   showContinuityPoster: boolean;
-  cacheSvgInHardwareLayer: boolean;
+  svgRegion: PreviewRegion;
   displaySource: ImageURISource | null;
   item: ImagePreviewItem;
   decodeTarget: PreviewBitmapDecodeTarget;
@@ -51,10 +50,9 @@ export function PreviewPageLoadLayer({
   onError: (diagnosticSource: ImageURISource) => void;
   onLoad: (event: ImageLoadEventData) => void;
   onLoadStart: () => void;
-  onPosterDisplay: () => void;
-  onPosterError: (artifact: CompatibleSvgArtifact) => void;
   onProgress: (event: ImageProgressEventData) => void;
 }) {
+  const svgPreview = useMemo(() => ({ scale: svgRegion.scale, ...svgRegion.viewport }), [svgRegion]);
   const source = knownArtifact?.posterSource ?? originalSource;
   const boundedSource = useMemo(() => withPreviewBitmapDecodeTarget(source, decodeTarget), [source, decodeTarget]);
   const diagnostic = useImageLoadDiagnostics(boundedSource, retryVersion, 'glide', true, item.originalUri);
@@ -80,6 +78,15 @@ export function PreviewPageLoadLayer({
     return () => observeImage(owner, underlayIdentity, 'preview-underlay', 'released');
   }, [underlayIdentity]);
 
+  function handleDisplay() {
+    diagnostic.displayed();
+    onDisplay();
+  }
+  function handleError(error: unknown) {
+    diagnostic.failed(error);
+    onError(diagnostic.source);
+  }
+
   if (knownArtifact) {
     const animated = active && knownArtifact.animated;
     const testID = animated
@@ -102,14 +109,8 @@ export function PreviewPageLoadLayer({
         style={
           animated ? [StyleSheet.absoluteFill, showSvgDocument ? styles.hiddenMedia : null] : StyleSheet.absoluteFill
         }
-        onDisplay={() => {
-          diagnostic.displayed();
-          onPosterDisplay();
-        }}
-        onError={(error) => {
-          diagnostic.failed(error);
-          onPosterError(knownArtifact);
-        }}
+        onDisplay={handleDisplay}
+        onError={handleError}
       />
     );
   }
@@ -119,7 +120,6 @@ export function PreviewPageLoadLayer({
       <ExpoImage
         allowDownscaling
         key="display-underlay"
-        cacheSvgInHardwareLayer={Platform.OS === 'android' ? cacheSvgInHardwareLayer : undefined}
         testID={underlay ? `preview-display-underlay-${index}` : `preview-hidden-underlay-owner-${index}`}
         cachePolicy={isLinuxDoPacketCover(item.displayUri) ? 'none' : 'disk'}
         contentFit="contain"
@@ -136,22 +136,17 @@ export function PreviewPageLoadLayer({
       <ExpoImage
         allowDownscaling
         key="native-raster"
-        cacheSvgInHardwareLayer={Platform.OS === 'android' ? cacheSvgInHardwareLayer : undefined}
+        collectSvgAnimation
+        svgPreview={Platform.OS === 'android' ? svgPreview : undefined}
         testID={`preview-image-${index}`}
         cachePolicy={isLinuxDoPacketCover(item.originalUri) ? 'none' : 'disk'}
         contentFit="contain"
         priority={active ? 'high' : 'low'}
         recyclingKey={`${requestIdentity}:${retryVersion}:native`}
         source={diagnostic.source}
-        style={StyleSheet.absoluteFill}
-        onDisplay={() => {
-          diagnostic.displayed();
-          onDisplay();
-        }}
-        onError={(error) => {
-          diagnostic.failed(error);
-          onError(diagnostic.source);
-        }}
+        style={showSvgDocument ? [StyleSheet.absoluteFill, styles.hiddenMedia] : StyleSheet.absoluteFill}
+        onDisplay={handleDisplay}
+        onError={handleError}
         onLoad={(event) => {
           diagnostic.loaded(event.cacheType);
           onLoad(event);

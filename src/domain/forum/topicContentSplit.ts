@@ -57,6 +57,8 @@ import {
   FORUM_CONTENT_BLOCK_TAGS,
   FORUM_INLINE_MEDIA_LINE_TAG,
   FORUM_STICKER_ROW_TAG,
+  STICKER_JOIN_ATTR,
+  STICKER_SPACE_ATTR,
   INLINE_FORUM_IMAGE_TAG,
   FORUM_STICKER_TAG,
   createForumImageUrlResolver,
@@ -95,36 +97,23 @@ type ForumContentMaterializationBudget = {
 export type ForumContentPart = 'only' | 'first' | 'middle' | 'last';
 export type ForumProseTag = 'p' | 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6' | 'hr';
 
-type ForumContentFrameBase = {
-  readonly part: ForumContentPart;
-  readonly semanticId: string;
-};
-
-export type ForumContentAncestorFrame =
-  | (ForumContentFrameBase & { readonly kind: 'blockquote' })
-  | (ForumContentFrameBase & {
-      readonly calloutType: DiscourseCalloutType;
-      readonly defaultExpanded: boolean;
-      readonly kind: 'callout';
-    })
-  | (ForumContentFrameBase & { readonly defaultExpanded: boolean; readonly kind: 'details' })
-  | (ForumContentFrameBase & {
-      readonly kind: 'list';
-      readonly ordered: boolean;
-      readonly start?: number;
-    })
-  | (ForumContentFrameBase & {
-      readonly kind: 'listItem';
-      readonly marker?: number;
-    })
-  | (ForumContentFrameBase & {
+type ForumContentAncestorFrameSeed = { readonly semanticId: string } & (
+  | { readonly kind: 'blockquote' }
+  | { readonly kind: 'callout'; readonly calloutType: DiscourseCalloutType; readonly defaultExpanded: boolean }
+  | { readonly kind: 'details'; readonly defaultExpanded: boolean }
+  | { readonly kind: 'list'; readonly ordered: boolean; readonly start?: number }
+  | { readonly kind: 'listItem'; readonly marker?: number }
+  | {
       readonly defaultTabId: string;
       readonly kind: 'terminalTab';
       readonly reportSemanticId: string;
       readonly imagePanel?: true;
       readonly singleTerminalBlock?: true;
       readonly tabId: string;
-    });
+    }
+);
+
+export type ForumContentAncestorFrame = ForumContentAncestorFrameSeed & { readonly part: ForumContentPart };
 
 type ForumCodeTextStyle = {
   backgroundColor?: string;
@@ -141,7 +130,7 @@ export type ForumCodeTextRun = {
 
 type ForumSelectionTrailingRun =
   | { readonly id?: string; readonly kind: 'media'; readonly text: string }
-  | { readonly kind: 'separator'; readonly text: '\n' | '\t' };
+  | { readonly kind: 'separator'; readonly text: '\n' | '\t' | ' ' };
 
 type ForumSelectionOwner = {
   readonly tape: readonly { readonly at: number; readonly id?: string; readonly text: string }[];
@@ -157,17 +146,17 @@ type ForumSelectionTokenPayload = {
 
 type ForumSelectionAtom =
   | { readonly collapsed?: true; readonly kind: 'break' }
-  | { readonly id?: string; readonly kind: 'media'; readonly text: string }
-  | { readonly kind: 'separator'; readonly text: '\n' | '\t' }
+  | ForumSelectionTrailingRun
   | { readonly kind: 'text'; readonly text: string };
 
 type ForumSelectionUnit =
   | { readonly atom: ForumSelectionAtom; readonly kind: 'atom' }
-  | { readonly kind: 'boundary'; readonly startsLine?: true }
+  | { readonly kind: 'boundary' | 'lineBoundary' }
   | { readonly kind: 'owner'; readonly owner: ForumSelectionOwner };
 
 const SELECTION_BOUNDARY: ForumSelectionUnit = { kind: 'boundary' };
-const SELECTION_IMAGE_BOUNDARY: ForumSelectionUnit = { kind: 'boundary', startsLine: true };
+const SELECTION_LINE_BOUNDARY: ForumSelectionUnit = { kind: 'lineBoundary' };
+const SELECTION_SPACE: ForumSelectionUnit = { atom: { kind: 'separator', text: ' ' }, kind: 'atom' };
 const SELECTION_NEWLINE: ForumSelectionUnit = { atom: { kind: 'separator', text: '\n' }, kind: 'atom' };
 
 const EMPTY_FORUM_SELECTION_PAYLOAD: ForumSelectionTokenPayload = { owners: [], prefix: [], version: 1 };
@@ -224,6 +213,9 @@ export function forumSelectionTokenForInlineText(parts: readonly (string | { lab
 
 type ForumSemanticRowBase = {
   readonly ancestorFrames: readonly ForumContentAncestorFrame[];
+  // Static output can restore media omitted from an interactive row. Null means
+  // the content itself exceeded a structural limit and cannot be printed intact.
+  readonly expandedHtml?: string | null;
   readonly keySuffix: string;
   readonly networkMediaCount: number;
   readonly part: ForumContentPart;
@@ -465,6 +457,7 @@ function emptyNodeMetrics(): NodeMetrics {
 
 type HtmlFragment = FragmentMetrics & {
   html: string;
+  incomplete?: true;
   selectionUnits?: readonly ForumSelectionUnit[];
   // Only the planner holds source nodes. Reopening a wrapper need not reopen a paragraph.
   leadingBlock?: PlanningNode;
@@ -512,29 +505,6 @@ function nodeHasAttribute(node: PlanningNode | null | undefined, name: string) {
   return htmlElementAttribute(node, name) !== undefined;
 }
 
-function tableColumnCount(node: PlanningNode) {
-  let maximum = 0;
-  const pending = [...(node.childNodes || [])];
-  while (pending.length) {
-    const current = pending.pop()!;
-    const tagName = nodeTagName(current);
-    if (tagName === 'table') continue;
-    if (tagName === 'tr') {
-      const columns = (current.childNodes || []).reduce((total, child) => {
-        const cellTagName = nodeTagName(child);
-        if (cellTagName !== 'td' && cellTagName !== 'th') return total;
-        const rawSpan = nodeAttribute(child, 'colspan');
-        const parsedSpan = /^\d+$/.test(rawSpan) ? Number.parseInt(rawSpan, 10) : 1;
-        return total + Math.min(Math.max(parsedSpan, 1), MAX_DOM_NODES_PER_PLANNED_ROW);
-      }, 0);
-      maximum = Math.max(maximum, columns);
-      continue;
-    }
-    pending.push(...(current.childNodes || []));
-  }
-  return Math.min(MAX_DOM_NODES_PER_PLANNED_ROW, Math.max(1, maximum));
-}
-
 function isPlannedDiscourseCallout(node: PlanningNode) {
   return (
     nodeTagName(node) === 'blockquote' &&
@@ -579,12 +549,6 @@ function ownMediaSlots(node: PlanningNode, tagName = nodeTagName(node)) {
   return mediaSourceCount(node, tagName, nodeAttribute);
 }
 
-const FORUM_SELECTION_BLOCK_TAGS = new Set([
-  ...FORUM_CONTENT_BLOCK_TAGS,
-  FORUM_INLINE_MEDIA_LINE_TAG,
-  FORUM_STICKER_ROW_TAG
-]);
-
 const FORUM_SELECTION_MEDIA_TAGS = new Set([
   'img',
   FORUM_INLINE_IMAGE_TAG,
@@ -618,13 +582,13 @@ function completeForumSelectionUnits(units: readonly ForumSelectionUnit[]) {
     const unit = units[i];
     if (unit?.kind !== 'atom' || unit.atom.kind === 'separator') {
       if (start < i) {
-        const breakBeforeImage = unit?.kind === 'boundary' && unit.startsLine && (text.length || tape.length);
+        const startsLine = unit?.kind === 'lineBoundary' && (text.length || tape.length);
         if (trimEnd) text = text.slice(0, -1);
         if (text) completed.push({ kind: 'owner', owner: { tape, text, trailing: [] } });
         // Leave media-only runs for the surrounding block.
         else for (let j = start; j < i; j++) completed.push(units[j]);
         // The renderer collapses the final break in the preceding text, even inside a link or emphasis.
-        if (breakBeforeImage) completed.push(SELECTION_NEWLINE);
+        if (startsLine) completed.push(SELECTION_NEWLINE);
         text = '';
         tape = [];
         collapseSpace = true;
@@ -684,15 +648,37 @@ function nodeSelectionUnits(node: PlanningNode, tagName = nodeTagName(node)): re
     const label = nodeAttribute(node, 'alt') || nodeAttribute(node, 'title');
     const media: ForumSelectionUnit = { atom: { kind: 'media', text: label }, kind: 'atom' };
     // Block images are separate views. Keep their label and line ending outside the native text offsets.
-    if (tagName === 'img') return [SELECTION_IMAGE_BOUNDARY, media, SELECTION_NEWLINE];
-    if (tagName === FORUM_STICKER_TAG || tagName === FORUM_VIDEO_STICKER_TAG || tagName === FORUM_VIDEO_TAG) {
-      return [SELECTION_BOUNDARY, media, SELECTION_BOUNDARY];
+    if (tagName === 'img') return [SELECTION_LINE_BOUNDARY, media, SELECTION_NEWLINE];
+    if (tagName === FORUM_VIDEO_TAG) return [SELECTION_BOUNDARY, media, SELECTION_BOUNDARY];
+    if (tagName === FORUM_STICKER_TAG || tagName === FORUM_VIDEO_STICKER_TAG) {
+      const spaces = nodeAttribute(node, STICKER_SPACE_ATTR);
+      return [
+        spaces === 'before' || spaces === 'both' ? SELECTION_SPACE : SELECTION_BOUNDARY,
+        media,
+        spaces === 'after' || spaces === 'both' ? SELECTION_SPACE : SELECTION_BOUNDARY
+      ];
     }
     if (ownMediaSlots(node, tagName)) return [media];
     return label ? [selectionTextUnit(label)] : [];
   }
   const childUnits = collectChildSelectionUnits(node.childNodes || []);
-  return FORUM_SELECTION_BLOCK_TAGS.has(tagName) ? forumSelectionUnitsWithBlockBreak(childUnits) : childUnits;
+  if (tagName === FORUM_STICKER_ROW_TAG || tagName === FORUM_INLINE_MEDIA_LINE_TAG) {
+    return mediaLineSelection(node, tagName, childUnits, true, true);
+  }
+  return FORUM_CONTENT_BLOCK_TAGS.has(tagName) ? forumSelectionUnitsWithBlockBreak(childUnits) : childUnits;
+}
+
+function mediaLineSelection(
+  node: PlanningNode,
+  tagName: string,
+  units: readonly ForumSelectionUnit[],
+  first: boolean,
+  last: boolean
+) {
+  const join = tagName === FORUM_STICKER_ROW_TAG && nodeAttribute(node, STICKER_JOIN_ATTR);
+  const start = !first || join === 'before' || join === 'both' ? SELECTION_BOUNDARY : SELECTION_LINE_BOUNDARY;
+  const content = !last || join === 'after' || join === 'both' ? units : forumSelectionUnitsWithBlockBreak(units);
+  return [start, ...content];
 }
 
 function collectChildSelectionUnits(children: readonly PlanningNode[]): readonly ForumSelectionUnit[] {
@@ -758,7 +744,10 @@ function analyzeNodes(
         tagName === FORUM_TERMINAL_REPORT_TAG ||
         tagName === FORUM_TERMINAL_TAB_TAG ||
         (tagName === 'div' && (isDiscourseImageCarousel(node) || isTerminalCodeNode(node))) ||
-        PLANNED_ISLAND_TAGS.has(tagName)
+        // A video sticker in a sticker row is an attachment. Promoting it to an independent
+        // island would reopen the enclosing paragraph before and after the row.
+        (PLANNED_ISLAND_TAGS.has(tagName) &&
+          !(tagName === FORUM_VIDEO_STICKER_TAG && nodeAttribute(node, 'data-forum-sticker-row') === 'true'))
     };
     // Postorder gives each parent all its children's metrics and directives in one pass.
     for (const child of children) {
@@ -1096,6 +1085,7 @@ function fallbackNoticeFragment(html = CONTENT_TOO_COMPLEX_NOTICE_HTML): HtmlFra
   return {
     domNodes: 2,
     html,
+    incomplete: true,
     inlineImages: 0,
     mediaSlots: 0,
     selectionUnits: forumSelectionUnitsForBlockText('内容过于复杂，请在原站查看。'),
@@ -1132,7 +1122,7 @@ function failClosedFallbackFragments(fragment: HtmlFragment) {
   );
 }
 
-function planForumContentFallback(clean: string): Pick<HtmlFragment, 'html' | 'mediaSlots'>[] {
+function planForumContentFallback(clean: string): HtmlFragment[] {
   const fragments = fallbackMediaFragments(clean);
   if (fragments.length <= 1) {
     const fragment = fragments[0];
@@ -1165,6 +1155,7 @@ function packFragments(fragments: HtmlFragment[], reserved: HtmlFragmentReserve 
     const first = fragments[index++];
     let metrics: FragmentMetrics = first;
     let html = first.html;
+    let incomplete = first.incomplete;
     const selectionUnits: ForumSelectionUnit[] = [];
     if (first.selectionUnits) selectionUnits.push(...first.selectionUnits);
     while (index < fragments.length) {
@@ -1184,6 +1175,7 @@ function packFragments(fragments: HtmlFragment[], reserved: HtmlFragmentReserve 
         break;
       index++;
       html += next.html;
+      incomplete ||= next.incomplete;
       metrics = combined;
       if (next.selectionUnits) selectionUnits.push(...next.selectionUnits);
     }
@@ -1195,6 +1187,7 @@ function packFragments(fragments: HtmlFragment[], reserved: HtmlFragmentReserve 
       groups.push({
         ...metrics,
         html,
+        ...(incomplete && { incomplete }),
         leadingBlock: fragments[leading].leadingBlock,
         trailingBlock: fragments[trailing].trailingBlock,
         ...(selectionUnits.length ? { selectionUnits } : {})
@@ -1345,6 +1338,17 @@ function fragmentNode(
     return {
       ...group,
       ...block,
+      ...(tagName === FORUM_STICKER_ROW_TAG || tagName === FORUM_INLINE_MEDIA_LINE_TAG
+        ? {
+            selectionUnits: mediaLineSelection(
+              node,
+              tagName,
+              group.selectionUnits || [],
+              index === 0,
+              index === groups.length - 1
+            )
+          }
+        : {}),
       domNodes: group.domNodes + 1,
       html: elementHtmlWithChildren(node, group.html, groupRawAttrs),
       serializedChars: group.serializedChars + tagName.length * 2 + groupRawAttrs.length + 5
@@ -1386,7 +1390,7 @@ function pollMarkerAttribute(source: Source) {
   return isDiscourseSource(source) ? 'name' : source === 'nodeseek' ? 'id' : null;
 }
 
-function forumPollMarker(source: Source, pollList: readonly TopicPoll[]) {
+export function forumPollMarker(source: Source, pollList: readonly TopicPoll[]) {
   const attribute = pollMarkerAttribute(source);
   if (!attribute) return null;
   let polls: Map<string, number> | undefined;
@@ -1403,25 +1407,17 @@ function compileFallbackRows(clean: string, pollList: readonly TopicPoll[], sour
   let matchedPolls: Set<number> | undefined;
   const rows: LayoutRow[] = [];
   const pending: HtmlFragment[] = [];
-  const rowBase = (networkMediaCount: number) =>
-    semanticRowBase({ index: 0, length: 1, networkMediaCount, semanticId: `fallback-${rows.length}` });
+  const rowBase = (networkMediaCount: number) => semanticRowBase(`fallback-${rows.length}`, networkMediaCount);
   const appendHtml = (value: string) => {
     if (!value.trim()) return;
-    for (const { html, mediaSlots } of planForumContentFallback(value)) {
-      pending.push({
-        domNodes: fallbackStructureMetrics(html).domNodes,
-        html,
-        inlineImages: 0,
-        mediaSlots,
-        serializedChars: html.length,
-        textChars: html.replace(/<[^>]+>/g, '').length
-      });
+    for (const fragment of planForumContentFallback(value)) {
+      pending.push({ ...fragment, domNodes: fallbackStructureMetrics(fragment.html).domNodes });
     }
   };
   const flushHtml = () => {
     for (const fragment of packFragments(pending)) {
       const html = stripCompilerOwnedAttributes(fragment.html);
-      const base = { ...rowBase(fragment.mediaSlots), html };
+      const base = { ...rowBase(fragment.mediaSlots), html, ...(fragment.incomplete && { expandedHtml: null }) };
       const video = standaloneForumVideo(html);
       rows.push(video ? { ...base, ...video, type: 'video' } : { ...base, type: 'richText' });
     }
@@ -1483,38 +1479,29 @@ function nodeMetricsFromRenderedHtml(
   };
 }
 
-function boundedRenderedMetrics(html: string, kind: 'content' | 'table' = 'content', inlineImages = 0) {
+function boundedRenderedMetrics(
+  html: string,
+  kind: 'content' | 'table' = 'content',
+  inlineImages = 0,
+  mediaSlots?: number
+) {
   if (html.length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW) return null;
-  const metrics = nodeMetricsFromRenderedHtml(html, kind, inlineImages);
+  const metrics = nodeMetricsFromRenderedHtml(html, kind, inlineImages, mediaSlots);
   return metrics && metricsFitRow(metrics) ? metrics : null;
 }
 
-type ForumContentAncestorFrameSeed =
-  | { readonly kind: 'blockquote'; readonly semanticId: string }
-  | {
-      readonly calloutType: DiscourseCalloutType;
-      readonly defaultExpanded: boolean;
-      readonly kind: 'callout';
-      readonly semanticId: string;
-    }
-  | { readonly defaultExpanded: boolean; readonly kind: 'details'; readonly semanticId: string }
-  | { readonly kind: 'list'; readonly ordered: boolean; readonly semanticId: string; readonly start?: number }
-  | { readonly kind: 'listItem'; readonly marker?: number; readonly semanticId: string }
-  | {
-      readonly defaultTabId: string;
-      readonly kind: 'terminalTab';
-      readonly reportSemanticId: string;
-      readonly semanticId: string;
-      readonly imagePanel?: true;
-      readonly singleTerminalBlock?: true;
-      readonly tabId: string;
-    };
+// Static output schedules its images in separate batches. Keep every structural
+// limit, but do not charge all of those images to a single visible reader row.
+function expandedFallbackHtml(html: string, kind: 'content' | 'table') {
+  return boundedRenderedMetrics(html, kind, 0, 0) ? stripCompilerOwnedAttributes(html, true) : null;
+}
 
 type SemanticHtmlWrapper = {
   readonly node: PlanningNode;
 };
 
 type SemanticCompileContext = ReturnType<typeof analyzeNodes> & {
+  readonly role: ForumContentCompileRole;
   readonly recognizesDiscourseCallouts: boolean;
 };
 
@@ -1636,54 +1623,32 @@ function boundedSemanticContentNodes(nodes: PlanningNode[]) {
   return { flattened: true, nodes: flattened, postorder: planNodeTraversal(flattened).postorder };
 }
 
-function semanticPart(index: number, length: number): ForumContentPart {
-  return contentPart(index > 0, index + 1 < length);
-}
-
-function contentPart(continuesPrevious: boolean, continuesNext: boolean): ForumContentPart {
+export function contentPart(continuesPrevious: boolean, continuesNext: boolean): ForumContentPart {
   if (continuesPrevious) return continuesNext ? 'middle' : 'last';
   return continuesNext ? 'first' : 'only';
 }
 
-function semanticRowBase({
-  ancestorFrames = [],
-  index,
-  length,
-  networkMediaCount,
-  semanticId
-}: {
-  ancestorFrames?: readonly ForumContentAncestorFrame[];
-  index: number;
-  length: number;
-  networkMediaCount: number;
-  semanticId: string;
-}): ForumSemanticRowBase {
+function semanticRowBase(
+  semanticId: string,
+  networkMediaCount = 0,
+  { index, length } = { index: 0, length: 1 }
+): ForumSemanticRowBase {
   return {
-    ancestorFrames,
+    ancestorFrames: [],
     keySuffix: `${semanticId}:${index}`,
     networkMediaCount,
-    part: semanticPart(index, length),
+    part: contentPart(index > 0, index + 1 < length),
     segmentIndex: index,
     selectionToken: EMPTY_FORUM_SELECTION_TOKEN,
     semanticId
   };
 }
 
-function frameForRow(
-  seed: ForumContentAncestorFrameSeed,
-  index: number,
-  length: number,
-  followsHeader = false
-): ForumContentAncestorFrame {
-  const part = followsHeader ? (index === length - 1 ? 'last' : 'middle') : semanticPart(index, length);
-  return { ...seed, part } as ForumContentAncestorFrame;
-}
-
 function prependAncestorFrame(rows: readonly LayoutRow[], seed: ForumContentAncestorFrameSeed, followsHeader = false) {
-  return rows.map((row, index): LayoutRow => ({
-    ...row,
-    ancestorFrames: [frameForRow(seed, index, rows.length, followsHeader), ...row.ancestorFrames]
-  }));
+  return rows.map((row, index): LayoutRow => {
+    const part = contentPart(followsHeader || index > 0, index + 1 < rows.length);
+    return { ...row, ancestorFrames: [{ ...seed, part }, ...row.ancestorFrames] };
+  });
 }
 
 function semanticRowMetrics(row: LayoutRow): NodeMetrics | null {
@@ -1716,7 +1681,7 @@ function codeRowsForNode(
   const selectionToken = forumSelectionTokenForBlockText(copyText);
   return [
     {
-      ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
+      ...semanticRowBase(semanticId),
       copyText,
       runs: ownerRuns,
       selectionToken,
@@ -1739,15 +1704,15 @@ type SemanticTableRow = {
   readonly textChars: number;
 };
 
-function tableCellRowSpan(node: PlanningNode, remainingSectionRows: number) {
-  const raw = nodeAttribute(node, 'rowspan');
+function tableCellSpan(raw: string, zeroSpan = 1) {
   if (!/^\d+$/.test(raw)) return 1;
   const value = Number.parseInt(raw, 10);
-  return value === 0 ? remainingSectionRows + 1 : Math.min(Math.max(value, 1), MAX_DOM_NODES_PER_PLANNED_ROW);
+  return value === 0 ? zeroSpan : Math.min(value, MAX_DOM_NODES_PER_PLANNED_ROW);
 }
 
 function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
   const records: SemanticTableRow[] = [];
+  let columns = 1;
   const appendSectionRows = (
     children: readonly PlanningNode[],
     sectionTag: SemanticTableRow['sectionTag'],
@@ -1761,8 +1726,12 @@ function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
       });
       const selectionUnits: ForumSelectionUnit[] = [];
       let spanToFollowingRows = 0;
+      let rowColumns = 0;
       cells.forEach((cell, cellIndex) => {
-        spanToFollowingRows = Math.max(spanToFollowingRows, tableCellRowSpan(cell, rows.length - rowIndex - 1) - 1);
+        rowColumns += tableCellSpan(nodeAttribute(cell, 'colspan'));
+        // A zero rowspan reaches the end of this section.
+        const rowSpan = tableCellSpan(nodeAttribute(cell, 'rowspan'), rows.length - rowIndex);
+        spanToFollowingRows = Math.max(spanToFollowingRows, rowSpan - 1);
         const metrics = analysis.get(cell);
         const units = metrics && metrics.elementDepth <= MAX_PLANNED_ELEMENT_DEPTH ? nodeSelectionUnits(cell) : [];
         const last = units.at(-1);
@@ -1777,6 +1746,7 @@ function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
           atom: { kind: 'separator', text: cellIndex === cells.length - 1 ? '\n' : '\t' }
         });
       });
+      columns = Math.max(columns, rowColumns);
       const rowHtml = row.toString();
       records.push({
         domNodes: tableElementCount(rowHtml),
@@ -1808,7 +1778,7 @@ function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
     }
   }
   if (directRows.length) appendSectionRows(directRows, '', '');
-  return records;
+  return { rows: records, columns: Math.min(columns, MAX_DOM_NODES_PER_PLANNED_ROW) };
 }
 
 function tableHtmlForRows(table: PlanningNode, rows: readonly SemanticTableRow[], continuationIndex: number) {
@@ -1870,20 +1840,23 @@ function nextTableSegment(
   return null;
 }
 
-function tableRowsForNode(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): LayoutRow[] | null {
-  const rows = semanticTableRows(node, analysis);
+function tableRowsForNode(node: PlanningNode, nodePath: string, context: SemanticCompileContext): LayoutRow[] {
+  const { rows, columns } = semanticTableRows(node, context.byNode);
   if (!rows.length) return [];
   const segments = [];
   for (let start = 0; start < rows.length;) {
     const segment = nextTableSegment(node, rows, start, segments.length);
-    if (!segment) return null;
+    if (!segment) {
+      const expanded =
+        context.role === 'opening' ? expandedFallbackHtml(tableHtmlForRows(node, rows, 0), 'table') : null;
+      return [compilerNoticeRow(nodePath, expanded)];
+    }
     segments.push(segment);
     start += segment.rows.length;
   }
   const semanticId = `node-${nodePath}`;
-  const columns = tableColumnCount(node);
   return segments.map(({ html, metrics, rows: segment }, index) => ({
-    ...semanticRowBase({ index, length: segments.length, networkMediaCount: metrics.mediaSlots, semanticId }),
+    ...semanticRowBase(semanticId, metrics.mediaSlots, { index, length: segments.length }),
     ...(metrics.inlineImages ? { inlineImages: metrics.inlineImages } : {}),
     columns,
     html,
@@ -1892,10 +1865,14 @@ function tableRowsForNode(node: PlanningNode, nodePath: string, analysis: NodeAn
   }));
 }
 
-function compilerNoticeRow(nodePath: string): Extract<LayoutRow, { type: 'richText' }> {
+function compilerNoticeRow(
+  nodePath: string,
+  expandedHtml: string | null = null
+): Extract<LayoutRow, { type: 'richText' }> {
   const semanticId = `node-${nodePath}-notice`;
   return {
-    ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
+    ...semanticRowBase(semanticId),
+    expandedHtml,
     html: CONTENT_TOO_COMPLEX_NOTICE_HTML,
     selectionToken: forumSelectionTokenForBlockText('内容过于复杂，请在原站查看。'),
     type: 'richText'
@@ -1945,13 +1922,13 @@ function plainSemanticRows(
     const html = wrapSemanticHtml(group.html, wrappers, index);
     const video = /<forum-video\b/i.test(html) ? standaloneForumVideo(html) : null;
     const networkMediaCount = group.mediaSlots === 0 && !/<video\b/i.test(html) ? 0 : renderedHtmlMediaSlots(html);
-    const base = semanticRowBase({
-      index,
-      length: groups.length,
-      networkMediaCount,
-      semanticId
-    });
-    const selectionToken = forumSelectionTokenFromUnits(group.selectionUnits || []);
+    const base = semanticRowBase(semanticId, networkMediaCount, { index, length: groups.length });
+    // A line boundary ends the preceding text run, even when its media starts the next physical row.
+    const units = group.selectionUnits || [];
+    const nextUnit = groups[index + 1]?.selectionUnits?.[0];
+    const selectionToken = forumSelectionTokenFromUnits(
+      nextUnit?.kind === 'lineBoundary' ? [...units, nextUnit] : units
+    );
     if (video) return { ...base, ...video, html, selectionToken, type: 'video' };
 
     // A row limit can fall inside a paragraph or between two complete siblings.
@@ -1970,6 +1947,7 @@ function plainSemanticRows(
         : undefined;
     return {
       ...base,
+      ...(group.incomplete && { expandedHtml: null }),
       ...(prosePart !== 'only' ? { prosePart } : {}),
       ...(previousSiblingTag && isProseTag(previousSiblingTag) ? { previousSiblingTag } : {}),
       html,
@@ -1980,26 +1958,24 @@ function plainSemanticRows(
   });
 }
 
-function semanticDirectiveRow(directive: TypedForumContentDirective, nodePath: string): LayoutRow[] {
-  const semanticId = `node-${nodePath}`;
-  const base = semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId });
-  if (directive.type === 'quote') {
-    return [
-      {
-        ...base,
-        quote: directive.quote,
-        selectionToken: forumSelectionTokenForBlockText(directive.quote.preview || ''),
-        type: 'quote'
-      }
-    ];
+function typedRowsInSubtree(node: PlanningNode, path: string, context: SemanticCompileContext): LayoutRow[] {
+  const directive = context.byNode.get(node)?.directive;
+  if (!directive) {
+    return (node.childNodes || []).flatMap((child, index) => typedRowsInSubtree(child, `${path}.${index}`, context));
   }
-  return directive.pollIndex === undefined ? [] : [{ ...base, pollIndex: directive.pollIndex, type: 'poll' }];
-}
-
-function typedRowsInSubtree(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): LayoutRow[] {
-  const directive = analysis.get(node)?.directive;
-  if (directive) return semanticDirectiveRow(directive, nodePath);
-  return (node.childNodes || []).flatMap((child, index) => typedRowsInSubtree(child, `${nodePath}.${index}`, analysis));
+  const base = semanticRowBase(`node-${path}`);
+  if (directive.type === 'poll') {
+    return directive.pollIndex === undefined ? [] : [{ ...base, pollIndex: directive.pollIndex, type: 'poll' }];
+  }
+  return [
+    {
+      ...base,
+      ...directive,
+      // Only opening posts can be shared. The reader keeps a bounded quote preview in every role.
+      ...(context.role === 'opening' && { expandedHtml: stripCompilerOwnedAttributes(node.toString(), true) }),
+      selectionToken: forumSelectionTokenForBlockText(directive.quote.preview || '')
+    }
+  ];
 }
 
 function nodeHasClass(node: PlanningNode, className: string) {
@@ -2029,7 +2005,7 @@ function createBlockCodeClassifier() {
   };
 }
 
-function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string, analysis: NodeAnalysis) {
+function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string, context: SemanticCompileContext) {
   const plain = (label: string) => ({
     titleLabel: label,
     networkMediaCount: 0,
@@ -2037,17 +2013,19 @@ function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string
   });
   if (!node) return plain(fallback);
   const html = (node.childNodes || []).map((child) => child.toString()).join('');
-  const label = planningNodeText(node).replace(/\s+/g, ' ').trim() || fallback;
-  const inlineImages = analysis.get(node)?.inlineImages ?? 0;
-  if (
+  const text = planningNodeText(node).replace(/\s+/g, ' ').trim();
+  const label = text || fallback;
+  const media = context.byNode.get(node);
+  const inlineImages = media?.inlineImages ?? 0;
+  const tooLong =
     label.length > MAX_UNSPLIT_TEXT_CHARS ||
-    JSON.stringify({ html, label }).length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW ||
-    (html && !boundedRenderedMetrics(html, 'content', inlineImages))
-  ) {
-    return plain('内容过于复杂，请在原站查看。');
+    JSON.stringify({ html, label }).length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW;
+  if (tooLong || (html && !boundedRenderedMetrics(html, 'content', inlineImages))) {
+    return {
+      ...plain('内容过于复杂，请在原站查看。'),
+      expandedHtml: context.role === 'opening' && !tooLong ? expandedFallbackHtml(html, 'content') : null
+    };
   }
-  if (!inlineImages) return plain(label);
-
   // The whole header toggles the disclosure. Keep only text and semantic inline
   // images inside it, never nested actions or full-size media.
   const parts: PlanningNode[] = [];
@@ -2056,19 +2034,39 @@ function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string
     if (
       child instanceof TextNode ||
       tag === 'br' ||
-      (tag === FORUM_INLINE_IMAGE_TAG && analysis.get(child)?.inlineImages)
+      (tag === FORUM_INLINE_IMAGE_TAG && context.byNode.get(child)?.inlineImages)
     ) {
       parts.push(child);
     } else {
       child.childNodes?.forEach(append);
     }
   }
-  node.childNodes?.forEach(append);
+  if (inlineImages) node.childNodes?.forEach(append);
+  const titleHtml = inlineImages
+    ? parts.map((part) => (part instanceof TextNode ? escapeHtmlText(part.text) : part.toString())).join('')
+    : undefined;
+  const title = titleHtml
+    ? {
+        titleHtml,
+        titleLabel: label,
+        networkMediaCount: inlineImages,
+        selectionToken: forumSelectionTokenFromUnits(
+          forumSelectionUnitsWithBlockBreak(collectChildSelectionUnits(parts))
+        )
+      }
+    : plain(label);
+  // Only the opening can be shared. Store a second heading only when the interactive
+  // version lost markup, and charge both strings to the same serialized budget.
+  if (context.role !== 'opening' || !html.includes('<')) return title;
+  if (!text && !media?.mediaSlots && !media?.containsTypedDirective) return title;
+  const expandedHtml = stripCompilerOwnedAttributes(html, true);
+  if (expandedHtml === titleHtml) return title;
   return {
-    titleHtml: parts.map((part) => (part instanceof TextNode ? escapeHtmlText(part.text) : part.toString())).join(''),
-    titleLabel: label,
-    networkMediaCount: inlineImages,
-    selectionToken: forumSelectionTokenFromUnits(forumSelectionUnitsWithBlockBreak(collectChildSelectionUnits(parts)))
+    ...title,
+    expandedHtml:
+      JSON.stringify({ expandedHtml, titleHtml, titleLabel: label }).length <= MAX_SERIALIZED_CHARS_PER_PLANNED_ROW
+        ? expandedHtml
+        : null
   };
 }
 
@@ -2076,16 +2074,16 @@ function appendDisclosureRows(
   rows: LayoutRow[],
   body: readonly LayoutRow[],
   title: PlanningNode | undefined,
-  analysis: NodeAnalysis,
+  context: SemanticCompileContext,
   frame: Extract<ForumContentAncestorFrameSeed, { kind: 'callout' | 'details' }>
 ) {
   const framedBody = prependAncestorFrame(body, frame, true);
   const fallback = frame.kind === 'callout' ? DISCOURSE_CALLOUT_REGISTRY[frame.calloutType].title : '详情';
-  const { networkMediaCount, ...heading } = boundedDisclosureTitle(title, fallback, analysis);
+  const { networkMediaCount, ...heading } = boundedDisclosureTitle(title, fallback, context);
   const hasBody = body.length > 0;
   rows.push(
     {
-      ...semanticRowBase({ index: 0, length: hasBody ? 2 : 1, networkMediaCount, semanticId: frame.semanticId }),
+      ...semanticRowBase(frame.semanticId, networkMediaCount, { index: 0, length: hasBody ? 2 : 1 }),
       ...heading,
       ...(frame.kind === 'callout' ? { calloutType: frame.calloutType } : {}),
       defaultExpanded: frame.defaultExpanded,
@@ -2124,15 +2122,15 @@ function terminalReportRows(
   if (!tabEntries.length) return [compilerNoticeRow(nodePath)];
 
   const reportSemanticId = `node-${nodePath}`;
+  let incomplete = false;
   const tabs = tabEntries.map((entry, index) => {
-    const fallback = `Tab ${index + 1}`;
-    const title = nodeAttribute(entry.node, 'title').trim() || fallback;
+    const title = nodeAttribute(entry.node, 'title').trim();
+    const tooLong =
+      title.length > MAX_UNSPLIT_TEXT_CHARS || JSON.stringify(title).length >= MAX_SERIALIZED_CHARS_PER_PLANNED_ROW;
+    incomplete ||= tooLong;
     return {
       id: `${reportSemanticId}-tab-${index}`,
-      title:
-        title.length <= MAX_UNSPLIT_TEXT_CHARS && JSON.stringify(title).length < MAX_SERIALIZED_CHARS_PER_PLANNED_ROW
-          ? title
-          : fallback
+      title: title && !tooLong ? title : `Tab ${index + 1}`
     };
   });
   const headerTabGroups: (typeof tabs)[] = [[]];
@@ -2178,12 +2176,8 @@ function terminalReportRows(
     );
   });
   const headerRows = headerTabGroups.map((headerTabs, index): Extract<LayoutRow, { type: 'terminalReportHeader' }> => ({
-    ...semanticRowBase({
-      index,
-      length: headerTabGroups.length,
-      networkMediaCount: 0,
-      semanticId: reportSemanticId
-    }),
+    ...semanticRowBase(reportSemanticId, 0, { index, length: headerTabGroups.length }),
+    ...(incomplete && { expandedHtml: null }),
     defaultTabId: tabs[0].id,
     tabs: headerTabs,
     type: 'terminalReportHeader'
@@ -2210,9 +2204,8 @@ function compileSemanticEntries(
     if (!info?.containsSemantic) continue;
     if (plainStart < index) rows.push(...plainSemanticRows(entries.slice(plainStart, index), wrappers, context.byNode));
     plainStart = index + 1;
-    const { directive } = info;
-    if (directive) {
-      rows.push(...semanticDirectiveRow(directive, path));
+    if (info.directive) {
+      rows.push(...typedRowsInSubtree(node, path, context));
       continue;
     }
     const tagName = nodeTagName(node);
@@ -2224,7 +2217,7 @@ function compileSemanticEntries(
       }
     }
     if (tagName === 'summary' && info.containsTypedDirective) {
-      rows.push(compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.byNode));
+      rows.push(compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context));
       continue;
     }
     if (tagName === FORUM_TERMINAL_REPORT_TAG) {
@@ -2238,7 +2231,7 @@ function compileSemanticEntries(
     if (PLANNED_ISLAND_TAGS.has(tagName)) {
       rows.push(
         ...(info.containsTypedDirective
-          ? [compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.byNode)]
+          ? [compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context)]
           : plainSemanticRows([entry], wrappers, context.byNode))
       );
       continue;
@@ -2269,7 +2262,7 @@ function compileSemanticEntries(
               [...wrappers, { node }],
               context
             )
-          : tableRowsForNode(node, path, context.byNode) || [compilerNoticeRow(path)])
+          : tableRowsForNode(node, path, context))
       );
       continue;
     }
@@ -2278,7 +2271,7 @@ function compileSemanticEntries(
       const summary = children.find((child) => nodeTagName(child) === 'summary');
       const bodyEntries = semanticChildren(children, path).filter((child) => child.node !== summary);
       const bodyRows = compileSemanticEntries(bodyEntries, wrappers, context);
-      appendDisclosureRows(rows, bodyRows, summary, context.byNode, {
+      appendDisclosureRows(rows, bodyRows, summary, context, {
         defaultExpanded: nodeHasAttribute(node, 'open'),
         kind: 'details',
         semanticId: `node-${path}`
@@ -2295,7 +2288,7 @@ function compileSemanticEntries(
         wrappers,
         context
       );
-      appendDisclosureRows(rows, bodyRows, title, context.byNode, {
+      appendDisclosureRows(rows, bodyRows, title, context, {
         calloutType: nodeAttribute(node, DISCOURSE_CALLOUT_TYPE_ATTRIBUTE) as DiscourseCalloutType,
         defaultExpanded: nodeAttribute(node, DISCOURSE_CALLOUT_FOLD_ATTRIBUTE) !== 'collapsed',
         kind: 'callout',
@@ -2370,16 +2363,17 @@ function imageGalleryRowForNode(
   const images = node.querySelectorAll('img');
   if (metrics.mediaSlots !== images.length || images.some((image) => isInlineForumImage(htmlElementAttributes(image))))
     return null;
-  const slides = images.map((image) => stripCompilerOwnedAttributes(image.toString(), true));
+  const slides = images.map((image) => {
+    const parent = image.parentNode;
+    // A picture carries the selected source's media type, even when its URL has no extension.
+    const slide =
+      parent && nodeTagName(parent) === 'picture' && parent.querySelectorAll('img').length === 1 ? parent : image;
+    return stripCompilerOwnedAttributes(slide.toString(), true);
+  });
   const [first, ...rest] = slides;
   if (first === undefined || slides.some((html) => !boundedRenderedMetrics(html))) return null;
   return {
-    ...semanticRowBase({
-      index: 0,
-      length: 1,
-      networkMediaCount: Math.min(3, slides.length),
-      semanticId: `node-${nodePath}`
-    }),
+    ...semanticRowBase(`node-${nodePath}`, Math.min(3, slides.length)),
     selectionToken: forumSelectionTokenFromUnits(nodeSelectionUnits(node)),
     slides: [first, ...rest],
     type: 'imageGallery'
@@ -2531,6 +2525,7 @@ function compileContentPlan(
     const entries = nodes.map((node, index) => ({ node, path: String(index) }));
     const rows = compileSemanticEntries(entries, wrappers, {
       ...analysis,
+      role,
       recognizesDiscourseCallouts: isDiscourseSource(source)
     });
     let unmatched = 0;
@@ -2538,7 +2533,7 @@ function compileContentPlan(
       if (matchedPolls?.has(pollIndex)) continue;
       const semanticId = `unmatched-poll-${unmatched++}`;
       rows.push({
-        ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
+        ...semanticRowBase(semanticId),
         pollIndex,
         type: 'poll'
       });

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   cachedCompatibleSvgArtifact,
   compatibleImageRequestIdentity,
+  nativeSvgAnimationUri,
   recoverCompatibleSvgArtifact,
   refreshCompatibleSvgPoster
 } from './compatibleImageSources';
@@ -308,6 +309,25 @@ describe('compatible remote image sources', () => {
       '<svg><style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }.panel { animation-name: reveal; }</style></svg>',
       true
     ],
+    ...['呼吸', '"pulse"', "'pulse'"].map(
+      (name) =>
+        [
+          `CSS shorthand name ${name}`,
+          `<svg><style>@keyframes ${name} {from{opacity:0}to{opacity:1}}rect{animation: ${name} 2s ease infinite}</style><rect width="80" height="80"/></svg>`,
+          true
+        ] as const
+    ),
+    [
+      'quoted name at the end of an inline shorthand',
+      '<svg><rect style=\'animation: 2s ease infinite "pulse"\' /></svg>',
+      true
+    ],
+    ['quoted keyword used as a name', '<svg><style>.x{animation: "none" 1s infinite}</style></svg>', true],
+    [
+      'disabled inline shorthand before another attribute',
+      '<svg><rect style="animation: 1s none" width="80"/></svg>',
+      false
+    ],
     ['plain markup', '<svg><rect width="1" height="1" /></svg>', false],
     ['disabled animation', '<svg><rect style="animation: none" /></svg>', false],
     ['disabled shorthand animation', '<svg><rect style="animation: 1s none" /></svg>', false],
@@ -336,6 +356,19 @@ describe('compatible remote image sources', () => {
       renderPoster: async () => poster(1, 1, `file:///cache/${kind}.png`)
     });
     expect(artifact?.animated).toBe(animated);
+    expect(nativeSvgAnimationUri({ mediaType: 'image/svg+xml', svgAnimation: svg })).toBe(
+      animated ? artifact?.documentDataUri : undefined
+    );
+  });
+
+  it('keeps other image formats and oversized animation documents on the bitmap path', () => {
+    expect(nativeSvgAnimationUri({ mediaType: 'image/webp', svgAnimation: '<svg><animate/></svg>' })).toBeUndefined();
+    expect(
+      nativeSvgAnimationUri({
+        mediaType: 'image/svg+xml',
+        svgAnimation: '<svg><animate/>' + '动'.repeat(350000) + '</svg>'
+      })
+    ).toBeUndefined();
   });
 
   it.each([

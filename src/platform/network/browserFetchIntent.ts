@@ -3,6 +3,8 @@ import { sourceForForumHost, type Source } from '@/domain/forum/sourceCatalog';
 export type BrowserFetchOwner = 'feed' | 'topic' | 'user' | 'search' | 'account' | 'account-overview' | 'write';
 export type BrowserFetchPriority = 'background' | 'foreground' | 'write';
 
+export type BrowserFallbackPolicy = (url: string, trigger: 'transport' | 'response') => boolean;
+
 export type BrowserFetchIntent = {
   owner: BrowserFetchOwner;
   priority: BrowserFetchPriority;

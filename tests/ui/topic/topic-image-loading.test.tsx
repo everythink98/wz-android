@@ -21,7 +21,7 @@ import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/me
 import { createImageTouch } from '../imageTouchFixture';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { useLayoutEffect } from 'react';
-import { DeviceEventEmitter, Image, NativeModules, StyleSheet, Text, UIManager, View } from 'react-native';
+import { AppState, DeviceEventEmitter, Image, NativeModules, StyleSheet, Text, UIManager, View } from 'react-native';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import { ForumContentVideo } from '@/ui/content/ForumContentVideo';
@@ -39,6 +39,7 @@ import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import type { MediaReferrerContext, TopicDetail } from '@/domain/forum/models';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 afterEach(() => setDiagnosticWriter(null));
+import { recoverCompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import { cachedImageDisplayDimensions } from '@/platform/media/imageDisplayDimensions';
 import {
@@ -200,7 +201,7 @@ type MockExpoImageProps = {
   onError?: (event: { error: string }) => void;
   onLoad?: (event: {
     cacheType: 'none' | 'disk' | 'memory';
-    source: { height: number; mediaType: string | null; url: string; width: number };
+    source: { height: number; mediaType: string | null; url: string; width: number; svgAnimation?: string };
   }) => void;
   onLoadStart?: () => void;
   onProgress?: (event: { loaded: number; total: number }) => void;
@@ -862,7 +863,7 @@ function TopicImageHarness({
   const tnode = {
     attributes,
     ...(picture && { type: 'block', classes: ['lightbox'], children: [{ tagName: 'picture', children: [picture] }] }),
-    ...(textAlign && { styles: { nativeBlockFlow: { textAlign } } })
+    ...(textAlign && { styles: { nativeTextFlow: { textAlign } } })
   };
   const rendered = ImageRenderer ? (
     <TopicContentPresentationProvider continuation={continuation}>
@@ -891,7 +892,14 @@ function nodeSeekRenderingProps(mediaReferrer?: MediaReferrerContext) {
 const videoStickerFallbackUrl = 'https://www.nodeseek.com/static/image/sticker/emoji/13.png';
 
 function MediaScrollProbe() {
-  return <View testID="media-scroll" onTouchMove={useTopicBodyMediaScroll()} />;
+  return (
+    <View
+      testID="media-scroll"
+      onTouchStart={useTopicBodyMediaScroll('begin')}
+      onTouchMove={useTopicBodyMediaScroll()}
+      onTouchEnd={useTopicBodyMediaScroll('end')}
+    />
+  );
 }
 
 function NodeSeekVideoStickerHarness({
@@ -1123,6 +1131,12 @@ const reportSize = { height: 1025, width: 920 };
 const animatedSvg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><animate attributeName="opacity" /></svg>';
 
+async function loadAndDisplayNativeSvg(image: MockExpoImageProps, height: number, svgAnimation = animatedSvg) {
+  const source = { width: 320, height, url: image.source!.uri!, mediaType: 'image/svg+xml', svgAnimation };
+  await act(() => image.onLoad?.({ cacheType: 'disk', source }));
+  await displayImage(image);
+}
+
 function yaohuoImageIdentity(url: string, epoch: number) {
   const mediaContext = {
     contentSource: 'yaohuo',
@@ -1172,6 +1186,7 @@ describe('topic media', () => {
   const mockRenderSvgPoster = setupSvgRenderer();
   let networkProxyDescriptor: PropertyDescriptor | undefined;
   beforeEach(() => {
+    AppState.currentState = 'active';
     networkProxyDescriptor = Object.getOwnPropertyDescriptor(NativeModules, 'NetworkProxyModule');
     defaultMediaSessionIdentity = `test:${expect.getState().currentTestName ?? 'topic-image'}`;
     mockSourceHeaders = undefined;
@@ -2374,18 +2389,20 @@ describe('topic media', () => {
     });
     const displayProps = latestImageProps(displayUrl);
 
+    expect(displayProps).not.toHaveProperty('svgPreview');
     expect(imageWasRendered(originalUrl)).toBe(false);
     await act(() => displayProps.onLoad?.(pngLoadEvent(displayUrl, 'none', { height: 600, width: 400 })));
     expect(imageWasRendered(originalUrl)).toBe(false);
 
     await displayImage(displayProps);
     const originalProps = latestImageProps(originalUrl);
+    expect(originalProps).not.toHaveProperty('svgPreview');
     expect(originalProps).toMatchObject({
       priority: 'low',
       source: { headers: { Referer: 'https://www.yaohuo.me/' }, uri: originalUrl },
-      testID: 'topic-image-original',
-      transition: 150
+      testID: 'topic-image-original'
     });
+    expect(flatStyle(originalProps).opacity).toBe(0);
     expect(originalProps.placeholder).toBeUndefined();
     expect(screen.getByTestId('expo-image')).toBeTruthy();
     expect(progressBarCount(screen)).toBe(0);
@@ -2397,6 +2414,118 @@ describe('topic media', () => {
     expect(screen.getByTestId('expo-image')).toBeTruthy();
     expect(screen.getByTestId('topic-image-original')).toBeTruthy();
   });
+
+  it.each(['load first', 'display first'])(
+    'replaces a cropped thumbnail with the entire tall original (%s)',
+    async (order) => {
+      const name = order === 'load first' ? 'tall' : 'late';
+      const src = `https://images.example.com/${name}-crop.jpg`;
+      const full = `https://images.example.com/${name}-original.jpg`;
+      const screen = await renderImageInRow(name, {
+        topicSource: 'linuxdo',
+        attributes: { src, 'data-forum-original-src': full, width: '690', height: '500' }
+      });
+      await loadAndDisplayImage(latestImageProps(src), { width: 690, height: 500 });
+      expect(frameStyle(screen)).toMatchObject({ width: 320, height: 232 });
+      const original = latestImageProps(full);
+      const load = () => act(() => original.onLoad?.(pngLoadEvent(full, 'disk', { width: 1080, height: 5670 })));
+      if (order === 'load first') {
+        await load();
+        expect(frameStyle(screen)).toMatchObject({ width: 320, height: 232 });
+        expect(flatStyle(latestImageProps(src)).opacity).not.toBe(0);
+        await displayImage(original);
+      } else {
+        await displayImage(original);
+        await load();
+      }
+      expect(frameStyle(screen)).toMatchObject({ width: 320, height: 1680 });
+      expect(flatStyle(latestImageProps(src)).opacity).toBe(0);
+      expect(flatStyle(latestImageProps(full)).opacity).not.toBe(0);
+    }
+  );
+
+  it('preserves the original height offscreen without sharing it across images with the same thumbnail', async () => {
+    const src = 'https://images.example.com/shared-crop.png';
+    const first = 'https://images.example.com/tall-first.png';
+    const second = 'https://images.example.com/square-second.png';
+    const tree = (url: string, enabled: boolean) => (
+      <TopicImageHarness attributes={{ src, 'data-original': url }} originalImageUpgradeEnabled={enabled} />
+    );
+    const screen = await render(tree(first, true));
+    await loadAndDisplayImage(latestImageProps(src), { width: 312, height: 500 });
+    const firstImage = latestImageProps(first);
+    await loadAndDisplayImage(firstImage, { width: 1080, height: 3375 });
+    expect(frameStyle(screen)).toMatchObject({ width: 320, height: 1000 });
+    await screen.rerender(tree(first, false));
+    expect(screen.queryByTestId('topic-image-original')).toBeNull();
+    expect(flatStyle(latestImageProps(src)).opacity).not.toBe(0);
+    expect(frameStyle(screen)).toMatchObject({ width: 320, height: 1000 });
+    await screen.rerender(tree(second, true));
+    expect(frameStyle(screen)).toMatchObject({ width: 312, height: 500 });
+    await loadAndDisplayImage(latestImageProps(second), { width: 1080, height: 1080 });
+    await loadAndDisplayImage(firstImage, { width: 400, height: 100 });
+    expect(frameStyle(screen)).toMatchObject({ width: 320, height: 320 });
+  });
+
+  it.each([500, 1000])('upgrades without an unnecessary parent layout at height %i', async (height) => {
+    const src = 'https://img.example.com/preview-size-' + height + '.png';
+    const original = src + '.full.png';
+    const onOpenImagePreview = jest.fn();
+    const screen = await renderImageHarness({ attributes: { src, 'data-original': original }, onOpenImagePreview });
+    await loadAndDisplayImage(latestImageProps(src), { width: 312, height: 500 });
+    mockFlashListLayout.mockClear();
+    await loadAndDisplayImage(latestImageProps(original), { width: 312, height });
+    expect(frameStyle(screen)).toMatchObject({ width: 312, height });
+    expect(mockFlashListLayout).toHaveBeenCalledTimes(height === 500 ? 0 : 1);
+    await fireEvent.press(screen.getByLabelText('测试图片'));
+    expect(onOpenImagePreview).toHaveBeenCalledWith(src, { width: 312, height }, undefined, undefined, original);
+  });
+
+  it('does not relayout when a higher-resolution original fits the same frame', async () => {
+    const src = 'https://img.example.com/half-resolution.png';
+    const original = 'https://img.example.com/double-resolution.png';
+    const screen = await renderImageHarness({ attributes: { src, 'data-original': original } });
+    await loadAndDisplayImage(latestImageProps(src), { width: 640, height: 480 });
+    mockFlashListLayout.mockClear();
+    await loadAndDisplayImage(latestImageProps(original), { width: 1280, height: 960 });
+    expect(frameStyle(screen)).toMatchObject({ width: 320, height: 240 });
+    expect(mockFlashListLayout).not.toHaveBeenCalled();
+  });
+
+  it('ignores cached block dimensions when reusing a URL as an ordinary emoji', async () => {
+    const src = 'https://img.example.com/reused-emoji.png';
+    const block = await renderImageHarness({ attributes: { src } });
+    await loadAndDisplayImage(latestImageProps(src), { width: 400, height: 400 });
+    await block.unmount();
+    const emoji = await renderImageHarness({ attributes: { src, class: 'emoji', alt: 'emoji' } });
+    expect(frameStyle(emoji, 'topic-inline-image-attachment')).toMatchObject({ width: 24, height: 20 });
+  });
+
+  it('uses the SVG document size when a restored original has a high-resolution poster', async () =>
+    withMockFetch(async (fetchSpy) => {
+      const src = 'https://img.example.com/tiny-preview.png';
+      const original = 'https://img.example.com/tiny-original.svg';
+      const source = imageSourceFromUrl(original, {
+        mediaContext: { contentSource: 'yaohuo', readLane: 'authenticated', sessionIdentity: 'yaohuo:2' }
+      });
+      fetchSpy.mockResolvedValue(svgResponse('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"></svg>'));
+      mockRenderSvgPoster.mockResolvedValueOnce({
+        uri: svgPosterUrl,
+        documentWidth: 120,
+        documentHeight: 80,
+        width: 1080,
+        height: 720
+      });
+      const artifact = await recoverCompatibleSvgArtifact(source);
+      expect(artifact?.dimensions).toEqual({ width: 120, height: 80 });
+      markOriginalImageDisplayed(originalImageDisplayIdentity(source));
+      const screen = await renderImageHarness({
+        attributes: { src, 'data-original': original },
+        mediaSessionIdentity: 'yaohuo:2'
+      });
+      await loadAndDisplayImage(latestImageProps(svgPosterUrl), { width: 1080, height: 720 });
+      expect(frameStyle(screen)).toMatchObject({ width: 120, height: 80 });
+    }));
 
   it('keeps one original request source across a successful display revision', async () => {
     const displayUrl = 'https://img.example.com/stable-key-display.png';
@@ -2505,9 +2634,14 @@ describe('topic media', () => {
     expect(latestImageProps(originalUrl).priority).toBe('high');
     expect(onOpenImagePreview).toHaveBeenCalledWith(displayUrl, undefined, undefined, undefined, originalUrl);
     await loadAndDisplayImage(latestImageProps(displayUrl));
-    await failImage(originalUrl, 'background failed');
+    const failed = latestImageProps(originalUrl);
+    await act(() => failed.onLoad?.(pngLoadEvent(originalUrl, 'none', { width: 1080, height: 5670 })));
+    await failImage(failed, 'background failed');
+    await displayImage(failed);
 
     expect(screen.queryByTestId('topic-image-original')).toBeNull();
+    expect(frameStyle(screen)).toMatchObject({ width: 320, height: 240 });
+    expect(flatStyle(latestImageProps(displayUrl)).opacity).not.toBe(0);
     expect(screen.queryByText('测试图片')).toBeNull();
     expect(progressBarCount(screen)).toBe(0);
 
@@ -2889,6 +3023,26 @@ describe('topic media', () => {
     expect(mounted()).toEqual([b]);
   });
 
+  it('plays a preloaded report SVG only while its tab is shown', async () =>
+    withFakeMediaTimers(async () =>
+      withMockWebView(async () => {
+        const { view, select, mounted } = await imageReport(2);
+        const [a, b] = reportImages;
+        await loadAndDisplayImage(latestImageProps(a));
+        await loadAndDisplayNativeSvg(latestImageProps(b), 240);
+        const player = () => view.queryByTestId('compatible-svg-document-view', { includeHiddenElements: true });
+        await advanceMediaTimers(450);
+        expect(mounted()).toEqual([a, b]);
+        expect(player()).toBeNull();
+        await select(1);
+        await advanceMediaTimers(450);
+        expect(view.getByTestId('compatible-svg-document-view')).toBeTruthy();
+        await select(0);
+        await advanceMediaTimers(450);
+        expect(player()).toBeNull();
+      })
+    ));
+
   it('uses the in-flight report image when tapped before preparation finishes', async () => {
     const { select, visible, mounted, view } = await imageReport(2);
     const [a, b] = reportImages;
@@ -3045,6 +3199,14 @@ describe('topic media', () => {
 
     expect(frameStyle(screen)).toMatchObject({ height: 80, width: 320 });
     expect(progressBarCount(screen)).toBe(1);
+  });
+
+  it('keeps an explicitly small square when the decoded block image has the same aspect ratio', async () => {
+    const src = 'https://img.example.com/explicit-small-square.png';
+    const screen = await renderImageHarness({ attributes: { alt: '小图', height: '48', src, width: '48' } });
+    const image = latestImageProps(src);
+    await act(() => image.onLoad?.(pngLoadEvent(src, 'none', { height: 144, width: 144 })));
+    expect(frameStyle(screen)).toMatchObject({ height: 48, width: 48 });
   });
 
   it('isolates block-image dimensions by final Referer', async () => {
@@ -4726,6 +4888,125 @@ describe('topic media', () => {
       expect(new Set(budgetEvents.map((event) => event.mediaRef)).size).toBe(1);
       expect(JSON.stringify(recordedEvents)).not.toContain(timeoutImageUrl);
     }));
+
+  it.each(['decoding', 'reappearing', 'paused'] as const)(
+    'plays a natively decoded animated SVG only after the drag ends or the topic leaves (%s)',
+    async (during) =>
+      withFakeMediaTimers(async () =>
+        withMockWebView(async () => {
+          const url = 'https://img.example.com/without-extension';
+          const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg"><style>@keyframes blink{to{opacity:0}}rect{animation:blink 2s infinite}</style><rect width="5" height="5"/></svg>';
+          const row = (visible = true, paused = false) => (
+            <MediaViewportRow rowKey="body" visibleRowKeys={visible ? ['body'] : []} paused={paused}>
+              <MediaScrollProbe />
+              <TopicImageHarness attributes={{ src: url }} />
+            </MediaViewportRow>
+          );
+          const view = await render(row(), { wrapper: AuthenticatedMedia });
+          const image = latestImageProps(url);
+          const player = () => view.queryByTestId('compatible-svg-document-view');
+          const drag = (event: 'touchStart' | 'touchMove' | 'touchEnd') =>
+            fireEvent(view.getByTestId('media-scroll'), event);
+          if (during === 'decoding') await drag('touchStart');
+          await drag('touchMove');
+          await loadAndDisplayNativeSvg(image, 240, svg);
+          await advanceMediaTimers(180);
+          expect(player()).toBeNull();
+          await advanceMediaTimers(350);
+          if (during === 'decoding') {
+            expect(player()).toBeNull();
+            await drag('touchEnd');
+            await advanceMediaTimers(350);
+          }
+          expect(player()?.props.source.html).toContain(Buffer.from(svg).toString('base64'));
+          const ready = player()?.props.source.html.match(/wz-svg-ready:\d+/)?.[0];
+          await fireEvent(view.getByTestId('compatible-svg-document-view'), 'message', {
+            nativeEvent: { data: ready }
+          });
+          expect(flatStyle(latestImageProps(url)).opacity).toBe(0);
+          expect(latestImageProps(url)).toMatchObject({ nativeID: 'topic-svg-poster' });
+          const overlay = view.getByTestId('compatible-svg-document-container').parent!;
+          expect(overlay.props).toMatchObject({ nativeID: 'topic-svg-overlay', collapsable: false });
+          if (during === 'reappearing') await drag('touchStart');
+          await drag('touchMove');
+          expect(flatStyle(latestImageProps(url)).opacity).not.toBe(0);
+          expect(latestImageProps(url)).not.toMatchObject({ nativeID: 'topic-svg-poster' });
+          expect(overlay.props.nativeID).toBeUndefined();
+          expect(player()).toBeNull();
+          await view.rerender(row(false));
+          await advanceMediaTimers(450);
+          expect(player()).toBeNull();
+          await view.rerender(row());
+          await advanceMediaTimers(450);
+          if (during === 'reappearing') {
+            expect(player()).toBeNull();
+            await drag('touchEnd');
+            await advanceMediaTimers(350);
+          }
+          expect(player()).toBeTruthy();
+          if (during === 'paused') await drag('touchStart');
+          await view.rerender(row(true, true));
+          expect(player()).toBeNull();
+          await view.rerender(row());
+          await advanceMediaTimers(450);
+          await fireEvent(view.getByTestId('compatible-svg-document-view'), 'renderProcessGone', {
+            nativeEvent: { didCrash: true }
+          });
+          await advanceMediaTimers(450);
+          expect(player()).toBeNull();
+          expect(flatStyle(latestImageProps(url)).opacity).not.toBe(0);
+          expect(mockRenderSvgPoster).not.toHaveBeenCalled();
+        })
+      )
+  );
+
+  it('keeps a displayed native SVG when sharing caches a poster for the next load', async () =>
+    withMockWebView(async () =>
+      withMockFetch(async (fetchSpy) => {
+        fetchSpy.mockResolvedValue(svgResponse(animatedSvg));
+        const url = 'https://images.example.com/shared-native-drawing.svg';
+        const row = (paused = false) => (
+          <MediaViewportRow rowKey="body" visibleRowKeys={['body']} paused={paused}>
+            <TopicImageHarness attributes={{ src: url }} />
+          </MediaViewportRow>
+        );
+        const view = await render(row(), { wrapper: AuthenticatedMedia });
+        const image = latestImageProps(url);
+        await loadAndDisplayNativeSvg(image, 180);
+        expect(progressBarCount(view)).toBe(0);
+
+        await view.rerender(row(true));
+        const artifact = await recoverCompatibleSvgArtifact(image.source!);
+        expect(artifact?.posterSource.uri).toBe(svgPosterUrl);
+        await view.rerender(row());
+        expect(progressBarCount(view)).toBe(0);
+        expect(latestImageProps().source?.uri).toBe(url);
+        await waitFor(() => expect(view.getByTestId('compatible-svg-document-view')).toBeTruthy());
+
+        await view.unmount();
+        const next = await render(row(), { wrapper: AuthenticatedMedia });
+        await loadAndDisplayImage(latestImageProps(svgPosterUrl));
+        expect(progressBarCount(next)).toBe(0);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      })
+    ));
+
+  it('can play a recovered animated SVG without fetching it again or replacing its poster', async () =>
+    withMockWebView(async () =>
+      withMockFetch(async (fetchSpy) => {
+        fetchSpy.mockResolvedValue(svgResponse(animatedSvg));
+        const url = 'https://images.example.com/recovered-drawing.svg';
+        const view = await renderImageInRow('recovered-animation', { attributes: { src: url } });
+        await failImage(url, 'unsupported by AndroidSVG');
+        await waitFor(() => expect(latestImageProps(svgPosterUrl)).toBeTruthy());
+        await loadAndDisplayImage(latestImageProps(svgPosterUrl));
+        const player = await waitFor(() => view.getByTestId('compatible-svg-document-view'));
+        expect(player.props.source.html).toContain(Buffer.from(animatedSvg).toString('base64'));
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(latestImageProps(svgPosterUrl).source?.uri).toBe(svgPosterUrl);
+      })
+    ));
 
   it('renders a Chromium poster after Android rejects an SVG response', async () => {
     const svgImageUrl = 'https://img.example.com/dynamic-report.png';

@@ -1,19 +1,13 @@
-import { cancelRequestTimeoutForFallback, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
+import { DEFAULT_REQUEST_TIMEOUT_MS, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
 import { isNodeSeekChallengeResponse, parseNodeSeekPageDocument } from './protocol';
-import {
-  beginDiagnosticTrace,
-  diagnosticTraceForRequest,
-  diagnosticRequestFields,
-  finishDiagnosticTrace,
-  markDiagnosticStage
-} from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
+import { fetchWebViewFallback } from '@/sources/webViewFallback';
 import {
   normalizeDiagnosticReason,
-  type DiagnosticReason,
   type DiagnosticFields,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
-import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import { browserFetchIntentFromInit, type BrowserFallbackPolicy } from '@/platform/network/browserFetchIntent';
 import { canContainCloudflareChallengePage } from '@/platform/network/cloudflareChallenge';
 import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { hasNodeSeekAccountEvidence, nodeSeekCurrentUserFromConfig } from './userParser';
@@ -54,7 +48,12 @@ export function isNodeSeekBrowserRequestPair(input: string, initialRequestUrl: s
   return isNodeSeekRequestUrl(initialRequestUrl) && isNodeSeekRequestUrl(input);
 }
 
-async function fetchNodeSeekDirectly(defaultFetcher: Fetcher, input: string, init?: RequestInit) {
+async function fetchNodeSeekDirectly(
+  defaultFetcher: Fetcher,
+  input: string,
+  init: RequestInit | undefined,
+  canRetry: boolean
+) {
   return withAbortableTimeout(
     async (signal) => {
       const response = await defaultFetcher(input, { ...init, signal });
@@ -65,70 +64,10 @@ async function fetchNodeSeekDirectly(defaultFetcher: Fetcher, input: string, ini
     },
     {
       signal: init?.signal,
-      timeoutMs: NODESEEK_DIRECT_FETCH_TIMEOUT_MS,
+      timeoutMs: canRetry ? NODESEEK_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
       timeoutError: () => new Error(NODESEEK_DIRECT_FETCH_TIMEOUT_MESSAGE)
     }
   );
-}
-
-async function fetchNodeSeekThroughWebView(
-  webViewFetcher: Fetcher,
-  url: string,
-  init: RequestInit | undefined,
-  reason: DiagnosticReason,
-  directStatus?: number
-) {
-  const inheritedTrace = diagnosticTraceForRequest(init);
-  const trace =
-    inheritedTrace ||
-    beginDiagnosticTrace('source', 'transport-fallback', {
-      source: 'nodeseek',
-      reason
-    });
-  markDiagnosticStage(trace, 'transport', {
-    source: 'nodeseek',
-    ...diagnosticRequestFields(init),
-    channel: 'direct',
-    state: 'fallback',
-    reason,
-    ...(directStatus === undefined ? {} : { status: directStatus })
-  });
-  try {
-    cancelRequestTimeoutForFallback(init);
-    const response = await webViewFetcher(url, init);
-    markDiagnosticStage(trace, 'transport', {
-      source: 'nodeseek',
-      ...diagnosticRequestFields(init),
-      channel: 'webview',
-      state: 'finish',
-      status: response.status
-    });
-    if (!inheritedTrace) {
-      finishDiagnosticTrace(trace, response.ok ? 'success' : 'failure', {
-        source: 'nodeseek',
-        channel: 'webview',
-        ...(response.ok ? {} : { reason: 'http_error' })
-      });
-    }
-    return response;
-  } catch (error) {
-    const fallbackReason = normalizeDiagnosticReason(error);
-    markDiagnosticStage(trace, 'transport', {
-      source: 'nodeseek',
-      ...diagnosticRequestFields(init),
-      channel: 'webview',
-      state: 'failure',
-      reason: fallbackReason
-    });
-    if (!inheritedTrace) {
-      finishDiagnosticTrace(trace, fallbackReason === 'canceled' ? 'canceled' : 'failure', {
-        source: 'nodeseek',
-        channel: 'webview',
-        reason: fallbackReason
-      });
-    }
-    throw error;
-  }
 }
 
 export function createNodeSeekWebViewFallbackFetcher({
@@ -139,7 +78,7 @@ export function createNodeSeekWebViewFallbackFetcher({
   recoverReadChannel,
   webViewFetcher
 }: {
-  allowWebViewFallback?: (url: string) => boolean;
+  allowWebViewFallback?: BrowserFallbackPolicy;
   defaultFetcher?: Fetcher;
   readNetworkRuntimeGeneration?: () => number;
   recoveryThreshold?: number;
@@ -227,12 +166,12 @@ export function createNodeSeekWebViewFallbackFetcher({
     const requestStartGeneration = readNetworkRuntimeGeneration();
     let direct: Awaited<ReturnType<typeof fetchNodeSeekDirectly>>;
     try {
-      direct = await fetchNodeSeekDirectly(defaultFetcher, url, init);
+      direct = await fetchNodeSeekDirectly(defaultFetcher, url, init, allowWebViewFallback(url, 'transport'));
     } catch (error) {
-      if (!init?.signal?.aborted && allowWebViewFallback(url)) {
+      if (!init?.signal?.aborted && allowWebViewFallback(url, 'transport')) {
         const diagnosticReason = normalizeDiagnosticReason(error);
         const reason = diagnosticReason === 'unknown' ? 'network_error' : diagnosticReason;
-        const fallbackResponse = await fetchNodeSeekThroughWebView(webViewFetcher, url, init, reason);
+        const fallbackResponse = await fetchWebViewFallback(webViewFetcher, url, init, { source: 'nodeseek', reason });
         if (fallbackResponse.ok && (reason === 'timeout' || reason === 'network_error')) {
           const expectedWindow = recoveryEvidence.window;
           registerForumReadResponseEvidence(init, fallbackResponse, {
@@ -248,23 +187,23 @@ export function createNodeSeekWebViewFallbackFetcher({
       throw error;
     }
     const { response, text, document } = direct;
-    const useBrowser = (reason: DiagnosticReason, directStatus: number) =>
-      fetchNodeSeekThroughWebView(webViewFetcher, url, init, reason, directStatus);
-    if (isNodeSeekChallengeResponse(response, text, url, document)) {
-      return allowWebViewFallback(url) ? useBrowser('verification_required', response.status) : response;
-    }
-    if (
+    const challenge = isNodeSeekChallengeResponse(response, text, url, document);
+    const missingAccount =
+      !challenge &&
       accountProbe &&
       response.ok &&
       document &&
       !(owner === 'account-overview'
         ? nodeSeekCurrentUserFromConfig(document.embedded)
-        : hasNodeSeekAccountEvidence(document, response.url || url)) &&
-      allowWebViewFallback(url)
-    ) {
-      return useBrowser('invalid_response', response.status);
+        : hasNodeSeekAccountEvidence(document, response.url || url));
+    if ((challenge || missingAccount) && allowWebViewFallback(url, 'response')) {
+      return fetchWebViewFallback(webViewFetcher, url, init, {
+        source: 'nodeseek',
+        reason: challenge ? 'verification_required' : 'invalid_response',
+        evidence: { status: response.status }
+      });
     }
-    if (response.ok) {
+    if (response.ok && !challenge) {
       registerForumReadResponseEvidence(init, response, {
         commit: async () => {
           if (ordinal > recoveryEvidence.window.latestConfirmedDirectOrdinal) {

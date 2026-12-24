@@ -1,6 +1,7 @@
 import { useDeferredValue, useMemo } from 'react';
 import { DarkTheme, DefaultTheme } from '@react-navigation/native';
 import type { ReaderSettings } from '@/domain/reader/readerData';
+import { readerContentInset } from '@/ui/theme/layout';
 import { contentWidthValue, createTheme, fontFamilyValue, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import type { ReaderStyleContextValue } from '@/ui/theme/ReaderStyleProvider';
 import { createAppStyles } from './styles';
@@ -69,7 +70,7 @@ export function useAppTheme(settings: ReaderSettings, width: number) {
 
   return {
     appStyles,
-    contentWidth: Math.min(width - 40, contentWidthValue(contentWidth)),
+    contentWidth: Math.min(width - 2 * readerContentInset, contentWidthValue(contentWidth)),
     navigationTheme,
     readerStyleContext,
     theme

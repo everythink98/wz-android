@@ -25,6 +25,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import java.net.IDN
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -168,7 +169,7 @@ internal class SerializedWebViewProxyOperations {
 internal class OwnedProxyServerRegistry {
   private sealed interface WebViewConfirmation {
     data object Unconfirmed : WebViewConfirmation
-    data class Confirmed(val profile: NetworkProxyProfile?) : WebViewConfirmation
+    data class Confirmed(val profile: NetworkRoute?) : WebViewConfirmation
   }
   private sealed interface Ownership {
     data object Unowned : Ownership
@@ -185,7 +186,7 @@ internal class OwnedProxyServerRegistry {
   private var stateGeneration = 0L
 
   // The caller holds the shared WebView operation lock through apply and confirmation.
-  fun apply(owner: Long, profile: NetworkProxyProfile?, operation: () -> Int?): Int? {
+  fun apply(owner: Long, profile: NetworkRoute?, operation: () -> Int?): Int? {
     synchronized(lock) {
       check(owner == latestOwner && !latestOwnerRetired) { "代理 bridge 已失效" }
       val current = ownership
@@ -198,7 +199,7 @@ internal class OwnedProxyServerRegistry {
     return operation()
   }
 
-  fun confirmWebView(owner: Long, profile: NetworkProxyProfile?, expectedGeneration: Long): Boolean = synchronized(lock) {
+  fun confirmWebView(owner: Long, profile: NetworkRoute?, expectedGeneration: Long): Boolean = synchronized(lock) {
     val current = ownership
     if (current !is Ownership.Owned || current.owner != owner || latestOwner != owner ||
       stateGeneration != expectedGeneration || (profile == null) != (current.server == null)) {
@@ -248,7 +249,7 @@ internal class OwnedProxyServerRegistry {
   }
 
   fun commitAppliedWebView(
-    owner: Long, next: LocalNetworkProxyServer?, profile: NetworkProxyProfile?, expectedGeneration: Long, onCommit: () -> Unit
+    owner: Long, next: LocalNetworkProxyServer?, profile: NetworkRoute?, expectedGeneration: Long, onCommit: () -> Unit
   ): Boolean = synchronized(lock) {
     // A late callback can invalidate the transition while Chromium applies the override.
     if (stateGeneration != expectedGeneration || (profile == null) != (next == null)) return@synchronized false
@@ -299,6 +300,16 @@ internal class NetworkProxyWorkers {
 
   fun shutdownNow(): List<Runnable> = proxyChanges.shutdownNow() + readsAndCookies.shutdownNow()
 }
+
+internal fun webViewProxyConfig(port: Int) = ProxyConfig.Builder()
+  .addProxyRule("http://127.0.0.1:$port")
+  .removeImplicitRules()
+  .addBypassRule("localhost")
+  .addBypassRule("*.localhost")
+  .addBypassRule("127.0.0.0/8")
+  .addBypassRule("10.0.2.2")
+  .addBypassRule("[::1]")
+  .build()
 
 class NetworkProxyModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
   private val workers = NetworkProxyWorkers()
@@ -384,7 +395,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
               }
               null
             } else {
-              val server = LocalNetworkProxyServer(parsed)
+              val server = LocalNetworkProxyServer(parsed, connectivity = connectivity)
               nextServer = server
               server.start()
               applyWebViewProxy(server.port)
@@ -566,8 +577,12 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     null
   }
 
-  private fun parseProfile(profile: ReadableMap): NetworkProxyProfile {
+  private fun parseProfile(profile: ReadableMap): NetworkRoute {
     val protocol = profile.getString("protocol") ?: "http"
+    if (protocol == "doh") {
+      val endpoint = requireNotNull(profile.getString("endpoint")?.toHttpUrlOrNull()) { "DoH 服务地址无效" }
+      return EncryptedDnsProfile(endpoint)
+    }
     val host = profile.getString("host")?.trim().orEmpty()
     val port = if (profile.hasKey("port")) profile.getDouble("port").toInt() else 0
     val username = if (profile.hasKey("username")) profile.getString("username")?.trim() else null
@@ -592,16 +607,6 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
       }
     }
   }
-
-  private fun webViewProxyConfig(port: Int) = ProxyConfig.Builder()
-    .addProxyRule("http://127.0.0.1:$port")
-    .addBypassRule("localhost")
-    .addBypassRule("*.localhost")
-    .addBypassRule("127.*")
-    .addBypassRule("10.0.2.2")
-    .addBypassRule("[::1]")
-    .bypassSimpleHostnames()
-    .build()
 
   private fun clearWebViewProxy() {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
@@ -654,9 +659,10 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     previous?.stop()
   }
 
-  private fun commitServer(next: LocalNetworkProxyServer?, profile: NetworkProxyProfile?, generation: Long): Boolean = webViewProxyOperations.run {
+  private fun commitServer(next: LocalNetworkProxyServer?, profile: NetworkRoute?, generation: Long): Boolean = webViewProxyOperations.run {
+    val ech = next?.encryptedDns?.let(NetworkProxyRuntime::encryptedTransport)
     !invalidated && proxyServers.commitAppliedWebView(owner, next, profile, generation) {
-      NetworkProxyRuntime.setLocalProxyPort(next?.port)
+      NetworkProxyRuntime.setLocalProxyPort(next?.port, ech)
     }
   }
 

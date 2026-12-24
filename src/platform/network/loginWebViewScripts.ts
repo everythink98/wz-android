@@ -158,7 +158,8 @@ export const LINUXDO_SESSION_INIT_OBSERVER_SCRIPT = String.raw`
 true;
 `;
 
-export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
+function linuxDoWebViewProbeScript(dohVerification: boolean) {
+  return `
 (() => {
   if (window.top !== window || !window.ReactNativeWebView || !document.documentElement) return;
   const origin = String(location.origin || "");
@@ -180,22 +181,34 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
     if (stopped) return;
     cancelScheduled();
     lastReportAt = Date.now();
-    const hasLoggedInMarker = Boolean(document.querySelector('.d-header .current-user, header .current-user, #current-user'));
-    const hasLoggedOutMarker = Boolean(document.querySelector('.d-header .login-button, header .login-button, button.login-button'));
-    const status = hasLoggedInMarker ? "logged-in" : hasLoggedOutMarker ? "logged-out" : "unknown";
+    const user = document.querySelector('.d-header .current-user, header .current-user, #current-user');
+    const login = document.querySelector('.d-header .login-button, header .login-button, button.login-button');
+    const status = user ? "logged-in" : login ? "logged-out" : "unknown";
+    // A background check can leave its config on a rendered forum or CDK login page.
+    // A challenge type, interstitial form or visible widget still takes precedence.
+    const config = window._cf_chl_opt;
+    const rendered = (node) => {
+      if (!node) return false;
+      const rect = node.getBoundingClientRect();
+      const visibility = getComputedStyle(node).visibility;
+      if (rect.width <= 0 || rect.height <= 0 || visibility === 'hidden' || visibility === 'collapse') return false;
+      for (let element = node; element; element = element.parentElement) {
+        const style = getComputedStyle(element);
+        if (style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return false;
+      }
+      return true;
+    };
+    const branded = (node) => rendered(node) && /linux\\s*do/i.test(node.textContent || '');
+    const backgroundCheck = ${dohVerification} && config && config.cType == null && (
+      (isForumOrigin && rendered(user || login) && rendered(document.querySelector('#main-outlet .topic-list-item a.title'))) ||
+      (isChallengeOrigin && location.pathname === '/login' && branded(document.querySelector('h1')) &&
+        Array.from(document.querySelectorAll('button')).some(branded))
+    );
     // Embedded Turnstile widgets can remain mounted after validation.
-    const hasInterstitial = Boolean(window._cf_chl_opt && typeof window._cf_chl_opt === 'object')
+    const hasInterstitial = Boolean(config && typeof config === 'object' && !backgroundCheck)
       || Boolean(document.querySelector('#challenge-form, #cf-challenge-running, #challenge-stage'));
-    const hasChallengeMarker = hasInterstitial || Array.from(document.querySelectorAll('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]')).some((widget) => {
-        const rect = widget.getBoundingClientRect();
-        const visibility = getComputedStyle(widget).visibility;
-        if (rect.width <= 0 || rect.height <= 0 || visibility === 'hidden' || visibility === 'collapse') return false;
-        for (let element = widget; element; element = element.parentElement) {
-          const style = getComputedStyle(element);
-          if (style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return false;
-        }
-        return true;
-      });
+    const hasChallengeMarker = hasInterstitial ||
+      Array.from(document.querySelectorAll('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]')).some(rendered);
     const hasSessionInitialization = isForumOrigin && window.__WZ_LINUXDO_SESSION_INITIALIZED__ === true;
     const href = String(location.href || "");
     const state = href + ':' + status + ':' + hasChallengeMarker + ':' + hasInterstitial + ':' + hasSessionInitialization;
@@ -246,6 +259,10 @@ ${throttledReportScheduleJs('stopped || window.__WZ_LINUXDO_PAGE_OBSERVER__ !== 
 })();
 true;
 `;
+}
+
+export const LINUXDO_WEBVIEW_PROBE_SCRIPT = linuxDoWebViewProbeScript(false);
+export const LINUXDO_DOH_VERIFICATION_PROBE_SCRIPT = linuxDoWebViewProbeScript(true);
 
 export function parseTrustedLinuxDoPathname(url?: string) {
   if (typeof url !== 'string' || !/^https:\/\/linux\.do(?:\/|$|\?|#)/.test(url)) return null;

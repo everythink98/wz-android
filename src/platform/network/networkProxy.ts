@@ -37,9 +37,24 @@ export type NetworkProxyState = {
   enabled: boolean;
   activeId: string | null;
   profiles: NetworkProxyProfile[];
+  dohUrl?: string;
 };
 
-export type NetworkMode = 'system' | 'proxy';
+export type NetworkMode = 'system' | 'proxy' | 'doh';
+export type NetworkRoute = NetworkProxyProfile | { protocol: 'doh'; endpoint: string };
+
+export function normalizeDohUrl(value: unknown) {
+  const text = cleanText(value);
+  if (text.length <= 512 && /^https:\/\/[^/?#@\\\s]+(?:\/[^?#\\\s]*)?$/iu.test(text)) {
+    try {
+      const url = new URL(text);
+      if (url.hostname && !url.username && !url.password && url.port !== '0' && url.href.length <= 512) return url.href;
+    } catch {
+      // A malformed URL must not turn an encrypted route into system DNS.
+    }
+  }
+  throw new Error('请填写有效的 HTTPS 地址，不含账号、查询参数或片段。');
+}
 
 export type NetworkProxyApplyStatus = 'loading' | 'disabled' | 'applying' | 'applied' | 'failed';
 
@@ -57,7 +72,7 @@ export type NativeNetworkProxyModule = {
     previousGeneration: number,
     generation: number
   ) => Promise<boolean>;
-  applyProxy?: (profile: NetworkProxyProfile | null) => Promise<NetworkProxyStatus>;
+  applyProxy?: (profile: NetworkRoute | null) => Promise<NetworkProxyStatus>;
   normalizeProxyDnsName?: (host: string) => string | null;
   clearManagedLoginCookies?: (source: string) => Promise<unknown>;
   readManagedCookieHeader?: (exactUrl: string) => Promise<unknown>;
@@ -165,7 +180,9 @@ export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
     .slice(0, MAX_NETWORK_PROXY_PROFILES);
   const activeId = cleanText(input.activeId);
   const hasActive = activeId && profiles.some((profile) => profile.id === activeId);
+  if (input.enabled && input.dohUrl !== undefined) throw new InvalidSavedNetworkProxyStateError();
   return {
+    ...(input.dohUrl !== undefined ? { dohUrl: normalizeDohUrl(input.dohUrl) } : {}),
     enabled: Boolean(input.enabled && hasActive),
     activeId: hasActive ? activeId : null,
     profiles
@@ -244,16 +261,51 @@ export function activeNetworkProxyProfile(state: NetworkProxyState) {
 }
 
 export function networkMode(state: NetworkProxyState): NetworkMode {
-  return state.enabled ? 'proxy' : 'system';
+  return state.enabled ? 'proxy' : state.dohUrl ? 'doh' : 'system';
 }
 
-export function enabledNetworkProxyProfile(state: NetworkProxyState) {
+export function activeNetworkRoute(state: NetworkProxyState): NetworkRoute | null {
+  if (state.dohUrl && !state.enabled) return { protocol: 'doh', endpoint: state.dohUrl };
   return state.enabled ? activeNetworkProxyProfile(state) : null;
+}
+
+function sameNetworkProxyProfile(left: NetworkProxyProfile, right: NetworkProxyProfile) {
+  return (
+    left.id === right.id &&
+    left.name === right.name &&
+    left.protocol === right.protocol &&
+    left.host === right.host &&
+    left.port === right.port &&
+    left.username === right.username &&
+    left.password === right.password
+  );
+}
+
+export type ProfileEdit = { kind: 'save'; profile: NetworkProxyProfile } | { kind: 'select' | 'delete'; id: string };
+
+export function editNetworkProxyProfiles(state: NetworkProxyState, edit: ProfileEdit) {
+  if (edit.kind !== 'save') {
+    if (!state.profiles.some((profile) => profile.id === edit.id)) return state;
+    if (edit.kind === 'delete') return removeNetworkProxyProfile(state, edit.id);
+    return state.activeId === edit.id ? state : { ...state, activeId: edit.id };
+  }
+
+  const { profile } = edit;
+  const existing = state.profiles.find((item) => item.id === profile.id);
+  if (existing && state.activeId && sameNetworkProxyProfile(existing, profile)) return state;
+  if (!existing && state.profiles.length >= MAX_NETWORK_PROXY_PROFILES) {
+    throw new Error(`最多保存 ${MAX_NETWORK_PROXY_PROFILES} 个代理。`);
+  }
+  const profiles = existing
+    ? state.profiles.map((item) => (item === existing ? profile : item))
+    : [...state.profiles, profile];
+  return { ...state, activeId: state.activeId || profile.id, profiles };
 }
 
 export function removeNetworkProxyProfile(state: NetworkProxyState, id: string) {
   const deletingActive = state.activeId === id;
   return normalizeNetworkProxyState({
+    ...state,
     enabled: deletingActive ? false : state.enabled,
     activeId: deletingActive ? null : state.activeId,
     profiles: state.profiles.filter((profile) => profile.id !== id)
@@ -263,15 +315,17 @@ export function removeNetworkProxyProfile(state: NetworkProxyState, id: string) 
 export function networkProxySummary(state: NetworkProxyState, applyError = '', confirmedMode?: NetworkMode) {
   const active = activeNetworkProxyProfile(state);
   if (applyError) {
+    if (confirmedMode === 'doh') return '网络异常 · 上次使用 DoH + ECH';
     if (confirmedMode === 'system') return '代理异常 · 上次跟随系统';
     if (confirmedMode === 'proxy') return '代理异常 · 上次使用应用代理';
-    return '代理异常';
+    return networkMode(state) === 'doh' ? 'DoH + ECH 异常' : '代理异常';
   }
   if (confirmedMode === 'system') return '跟随系统';
+  if (networkMode(state) === 'doh') return 'DoH + ECH';
   if (!state.enabled || !active) {
     return '未启用';
   }
-  return `${active.protocol === 'socks5' ? 'SOCKS5' : 'HTTP'} · ${active.host}:${active.port}`;
+  return `${active.protocol.toUpperCase()} · ${active.host}:${active.port}`;
 }
 
 type NetworkProxyAdmission =
@@ -294,7 +348,8 @@ export function networkProxyAdmission(
       if (state.enabled && !activeNetworkProxyProfile(state)) {
         return { reason: 'missing_credential', message: '代理未选择。' };
       }
-      if (state.enabled !== (status === 'applied')) return { reason: 'not_ready', message: '代理未生效。' };
+      if ((networkMode(state) !== 'system') !== (status === 'applied'))
+        return { reason: 'not_ready', message: '网络设置未生效。' };
       return { reason: null, message: '' };
   }
 }
@@ -366,15 +421,18 @@ export async function saveNetworkProxyState(state: NetworkProxyState) {
   return clean;
 }
 
-export async function applyNetworkProxy(profile: NetworkProxyProfile | null, module = networkProxyNativeModule()) {
+export async function applyNetworkProxy(profile: NetworkRoute | null, module = networkProxyNativeModule()) {
   if (!module?.applyProxy) {
     if (profile) {
-      throw new Error('当前安装包不支持服务器代理。');
+      throw new Error(profile.protocol === 'doh' ? '当前安装包不支持加密 DNS。' : '当前安装包不支持服务器代理。');
     }
     return { ok: true } satisfies NetworkProxyStatus;
   }
-  const host = profile && proxyConnectionHost(profile.host, module);
-  const result = await module.applyProxy(profile && host && profile.host !== host ? { ...profile, host } : profile);
+  if (profile && profile.protocol !== 'doh') {
+    const host = proxyConnectionHost(profile.host, module);
+    if (host && profile.host !== host) profile = { ...profile, host };
+  }
+  const result = await module.applyProxy(profile);
   if (!result?.ok) {
     throw new Error(result?.message || '代理启动失败');
   }

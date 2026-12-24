@@ -20,13 +20,23 @@ type StyleCache = WeakMap<StyleFactory<unknown>, ThemedStyles<unknown>>;
 const ReaderStyleContext = createContext<(ReaderStyleContextValue & { cache: StyleCache }) | null>(null);
 const paperSettings = { rippleEffectEnabled: false };
 
-export function ReaderStyleProvider({ children, value }: { children: ReactNode; value: ReaderStyleContextValue }) {
-  const { settings, theme } = value;
-  const { uiFontFamily, uiFontScale } = settings;
+export function ReaderStyleScope({
+  children,
+  value: { theme, settings }
+}: {
+  children: ReactNode;
+  value: ReaderStyleContextValue;
+}) {
   const context = useMemo(() => {
     const cache: StyleCache = new WeakMap();
     return { settings, theme, cache };
   }, [settings, theme]);
+  return <ReaderStyleContext.Provider value={context}>{children}</ReaderStyleContext.Provider>;
+}
+
+export function ReaderStyleProvider({ children, value }: { children: ReactNode; value: ReaderStyleContextValue }) {
+  const { settings, theme } = value;
+  const { uiFontFamily, uiFontScale } = settings;
   const paperTheme = useMemo(() => {
     const base = theme.dark ? DarkTheme : LightTheme;
     const fontSize = createUiFontSizer({ uiFontScale });
@@ -64,11 +74,11 @@ export function ReaderStyleProvider({ children, value }: { children: ReactNode; 
     };
   }, [uiFontFamily, uiFontScale, theme]);
   return (
-    <ReaderStyleContext.Provider value={context}>
+    <ReaderStyleScope value={value}>
       <PaperProvider theme={paperTheme} settings={paperSettings}>
         {children}
       </PaperProvider>
-    </ReaderStyleContext.Provider>
+    </ReaderStyleScope>
   );
 }
 
