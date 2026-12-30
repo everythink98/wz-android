@@ -17,7 +17,7 @@ import {
   openSurfacePreparation,
   pendingAuthHandoff,
   promoteUnresolvedReconciliations,
-  releaseAuthSurface,
+  releaseAuthSurfaceTickets,
   showAuthSurface
 } from './authSurfaceCoordinator';
 
@@ -112,7 +112,7 @@ describe('auth surface coordinator', () => {
     const retry = Promise.withResolvers<void>();
     const second = trackAuthReconciliation(registry, ticket.source, retry.promise);
     expect(needsAccountHandoff(registry, ticket.source)).toBe(true);
-    releaseAuthSurface(registry, ticket.surface, ticket.generation);
+    releaseAuthSurfaceTickets(registry, [ticket]);
     retry.resolve();
     await second;
     expect(needsAccountHandoff(registry, ticket.source)).toBe(false);
@@ -167,7 +167,7 @@ describe('auth surface coordinator', () => {
       });
       expect(registry.visible).toBeNull();
       expect(hasAuthSurfaceBarrierForSource(registry, source)).toBe(true);
-      expect(releaseAuthSurface(registry, surface, ticket.generation)).toBe(true);
+      releaseAuthSurfaceTickets(registry, [ticket]);
       expect(hasAuthSurfaceBarrierForSource(registry, source)).toBe(false);
     }
   );

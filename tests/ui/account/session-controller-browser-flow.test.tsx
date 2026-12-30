@@ -1,4 +1,3 @@
-import { QueryClient } from '@tanstack/react-query';
 import { casePairs } from '../../helpers/casePairs';
 import { captureDiagnosticEvents, withCapturedDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -10,7 +9,6 @@ import { NativeModules } from 'react-native';
 import { isolateNetworkProxyModule } from './isolateNetworkProxyModule';
 import type { WebView } from 'react-native-webview';
 import * as SecureStore from 'expo-secure-store';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 
 import { type SessionSite, type ScopedSiteSessionEvent } from '@/domain/session/siteSessionState';
 
@@ -50,13 +48,12 @@ function challengeResponse() {
 
 function sessionDefaults(defaultFetcher: typeof fetch) {
   return {
-    client: new QueryClient(),
     refreshAnonymousUserAgent: async () => undefined,
     onSiteSessionEvent: () => true,
     commitLinuxDoWebViewUserAgent: jest.fn(),
     commitNodeSeekWebViewUserAgent: jest.fn(),
     defaultFetcher,
-    forumSessionEpochsRef: { current: initialForumSessionEpochs },
+    readSessionEpoch: () => 0,
     nodeSeekRecoveryThreshold: 1,
     notify: jest.fn()
   } satisfies Partial<Parameters<typeof useSessionController>[0]>;
@@ -68,11 +65,13 @@ function browserFetcher(session: ReturnType<typeof useSessionController>, site: 
 
 function renderSessionController(
   defaultFetcher: typeof fetch = jest.fn(async () => challengeResponse()),
-  onSiteSessionEvent: (event: ScopedSiteSessionEvent) => boolean = () => true
+  onSiteSessionEvent: (event: ScopedSiteSessionEvent) => boolean = () => true,
+  readSessionEpoch = () => 0
 ) {
   return renderHook(() =>
     useSessionController({
       ...sessionDefaults(defaultFetcher),
+      readSessionEpoch,
       linuxDoBrowserWebViewRef: { current: null },
       nodeSeekBrowserWebViewRef: { current: null },
       onSiteSessionEvent
@@ -697,7 +696,6 @@ describe('session controller browser flow', () => {
       jest.fn(async () => challengeResponse()),
       onSiteSessionEvent
     );
-    const epoch = hook.result.current.forumSessionEpochs.linuxdo;
     const { pending: requests } = await actStart(() =>
       [0, 1].map(() =>
         hook.result.current.forumFetchWithWebViewFallback('https://linux.do/latest.json').catch((error: Error) => error)
@@ -717,7 +715,6 @@ describe('session controller browser flow', () => {
       });
     });
     expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).toBeNull();
-    expect(hook.result.current.forumSessionEpochs.linuxdo).toBe(epoch);
     expect(onSiteSessionEvent).not.toHaveBeenCalled();
   });
 
@@ -791,11 +788,17 @@ describe('session controller browser flow', () => {
   ) {
     NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
     const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => boolean>(() => true);
+    const readSessionEpoch = jest.fn(() => 0);
     const hook = await renderSessionController(
       jest.fn(async () => new Response('{}')),
-      onSiteSessionEvent
+      onSiteSessionEvent,
+      readSessionEpoch
     );
-    return { hook, onSiteSessionEvent, clear: () => hook.result.current.clearManagedLoginState(source, () => true) };
+    return {
+      readSessionEpoch,
+      onSiteSessionEvent,
+      clear: () => hook.result.current.clearManagedLoginState(source, () => true)
+    };
   }
 
   async function startLegacyCleanup(source: SessionSite) {
@@ -832,7 +835,7 @@ describe('session controller browser flow', () => {
       );
       if (legacyFailure)
         jest.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('legacy cleanup failed'));
-      const { hook, onSiteSessionEvent, clear } = await renderClearSession(source, clearManagedLoginCookies);
+      const { onSiteSessionEvent, clear } = await renderClearSession(source, clearManagedLoginCookies);
       await actAndWait(() => expect(clear()).resolves.toBe(true));
 
       expect(clearManagedLoginCookies).toHaveBeenCalledWith(source, {
@@ -840,7 +843,6 @@ describe('session controller browser flow', () => {
         traceId: expect.stringMatching(/^trace-/)
       });
       expect(onSiteSessionEvent).toHaveBeenCalledWith({ site: source, type: 'cleared' });
-      expect(hook.result.current.forumSessionEpochs[source]).toBe(initialForumSessionEpochs[source]);
       const expectedKeys = {
         nodeseek: ['nodeseek-access', 'nodeseek-cookie-header'],
         linuxdo: ['linuxdo-clearance', 'linuxdo-level-connect-session'],
@@ -906,9 +908,9 @@ describe('session controller browser flow', () => {
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
     'does not publish a %s clear after identity changes during legacy cleanup',
     async (source) => {
-      const { hook, cleanup, clearing, onSiteSessionEvent } = await startLegacyCleanup(source);
+      const { readSessionEpoch, cleanup, clearing, onSiteSessionEvent } = await startLegacyCleanup(source);
       await act(async () => {
-        hook.result.current.commitAccountStatusChange(source);
+        readSessionEpoch.mockReturnValue(1);
         cleanup.resolve();
         await expect(clearing).resolves.toBe(false);
       });

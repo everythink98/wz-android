@@ -1,4 +1,5 @@
 import { notifyManager, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { mapChanged } from '@/domain/forum/mapChanged';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import type { Reply, ReplyBody, TopicDetail } from '@/domain/forum/models';
 import { getQueryEntry, markQueryStale, projectQueryData } from '@/platform/query/queryEntry';
@@ -55,6 +56,31 @@ export function updateReplyWindows(
       confirmedTarget
     );
   }
+}
+
+// One post can occur in the opening, an embedded seed and several live or staged windows.
+export function updatePostViews(
+  client: QueryClient,
+  scope: ReplyScope,
+  commentId: number,
+  change: <T extends TopicDetail | Reply>(post: T) => T,
+  confirmedTarget?: string
+) {
+  const update = <T extends TopicDetail | Reply>(post: T) => (post.commentId === commentId ? change(post) : post);
+  const rows = (items: Reply[]) => mapChanged(items, update);
+  notifyManager.batch(() => {
+    projectQueryData<TopicDetail>(
+      client,
+      scope.detailKey,
+      (current) => {
+        const opening = update(current);
+        const replies = rows(opening.replies);
+        return replies === opening.replies ? opening : { ...opening, replies };
+      },
+      confirmedTarget
+    );
+    updateReplyWindows(client, scope, rows, confirmedTarget);
+  });
 }
 
 export function commitReplySnapshot(

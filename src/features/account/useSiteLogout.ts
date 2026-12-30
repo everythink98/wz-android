@@ -6,17 +6,13 @@ import { buildSiteLogoutScript, type Stage2ResultMessage } from './customLoginSc
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { AccountSessionWritePendingError } from '@/platform/storage/accountSessionStore';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import {
   type createAuthSurfaceRegistry,
   hasAuthSurfaceBarrierForSource
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
-import {
-  isConfirmedWritableSnapshot,
-  isSameSessionScope,
-  type SessionRuntimeSnapshot
-} from '@/domain/session/writableSessionGate';
+import { isConfirmedWritableSnapshot, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { useAccountStatusController } from './useAccountStatusController';
 import type { useSessionController } from './useSessionController';
 import type { CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
@@ -49,7 +45,6 @@ type LogoutInputs = {
   clearManagedLoginState: ReturnType<typeof useSessionController>['clearManagedLoginState'];
   setLinuxDoBarrier: (blocked: true, reason: 'explicit-clear') => Promise<void>;
   handoffLinuxDoCookies: () => Promise<void>;
-  getVisibleContentSources: () => readonly Source[];
   probeAfterLogout: (source: SessionSite) => Promise<AccountReconcileResult>;
   checkSiteAccount: (source: SessionSite) => Promise<AccountReconcileResult>;
   offerAccountVerification: (site: SessionSite, purpose: 'logout') => boolean;
@@ -97,7 +92,6 @@ export function useSiteLogout({
       clearManagedLoginState,
       setLinuxDoBarrier,
       handoffLinuxDoCookies,
-      getVisibleContentSources,
       probeAfterLogout,
       checkSiteAccount,
       offerAccountVerification
@@ -126,9 +120,12 @@ export function useSiteLogout({
     const preparation = registry.preparations[site];
     const attemptId = `logout-${++siteLogoutSequence.current}`;
     const request = { site, attemptId, submitScript: buildSiteLogoutScript(site, attemptId, user.username) };
-    const ownsIdentity = (current: SessionRuntimeSnapshot) =>
-      !owner.aborted && siteLogoutRef.current[site]?.request === request && isSameSessionScope(current, snapshot);
-    const ownsLogoutIdentity = () => ownsIdentity(readSessionRuntimeSnapshot(site));
+    // An unsent attempt still owns its local marker after disable. Only sending requires live access.
+    const ownsLogoutMarker = (current = readSessionRuntimeSnapshot(site)) =>
+      !owner.aborted &&
+      siteLogoutRef.current[site]?.request === request &&
+      registry.preparations[site] === preparation &&
+      current.identityKey === snapshot.identityKey;
     let route: AbortSignal | void = undefined;
     const onRouteChange = () => {
       const current = siteLogoutRef.current[site];
@@ -138,9 +135,9 @@ export function useSiteLogout({
       const current = readSessionRuntimeSnapshot(site);
       return (
         !route?.aborted &&
-        ownsIdentity(current) &&
-        current.sourceEnabled === true &&
-        registry.preparations[site] === preparation
+        ownsLogoutMarker(current) &&
+        current.sourceEnabled &&
+        current.sessionEpoch === snapshot.sessionEpoch
       );
     };
     const submission = Promise.withResolvers<Stage2ResultMessage | undefined>();
@@ -149,7 +146,7 @@ export function useSiteLogout({
     let hadNodeSeekSession = false;
     let verifyAfterClose = false;
     let remotelySignedOut = false;
-    const rollback = () => setLogoutPending(site, false, ownsLogoutIdentity);
+    const rollback = () => setLogoutPending(site, false, ownsLogoutMarker);
     beginAccountSessionClear(site);
     setSiteLogout(site, { ...operation, phase: 'preparing' });
     try {
@@ -162,7 +159,7 @@ export function useSiteLogout({
         }
         if (site === 'nodeseek' && isCurrent())
           hadNodeSeekSession = (await readNodeSeekSessionNames())?.includes('session') === true;
-        if (isCurrent() && !(await setLogoutPending(site, true, ownsLogoutIdentity)))
+        if (isCurrent() && !(await setLogoutPending(site, true, ownsLogoutMarker)))
           throw new Error('本机退出记录未保存');
         if (!isCurrent()) {
           finishDiagnosticTrace(trace, 'stale', { source: site, didAttemptWrite: false });
@@ -234,7 +231,7 @@ export function useSiteLogout({
         try {
           if (
             site === 'linuxdo' &&
-            getVisibleContentSources().includes('linuxdo') &&
+            readSessionRuntimeSnapshot('linuxdo').sourceEnabled &&
             !hasAuthSurfaceBarrierForSource(registry, 'linuxdo')
           ) {
             await handoffLinuxDoCookies();

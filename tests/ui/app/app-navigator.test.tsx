@@ -29,7 +29,7 @@ import {
   pushUserRoute
 } from '@/app/appNavigation';
 import { TopicRouteBackBoundary, useTopicSelectionBackReport } from '@/features/topic/useTopicRouteBeforeRemove';
-import { createNotificationNavigation } from '@/features/notifications/notificationNavigation';
+import { createNotificationNavigation } from '@/features/notifications/notificationOpenIntent';
 import type { Topic, UserReference } from '@/domain/forum/models';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { OriginalImageUpgradeBoundary, useOriginalImageUpgradeEnabled } from '@/platform/media/originalImageLoading';

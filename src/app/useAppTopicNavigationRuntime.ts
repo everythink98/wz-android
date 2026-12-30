@@ -1,6 +1,5 @@
 import { useLayoutEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { createTopicListItemStateStore, type TopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { confirmedAccountIdentityKey, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { createTopicEntryPrefetch } from '@/features/topic/model/topicEntryQuery';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -16,8 +15,7 @@ export function useAppTopicNavigationRuntime({
   readGateway,
   sessions,
   sessionsReady,
-  publishNavigationScreen,
-  cardIndex
+  publishNavigationScreen
 }: {
   appActive: boolean;
   enabledSources: readonly Source[];
@@ -25,12 +23,9 @@ export function useAppTopicNavigationRuntime({
   sessions: SiteSessionViewModels;
   sessionsReady: boolean;
   publishNavigationScreen: (screen: Screen, routeKey: string) => void;
-  cardIndex: TopicListItemStateIndex;
 }) {
   const queryClient = useQueryClient();
   const [entryPrefetch] = useState(() => createTopicEntryPrefetch(queryClient));
-  const [topicStateIndex] = useState(() => createTopicListItemStateStore(cardIndex));
-  useLayoutEffect(() => topicStateIndex.setIndex(cardIndex), [cardIndex, topicStateIndex]);
 
   const dispatchTopic = useLatestCallback((dispatch: () => void) => {
     const previousKey = navigationRef.getCurrentRoute()?.key;
@@ -54,5 +49,5 @@ export function useAppTopicNavigationRuntime({
     publishNavigationScreen(screen, routeKey);
     entryPrefetch.discardRemoved(hasAppRoute, appRouteKeys);
   });
-  return { entryPrefetch, topicStateIndex, onScreenChange };
+  return { entryPrefetch, onScreenChange };
 }

@@ -16,12 +16,12 @@ import {
   trackAuthReconciliation,
   type AuthReconciliationOrigin,
   hasOpenAuthSurfaceTicket,
+  releaseAuthSurfaceTickets,
   type AuthSurfaceTicket
 } from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { AccountSessionScope } from './useAccountSessionAccess';
-import type { useAuthSurfacePreparation } from './useAuthSurfacePreparation';
 import type { useLinuxDoCookieBarrier } from './useLinuxDoCookieBarrier';
 import type { useAccountStatusController } from './useAccountStatusController';
 import type { CustomLoginCheck } from './useCustomLoginController';
@@ -54,15 +54,14 @@ export function useAccountReconciliation({
   notify,
   scope: {
     readAccountSessionSnapshot,
-    getVisibleContentSources,
+    isSourceEnabled,
     enabledSessionSources,
     isLoggingOut,
     registry,
-    forumSessionEpochsRef
+    readSessionEpoch
   },
   session: { cancelLinuxDoBrowserHandoff, clearManagedLoginCredentials },
   status,
-  preparation: { releaseAuthSurfaceTickets },
   cookieBarrier: { handoffLinuxDoCookies, hasOpenLinuxDoSurface, notifyLinuxDoHandoffError },
   getActiveLogin,
   linuxDoCookies,
@@ -86,7 +85,6 @@ export function useAccountReconciliation({
     | 'accountSessionViewModels'
     | 'canResumeInterrupted'
   >;
-  preparation: Pick<ReturnType<typeof useAuthSurfacePreparation>, 'releaseAuthSurfaceTickets'>;
   cookieBarrier: Pick<
     ReturnType<typeof useLinuxDoCookieBarrier>,
     'handoffLinuxDoCookies' | 'hasOpenLinuxDoSurface' | 'notifyLinuxDoHandoffError'
@@ -117,7 +115,7 @@ export function useAccountReconciliation({
     ): Promise<AccountReconcileResult> => {
       // Reserve the handoff immediately but let a replacement document claim it in this turn.
       if (origin?.kind === 'closed') await Promise.resolve();
-      if (!getVisibleContentSources().includes(source)) return { status: 'stale' };
+      if (!isSourceEnabled(source)) return { status: 'stale' };
       if (isLoggingOut(source) || registry.active['site-verification']?.source === source) return { status: 'stale' };
       if (!status.isSiteReady(source)) {
         return unknownReconcileResult(source, new Error('本地登录身份尚未就绪，请稍后重试'));
@@ -146,7 +144,7 @@ export function useAccountReconciliation({
         !owner.aborted &&
         !probeOptions.signal?.aborted &&
         probeOptions.isCurrent?.() !== false &&
-        getVisibleContentSources().includes(source) &&
+        isSourceEnabled(source) &&
         (!openHandoff || ownsOpenHandoff());
       const isCurrent = () => ownsSession() && claim.isCurrent();
       const ownsDocuments = () =>
@@ -180,7 +178,7 @@ export function useAccountReconciliation({
           access &&
           access.identityTrust !== 'unknown' &&
           access.identityKey === untouchedTicket?.identityKey &&
-          forumSessionEpochsRef.current[source] === untouchedTicket.sessionEpoch &&
+          readSessionEpoch(source) === untouchedTicket.sessionEpoch &&
           canCompleteHandoff()
         ) {
           result = { status: access.authenticated ? 'same' : 'anonymous', session: snapshot };
@@ -278,7 +276,7 @@ export function useAccountReconciliation({
         }
       }
       if (tickets.length && !ownsDocuments()) return { status: 'stale' };
-      releaseAuthSurfaceTickets(tickets);
+      releaseAuthSurfaceTickets(registry, tickets);
       return result;
     }
   );
@@ -341,12 +339,12 @@ export function useAccountReconciliation({
       void handoff?.catch(notifyLinuxDoHandoffError);
       if (!login) return null;
       // Reading verification can replace a companion page without opening a login ticket.
-      if (!handoff || !companions.length || (!incomplete && !getVisibleContentSources().includes('linuxdo'))) {
+      if (!handoff || !companions.length || (!incomplete && !isSourceEnabled('linuxdo'))) {
         promoteUnresolvedReconciliations(registry, 'linuxdo');
         return null;
       }
       const work = incomplete
-        ? handoff.then(() => releaseAuthSurfaceTickets(companions))
+        ? handoff.then(() => releaseAuthSurfaceTickets(registry, companions))
         : linuxDoCookies.reconcileCompanions(async () => {
             const result = await runAccountReconciliation(
               'linuxdo',

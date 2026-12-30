@@ -67,15 +67,6 @@ export function useAppLifecycleRuntime() {
     },
     [notify]
   );
-  const openExternalUrl = useCallback((url: string) => openHttpUrl(url, notify), [notify]);
-  const handleLoginNavigation = useCallback(
-    (request: LoginNavigationRequest, allowedHosts: readonly string[]) => {
-      if (shouldOpenLoginWebViewUrl(request.url, allowedHosts)) return true;
-      if (isHttpOrHttpsUrl(request.url)) openExternalUrl(request.url);
-      return false;
-    },
-    [openExternalUrl]
-  );
   const onScreenChange = useCallback(
     (nextScreen: Screen, routeKey: string) => {
       const previous = navigationSnapshot.current;
@@ -145,19 +136,23 @@ export function useAppLifecycleRuntime() {
     };
   }, []);
 
-  const loginNavigation = useMemo(
-    () => ({
-      linuxdo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo),
-      linuxdoOAuth: (request: LoginNavigationRequest) =>
-        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdoOAuth),
-      nodeimage: (request: LoginNavigationRequest) =>
-        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeimage),
-      nodeseek: (request: LoginNavigationRequest) =>
-        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeseek),
-      yaohuo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.yaohuo)
-    }),
-    [handleLoginNavigation]
-  );
+  const loginNavigation = useMemo(() => {
+    const allow =
+      (hosts: readonly string[]) =>
+      ({ url }: LoginNavigationRequest) => {
+        if (shouldOpenLoginWebViewUrl(url, hosts)) return true;
+        if (isHttpOrHttpsUrl(url)) openHttpUrl(url, notify);
+        return false;
+      };
+    const hosts = LOGIN_WEBVIEW_ALLOWED_HOSTS;
+    return {
+      linuxdo: allow(hosts.linuxdo),
+      linuxdoOAuth: allow(hosts.linuxdoOAuth),
+      nodeimage: allow(hosts.nodeimage),
+      nodeseek: allow(hosts.nodeseek),
+      yaohuo: allow(hosts.yaohuo)
+    };
+  }, [notify]);
 
   return {
     appActive,

@@ -1,30 +1,21 @@
-import { useLayoutEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
-import { findNodeHandle, type NativeScrollEvent, type NativeSyntheticEvent, View } from 'react-native';
+import type { ReactNode, RefObject } from 'react';
+import { findNodeHandle } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createDiscourseReadingRuntime } from '../../src/sources/discourseReadingRuntime';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
-import type { ReplyOrder, TopicDetail, TopicLocationTarget } from '@/domain/forum/models';
+import type { ReplyOrder, TopicLocationTarget } from '@/domain/forum/models';
 import { prepareRepliesContent, prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import type { ReadGateway } from '@/sources/readGateway';
-import { TopicContentList } from '@/features/topic/components/TopicContentList';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
-import { useTopicController } from '@/features/topic/useTopicController';
-import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
-import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
-import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { inactiveTopicActions } from '../../tests/ui/topicInteractionFixture';
+import { ReadingProbe, type ReadingObservation } from '../../tests/ui/topic/ReadingProbe';
 import { check } from '../proofCheck';
 import { deferred } from './check';
 
 export const readingEntryProofModes = ['cold', 'cached'] as const;
 export type ReadingProofAction = { id: string; from: ReplyOrder; to: ReplyOrder };
-type Controller = ReturnType<typeof useTopicController>;
-type Session = ReturnType<typeof useTopicSessionController>;
 type ScrollCommand = Parameters<FlashListRef<TopicListItem>['scrollToIndex']>[0];
 type NativeReceipt = { at: number; timestamp: number; offset: number; height: number; contentHeight: number };
-type ProofCommand = number | ReplyOrder;
+type ProofCommand = ReadingObservation['command'];
 type PositionReceipt = { command: number; at: number };
 type TargetReceipt = { command: ProofCommand; floor: number; index: number; pixel: number; height: number };
 type HeldScroll = { command: ProofCommand; params: ScrollCommand; invoke: () => Promise<void>; finish: () => void };
@@ -71,10 +62,8 @@ type ProofMetrics = {
 };
 type Control = {
   hold: boolean;
-  command: ProofCommand;
   nativeRef: FlashListRef<TopicListItem> | null;
-  current?: { read: Controller; session: Session };
-  locate?: (location: TopicLocationTarget, id: number) => void;
+  current?: ReadingObservation;
   held: HeldScroll[];
   metrics: ProofMetrics;
 };
@@ -82,11 +71,9 @@ type Control = {
 function nextFrame() {
   return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
-const noop = () => undefined;
 const unexpected = async () => {
   throw new Error('Unexpected write or transport in isolated reading proof');
 };
-const actions = inactiveTopicActions(createStardustPayments(), () => ({ allowed: false, reason: 'unsupported' }));
 
 // Only controls the physical command boundary. Every getter still reads the real FlashList.
 // onScrollProgress below receives accepted real Native events; it is never manually invoked.
@@ -104,8 +91,9 @@ function controlledRef(control: Control): RefObject<FlashListRef<TopicListItem> 
           get(target, key, receiver) {
             if (key !== 'scrollToIndex') return Reflect.get(target, key, receiver);
             return (params: ScrollCommand) => {
+              const command = control.current?.command ?? 1;
               control.metrics.commands.push({
-                command: control.command,
+                command,
                 index: params.index,
                 at: performance.now(),
                 held: control.hold
@@ -113,7 +101,7 @@ function controlledRef(control: Control): RefObject<FlashListRef<TopicListItem> 
               if (!control.hold) return target.scrollToIndex(params);
               return new Promise<void>((finish) => {
                 control.held.push({
-                  command: control.command,
+                  command,
                   params,
                   invoke: () => target.scrollToIndex(params),
                   finish
@@ -124,96 +112,6 @@ function controlledRef(control: Control): RefObject<FlashListRef<TopicListItem> 
         });
     }
   };
-}
-
-export function ReadingProbe({
-  observe,
-  onPositioned,
-  onNativeScroll,
-  detail,
-  gateway,
-  list
-}: {
-  observe: (value: {
-    read: Controller;
-    session: Session;
-    command: ProofCommand;
-    locate: NonNullable<Control['locate']>;
-  }) => void;
-  onPositioned: (command: ProofCommand) => void;
-  onNativeScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
-  detail: TopicDetail;
-  gateway: ReadGateway;
-  list: RefObject<FlashListRef<TopicListItem> | null>;
-}) {
-  const [command, setCommand] = useState<{ location?: TopicLocationTarget; id: number }>({ id: 1 });
-  const reader = useMemo(() => createEmptyReaderData(), []);
-  const session = useTopicSessionController({ notify: noop, topic: detail });
-  const read = useTopicController({
-    isSoleTopicRoute: () => true,
-    onReplyLocationResolved: () => undefined,
-    onRetryIdentityStatus: () => undefined,
-    focused: true,
-    appActive: true,
-    commitReaderData: noop,
-    notify: noop,
-    onOpenTopic: noop,
-    readerData: reader,
-    requestReadVerification: unexpected,
-    showYaohuoLogin: unexpected,
-    readGateway: gateway,
-    location: command.location,
-    locationRequestId: command.id,
-    topicSession: session
-  });
-  const { settings, theme } = useReaderThemeStyles(() => ({}));
-  const html = useHtmlRenderingController({
-    mediaSessionIdentity: `reading-proof:${detail.id}`,
-    selectedTopic: detail,
-    topicDetail: read.topicDetail,
-    settings,
-    theme,
-    webViewBlockMessage: '',
-    onOpenExternalUrl: noop,
-    onOpenImagePreview: noop,
-    onOpenTopic: noop,
-    onOpenUser: noop
-  });
-  const request = read.readingEntry.command?.kind === 'order' ? session.state.replyOrder : command.id;
-  useLayoutEffect(() => {
-    observe({ read, session, command: request, locate: (location, id) => setCommand({ location, id }) });
-  });
-  const observed: Controller = {
-    ...read,
-    readingEntry: {
-      ...read.readingEntry,
-      onViewportConfirmed() {
-        onPositioned(request);
-        read.readingEntry.onViewportConfirmed();
-      }
-    }
-  };
-  return (
-    <View style={{ flex: 1 }}>
-      <TopicContentList
-        actions={actions}
-        article={{ busy: read.topicBusy, error: read.topicError, topic: read.topicDetail }}
-        commentSearchFocused={false}
-        discourseEmojiUrls={{}}
-        headerError={null}
-        html={{ ...html, contentWidth: 340, mediaSessionIdentity: `reading-proof:${detail.id}` }}
-        nodeSeekUserId={null}
-        onImagePreviewDescriptors={noop}
-        onCommentSearchFocusChange={noop}
-        onOpenTopic={noop}
-        onOpenUser={noop}
-        onScrollProgress={onNativeScroll}
-        read={observed}
-        session={session}
-        topicScrollRef={list}
-      />
-    </View>
-  );
 }
 
 /** Runs inside the existing remediation proof/providers, never a standalone model harness. */
@@ -235,7 +133,7 @@ export async function verifyReadingEntryProof(
 ) {
   const report: ProofMetrics = { mode, positions: [], native: [], commands: [], orders: [], localSends: 0 };
   metrics.reading = report;
-  const control: Control = { hold: true, command: 1, nativeRef: null, held: [], metrics: report };
+  const control: Control = { hold: true, nativeRef: null, held: [], metrics: report };
   const list = controlledRef(control);
   const positionedOrders: ReplyOrder[] = [];
   const topicGate = deferred(),
@@ -359,10 +257,8 @@ export async function verifyReadingEntryProof(
   try {
     mount(
       <ReadingProbe
-        observe={({ read, session, command, locate }) => {
-          control.current = { read, session };
-          control.command = command;
-          control.locate = locate;
+        observe={(value) => {
+          control.current = value;
         }}
         onPositioned={(command) => {
           if (typeof command === 'number') report.positions.push({ command, at: performance.now() });
@@ -447,7 +343,7 @@ export async function verifyReadingEntryProof(
       'Native opening scroll did not acknowledge'
     );
     control.hold = true;
-    control.locate?.({ kind: 'reply', target: { floor: 16 } }, 2);
+    current().locate({ kind: 'reply', target: { floor: 16 } }, 2);
     await until(() => control.held.some((item) => item.command === 2), 'Same floor new command was not admitted');
     const second = control.held.filter((item) => item.command === 2).at(-1)!;
     await until(
@@ -547,7 +443,7 @@ export async function verifyReadingEntryProof(
       )
     );
     report.failureState = {
-      command: control.command,
+      command: control.current?.command ?? 1,
       location,
       ready: read?.readingEntry.ready,
       windowReady: read?.readingEntry.canResolveTarget,

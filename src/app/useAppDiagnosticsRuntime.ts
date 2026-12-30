@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo } from 'react';
 import { Platform } from 'react-native';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Screen } from '@/ui/navigation/types';
@@ -13,10 +13,10 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 interface AppDiagnostics {
   accountSessionViewModels: SiteSessionViewModels;
   appUpdateBusy: boolean;
-  dimensions: { height: number; width: number };
+  height: number;
+  width: number;
   fontScale: number;
-  getCurrentScreen: () => Screen;
-  subscribeNavigation: (listener: () => void) => () => void;
+  screen: Screen;
   proxyEnabled: boolean;
   statusBusy: boolean;
   themeDark: boolean;
@@ -24,22 +24,21 @@ interface AppDiagnostics {
 export function useAppDiagnosticsRuntime({
   accountSessionViewModels,
   appUpdateBusy,
-  dimensions: { width, height },
+  width,
+  height,
   fontScale,
-  getCurrentScreen,
-  subscribeNavigation,
+  screen,
   proxyEnabled,
   statusBusy,
   themeDark
 }: AppDiagnostics) {
-  const screen = useSyncExternalStore(subscribeNavigation, getCurrentScreen);
   const isBusy = screen === 'more' ? appUpdateBusy || statusBusy : undefined;
   useEffect(() => {
     const state = isBusy === undefined ? { emptyReason: 'route-owned' as const } : { isBusy };
     finishDiagnosticTrace(beginDiagnosticTrace('app', 'page-state', { screen, ...state }), 'success');
   }, [screen, isBusy]);
   const { linuxdo, nodeseek, yaohuo } = accountSessionViewModels;
-  const metadata = useMemo(
+  return useMemo(
     () => ({
       androidApiLevel: Platform.OS === 'android' ? Platform.Version : undefined,
       appVersion: CURRENT_APP_VERSION,
@@ -58,5 +57,4 @@ export function useAppDiagnosticsRuntime({
     }),
     [width, height, fontScale, proxyEnabled, themeDark, linuxdo.status, nodeseek.status, yaohuo.status]
   );
-  return { metadata };
 }

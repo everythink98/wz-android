@@ -43,8 +43,6 @@ export function inactiveTopicRead(topic: PreparedTopicDetail): TopicContentProps
       targetReplyKey: undefined,
       anchor: undefined,
       location: undefined,
-      baseline: undefined,
-      highest: undefined,
       onViewportConfirmed: () => undefined,
       failed: () => undefined
     },

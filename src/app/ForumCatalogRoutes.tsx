@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import { useForumCatalogRuntime } from './useForumCatalogRuntime';
@@ -22,22 +22,8 @@ export function ForumCatalogRoutes({
     }
   ) => ReactNode;
 }) {
-  // Keep route changes local to the queries whose access changes.
-  const scope = useSyncExternalStore(options.subscribeNavigation, () => {
-    if (!options.ready) return 'off';
-    const screen = options.getCurrentScreen();
-    if (screen === 'feed' && !options.feedContentReady) return 'first-feed';
-    if (screen === 'feed' || screen === 'search') return 'lists';
-    return screen === 'user' ? 'user' : 'off';
-  });
-  const { categories } = useForumCatalogRuntime({
-    active: scope === 'first-feed' || scope === 'lists',
-    deferSecondary: scope === 'first-feed',
-    enabledFeedSources: options.enabledFeedSources,
-    onSettled: options.onSettled,
-    readGateway: options.readGateway
-  });
-  const titleEmojiActive = options.titleEmojiAllowed && (scope === 'lists' || scope === 'user');
+  const { categories } = useForumCatalogRuntime(options);
+  const { titleEmojiActive } = options;
   const emojiQuery = useMemo(
     () => titleEmojiQuery(options.readGateway.getEmojiUrls, titleEmojiActive),
     [options.readGateway.getEmojiUrls, titleEmojiActive]

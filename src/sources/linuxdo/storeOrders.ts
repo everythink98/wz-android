@@ -4,7 +4,6 @@ import {
   isStoreOrderNo,
   isStoreOrderStatus,
   isStoreQuantity,
-  sameStoreOrderIntent,
   type StoreOrder,
   type StoreOrderIntent,
   type StoreQuote
@@ -15,6 +14,7 @@ import {
   pendingStoreOrders,
   reserveStoreOrder,
   resolveStoreOrder,
+  sameStoreSubmission,
   type PendingStoreOrder
 } from '@/platform/storage/storeOrderJournal';
 import { readStoreSystemStatus } from './storeCatalog';
@@ -215,7 +215,7 @@ function orderSubmissions(
     if (orderNo) return { state: 'created', orderNo };
     const original = async () => {
       const latest = await find(intent.productId);
-      if (!latest || latest.submissionToken !== submissionToken || !sameStoreOrderIntent(intent, latest.intent))
+      if (!latest || !sameStoreSubmission(latest, record))
         throw new StoreError('待核对订单已变化，请重新查看。', 'ORDER_CHANGED');
       return latest;
     };

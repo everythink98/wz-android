@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
-import { hashKey, type QueryClient, type QueryFunction, type QueryKey } from '@tanstack/react-query';
-import { RequestCanceledError } from '@/platform/network/request';
-import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
-import type { Reply, ReplyOrder, ReplyWindowPosition, SourceErrorInfo, TopicDetail } from '@/domain/forum/models';
+import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import type { Reply, ReplyOrder, SourceErrorInfo, TopicDetail } from '@/domain/forum/models';
 import type { ForumReadPlans } from '@/domain/forum/readPlan';
 import { markQueryStale, projectQueryData } from '@/platform/query/queryEntry';
 import { forumQueryKeys, forumReplyWindowOwner } from '@/platform/query/serverState';
@@ -14,6 +12,7 @@ import {
   REPLY_PAGE_SIZE,
   type ReplyWindow,
   type ReplyWindowEdge,
+  type ReplyCursorPosition,
   type ReplyPage,
   type RefreshAnchor,
   type ReplyPageParam
@@ -22,76 +21,50 @@ import { commitReplyEdit, commitReplySnapshot, replyQuoteKey, updateReplyWindows
 import { planReplyWriteUpdate, type ReplyWrite } from './actions/replyWriteRefresh';
 
 type ReplyWindowErrorSlot = ReplyWindowEdge | 'refresh';
-export type RefreshRequest = (ReplyRefreshCommand | { kind: 'whole'; silent?: boolean }) & {
-  menu?: { anchor?: RefreshAnchor };
-};
+export type RefreshRequest =
+  | Exclude<ReplyRefreshCommand, { kind: 'manual' }>
+  | { kind: 'whole' | 'manual'; silent?: boolean; menu?: { anchor?: RefreshAnchor } };
 export type ReplyFailure = {
   error: SourceErrorInfo;
-  retry: RefreshRequest | { kind: 'edge'; edge: ReplyWindowEdge; position: ReplyWindowPosition };
+  retry: RefreshRequest | { kind: 'edge'; edge: ReplyWindowEdge; position: ReplyCursorPosition };
 };
 type ReplyWindowFailures = Record<ReplyWindowErrorSlot, ReplyFailure | null>;
 const EMPTY_FAILURES: ReplyWindowFailures = { start: null, end: null, refresh: null };
-type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
-export type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
-export type ReplyWindowRun = Readonly<{ isCurrent: () => boolean; ownsIntent: () => boolean }>;
-export type TopicQuery<T> = { queryKey: QueryKey; queryFn: QueryFunction<T> };
-
-// Read from the cache at publication time. Confirmed edits can arrive after the transport resolves.
-export async function loadTopicQuery<T>(client: QueryClient, run: TopicReadRun, options: TopicQuery<T>) {
-  if ('signal' in run) {
-    const outcome = await resumeExactQuery(client, options, run.isCurrent, run.signal);
-    if (outcome.kind === 'failed') throw outcome.error;
-    if (outcome.kind === 'stale') throw new RequestCanceledError();
-  } else await client.query(options);
-  return () => {
-    if (!run.isCurrent()) throw new RequestCanceledError();
-    const data = client.getQueryData<T>(options.queryKey);
-    if (data === undefined) throw new RequestCanceledError();
-    return data;
-  };
-}
-type ReplySearchChoice = { isCurrent: () => boolean; proceed: () => void };
-type ActiveRead = ReplyWindowRun & { targetKey?: QueryKey; choose?: (proceed: boolean) => void };
+type ReplySearchChoice = { proceed: () => void };
 
 function createWindowLifecycle(client: QueryClient, publishChoice: (choice: ReplySearchChoice | null) => void) {
-  let current: ActiveRead | undefined;
-  const dismissContinuation = () => current?.choose?.(false);
-  function beginRead(ownsVisit: () => boolean, targetKey?: QueryKey): ReplyWindowRun {
-    dismissContinuation();
-    const run: ActiveRead = {
-      targetKey,
-      ownsIntent: () => current === run,
-      isCurrent: () => current === run && ownsVisit()
-    };
-    current = run;
-    return run;
-  }
-  function invalidate() {
-    dismissContinuation();
-    current = undefined;
-  }
+  type Intent = { targetKey?: QueryKey; dismiss?: () => void };
+  let current: Intent | undefined;
   return {
-    beginRead,
-    dismissContinuation,
-    invalidate,
-    cancelLocation() {
-      const queryKey = current?.targetKey;
-      if (!queryKey) return;
-      invalidate();
-      void client.cancelQueries({ queryKey });
+    // A verification retry belongs to the original intent. Only a new read replaces it.
+    beginRead(targetKey?: QueryKey) {
+      current?.dismiss?.();
+      const intent = { targetKey };
+      current = intent;
+      return () => current === intent;
     },
-    waitForContinuation(run: ReplyWindowRun): Promise<boolean> {
-      const active = current;
-      if (!active || active !== run || !run.isCurrent()) return Promise.resolve(false);
+    cancelLocation() {
+      if (!current?.targetKey) return;
+      const { targetKey, dismiss } = current;
+      current = undefined;
+      dismiss?.();
+      void client.cancelQueries({ queryKey: targetKey });
+    },
+    waitForContinuation(owns: () => boolean, signal?: AbortSignal): Promise<boolean> {
+      const intent = current;
+      if (!intent || !owns()) return Promise.resolve(false);
       return new Promise((resolve) => {
+        const dismiss = () => finish(false);
         const finish = (proceed: boolean) => {
-          if (active.choose !== finish) return;
-          active.choose = undefined;
+          if (intent.dismiss !== dismiss) return;
+          signal?.removeEventListener('abort', dismiss);
+          intent.dismiss = undefined;
           publishChoice(null);
-          resolve(proceed && run.isCurrent());
+          resolve(proceed && owns());
         };
-        active.choose = finish;
-        publishChoice({ isCurrent: run.isCurrent, proceed: () => finish(true) });
+        intent.dismiss = dismiss;
+        signal?.addEventListener('abort', dismiss, { once: true });
+        publishChoice({ proceed: () => finish(true) });
       });
     }
   };
@@ -122,14 +95,18 @@ export function useTopicReplyWindow(
     const otherKey = forumQueryKeys.replies(topic, other, readScope, owned[other] === scope ? owner : undefined);
     const rebuild = forumQueryKeys.replyPageRead(local, 'rebuild-start');
     const reads = {
-      opening: () => client.getQueryData<ReplyWindow>(shared),
+      beforeRefresh() {
+        const visible = client.getQueryData<ReplyWindow>(active)?.pages ?? [];
+        if (active === shared) return visible;
+        return [...visible, ...(client.getQueryData<ReplyWindow>(shared)?.pages ?? [])];
+      },
       target: forumQueryKeys.replyPageRead(local, 'target-floor'),
       rebuild,
-      afterWrite(command: ReplyWrite, position: ReplyPageParam, run: TopicReadRun) {
+      afterWrite(command: ReplyWrite, position: ReplyPageParam, resuming: boolean) {
         return [
           ...forumQueryKeys.replyRefresh(local, position, REPLY_PAGE_SIZE),
           command.kind,
-          ...('signal' in run ? ['verification'] : [])
+          ...(resuming ? ['verification'] : [])
         ] as const;
       },
       previous: () => client.getQueryState<ReplyWindow>(otherKey),
@@ -227,16 +204,16 @@ export function useTopicReplyWindow(
         }
       },
       commitPage,
-      rebuild(window: ReplyWindow, refresh: 'topic' | 'replies', detail?: TopicDetail, visible?: ReplyWindow) {
-        if (detail) commitPage(detail, window.pages[0]);
-        projectOpening(window.pages[0]);
+      rebuild(page: ReplyPage, detail: TopicDetail, whole: boolean, visible?: ReplyWindow) {
+        const opening = { pages: [page] };
+        if (!whole) commitPage(detail, page);
+        projectOpening(page);
         const sole = isSoleTopicRoute();
-        if (visible || !sole) replace(visible ?? window, { openingStale: !sole });
-        else replace(window);
-        // A jump isolates the route. A refreshed first page also belongs to new
-        // visits, unless replacing it would move another open reader.
-        if (sole && (active === local || visible)) client.setQueryData(shared, window);
-        if (refresh === 'topic') {
+        // Only a sole reader may replace the opening used by other visits.
+        // An off-screen refresh must never move this reader back to page one.
+        if (sole) client.setQueryData(shared, opening);
+        if (!sole || visible || active === local) replace(visible ?? opening, { openingStale: !sole });
+        if (whole) {
           if (sole) client.removeQueries({ queryKey: otherKey, exact: true });
           else markQueryStale(client, otherKey);
           setFailures({});

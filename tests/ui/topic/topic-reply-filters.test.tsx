@@ -86,7 +86,7 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createReadGateway } from '@/sources/readGateway';
-import { ReadingProbe } from '../../../dev/review-remediation-proof/readingEntryProof';
+import { ReadingProbe } from './ReadingProbe';
 import type { FlashListProps, FlashListRef } from '@shopify/flash-list';
 import { RequestCanceledError } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -750,8 +750,6 @@ function pendingReadingEntry(location: TopicLocationTarget | undefined, onViewpo
     canResolveTarget: true,
     anchor: undefined,
     location,
-    baseline: undefined,
-    highest: undefined,
     onViewportConfirmed: onViewportConfirmed ?? jest.fn(),
     failed: jest.fn()
   };
@@ -960,7 +958,7 @@ function TopicScreenHarness({
     replies: preparedTopicReplies,
     choose: () => ({ location: destination }),
     clearFilters: localSession.commands.view.clearReplyFilters,
-    load: async (target, silent) => (silent || (await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
+    load: async (target) => ((await onLocateReply(target)) === 'completed' ? 'completed' : 'failed')
   });
   const unexpectedRead = (): never => {
     throw new Error('Unexpected topic controller command');
@@ -2350,8 +2348,6 @@ describe('topic screen and reply list', () => {
         observe={({ read }) => {
           controller = read;
         }}
-        onPositioned={noop}
-        onNativeScroll={noop}
         detail={detail}
         gateway={gateway}
         list={React.createRef<FlashListRef<TopicListItem>>()}
@@ -2456,17 +2452,9 @@ describe('topic screen and reply list', () => {
         appQueryClient.setQueryData(queryKey, detail);
       }
       const list = React.createRef<FlashListRef<TopicListItem>>();
-      const view = await render(
-        <ReadingProbe
-          observe={noop}
-          onPositioned={noop}
-          onNativeScroll={noop}
-          detail={detail}
-          gateway={gateway}
-          list={list}
-        />,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await render(<ReadingProbe detail={detail} gateway={gateway} list={list} />, {
+        wrapper: QueryTestWrapper
+      });
       try {
         await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
         expect(mockScrollToIndex).not.toHaveBeenCalled();
@@ -2659,7 +2647,7 @@ describe('topic screen and reply list', () => {
           topicDetail: tallTopic,
           topicReplies: replies,
           location,
-          readingEntry: { ...pendingReadingEntry(location), anchor, baseline: floor, highest: 4 }
+          readingEntry: { ...pendingReadingEntry(location), anchor }
         });
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
         const manager = Object.assign(
@@ -5278,8 +5266,6 @@ describe('topic screen and reply list', () => {
           canResolveTarget: canShowTopic,
           anchor: undefined,
           location: undefined,
-          baseline: undefined,
-          highest: undefined,
           onViewportConfirmed: noop,
           failed: noop
         }}

@@ -177,7 +177,7 @@ export function createLinuxDoReadRecovery(client: QueryClient) {
       let outcome: ReadResumeOutcome;
       let failure: string | undefined;
       try {
-        outcome = await resumeVerifiedRead({ site: 'linuxdo', read: recovery }, signal);
+        outcome = await resumeVerifiedRead(recovery, signal);
       } catch (error) {
         outcome = 'failed';
         failure = errorMessage(error);

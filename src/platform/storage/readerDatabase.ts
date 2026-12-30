@@ -406,7 +406,8 @@ async function readLinuxDoFollows(sql: ReaderSql, includeProfileKeys = false) {
      ${includeProfileKeys ? '' : numericOnly}
      ORDER BY time DESC, ordinal ASC`
   );
-  return groupFollows(rows);
+  const { members, hidden } = groupFollows(rows);
+  return { rows, members, hidden };
 }
 
 export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
@@ -427,8 +428,8 @@ export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> 
     const ids = decodeReaderKeys(keys) ?? (await readKeysByKind(sql, kind));
     for (const id of ids) membership[kind][id] = true;
     if (kind === 'followedUsers' && (profileKeys || ids.some((key) => /^linuxdo:\d+$/.test(key)))) {
-      const { members, logical, hidden } = await readLinuxDoFollows(sql, true);
-      for (const key of logical.keys()) delete membership.followedUsers[key];
+      const { members, rows: profiles, hidden } = await readLinuxDoFollows(sql, true);
+      for (const { key } of profiles) delete membership.followedUsers[key];
       Object.assign(membership.followedUsers, members);
       counts.followedUsers -= hidden.length;
     }
@@ -850,7 +851,9 @@ export class ReaderTransaction {
     );
     const records = rows.filter((row) => !row.deleted);
     const deleted = rows.filter((row) => row.deleted);
-    const { members: before, group, markerKeys, canAdd } = resolveFollowChange(records, user, selected);
+    const change = resolveFollowChange(records, user, selected);
+    if (!change) return;
+    const { members: before, group, markerKeys } = change;
     const updateMembers = (remaining: FollowIdentityRow[]) => {
       const { members } = groupFollows(remaining);
       for (const key of Object.keys(before)) if (!members[key]) this.mark(kind, key, false);
@@ -858,7 +861,7 @@ export class ReaderTransaction {
         if (before[key] !== alias) this.mark(kind, key, true, alias === true ? undefined : alias);
     };
     if (command.type === 'follow' && command.enabled) {
-      if (!canAdd) return;
+      if (group.length) return;
       // Only imported profiles can retain historical activity.
       await this.put(kind, raw, { user: userSummary({ ...user, topics: [] }), followedAt: command.at });
       updateMembers([{ key: raw, ...user }, ...records]);
@@ -867,17 +870,6 @@ export class ReaderTransaction {
       return;
     }
     if (!group.length) return;
-    if (
-      selected &&
-      !group.some(
-        (row) =>
-          row.key === selected.storageKey &&
-          row.at === selected.followedAt &&
-          userKey(row) === raw &&
-          row.username === user.username
-      )
-    )
-      return;
     await this.removeRows(kind, group, 'records');
     const markers = [...markerKeys].map((key) => {
       const old = deleted.find((row) => row.key === key);

@@ -1,5 +1,6 @@
 import type { DownloadTask } from 'expo-file-system';
-import type { AppUpdateDownloadProgress, AppUpdateInfo } from './appUpdate';
+import { createListenerSet } from '@/domain/shared/listenerSet';
+import { appUpdateProgress, type AppUpdateDownloadProgress, type AppUpdateInfo } from './appUpdate';
 import type { AppUpdateArtifact } from './appUpdateDownload';
 
 export type AppUpdatePhase = 'restoring' | 'idle' | 'checking' | 'downloading' | 'pausing' | 'verifying' | 'installing';
@@ -12,19 +13,14 @@ type Snapshot = {
 };
 
 function observable<T>(value: T) {
-  const listeners = new Set<() => void>();
+  const { subscribe, notify } = createListenerSet();
   return {
     getSnapshot: () => value,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe,
     set(next: T) {
       if (Object.is(next, value)) return;
       value = next;
-      listeners.forEach((send) => send());
+      notify();
     }
   };
 }
@@ -35,6 +31,7 @@ export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | nul
 export type AppUpdateProgressSource = Pick<ReturnType<typeof createAppUpdateProgress>, 'getSnapshot' | 'subscribe'>;
 
 export function createAppUpdateOperations() {
+  const progress = createAppUpdateProgress();
   const { set, getSnapshot, subscribe } = observable<Snapshot>({
     phase: 'restoring',
     artifact: null,
@@ -62,8 +59,10 @@ export function createAppUpdateOperations() {
       get pauseRequested() {
         return attempt.pauseRequested;
       },
-      stage(next: 'downloading' | 'verifying' | 'installing') {
-        update({ phase: next });
+      restart(artifact: AppUpdateArtifact) {
+        if (!current()) return;
+        progress.set(null);
+        update({ phase: 'downloading', artifact, appUpdateMessage: '断点已失效，正在重新下载' });
       },
       restored(artifact: AppUpdateArtifact | null) {
         update({ artifact, restoreFailed: false });
@@ -74,14 +73,19 @@ export function createAppUpdateOperations() {
       released(task: DownloadTask) {
         if (attempt.task === task) delete attempt.task;
       },
-      acceptsProgress(task: DownloadTask) {
-        return current() && task === attempt.task && getSnapshot().phase === 'downloading';
+      recordProgress(task: DownloadTask, bytes: number, total: number) {
+        if (!current() || task !== attempt.task || getSnapshot().phase !== 'downloading') return;
+        const next = appUpdateProgress(bytes, total);
+        const last = progress.getSnapshot();
+        if (last && last.downloadedBytes === next.downloadedBytes && last.totalBytes === next.totalBytes) return;
+        progress.set(next);
+        return next;
       },
       finished() {
-        if (!current()) return false;
+        if (!current()) return;
         owner = null;
+        progress.set(null);
         publish({ phase: 'idle' });
-        return true;
       }
     };
   }
@@ -89,6 +93,7 @@ export function createAppUpdateOperations() {
   return {
     getSnapshot,
     subscribe,
+    downloadProgress: progress as AppUpdateProgressSource,
     restore: () => start('restoring'),
     retire() {
       const task = owner?.task;

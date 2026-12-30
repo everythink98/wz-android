@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef } from 'react';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { isCancelledError } from '@tanstack/react-query';
 import { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
-import type { Source } from '@/domain/forum/sourceCatalog';
 import {
   type createAuthSurfaceRegistry,
   hasOpenAuthDocument,
   openSurfacePreparation
 } from '@/domain/session/authSurfaceCoordinator';
+import type { SessionSite } from '@/domain/session/siteSessionState';
 import type { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
 
 export function useLinuxDoCookieBarrier({
@@ -16,7 +16,7 @@ export function useLinuxDoCookieBarrier({
   hasCommittedSourceSettings,
   registry,
   authSurfaceLifetimeRef,
-  getVisibleContentSources,
+  isSourceEnabled,
   linuxDoCookies,
   isLoggingOut,
   notifyRef,
@@ -27,7 +27,7 @@ export function useLinuxDoCookieBarrier({
   hasCommittedSourceSettings: boolean;
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   authSurfaceLifetimeRef: { readonly current: AbortController };
-  getVisibleContentSources: () => readonly Source[];
+  isSourceEnabled: (site: 'linuxdo') => boolean;
   linuxDoCookies: ReturnType<typeof createLinuxDoCookieHandoff>;
   isLoggingOut: (site: 'linuxdo') => boolean;
   notifyRef: { readonly current: (message: string) => void };
@@ -52,7 +52,7 @@ export function useLinuxDoCookieBarrier({
         setLinuxDoCookieResponseBarrier(blocked, trigger, surfaceGeneration, undefined, parentTraceId);
       if (blocked) {
         // Startup can reassert the barrier for a surface whose pending preparation still owns it.
-        if (reason !== 'startup' || !getVisibleContentSources().includes('linuxdo')) linuxDoCookies.invalidateBarrier();
+        if (reason !== 'startup' || !isSourceEnabled('linuxdo')) linuxDoCookies.invalidateBarrier();
         return apply(reason);
       }
       return linuxDoCookies.releaseBarrier({
@@ -62,24 +62,24 @@ export function useLinuxDoCookieBarrier({
         isCurrent: () =>
           !owner.aborted &&
           authSurfaceLifetimeRef.current.signal === owner &&
-          getVisibleContentSources().includes('linuxdo') &&
+          isSourceEnabled('linuxdo') &&
           linuxDoCookies.barrierGeneration === generation
       });
     },
-    [authSurfaceLifetimeRef, getVisibleContentSources, linuxDoCookies, registry]
+    [authSurfaceLifetimeRef, isSourceEnabled, linuxDoCookies, registry]
   );
   const handoffLinuxDoCookies = useCallback(
     (parentTraceId?: string): Promise<void> => {
       const surfaceGeneration = registry.generation;
       return linuxDoCookies.close((generation) =>
-        setLinuxDoBarrier(!getVisibleContentSources().includes('linuxdo'), 'surface-close', {
+        setLinuxDoBarrier(!isSourceEnabled('linuxdo'), 'surface-close', {
           generation,
           surfaceGeneration,
           parentTraceId
         })
       );
     },
-    [getVisibleContentSources, linuxDoCookies, registry, setLinuxDoBarrier]
+    [isSourceEnabled, linuxDoCookies, registry, setLinuxDoBarrier]
   );
   const notifyLinuxDoHandoffError = useCallback(
     (error: unknown) => {
@@ -87,6 +87,15 @@ export function useLinuxDoCookieBarrier({
     },
     [notifyRef]
   );
+  const onAccountStatusChanged = (source: SessionSite) => {
+    if (source !== 'linuxdo') return;
+    cancelLinuxDoBrowserHandoff();
+    const nativeOwnsCookies = linuxDoCookies.cancelHandoff();
+    void setLinuxDoBarrier(
+      !isSourceEnabled(source) || (hasOpenLinuxDoSurface() && !nativeOwnsCookies),
+      'identity-change'
+    ).catch(notifyLinuxDoHandoffError);
+  };
   const prepareLinuxDoCookieResponseBarrier = useCallback(() => {
     cancelLinuxDoBrowserHandoff();
     const surfaceGeneration = registry.generation;
@@ -138,6 +147,7 @@ export function useLinuxDoCookieBarrier({
   ]);
 
   return {
+    onAccountStatusChanged,
     hasOpenLinuxDoSurface,
     setLinuxDoBarrier,
     notifyLinuxDoHandoffError,

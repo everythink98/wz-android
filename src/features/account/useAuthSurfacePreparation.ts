@@ -6,21 +6,18 @@ import {
 import { withAbortableTimeout } from '@/platform/network/request';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { sessionSources, sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
+import { sessionSources, sourceCatalog } from '@/domain/forum/sourceCatalog';
 import {
   beginAccountSurface,
   type createAuthSurfaceRegistry,
   hasAuthSurfaceBarrierForSource,
   isAuthTicketOpen,
   openSurfacePreparation,
-  releaseAuthSurface,
   type AccountSurface,
-  type AccountSurfacePreparation,
-  type AuthSurfaceTicket
+  type AccountSurfacePreparation
 } from '@/domain/session/authSurfaceCoordinator';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
@@ -34,8 +31,6 @@ export function useAuthSurfacePreparation({
   readAccountSessionSnapshot,
   getUserAgent,
   commitUserAgent,
-  getVisibleContentSources,
-  forumSessionEpochsRef,
   registry,
   authSurfaceLifetimeRef,
   clearCredentialLoginIntent,
@@ -47,8 +42,6 @@ export function useAuthSurfacePreparation({
 }: {
   getUserAgent: Identity['getUserAgent'];
   commitUserAgent: Identity['commitUserAgent'];
-  getVisibleContentSources: () => readonly Source[];
-  forumSessionEpochsRef: { readonly current: ForumSessionEpochs };
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   readAccountSessionSnapshot: ReadAccountSnapshot;
   authSurfaceLifetimeRef: { current: AbortController };
@@ -96,17 +89,15 @@ export function useAuthSurfacePreparation({
       )
         return ready;
       const owner = authSurfaceLifetimeRef.current.signal;
-      const ownsDocument = () =>
-        !owner.aborted &&
-        getVisibleContentSources().includes(source) &&
-        forumSessionEpochsRef.current[source] === sessionEpoch &&
-        isPreparing();
+      const ownsDocument = () => {
+        const current = readSessionRuntimeSnapshot(source);
+        return !owner.aborted && current.sourceEnabled && current.sessionEpoch === sessionEpoch && isPreparing();
+      };
       return ready.then(() => (ownsDocument() ? refreshAnonymousUserAgent(source, ownsDocument) : undefined));
     },
     [
       authSurfaceLifetimeRef,
-      forumSessionEpochsRef,
-      getVisibleContentSources,
+      readSessionRuntimeSnapshot,
       getUserAgent,
       refreshAnonymousUserAgent,
       readAccountSessionSnapshot
@@ -149,11 +140,11 @@ export function useAuthSurfacePreparation({
       const owner = authSurfaceLifetimeRef.current.signal;
       for (const source of sessionSources) {
         const preparation = getWebViewPreparation(source);
-        if (preparation && !preparation.ready && !preparation.error && getVisibleContentSources().includes(source))
+        if (preparation && !preparation.ready && !preparation.error && readSessionRuntimeSnapshot(source).sourceEnabled)
           watchAuthSurfacePreparation(preparation, owner);
       }
       if (
-        getVisibleContentSources().includes('linuxdo') &&
+        readSessionRuntimeSnapshot('linuxdo').sourceEnabled &&
         (hasAuthSurfaceBarrierForSource(registry, 'linuxdo') ||
           registry.visible === 'linuxdo-login' ||
           registry.visible === 'linuxdo-credit')
@@ -169,7 +160,7 @@ export function useAuthSurfacePreparation({
     authSurfaceLifetimeRef,
     registry,
     cancelLogoutWaiters,
-    getVisibleContentSources,
+    readSessionRuntimeSnapshot,
     getWebViewPreparation,
     linuxDoCookies,
     watchAuthSurfacePreparation
@@ -202,12 +193,6 @@ export function useAuthSurfacePreparation({
       watchAuthSurfacePreparation
     ]
   );
-  const releaseAuthSurfaceTickets = useCallback(
-    (tickets: readonly AuthSurfaceTicket[]) => {
-      for (const ticket of tickets) releaseAuthSurface(registry, ticket.surface, ticket.generation);
-    },
-    [registry]
-  );
   const authSurfaceBlockMessage = (source: SessionSite) => {
     const preparation = getWebViewPreparation(source);
     return preparation && !preparation.ready ? preparation.error || '正在保存登录交接状态…' : '';
@@ -218,7 +203,6 @@ export function useAuthSurfacePreparation({
     prepareAnonymousBrowser,
     getWebViewPreparation,
     authSurfaceBlockMessage,
-    beginAuthSurfaceTicket,
-    releaseAuthSurfaceTickets
+    beginAuthSurfaceTicket
   };
 }

@@ -61,11 +61,7 @@ export interface ReaderData {
   settings: ReaderSettings;
 }
 type ReaderRecords = Omit<ReaderData, 'settings'>;
-type ReaderBackupContent = ReaderRecords & {
-  settings: Partial<ReaderSettings>;
-  legacyUiFontScale?: number;
-  privateTopicKeys: ReadonlySet<string>;
-};
+type ReaderBackupContent = ReturnType<typeof readReaderBackupContent>;
 type Fields = Record<string, unknown>;
 
 function fields(value: unknown): Fields {
@@ -465,15 +461,13 @@ function followAliases(profiles: Iterable<FollowIdentity>) {
 
 // Store a numbered follow under its id in the membership index. Its value is
 // the profile key, so two owners of one name can still be distinguished.
-export function numberedFollowName(user: FollowIdentity) {
+function numberedFollowName(user: FollowIdentity) {
   if (user.source === 'linuxdo' && /^\d+$/.test(user.id) && user.id !== user.username) return followKey(user);
 }
 
-export function followMemberKeys(members: Readonly<Record<string, unknown>>, profile: FollowIdentity) {
-  const user = followProfile(profile);
+function followMemberKeys(members: Readonly<Record<string, unknown>>, user: FollowIdentity, alias: string | undefined) {
   const key = userKey(user);
   if (user.source !== 'linuxdo') return [key];
-  const alias = numberedFollowName(user);
   const current = members[key];
   // A legacy all-digit username can occupy the same v2 key as someone else's id.
   if (!alias && !user.linuxDoUserId && /^\d+$/.test(user.id)) return;
@@ -490,8 +484,15 @@ export function followMemberKeys(members: Readonly<Record<string, unknown>>, pro
   return [owners[0] ?? key];
 }
 
+export function followMembership(members: Readonly<Record<string, unknown>>, profile: FollowIdentity) {
+  const user = followProfile(profile);
+  const followName = numberedFollowName(user);
+  const keys = followMemberKeys(members, user, followName);
+  return { keys, followName, followed: !!keys?.some((key) => members[key]) };
+}
+
 export function isUserFollowed(data: { followedUsers: Readonly<Record<string, unknown>> }, user: FollowIdentity) {
-  return !!followMemberKeys(data.followedUsers, user)?.some((key) => data.followedUsers[key]);
+  return followMembership(data.followedUsers, user).followed;
 }
 
 export type FollowIdentityRow = Identity & { key: string; username: string };
@@ -513,12 +514,10 @@ export function groupFollows<T extends FollowIdentityRow>(rows: readonly T[]) {
   }
   const names = followAliases(newest.values());
   const groups = new Map<string, T[]>();
-  const logical = new Map<string, string>();
   const hidden: string[] = [];
   for (const row of rows) {
     const id = userKey(row);
     const name = names.get(id) ?? id;
-    logical.set(row.key, name);
     const group = groups.get(name);
     if (group) {
       group.push(row);
@@ -531,25 +530,30 @@ export function groupFollows<T extends FollowIdentityRow>(rows: readonly T[]) {
     if (owner) members[userKey(owner)] = followKey(owner);
     else members[name] = true;
   }
-  return { groups, logical, hidden, names, members };
+  return { groups, hidden, names, members };
 }
 
-export function resolveFollowChange<T extends FollowIdentityRow>(
+export function resolveFollowChange<T extends FollowIdentityRow & { at: string }>(
   rows: readonly T[],
   user: FollowIdentity,
   selected?: FollowedUserRow
 ) {
-  const { groups, logical, names, members } = groupFollows(rows);
-  const targets = selected ? [selected.storageKey] : followMemberKeys(members, user);
+  const { groups, names, members } = groupFollows(rows);
+  const raw = userKey(user);
+  // A list action belongs to that exact saved row, even after a refollow under the same key.
+  if (selected) {
+    const row = rows.find((item) => item.key === selected.storageKey);
+    if (!row || row.at !== selected.followedAt || userKey(row) !== raw || row.username !== user.username) return;
+  }
+  const targets = selected ? [raw] : followMemberKeys(members, user, numberedFollowName(user));
   if (!targets) throw new Error('无法确认该用户的编号，请刷新个人页重试，或在关注列表中核对原记录。');
-  const aliases = selected ? logical : names;
-  const identities = targets.map((target) => aliases.get(target) ?? target);
+  const identities = targets.map((target) => names.get(target) ?? target);
   const group = identities.flatMap((name) => groups.get(name) ?? []);
+  if (!group.length && rows.some((row) => row.key === raw)) return;
   // A disputed username can be a storage key without being a safe deletion marker.
   const markerKeys = new Set([...group.map(userKey), ...identities]);
-  const raw = userKey(user);
   if (!selected && user.linuxDoUserId) markerKeys.add(raw);
-  return { members, group, markerKeys, canAdd: !group.length && !logical.has(raw) };
+  return { members, group, markerKeys };
 }
 
 // Stored snapshots retain legacy payloads. Backups must be structurally valid but only
@@ -745,14 +749,16 @@ export function sanitizeReaderData(value: unknown, privateKeys = privateReaderTo
   return { ...readRecords(raw, 'export', privateKeys), settings: sanitizeReaderSettings(raw.settings) };
 }
 
-export function readReaderBackupContent(value: unknown): ReaderBackupContent & { hasFullRecordScope: boolean } {
+export function readReaderBackupContent(value: unknown) {
   const raw = fields(value);
+  const hasRecords = readerCollections.some((key) => key in raw) || 'deletedRecords' in raw;
+  if (!hasRecords && !('settings' in raw)) throw new Error('备份未包含资料或设置');
+  const source = section(raw.settings, 'backup');
   // Missing sections become empty during decoding. Only explicit maps prove a full backup.
   const removed = fields(raw.deletedRecords);
   const hasFullRecordScope = readerCollections.every((group) => isRecord(raw[group]) && isRecord(removed[group]));
   const privateTopicKeys = privateReaderTopicKeys(value);
   const records = readRecords(raw, 'backup', privateTopicKeys);
-  const source = fields(raw.settings);
   const settings = settingsPatch(source);
   const shared = sharedFontSettings(source) && (source.fontFamily === 'sans' || source.fontFamily === 'serif');
   const legacyUiFontScale =
@@ -764,7 +770,14 @@ export function readReaderBackupContent(value: unknown): ReaderBackupContent & {
     settings.contentWidth
       ? settings.fontScale
       : undefined;
-  return { ...records, settings, privateTopicKeys, legacyUiFontScale, hasFullRecordScope };
+  return {
+    ...records,
+    settings,
+    privateTopicKeys,
+    legacyUiFontScale,
+    hasFullRecordScope,
+    kind: hasRecords ? 'records' : 'settings'
+  } as const;
 }
 
 type RecordValue = TopicRecord | FollowedUserRecord;
@@ -865,7 +878,7 @@ export function mergeReaderData(
   const keys = new Set(snapshot.privateTopicKeys);
   for (const key of backup.privateTopicKeys) keys.add(key);
   const local = sanitizeReaderData(snapshot.data, keys);
-  const remote = keys.size ? readRecords(backup, 'backup', keys) : backup;
+  const remote = keys.size === backup.privateTopicKeys.size ? backup : readRecords(backup, 'backup', keys);
   const mergeTopics = (group: 'favorites' | 'history', cleared?: ReadonlyMap<string, number>) =>
     mergeCollection(
       local[group],

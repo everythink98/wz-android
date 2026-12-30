@@ -6,7 +6,7 @@ import type { SearchResponse, Topic } from '@/domain/forum/models';
 import { textExcerptFromPlainText, toIsoString } from '@/domain/forum/html';
 import { isRecord } from '@/domain/shared/record';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
-import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { parsedSearchPage } from '@/sources/searchResult';
 import { isV2exCalendarDate, SOV2EX_URL, V2EX_BASE_URL as BASE_URL } from './protocol';
 import { fetchJson, type V2exOptions } from './reader';
 
@@ -87,7 +87,7 @@ export async function searchV2ex(
   }
   const limit = Math.max(1, Math.min(SOV2EX_MAX_PAGE_SIZE, Math.trunc(options.limit || 30)));
   const page = options.page ?? 1;
-  if (!pagePosition(page)) return { items: [], errors: {}, hasMore: false, nextPage: null };
+  if (!pagePosition(page)) return { items: [], hasMore: false, nextPage: null };
   const from = (page - 1) * limit;
   const size = Math.max(0, Math.min(limit, SOV2EX_MAX_PAGING_DEPTH - from));
   const activeSort = options.filter?.sort || options.sort;
@@ -169,18 +169,9 @@ export async function searchV2ex(
     hits.length > 0 &&
     from + hits.length < SOV2EX_MAX_PAGING_DEPTH &&
     (typeof total === 'number' ? total > from + hits.length : hits.length >= size);
-  const result = {
+  return parsedSearchPage('sov2ex-search', hits.length, {
     items,
-    errors: {},
-    ...(timedOut ? { timedOut: true as const } : {}),
-    hasMore,
+    ...(timedOut ? { timedOut: true } : {}),
     nextPage: hasMore ? page + 1 : null
-  };
-  return annotateSourceDiagnosticSummary(result, {
-    parserVariant: 'sov2ex-search',
-    candidateCount: hits.length,
-    validCount: items.length,
-    isExpectedEmpty: hits.length === 0 && !timedOut,
-    hasDegradation: timedOut
   });
 }

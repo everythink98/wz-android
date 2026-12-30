@@ -22,11 +22,13 @@ export const isWithinCanonicalDirectory = (parentDir, targetPath) => {
 };
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const mainReplayDirectory = path.join(rootDir, 'tests', 'device');
+export const guestReplayDirectory = path.join(rootDir, 'tests', 'device-logged-out');
 export const isLoggedOutReplay = (file) =>
   path.basename(file).toLowerCase() === 'logged-out-readonly.ad' ||
-  isWithinCanonicalDirectory(path.join(rootDir, 'tests', 'device-logged-out'), path.resolve(rootDir, file));
+  isWithinCanonicalDirectory(guestReplayDirectory, path.resolve(rootDir, file));
 
-export function listReplayFiles(deviceDir = path.join(rootDir, 'tests', 'device')) {
+export function listReplayFiles(deviceDir = mainReplayDirectory) {
   return readdirSync(deviceDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.ad'))
     .map((entry) => path.join(deviceDir, entry.name))
@@ -35,7 +37,7 @@ export function listReplayFiles(deviceDir = path.join(rootDir, 'tests', 'device'
 
 /** @param {{replayDirectory?:string,replayFile?:string}} [options] */
 export function selectReplayFiles({
-  replayDirectory = path.join(rootDir, 'tests', 'device'),
+  replayDirectory = mainReplayDirectory,
   replayFile: singleReplayFile = undefined
 } = {}) {
   const singlePath = singleReplayFile ? path.resolve(rootDir, singleReplayFile) : '';
@@ -53,7 +55,7 @@ export function selectReplayFiles({
       ? 'single'
       : needsGuest
         ? 'logged-out'
-        : path.resolve(replayDirectory) === path.join(rootDir, 'tests', 'device')
+        : path.resolve(replayDirectory) === mainReplayDirectory
           ? 'default'
           : 'custom',
     replayDirectory,

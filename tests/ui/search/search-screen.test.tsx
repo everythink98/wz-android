@@ -1,6 +1,6 @@
 import { inactiveReadingDependencies } from '../../helpers/reading';
 import { candidatePlans } from '../../helpers/readPlans';
-import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
+import { lastTopicPage } from '../../helpers/topicPage';
 import {
   confirmedSessionSnapshot,
   createLoggedInSession,
@@ -369,7 +369,7 @@ async function renderSearchJourney(source: 'v2ex' | 'linuxdo') {
   const second = { ...secondTopic, source, url: source === 'v2ex' ? secondTopic.url : 'https://linux.do/t/topic/2' };
   const sessionViewModels = linuxDoSessions();
   const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page }) =>
-    page === 2 ? lastTopicPage([second]) : { items: [first], errors: {}, hasMore: true, nextPage: 2 }
+    page === 2 ? lastTopicPage([second]) : { items: [first], hasMore: true, nextPage: 2 }
   );
   const readGateway = {
     searchTopics,
@@ -602,30 +602,19 @@ describe('Search state', () => {
     }
   });
 
-  it.each([
-    { pageKind: 'origin page', verify: false },
-    { pageKind: 'numeric page', verify: true },
-    { pageKind: 'origin page', verify: true },
-    { pageKind: 'buffered page', verify: true }
-  ] as const)('continues the LinuxDo preview for $pageKind (verification: $verify)', async ({ pageKind, verify }) => {
+  it.each([false, true])('continues a LinuxDo preview at the next origin page (verification: %s)', async (verify) => {
     const enabledSources = ['linuxdo', 'v2ex'] as const;
     const sessionViewModels = linuxDoSessions();
     const tail = { ...linuxTopic, id: '104', title: '下一原站页的主题' };
-    const continuation =
-      pageKind === 'numeric page'
-        ? undefined
-        : pageKind === 'buffered page'
-          ? { page: 2, offset: 15, bufferedPage: { rawItems: [tail], hasMore: false } }
-          : { page: 3, offset: 0 };
     let needsVerification = verify;
     const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source, page }) => {
-      if (source === 'v2ex') return { items: [], errors: {}, hasMore: false };
+      if (source === 'v2ex') return { items: [], hasMore: false };
       if (page === 2 && needsVerification) {
         needsVerification = false;
-        return verificationRequiredPage('linuxdo', 'linux.do 需要验证');
+        throw Object.assign(new Error('linux.do 需要验证'), { verificationRequired: true });
       }
       if (page === 2) return lastTopicPage([linuxTopic, tail]);
-      return { items: [linuxTopic, linuxTopic], errors: {}, hasMore: true, nextPage: 2, continuation };
+      return { items: [linuxTopic, linuxTopic], hasMore: true, nextPage: 2 };
     });
     const runtime = createSearchRouteRuntime({ enabledSources, sessionViewModels, readGateway: { searchTopics } });
     const view = await render(searchRoute(runtime));
@@ -646,11 +635,7 @@ describe('Search state', () => {
     expect(await view.findByText(tail.title)).toBeTruthy();
     expect(view.getAllByText(linuxTopic.title)).toHaveLength(2);
     const requests = searchTopics.mock.calls.map(([input]) => input).filter((input) => input.source === 'linuxdo');
-    expect(requests.map(({ page, continuation }) => [page, continuation])).toEqual([
-      [1, undefined],
-      [2, continuation],
-      ...(verify ? [[2, continuation]] : [])
-    ]);
+    expect(requests.map(({ page }) => page)).toEqual(verify ? [1, 2, 2] : [1, 2]);
     expect(verification).toHaveBeenCalledTimes(verify ? 1 : 0);
   });
 
@@ -762,8 +747,8 @@ describe('Search state', () => {
     const third: Topic = { ...second, id: 'search-3', title: '第三页主题' };
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2 })
-      .mockResolvedValueOnce({ items: [second], errors: {}, hasMore: true, nextPage: 3 })
+      .mockResolvedValueOnce({ items: [first], hasMore: true, nextPage: 2 })
+      .mockResolvedValueOnce({ items: [second], hasMore: true, nextPage: 3 })
       .mockResolvedValue(lastTopicPage([third]));
     const runtime = nodeSeekRuntime(searchTopics);
     const view = await render(searchRoute(runtime));
@@ -811,7 +796,7 @@ describe('Search state', () => {
     const twoPages = (start: Topic, end: Topic) =>
       jest
         .fn<ReadGateway['searchTopics']>()
-        .mockResolvedValueOnce({ items: [start], errors: {}, hasMore: true, nextPage: 2 })
+        .mockResolvedValueOnce({ items: [start], hasMore: true, nextPage: 2 })
         .mockResolvedValue(lastTopicPage([end]));
     const searchTopicsA = twoPages(first, second);
     const searchTopicsB = twoPages(replacementFirst, replacementSecond);
@@ -885,7 +870,7 @@ describe('Search state', () => {
       const pendingPage = Promise.withResolvers<Awaited<ReturnType<ReadGateway['searchTopics']>>>();
       const searchTopics = jest
         .fn<ReadGateway['searchTopics']>()
-        .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2 })
+        .mockResolvedValueOnce({ items: [first], hasMore: true, nextPage: 2 })
         .mockImplementationOnce(async ({ signal }) => {
           const abort = () => pendingPage.reject(new Error('request canceled'));
           signal?.addEventListener('abort', abort, { once: true });

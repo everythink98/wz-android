@@ -12,7 +12,7 @@ import { parseArgs } from 'node:util';
 import { projectRootFromScript } from './adb-runtime.mjs';
 import { relatedNativePlan } from './related-native-plan.mjs';
 import { sharedSmokeApkPath, releaseVerification } from './release-environment.mjs';
-import { selectReplayFiles } from './replay-selection.mjs';
+import { guestReplayDirectory, mainReplayDirectory, selectReplayFiles } from './replay-selection.mjs';
 import { VERIFY_CHECKS as offline } from './run-verify.mjs';
 import { offlineChecks } from './offline-device.mjs';
 import { offlineEntry } from './device-proof-build.mjs';
@@ -158,8 +158,8 @@ export function testPlan(names, options = {}) {
         break;
       }
       case 'smoke:android': {
-        const dir = path.resolve(root, options['replay-directory'] || 'tests/device');
-        if (options.replay || dir !== path.join(root, 'tests', 'device')) {
+        const dir = path.resolve(root, options['replay-directory'] || mainReplayDirectory);
+        if (options.replay || dir !== mainReplayDirectory) {
           // A custom Smoke batch cannot stand in for the separately requested default or single-file replay.
           const files = replayChecks(task, { replayDirectory: dir });
           task.checks = files.length ? ['install', 'startup', ...files] : [];
@@ -180,7 +180,7 @@ export function testPlan(names, options = {}) {
         task.checks = ['vitest', 'jest'];
         break;
       case 'test:device:logged-out':
-        task.checks = replayChecks(task, { replayDirectory: path.join(root, 'tests', 'device-logged-out') });
+        task.checks = replayChecks(task, { replayDirectory: guestReplayDirectory });
         break;
       case 'test:composer:device':
         {

@@ -4,7 +4,7 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 import { beginDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { isRawUnauthorized } from '@/platform/network/writeOutcome';
-import { pendingPostVote, type ForumWrites } from '@/forum/forumWrites';
+import { forumWrites, pendingPostVote, type ForumWrites } from '@/forum/forumWrites';
 import { reconcileNodeSeekPoll, reconcilePostVote } from '@/forum/topicViews';
 import { rememberYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
 import { nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
@@ -85,22 +85,13 @@ async function nodeSeek(
   const { poll, optionIds, lock, trace, key, verify } = attempt;
   const pollId = poll.id;
   const kind = lock ? 'lock' : 'vote';
-  const previous = writes?.polls.get(key);
-  if (
-    !pollId ||
-    !writes?.active ||
-    writes.owner.identityKey !== ticket.identityKey ||
-    writes.owner.sessionEpoch !== ticket.sessionEpoch ||
-    previous?.phase === 'sending' ||
-    verify !== !!previous
-  )
-    throw new Error('投票状态已变化');
-  const token = Symbol();
-  writes.updatePoll(key, { phase: 'sending', token });
+  if (!pollId || !writes?.active || forumWrites(queryClient, ticket) !== writes) throw new Error('投票状态已变化');
+  const submission = writes.beginPoll(key, verify);
+  if (!submission) throw new Error('投票状态已变化');
   let needsCheck = verify;
   const assertOwner = () => {
     assertWritableTicket(ticket);
-    if (!writes.active || writes.polls.get(key)?.token !== token) throw new Error('账号状态已变化');
+    if (!submission.current()) throw new Error('账号状态已变化');
   };
   try {
     let accepted = false;
@@ -152,8 +143,7 @@ async function nodeSeek(
     const result = nodeSeekVoteResult(read, optionIds);
     return { receipt: result.receipt, successMessage: result.message };
   } finally {
-    if (writes.active && writes.polls.get(key)?.token === token)
-      writes.updatePoll(key, needsCheck ? { phase: 'awaiting-read', token } : null);
+    submission.finish(needsCheck);
   }
 }
 

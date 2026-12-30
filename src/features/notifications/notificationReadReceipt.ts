@@ -27,7 +27,7 @@ export function notificationReadTarget(item: ForumNotification) {
   return item.id;
 }
 
-export function notificationReadTargets(item: ForumNotification, detail: NotificationDetail) {
+function notificationReadTargets(item: ForumNotification, detail: NotificationDetail) {
   if (item.source === 'nodeseek' && item.target.type === 'private-conversation') {
     const unread = detail.unreadMessageIds ?? [];
     const unknown = detail.unknownReadMessageIds;
@@ -44,6 +44,32 @@ const empty: SettledMark = { phase: 'idle', messages: new Map(), confirmedPrivat
 function settled(value: NotificationReadState) {
   return value.phase === 'pending' ? value.previous : value;
 }
+// One confirmed set drives both the automatic read and the manual retry control.
+export function notificationReadPlan(
+  item: ForumNotification,
+  detail: NotificationDetail | undefined,
+  mark: NotificationReadState,
+  privateTopic: boolean
+) {
+  const targets = detail && notificationReadTargets(item, detail);
+  const state = settled(mark);
+  const messageIds = targets?.unread;
+  const unconfirmed = (id: string) => state.messages.get(id) !== 'confirmed';
+  const needsReadCheck = targets?.unknown?.some(unconfirmed);
+  const canMarkRead =
+    item.target.type !== 'chat-thread' &&
+    !!detail &&
+    (messageIds
+      ? messageIds.some(unconfirmed)
+      : (item.unread || (privateTopic && detail.privateLastReadPostNumber !== undefined)) &&
+        (privateTopic || state.phase !== 'confirmed'));
+  const needsRetry =
+    needsReadCheck ||
+    (canMarkRead &&
+      (messageIds ? messageIds.some((id) => state.messages.get(id) === 'attempted') : state.phase === 'retryable'));
+  return { messageIds, canMarkRead, needsReadCheck, needsRetry };
+}
+
 export function observePrivateProgress(session: ForumWrites, target: string, lastRead: number | undefined) {
   if (!session.active || !lastRead) return;
   const state = session.marks.get(target) ?? empty;
@@ -162,17 +188,40 @@ export function createNotificationReadReceipt(session: ForumWrites, target: stri
       ready = onReady;
       schedule();
     },
-    preparePrivateRead(attempt: Attempt, reading: PrivateTopicTimings, lastRead: number | undefined) {
+    prepare(attempt: Attempt, item: ForumNotification, detail: NotificationDetail, explicit: boolean) {
       if (!owns(attempt)) return;
-      const reconcileProgress = (floor: number) => {
-        if (owns(attempt)) observePrivateProgress(session, target, floor);
-        return prior().confirmedPrivateFloor;
+      const reading = attempt.reading;
+      if (reading) {
+        const reconcileProgress = (floor: number) => {
+          if (owns(attempt)) observePrivateProgress(session, target, floor);
+          return prior().confirmedPrivateFloor;
+        };
+        const progress = reconcileProgress(detail.privateLastReadPostNumber ?? 0);
+        const timings = Object.fromEntries(Object.entries(reading.timings).filter(([n]) => +n > progress));
+        if (!Object.keys(timings).length) {
+          settle(attempt, { confirmed: true });
+          return;
+        }
+        attempt.reading = { topicTime: reading.topicTime, timings };
+        return { detail, privateTopicTimings: { ...attempt.reading, reconcileProgress } };
+      }
+      const targets = notificationReadTargets(item, detail);
+      if (!targets) return { detail };
+      const { messages } = prior();
+      attempt.messageIds = targets.unread.filter((id) =>
+        explicit ? messages.get(id) !== 'confirmed' : !messages.has(id)
+      );
+      if (!attempt.messageIds.length) {
+        settle(attempt, { confirmed: true }, targets.pending);
+        return;
+      }
+      return {
+        detail:
+          item.source === 'nodeseek' && item.target.type === 'private-conversation'
+            ? { ...detail, unreadMessageIds: attempt.messageIds }
+            : detail,
+        pending: targets.pending
       };
-      const progress = reconcileProgress(lastRead ?? 0);
-      const timings = Object.fromEntries(Object.entries(reading.timings).filter(([n]) => +n > progress));
-      if (!Object.keys(timings).length) return;
-      attempt.reading = { topicTime: reading.topicTime, timings };
-      return { ...attempt.reading, reconcileProgress };
     },
     observeChannelMessage(latest: string | undefined) {
       if (entry === undefined) entry = latest ?? null;
@@ -193,17 +242,6 @@ export function createNotificationReadReceipt(session: ForumWrites, target: stri
       active = { token, controller: new AbortController(), dispatch: { mayHaveSent: false }, messageIds: [], reading };
       publish({ phase: 'pending', token, previous });
       return active;
-    },
-    select(attempt: Attempt, ids: readonly string[] | undefined, explicit: boolean) {
-      if (!owns(attempt)) return [];
-      const { messages } = prior();
-      return (attempt.messageIds = (ids ?? []).filter((id) =>
-        explicit ? messages.get(id) !== 'confirmed' : !messages.has(id)
-      ));
-    },
-    noMessages(attempt: Attempt, ids: readonly string[] | undefined) {
-      settle(attempt, { confirmed: true }, ids);
-      return snapshot().phase;
     },
     completed: settle,
     failed(attempt: Attempt) {

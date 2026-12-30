@@ -68,8 +68,8 @@ describe('search controller sov2ex', () => {
     const observedPages: number[][] = [];
     const unsubscribe = appQueryClient.getQueryCache().subscribe((event) => {
       if (event.type !== 'updated' || event.action.type !== 'success') return;
-      const data = event.query.state.data as { pageParams?: number[] } | undefined;
-      if (data?.pageParams) observedPages.push([...data.pageParams]);
+      const data = event.query.state.data as { pageParams?: { page: number }[] } | undefined;
+      if (data?.pageParams) observedPages.push(data.pageParams.map((position) => position.page));
     });
     try {
       await loadMore(hook, 'v2ex', 2, true);

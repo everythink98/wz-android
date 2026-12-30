@@ -15,7 +15,7 @@ import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { SiteSessionState, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { type ReadGateway } from '@/sources/readGateway';
-import type { FeedSource, SearchResponse, Source, Topic } from '@/domain/forum/models';
+import type { FeedSource, Source, Topic } from '@/domain/forum/models';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
@@ -90,15 +90,11 @@ export const loggedInYaohuoSessions = projectTestAccountSessions(
 );
 
 export function firstSearchPage(items: Topic[], nextPage = 2) {
-  return { items, errors: {}, hasMore: true, nextPage };
+  return { items, hasMore: true, nextPage };
 }
 
-export function ordinaryErrorPage(
-  source: Source,
-  message: string,
-  overrides: Partial<SearchResponse> = {}
-): SearchResponse {
-  return { ...lastTopicPage([]), errors: { [source]: { kind: 'ordinary', message } }, ...overrides };
+export function searchChallenge(message: string) {
+  return Object.assign(new Error(message), { kind: 'verification-required' as const, verificationRequired: true });
 }
 
 export function mockSearchTopics(impl?: ReadGateway['searchTopics']) {

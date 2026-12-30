@@ -21,6 +21,8 @@ export type FirstPageInfiniteQueryOptions<Page, Cursor> = Pick<
   | 'queryKey'
   | 'queryFn'
   | 'initialPageParam'
+  | 'initialData'
+  | 'staleTime'
   | 'getNextPageParam'
   | 'getPreviousPageParam'
   | 'gcTime'

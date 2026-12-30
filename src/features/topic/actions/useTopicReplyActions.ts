@@ -77,6 +77,30 @@ import {
   topicReplyTargetKey
 } from './replyTarget';
 
+function failReply(
+  outcome: ReturnType<typeof settleReplyFailure>,
+  error: unknown,
+  kind: 'change' | 'reply' | 'yaohuo-files',
+  isCurrent: () => boolean,
+  notify: (message: string) => void
+): never {
+  if (outcome === 'uncertain') {
+    let message = '回复操作结果未知，请刷新原帖核对。';
+    if (kind !== 'change') {
+      const failure = mutationFailure(error);
+      if (failure.outcome === 'canceled') throw new TopicWriteFailure(outcome, error);
+      const verification = failure.reason === 'login_required' || failure.reason === 'verification_required';
+      message =
+        (kind === 'yaohuo-files' && verification ? '妖火返回登录或访问验证页，' : '') +
+        '回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。';
+    }
+    if (isCurrent()) notify(message);
+    throw new TopicWriteFailure(outcome, unconfirmedWriteFailure(error, message));
+  }
+  if (error instanceof HandledMutationError && error.outcome === 'failure' && isCurrent()) notify(error.message);
+  throw new TopicWriteFailure(outcome, error);
+}
+
 async function runReplyChange<Result>({
   queryClient,
   ticket,
@@ -117,14 +141,7 @@ async function runReplyChange<Result>({
     delivery.settle('confirmed');
     return result;
   } catch (error) {
-    const outcome = settleReplyFailure(delivery, error, writeFailureEvidence(error));
-    if (outcome === 'uncertain') {
-      const message = '回复操作结果未知，请刷新原帖核对。';
-      if (isCurrent()) notify(message);
-      throw new TopicWriteFailure(outcome, unconfirmedWriteFailure(error, message));
-    }
-    if (isCurrent() && error instanceof HandledMutationError && error.outcome === 'failure') notify(error.message);
-    throw new TopicWriteFailure(outcome, error);
+    failReply(settleReplyFailure(delivery, error, writeFailureEvidence(error)), error, 'change', isCurrent, notify);
   }
 }
 
@@ -405,7 +422,7 @@ export function useTopicReplyActions({
               dialogSignal: actionDialogSignal(),
               notify,
               isCurrent: () => canConfirm() && isWritableSessionTicketCurrent(ticket),
-              send: async (replyDelivery, assertCurrent) => {
+              send: async (delivery, assertCurrent) => {
                 const editRepliesKey = writeTarget(actionTopic, ticket).repliesKey;
                 const beforeEditSend = () => {
                   assertCurrent();
@@ -421,7 +438,7 @@ export function useTopicReplyActions({
                     }),
                     trace,
                     ticket,
-                    { beforeSend: beforeEditSend, replyDelivery }
+                    { beforeSend: beforeEditSend, delivery }
                   );
                   assertReplyChangeReceipt(nodeSeekReplyReceipt(result));
                   return { confirmedEdit: null, sentEditContent };
@@ -436,7 +453,7 @@ export function useTopicReplyActions({
                   trace,
                   ticket,
                   {
-                    replyDelivery,
+                    delivery,
                     replyTopic: actionTopic,
                     editedReply: editTarget,
                     beforeSend: beforeEditSend
@@ -534,9 +551,8 @@ export function useTopicReplyActions({
             if (!confirmed || !canConfirm())
               throw new HandledMutationError('已取消重新发送回复', 'canceled', 'canceled');
           }
-          const replyDelivery = submission.begin(submission.phase === 'uncertain' ? 'retry-confirmed' : undefined);
-          if (!replyDelivery)
-            throw new HandledMutationError('回复提交状态已变化，请先核对原帖。', 'blocked', 'not_ready');
+          const delivery = submission.begin(submission.phase === 'uncertain' ? 'retry-confirmed' : undefined);
+          if (!delivery) throw new HandledMutationError('回复提交状态已变化，请先核对原帖。', 'blocked', 'not_ready');
           const send = async (): Promise<ReplyWriteReceipt> => {
             if (actionTopic.source === 'yaohuo') {
               return runYaohuoRequest(
@@ -553,7 +569,7 @@ export function useTopicReplyActions({
                 trace,
                 ticket,
                 {
-                  delivery: replyDelivery,
+                  delivery,
                   beforeSend: () => {
                     beforeSend();
                     if (files.length) assertReplyAttachmentFiles(files);
@@ -577,7 +593,7 @@ export function useTopicReplyActions({
                     beforeSend();
                   },
                   replyTopic: actionTopic,
-                  replyDelivery
+                  delivery
                 }
               );
             }
@@ -591,35 +607,24 @@ export function useTopicReplyActions({
               }),
               trace,
               ticket,
-              { beforeSend, replyDelivery }
+              { beforeSend, delivery }
             );
             return nodeSeekReplyReceipt(result, actionTopic.id);
           };
-          const fail = (outcome: ReturnType<typeof settleReplyFailure>, error: unknown): never => {
-            if (outcome === 'uncertain') {
-              const failure = mutationFailure(error);
-              if (failure.outcome === 'canceled') throw new TopicWriteFailure(outcome, error);
-              const message =
-                actionTopic.source === 'yaohuo' &&
-                files.length &&
-                (failure.reason === 'login_required' || failure.reason === 'verification_required')
-                  ? '妖火返回登录或访问验证页，回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。'
-                  : '回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。';
-              if (ownsActionVisit()) notify(message);
-              throw new TopicWriteFailure(outcome, unconfirmedWriteFailure(error, message));
-            }
-            if (error instanceof HandledMutationError && error.outcome === 'failure' && ownsActionVisit())
-              notify(error.message);
-            throw new TopicWriteFailure(outcome, error);
-          };
-          const decision = await deliverForumReply(replyDelivery, send, writeFailureEvidence);
+          const decision = await deliverForumReply(delivery, send, writeFailureEvidence);
           if (!decision.accepted) {
-            if ('error' in decision) return fail(decision.outcome, decision.error);
-            return fail(
+            const error =
+              'error' in decision
+                ? decision.error
+                : decision.outcome === 'rejected'
+                  ? new HandledMutationError(decision.message, 'failure', 'invalid_response', false, true)
+                  : new Error(decision.message);
+            failReply(
               decision.outcome,
-              decision.outcome === 'rejected'
-                ? new HandledMutationError(decision.message, 'failure', 'invalid_response', false, true)
-                : new Error(decision.message)
+              error,
+              actionTopic.source === 'yaohuo' && files.length ? 'yaohuo-files' : 'reply',
+              ownsActionVisit,
+              notify
             );
           }
           const { receipt } = decision;
@@ -729,7 +734,7 @@ export function useTopicReplyActions({
             dialogSignal: actionDialogSignal(),
             notify,
             isCurrent,
-            send: (replyDelivery, beforeSend) =>
+            send: (delivery, beforeSend) =>
               actionTopic.source === 'yaohuo'
                 ? runYaohuoRequest(
                     yaohuoTopicActions.deleteReply({
@@ -741,7 +746,7 @@ export function useTopicReplyActions({
                     }),
                     trace,
                     ticket,
-                    { delivery: replyDelivery, beforeSend }
+                    { delivery, beforeSend }
                   )
                 : runLinuxDoRequest(
                     {
@@ -750,7 +755,7 @@ export function useTopicReplyActions({
                     },
                     trace,
                     ticket,
-                    { replyDelivery, beforeSend, replyTopic: actionTopic }
+                    { delivery, beforeSend, replyTopic: actionTopic }
                   )
           });
           return {

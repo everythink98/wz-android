@@ -6,7 +6,7 @@ import {
   anonymousSessions,
   loggedInYaohuoSessions,
   firstSearchPage,
-  ordinaryErrorPage,
+  searchChallenge,
   mockSearchTopics,
   renderSearch,
   waitForFirstGroup,
@@ -21,7 +21,7 @@ import {
   loadFirstPageAndMore,
   setupSearchController
 } from './searchControllerFixture';
-import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
+import { lastTopicPage } from '../../helpers/topicPage';
 import { createSessionRuntimeSnapshot } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, waitFor } from '@testing-library/react-native';
@@ -101,9 +101,7 @@ describe('search controller recovery', () => {
     'rejects a previous verification after %s',
     async (change) => {
       let active = true;
-      const searchTopics = mockSearchTopics().mockResolvedValue(
-        verificationRequiredPage('linuxdo', 'linux.do 需要验证')
-      );
+      const searchTopics = mockSearchTopics().mockRejectedValue(searchChallenge('linux.do 需要验证'));
       const { hook, requestReadVerification } = await renderSearch({
         searchTopics,
         bareSemantic: true,
@@ -132,7 +130,7 @@ describe('search controller recovery', () => {
 
   it('resumes the exact foreground search without recursively reopening verification', async () => {
     const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
+      .mockRejectedValueOnce(searchChallenge('linux.do 需要验证'))
       .mockResolvedValue(lastTopicPage([standardTopic]));
     const { hook, requestReadVerification } = await renderSearch({ searchTopics, bareSemantic: true });
     await prepareSearch(hook, 'codex', 'linuxdo');
@@ -180,7 +178,7 @@ describe('search controller recovery', () => {
     const secondPageTopic = topicFor('linuxdo', '2', { title: '第二页结果' });
     const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
+      .mockRejectedValueOnce(searchChallenge('linux.do 需要验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
     const { hook, requestReadVerification } = await renderSearch({ searchTopics, bareSemantic: true });
     await loadFirstPageAndMore(hook, 'linuxdo', 'codex', LINUXDO_LATEST_FILTERS);
@@ -211,7 +209,7 @@ describe('search controller recovery', () => {
       searchTopics: async ({ source }) => {
         if (source === 'yaohuo') throw loginRequiredError();
         if (source === 'linuxdo' || source === 'nodeseek') {
-          return verificationRequiredPage(source, `${source} 需要验证`);
+          throw searchChallenge(`${source} 需要验证`);
         }
         return lastTopicPage(source === 'v2ex' ? [{ ...standardTopic, source: 'v2ex', id: 'successful-source' }] : []);
       }
@@ -402,7 +400,6 @@ describe('search controller recovery', () => {
       sessionViewModels: loggedInYaohuoSessions,
       searchTopics: async ({ page, source }) => ({
         items: source === 'v2ex' ? (page === 1 ? v2exTopics : [nextV2exTopic]) : [],
-        errors: {},
         hasMore: source === 'v2ex' && page === 1,
         nextPage: source === 'v2ex' && page === 1 ? 2 : null
       })
@@ -643,9 +640,8 @@ describe('search controller recovery', () => {
       searchTopics: async ({ source }) => {
         if (source !== 'nodeseek') return lastTopicPage([]);
         nodeSeekAttempts += 1;
-        return nodeSeekAttempts === 1
-          ? lastTopicPage([nodeSeekTopic])
-          : ordinaryErrorPage('nodeseek', 'NodeSeek 刷新失败');
+        if (nodeSeekAttempts === 1) return lastTopicPage([nodeSeekTopic]);
+        throw new Error('NodeSeek 刷新失败');
       }
     });
 

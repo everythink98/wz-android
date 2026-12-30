@@ -65,7 +65,6 @@ const forumMocks = vi.hoisted(() => ({
   getUserDetails: vi.fn(async ({ id, source }) => ({ source, id, username: id, displayName: id, url: '', topics: [] })),
   searchTopics: vi.fn(async (_options: { source: Source; fetcher: Fetcher }): Promise<SearchResponse> => ({
     items: [],
-    errors: {},
     hasMore: false,
     nextPage: null
   }))

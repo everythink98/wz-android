@@ -1,4 +1,4 @@
-import type { Category, LinuxDoSearchContinuation, Source } from '@/domain/forum/models';
+import type { Category, Source } from '@/domain/forum/models';
 import { pagePosition } from '@/domain/forum/pagination';
 import {
   filterSearchResponseItems,
@@ -22,7 +22,6 @@ export type TopicSearchRequest = ReadRequest & {
   query: string;
   limit?: number;
   page?: number;
-  continuation?: LinuxDoSearchContinuation;
   cursor?: string;
   categories?: Category[];
   sort?: SearchSort;
@@ -33,12 +32,11 @@ type SearchInput = TopicSearchRequest & SiteReadAccess & { siteScope?: string };
 
 function request(input: SearchInput, query: string) {
   const { source, filter, fetcher, signal, timeoutMs, limit, page, cursor } = input;
-  const request = { limit, page, cursor, signal, timeoutMs };
+  const request = { fetcher, page, signal, timeoutMs };
   switch (source) {
     case 'nodeseek':
       return searchNodeSeek(query, {
         ...request,
-        fetcher,
         filter: filter?.source === source ? filter : undefined,
         authenticated: input.nodeSeekAuthenticated,
         nodeSeekUserAgent: input.nodeSeekUserAgent
@@ -46,20 +44,22 @@ function request(input: SearchInput, query: string) {
     case 'linuxdo':
       return searchLinuxDo(query, {
         ...request,
-        fetcher,
-        continuation: input.continuation,
         linuxDoAccess: input.discourseAuth
       });
     case 'v2ex':
       return searchV2ex(query, {
         ...request,
-        fetcher,
+        limit,
         sort: input.sort,
         filter: filter?.source === source ? filter : undefined
       });
     case 'yaohuo':
       return searchYaohuoDirect({
-        ...request,
+        page,
+        cursor,
+        limit,
+        signal,
+        timeoutMs,
         query,
         category: filter?.source === source ? filter.category : undefined,
         categories: input.categories,
@@ -70,7 +70,7 @@ function request(input: SearchInput, query: string) {
 }
 
 export async function searchTopics(input: SearchInput): Promise<FilteredSearchResponse> {
-  if (!pagePosition(input.page ?? 1)) return { items: [], errors: {}, hasMore: false, nextPage: null };
+  if (!pagePosition(input.page ?? 1)) return { items: [], hasMore: false, nextPage: null };
   const expression = parseSearchExpression(
     input.query,
     input.source === 'linuxdo' && input.filter?.source === 'linuxdo' ? input.filter : undefined

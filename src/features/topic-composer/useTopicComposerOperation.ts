@@ -1,47 +1,31 @@
 import { useCallback, useRef, useState } from 'react';
 
-type Operation = { kind: 'waiting-upload' | 'travel' | 'discarding' | 'submitting' | 'rebasing' };
+type Operation = 'travel' | 'discarding' | 'submitting' | 'rebasing';
 
 export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
   const current = useRef<Operation | null>(null);
-  const [kind, setKind] = useState<Operation['kind'] | null>(null);
+  const [visible, setVisible] = useState<Operation | null>(null);
   const isIdle = useCallback(() => current.current === null, []);
-  const canChangeDraft = useCallback(() => current.current === null || current.current.kind === 'rebasing', []);
-  const begin = useCallback(
-    (kind: Operation['kind']) => {
-      if (current.current) return null;
-      const run = { kind };
-      current.current = run;
-      if (isMounted.current) setKind(kind);
-      return run;
-    },
-    [isMounted]
-  );
+  const canChangeDraft = useCallback(() => current.current === null || current.current === 'rebasing', []);
 
-  const travelAfterUploads = useCallback(
-    (run: Operation) => {
-      if (current.current !== run || run.kind !== 'waiting-upload') return false;
-      run.kind = 'travel';
-      if (isMounted.current) setKind(run.kind);
-      return true;
-    },
-    [isMounted]
-  );
-  const release = useCallback(
-    (run: Operation) => {
-      if (current.current !== run) return;
+  // Reserve immediately, but keep the editor in place while the user decides whether to leave.
+  async function run<T>(kind: Operation, action: () => Promise<T>, wait?: () => Promise<boolean>) {
+    if (current.current) return;
+    current.current = kind;
+    try {
+      if (wait && !(await wait())) return;
+      if (isMounted.current) setVisible(kind);
+      return await action();
+    } finally {
       current.current = null;
-      if (isMounted.current) setKind(null);
-    },
-    [isMounted]
-  );
+      if (isMounted.current) setVisible(null);
+    }
+  }
   return {
-    busy: kind === 'submitting',
-    traveling: kind === 'travel' || kind === 'discarding',
+    busy: visible === 'submitting',
+    traveling: visible === 'travel' || visible === 'discarding',
     isIdle,
     canChangeDraft,
-    begin,
-    travelAfterUploads,
-    release
+    run
   };
 }

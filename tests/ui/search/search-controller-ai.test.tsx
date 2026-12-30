@@ -8,7 +8,7 @@ import {
   anonymousSessions,
   loggedInSessions,
   firstSearchPage,
-  ordinaryErrorPage,
+  searchChallenge,
   mockSearchTopics,
   mockSemanticTopics,
   reconcileSameIdentity,
@@ -24,10 +24,11 @@ import {
   itemIds,
   requestedPages,
   resolveDeferred,
+  rejectDeferred,
   loadFirstPageAndMore,
   setupSearchController
 } from './searchControllerFixture';
-import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
+import { lastTopicPage } from '../../helpers/topicPage';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createSiteSessionStates, projectTestAccountSessions } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
@@ -43,7 +44,6 @@ import {
   type SearchFilterState
 } from '@/domain/forum/searchFilters';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type { SearchResponse, Source, Topic } from '@/domain/forum/models';
 import { type SessionSource } from '@/domain/forum/sourceCatalog';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -78,16 +78,6 @@ function sessionsWithUnknownIdentity(site: SessionSource, summaryLabel = '账号
   };
 }
 
-function parseEmptyPage(nextPage: number): SearchResponse {
-  return annotateSourceDiagnosticSummary(firstSearchPage([], nextPage), {
-    parserVariant: 'discourse-search',
-    candidateCount: 2,
-    validCount: 0,
-    droppedCount: 2,
-    isExpectedEmpty: false
-  });
-}
-
 function rateLimitError(message = '您执行此操作的次数过多，请稍后再试。') {
   return Object.assign(new Error(message), { status: 429 });
 }
@@ -114,24 +104,6 @@ async function resetNodeSeekDuringSearch(hook: SearchHook) {
     resetForumSourceQueries('nodeseek', appQueryClient);
   });
   expect(hook.result.current.searchBusy).toBe(true);
-}
-
-async function expectSecondPageRetry(
-  failure: SearchResponse | Error,
-  error: Parameters<typeof waitForFirstGroup>[2]['error']
-) {
-  const searchTopics = mockSearchTopics().mockResolvedValueOnce(firstSearchPage([standardTopic]));
-  if (failure instanceof Error) searchTopics.mockRejectedValueOnce(failure);
-  else searchTopics.mockResolvedValueOnce(failure);
-  searchTopics.mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2', { title: '普通第二页' })]));
-  const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
-  const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
-  await waitForFirstGroup(hook, ['1'], { error, hasMore: true, loadingMore: false, nextPage: 2 });
-  expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
-
-  await loadMore(hook, 'linuxdo', 2);
-  expect(requestedPages(searchTopics)).toEqual([1, 2, 2]);
-  await waitForFirstGroup(hook, ['1', '2'], { error: undefined, hasMore: false, nextPage: null });
 }
 
 function expectSingleOperationTrace(recordedEvents: DiagnosticEvents, operation: string, traceId: string | undefined) {
@@ -220,7 +192,6 @@ describe('search controller', () => {
     const { hook, searchTopics } = await renderSearch({
       searchTopics: async ({ query, source, page }) => ({
         items: [{ ...standardTopic, source, id: query }],
-        errors: {},
         hasMore: page === 1,
         nextPage: page === 1 ? 2 : null
       })
@@ -297,7 +268,7 @@ describe('search controller', () => {
   it('keeps the active authenticated search identity while verification is in progress', async () => {
     const restartedSearch = Promise.withResolvers<SearchResponse>();
     const searchTopics = mockSearchTopics()
-      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
+      .mockRejectedValueOnce(searchChallenge('linux.do 需要验证'))
       .mockImplementation(async () => restartedSearch.promise);
     let sessionViewModels = loggedInSessions;
     const { hook, requestReadVerification } = await renderSearch({
@@ -347,7 +318,7 @@ describe('search controller', () => {
     sessionEpochs = { ...initialForumSessionEpochs, linuxdo: 1 };
     await hook.rerender(undefined);
     await waitFor(() => expect(requestSignal?.aborted).toBe(true));
-    await resolveDeferred(pendingSearch, verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
+    await rejectDeferred(pendingSearch, searchChallenge('离开页面后的旧请求'));
 
     expect(searchTopics).toHaveBeenCalledTimes(1);
     expectNoCalls({ requestReadVerification, showYaohuoLogin });
@@ -520,7 +491,7 @@ describe('search controller', () => {
       const pendingRelated = Promise.withResolvers<SearchResponse>();
       const nextRelated = { ...aiOnlyTopic, id: 'new-scope-related' };
       const searchSemanticTopics = mockSemanticTopics()
-        .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {} })
+        .mockResolvedValueOnce({ items: [aiOnlyTopic] })
         .mockImplementationOnce(() => pendingRelated.promise);
       const { hook } = await renderSearch({
         searchTopics: async () => ORDINARY_EMPTY_PAGE,
@@ -552,7 +523,7 @@ describe('search controller', () => {
         expect(hook.result.current.linuxDoAiState.status).toBe('loading');
         expect(hook.result.current.searchGroups.flatMap((group) => group.items)).toEqual([]);
       } finally {
-        await resolveDeferred(pendingRelated, { items: [nextRelated], errors: {} });
+        await resolveDeferred(pendingRelated, { items: [nextRelated] });
       }
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
     }
@@ -612,7 +583,7 @@ describe('search controller', () => {
     const { hook, searchTopics } = await renderSearch({
       searchTopics: async ({ page = 1 }) => {
         requestCount += 1;
-        if (requestCount === 3) return ordinaryErrorPage('linuxdo', '刷新首页失败');
+        if (requestCount === 3) throw new Error('刷新首页失败');
         if (page === 1) return firstSearchPage([standardTopic]);
         if (page === 2) return firstSearchPage([secondPageTopic], 3);
         return lastTopicPage([{ ...secondPageTopic, id: '3', title: '不应跳到第三页' }]);
@@ -630,16 +601,22 @@ describe('search controller', () => {
     expect(requestedPages(searchTopics)).toEqual([1, 2, 1, 1]);
   });
 
-  it('does not append partial items from a failed search page', async () => {
-    const partialTopic = topicFor('linuxdo', 'partial-2', { title: '失败页的非权威条目' });
-    await expectSecondPageRetry(
-      ordinaryErrorPage('linuxdo', '第二页只返回了部分结果', { items: [partialTopic], hasMore: true, nextPage: 3 }),
-      '第二页只返回了部分结果'
-    );
-  });
+  it('retries an unreadable page without appending partial items or advancing its cursor', async () => {
+    const error = '无法解析搜索结果，请重试';
+    const partial = topicFor('linuxdo', 'partial-2', { title: '失败页的非权威条目' });
+    const searchTopics = mockSearchTopics()
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
+      .mockRejectedValueOnce(Object.assign(new Error(error), { reason: 'parse_empty', items: [partial], nextPage: 3 }))
+      .mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2', { title: '普通第二页' })]));
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
+    await waitForFirstGroup(hook, ['1'], { error, hasMore: true, loadingMore: false, nextPage: 2 });
+    expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
 
-  it('treats a parse-empty search page as retryable instead of advancing the cursor', () =>
-    expectSecondPageRetry(parseEmptyPage(3), expect.stringContaining('无法解析')));
+    await loadMore(hook, 'linuxdo', 2);
+    expect(requestedPages(searchTopics)).toEqual([1, 2, 2]);
+    await waitForFirstGroup(hook, ['1', '2'], { error: undefined, hasMore: false, nextPage: null });
+  });
 
   it.each([false, true])('retries the original NodeSeek page across an auth handoff: %s', async (useAuthHandoff) => {
     let sessionTransitionPending = false;
@@ -648,8 +625,8 @@ describe('search controller', () => {
     const secondPageTopic = topicFor('nodeseek', '2');
     const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([nodeSeekTopic]))
-      .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 需要验证'))
-      .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 仍需验证'))
+      .mockRejectedValueOnce(searchChallenge('NodeSeek 需要验证'))
+      .mockRejectedValueOnce(searchChallenge('NodeSeek 仍需验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
     const { hook, requestReadVerification } = await renderSearch({
       searchTopics,

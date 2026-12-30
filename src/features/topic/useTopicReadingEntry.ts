@@ -56,8 +56,6 @@ export function useTopicReadingEntry({
             ? { kind: 'opening' }
             : { kind: 'reply', target: { floor: anchor.floor, readingResume: true } })),
       anchor,
-      baseline: current?.highestKnown || undefined,
-      highest: current?.server.highestPostNumber,
       waitFor:
         anchor && anchor.floor > 1 && !cached ? 'window' : anchor || location?.kind === 'reply' ? 'viewport' : undefined
     };

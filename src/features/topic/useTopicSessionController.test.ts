@@ -4,7 +4,8 @@ import { createReplySearchCache, filterRepliesByQuery } from './model/replySearc
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import type { ReplyEditTarget } from './model/types';
-import { filterTopicSessionReplies, transitionReplyComposer } from './useTopicSessionController';
+import { transitionReplyComposer } from './useTopicSessionController';
+import { filterTopicReplies } from './model/topicDerivedData';
 import { createTestReply } from '../../../tests/helpers/topicFixtures';
 
 const topic: TopicDetail = {
@@ -22,7 +23,7 @@ const topic: TopicDetail = {
 afterEach(() => vi.restoreAllMocks());
 
 function authorReplies(topicDetail: TopicDetail, topicReplies: Reply[], commentQuery = '') {
-  return filterTopicSessionReplies({
+  return filterTopicReplies({
     topicDetail,
     topicReplies,
     source: topicDetail.source,
@@ -35,7 +36,7 @@ function replySearch() {
   const normalize = vi.spyOn(forumText, 'stripHtml');
   const cache = createReplySearchCache();
   const run = (topicReplies: Reply[], commentQuery: string, replyFilter: 'all' | 'author' = 'all') =>
-    filterTopicSessionReplies({
+    filterTopicReplies({
       topicReplies,
       topicDetail: { ...topic, authorId: 'alice' },
       source: 'linuxdo',
@@ -169,7 +170,7 @@ describe('topic local session helpers', () => {
       createTestReply(3, 'alice', '<p>third needle</p>')
     ].map((reply) => prepareReplyContent({ ...reply, authorId: reply.author }, 'linuxdo'));
     const filter = (replyFilter: 'all' | 'author' | 'images', commentQuery = '') =>
-      filterTopicSessionReplies({
+      filterTopicReplies({
         commentQuery,
         replyFilter,
         source: 'linuxdo',

@@ -3,7 +3,7 @@ import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperat
 import { createNotificationRecoveryOwner, retryNotificationRead } from './notificationRecoveryOwner';
 import {
   createNotificationReadReceipt,
-  notificationReadTargets,
+  notificationReadPlan,
   notificationReadTarget,
   observePrivateProgress,
   privateTopicReadTarget
@@ -575,26 +575,11 @@ function EnabledNotificationDetailRoute({
     if (!privateTarget || !canAccessSource || detailQuery.isError || lastPrivateRead === undefined) return;
     observePrivateProgress(writes, privateTarget, lastPrivateRead);
   }, [canAccessSource, detailQuery.isError, lastPrivateRead, privateTarget, writes]);
-  const messageTargets = useMemo(
-    () => detailQuery.data && notificationReadTargets(item, detailQuery.data),
-    [detailQuery.data, item]
+  const { messageIds, canMarkRead, needsReadCheck, needsRetry } = useMemo(
+    () => notificationReadPlan(item, detailQuery.data, mark, privateTopicReceipt),
+    [item, detailQuery.data, mark, privateTopicReceipt]
   );
-  const messageIds = messageTargets?.unread;
   const visibleChannelMessageId = chatConversation ? displayDetail?.messages?.at(-1)?.id : undefined;
-  const settled = mark.phase === 'pending' ? mark.previous : mark;
-  const needsReadCheck = messageTargets?.unknown?.some((id) => settled.messages.get(id) !== 'confirmed');
-  // A conversation opened from a profile can have unread messages without an unread list item.
-  const canMarkRead =
-    target.type !== 'chat-thread' &&
-    Boolean(detailQuery.data) &&
-    (messageTargets || item.unread || (privateTopicReceipt && lastPrivateRead !== undefined)) &&
-    (messageIds
-      ? messageIds.some((id) => settled.messages.get(id) !== 'confirmed')
-      : privateTopicReceipt || settled.phase !== 'confirmed');
-  const needsRetry =
-    needsReadCheck ||
-    (canMarkRead &&
-      (messageIds ? messageIds.some((id) => settled.messages.get(id) === 'attempted') : settled.phase === 'retryable'));
   const markRead = useVisitCallback(
     detailVisit,
     async (refreshDetail: boolean, observed?: PrivateTopicTimings): Promise<void> => {
@@ -626,30 +611,21 @@ function EnabledNotificationDetailRoute({
         if (refreshed?.error) throw refreshed.error;
         const detail = refreshed ? refreshed.data : detailQuery.data;
         if (!detail) throw new Error('消息详情暂不可用');
-        const privateRead =
-          privateTimings && readReceipt.preparePrivateRead(attempt, privateTimings, detail.privateLastReadPostNumber);
-        if (privateTimings && !privateRead) {
-          readReceipt.completed(attempt, { confirmed: true });
-          setMarkMessage('');
-          return;
-        }
-        const targets = notificationReadTargets(item, detail);
-        const unreadMessageIds = readReceipt.select(attempt, targets?.unread, refreshDetail);
-        if (targets && !unreadMessageIds.length) {
-          const phase = readReceipt.noMessages(attempt, targets.pending);
-          setMarkMessage(phase === 'confirmed' ? '' : '部分消息的已读状态未确认');
+        const request = readReceipt.prepare(attempt, item, detail, refreshDetail);
+        if (!request) {
+          setMarkMessage(privateTimings || readReceipt.phase === 'confirmed' ? '' : '部分消息的已读状态未确认');
           return;
         }
         attemptedWrite = true;
-        const result = await gateway.markRead(item, nodeSeekConversation ? { ...detail, unreadMessageIds } : detail, {
+        const result = await gateway.markRead(item, request.detail, {
           expectedIdentityKey: identityKey,
           signal: controller.signal,
-          privateTopicTimings: privateRead,
+          privateTopicTimings: request.privateTopicTimings,
           expectedSessionEpoch: replySessionEpoch,
           dispatchState: attempt.dispatch
         });
         if (current()) {
-          const remainingUnread = readReceipt.completed(attempt, result, targets?.pending);
+          const remainingUnread = readReceipt.completed(attempt, result, request.pending);
           setMarkMessage(
             result.confirmed
               ? remainingUnread && !privateTopicReceipt

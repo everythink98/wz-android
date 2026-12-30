@@ -9,7 +9,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const metrics = { s: 'statementMap', f: 'fnMap', b: 'branchMap' };
 const loc = ({ start, end }) => [start.line, start.column, end.line, end.column].join(':');
 
-export function hits(record) {
+function hits(record) {
   const out = new Map();
   const add = (key, count) => out.set(key, (out.get(key) || 0) + count);
   for (const [metric, field] of Object.entries(metrics)) {
@@ -50,7 +50,7 @@ function fingerprint(files, directory = root) {
 }
 
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
-export function coverageInputs(files = sources()) {
+function coverageInputs(files = sources()) {
   return {
     source: fingerprint([
       ...files,
@@ -73,7 +73,7 @@ export function coverageInputs(files = sources()) {
 }
 
 const runners = ['vitest', 'jest'];
-export function reportDigest(directory) {
+function reportDigest(directory) {
   return fingerprint(
     runners.flatMap((name) => [name + '-results.json', name + '/coverage-final.json']),
     directory

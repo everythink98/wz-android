@@ -1,10 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { Linking } from 'react-native';
 import { parseTopicOpenLink } from '@/domain/forum/links';
 import { diagnosticRef, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { isDiscourseAuthRedirectUrl } from '@/sources/discourseUserApiAuth';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { pushTopicRoute } from './appNavigation';
 
 export type DiscourseAuthRedirectEvent = { id: number; origin: 'cold' | 'warm'; url: string };
@@ -22,9 +22,7 @@ export function useAppDeepLinkNavigation(
 ) {
   const sequence = useRef(0);
   const retry = useRef<(() => void) | null>(null);
-  const push = useLatestCallback(pushTopic);
-  const redirect = useLatestCallback(options.onDiscourseAuthRedirect);
-  const settle = useLatestCallback(options.onInitialUrlRead);
+  const callbacks = useCommittedRef({ pushTopic, ...options });
   useEffect(() => {
     let authSeen = false;
     let topic: { destination: Destination; trace: DiagnosticTrace; status: 'waiting' | 'opening' | 'done' } | undefined;
@@ -33,7 +31,7 @@ export function useAppDeepLinkNavigation(
       if (current?.status !== 'waiting') return;
       current.status = 'opening';
       try {
-        const opened = push(current.destination);
+        const opened = callbacks.current.pushTopic(current.destination);
         if (topic !== current) return;
         if (!opened) {
           current.status = 'waiting';
@@ -52,7 +50,7 @@ export function useAppDeepLinkNavigation(
       if (url && isDiscourseAuthRedirectUrl(url)) {
         if (origin === 'cold' && authSeen) return finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
         authSeen = true;
-        redirect({ id: ++sequence.current, origin, url });
+        callbacks.current.onDiscourseAuthRedirect({ id: ++sequence.current, origin, url });
         return finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'published' });
       }
       const destination = url && parseTopicOpenLink(url);
@@ -83,7 +81,7 @@ export function useAppDeepLinkNavigation(
         if (retry.current === deliver) finishDiagnosticTrace(cold, 'failure', { reason: 'unknown' });
       } finally {
         reading = false;
-        if (retry.current === deliver) settle(authSeen);
+        if (retry.current === deliver) callbacks.current.onInitialUrlRead(authSeen);
       }
     }
     void initial();
@@ -94,6 +92,6 @@ export function useAppDeepLinkNavigation(
       if (topic && topic.status !== 'done') finishDiagnosticTrace(topic.trace, 'canceled', { reason: 'canceled' });
       topic = undefined;
     };
-  }, [linking, push, redirect, settle]);
-  return useLatestCallback(() => retry.current?.());
+  }, [linking, callbacks]);
+  return useCallback(() => retry.current?.(), []);
 }

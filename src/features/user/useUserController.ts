@@ -81,12 +81,14 @@ function useActivity<T>(
     current: () => boolean;
   },
   lane: UserActivityTab,
-  read: (profile: UserDetails, cursor: Cursor, signal: AbortSignal) => Promise<UserActivityPage<T>>,
+  read: (...args: Parameters<UserReadGateway['getUserTopics']>) => Promise<UserActivityPage<T>>,
   project: (pages: readonly (readonly T[])[]) => T[]
 ) {
   const { profile, active, plan, current } = owner;
   const client = useQueryClient();
   const queryKey = forumQueryKeys.userLane(owner.key, lane);
+  const readPage = (user: UserDetails, cursor: Cursor, signal: AbortSignal) =>
+    read({ source: plan.source, profile: user, cursor, signal }, { plan });
   const options = {
     queryKey,
     enabled: active && !!profile,
@@ -97,7 +99,7 @@ function useActivity<T>(
       consumed.includes(page.nextCursor) ? null : page.nextCursor,
     queryFn: ({ signal, pageParam }: { signal: AbortSignal; pageParam: Cursor }) => {
       if (!profile) throw new CancelledError();
-      return read(profile, pageParam, signal);
+      return readPage(profile, pageParam, signal);
     }
   };
   const [query, refresh] = useFirstPageInfiniteQuery<UserActivityPage<T>, Cursor>(options);
@@ -122,6 +124,7 @@ function useActivity<T>(
   };
   return {
     task,
+    first: (user: UserDetails, signal: AbortSignal) => readPage(user, null, signal),
     more: () => (cursor && current() ? more() : undefined),
     view: {
       items: useMemo(() => (data ? project(data.pages.map((p) => p.items)) : undefined), [data, project]),
@@ -194,16 +197,6 @@ export function useUserController(options: Options) {
     subscribed: active && !!id,
     refetchOnMount: true
   });
-  function checkedActivity<T>(page: UserActivityPage<T>) {
-    if (source === 'nodeseek' && sourceDiagnosticSummary(page)?.isParseEmpty) {
-      throw new Error('无法解析用户动态，请重试');
-    }
-    return page;
-  }
-  const topicsPage = (profile: UserDetails, cursor: Cursor, signal: AbortSignal) =>
-    readGateway.getUserTopics({ profile, cursor, source, signal }, { plan }).then(checkedActivity);
-  const repliesPage = (profile: UserDetails, cursor: Cursor, signal: AbortSignal) =>
-    readGateway.getUserReplies({ profile, cursor, source, signal }, { plan }).then(checkedActivity);
   const error = needsId && !id ? resolution.error : profile.error;
   const profileError = error ? sourceErrorFromUnknown(source, error) : null;
   const denied = blocked ?? yaohuoReadBlock(plan, profileError);
@@ -211,13 +204,13 @@ export function useUserController(options: Options) {
   const topics = useActivity(
     profile.data?.inlineTopics && profile.isFetching ? { ...access, profile: undefined } : access,
     'topics',
-    topicsPage,
+    readGateway.getUserTopics,
     useMemo(() => createTopicPageProjection(), [])
   );
   const replies = useActivity(
     access,
     'replies',
-    repliesPage,
+    readGateway.getUserReplies,
     useMemo(() => createUniquePageProjection<UserReplyActivity>((reply) => reply.id), [])
   );
   const restricted = denied ?? yaohuoReadBlock(plan, topics.view.error, replies.view.error);
@@ -228,12 +221,9 @@ export function useUserController(options: Options) {
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<UserRefresh> => {
       const fresh = await details(signal, true);
       if (signal.aborted) throw new CancelledError();
-      const [topics, replies] = await Promise.allSettled([
-        topicsPage(fresh, null, signal),
-        repliesPage(fresh, null, signal)
-      ]);
-      if (topics.status === 'rejected' || replies.status === 'rejected') throw new FailedActivity(topics, replies);
-      return { profile: fresh, topics: topics.value, replies: replies.value };
+      const [posts, comments] = await Promise.allSettled([topics.first(fresh, signal), replies.first(fresh, signal)]);
+      if (posts.status === 'rejected' || comments.status === 'rejected') throw new FailedActivity(posts, comments);
+      return { profile: fresh, topics: posts.value, replies: comments.value };
     }
   };
   const snapshot = useQuery({ ...staging, enabled: false, subscribed: active, gcTime: 0 });
@@ -287,8 +277,8 @@ export function useUserController(options: Options) {
         return 'stale';
       notifyManager.batch(() => {
         client.setQueryData(key, next.profile);
-        for (const lane of ['topics', 'replies'] as const)
-          client.setQueryData(forumQueryKeys.userLane(key, lane), { pages: [next[lane]], pageParams: [null] });
+        client.setQueryData(topics.task.queryKey, { pages: [next.topics], pageParams: [null] });
+        client.setQueryData(replies.task.queryKey, { pages: [next.replies], pageParams: [null] });
       });
       return 'completed';
     } catch (error) {

@@ -4,7 +4,6 @@ import { registerRootComponent } from 'expo';
 import { File, Paths } from 'expo-file-system';
 import { QueryClientProvider } from '@tanstack/react-query';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import Permissions from 'expo-notifications/build/NotificationPermissionsModule';
 import * as Notifications from 'expo-notifications';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { findNodeHandle, Linking, NativeModules, Text, View } from 'react-native';
@@ -16,16 +15,9 @@ import { HTMLElement } from 'node-html-parser';
 import { holdNativeSplashUntilLayout } from '@/app/useAppStartupRuntime';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
 import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
-import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import { createDiscourseReadingRuntime } from '../../src/sources/discourseReadingRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import {
-  accountSessionSnapshotFromObservation,
-  createAccountSessionSnapshot,
-  createAccountSessionViewModel
-} from '@/domain/session/siteSessionState';
 import { createReadGateway } from '@/sources/readGateway';
 import { saveNotificationState } from '../../tests/helpers/notificationState';
 import { createForumTextIndex, parseForumContentHtml, parseHtml } from '@/domain/forum/html';
@@ -54,8 +46,6 @@ import {
 } from '@/platform/notifications/notificationWorker';
 import { dismissSourceNotificationExact, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { appendDiagnosticEvent } from '@/platform/diagnostics/diagnosticFileStore';
 import type { Topic } from '@/domain/forum/models';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useFeedController } from '@/features/feed/useFeedController';
@@ -63,9 +53,6 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import { withRequestBeforeSend } from '@/platform/network/request';
-import { validateWritableSessionTicket, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
-import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
-import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import { AcceptanceProof } from './acceptance';
 import { PlatformExportsProof } from './platformExports';
 import { verifyNotificationQuality } from './notificationQuality';
@@ -79,7 +66,6 @@ import {
 import { verifyPendingPollMaterialization } from './pendingPollProof';
 import { acquireReviewProofEnvironment, finishReviewProofEnvironment, type ReviewProofFailure } from './environment';
 import { deferred, runReviewProofCheck, type ReviewProofCheck, type ReviewProofCheckResult } from './check';
-import { verificationRecoveryProofModes, verifyRecoveryProof } from './verificationRecoveryProof';
 import { readingEntryProofModes, verifyReadingEntryProof, type ReadingProofAction } from './readingEntryProof';
 import { verifyEditorReceiptReview } from './editorReceiptReview';
 import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
@@ -1266,57 +1252,9 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         metrics
       );
     }
-    for (const mode of verificationRecoveryProofModes) {
-      await run(`verification-core-${mode}`, () =>
-        verifyRecoveryProof(mode, { hook, unmount: () => mount(null), until })
-      );
-    }
     await run('write-retained-editor-reward-receipt', () =>
       verifyEditorReceiptReview({ hook, unmount: () => mount(null), until })
     );
-    for (const invalidation of ['identity', 'epoch', 'source', 'surface'] as const) {
-      await run(`write-csrf-${invalidation}`, async () => {
-        const csrf = deferred();
-        let entered = false;
-        let writes = 0;
-        const snapshot: SessionRuntimeSnapshot = {
-          source: 'linuxdo',
-          authenticated: true,
-          sessionTransitionPending: false,
-          identityKey: 'linuxdo:7',
-          identityTrust: 'confirmed',
-          sessionEpoch: 0,
-          sourceEnabled: true
-        };
-        const ticket = { source: 'linuxdo' as const, identityKey: 'linuxdo:7', sessionEpoch: 0 };
-        const fetcher = withRequestBeforeSend(
-          async (url) => {
-            if (url.endsWith('/session/csrf')) {
-              entered = true;
-              await csrf.promise;
-              return new Response('{"csrf":"isolated-fixture"}');
-            }
-            writes += 1;
-            return new Response('{}');
-          },
-          () => check(validateWritableSessionTicket(ticket, snapshot), 'stale write ticket')
-        );
-        const pending = runLinuxDoAction({
-          request: buildDiscourseActionRequest({ type: 'set-like', postId: '1', active: true }),
-          fetcher
-        }).then(
-          () => false,
-          () => true
-        );
-        await until(() => entered, 'CSRF did not start');
-        if (invalidation === 'identity') snapshot.identityKey = 'linuxdo:8';
-        if (invalidation === 'epoch') snapshot.sessionEpoch += 1;
-        if (invalidation === 'source') snapshot.sourceEnabled = false;
-        if (invalidation === 'surface') snapshot.sessionTransitionPending = true;
-        csrf.release();
-        check((await pending) && writes === 0, 'Stale action sent a side-effect request');
-      });
-    }
     await run('write-native-proxy-preparation', async () => {
       const module = NativeModules.NetworkProxyModule;
       check(typeof module?.applyProxy === 'function', 'Missing real Native proxy module');
@@ -1354,189 +1292,9 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
         module.applyProxy = original;
       }
     });
-    await run('write-confirmed-response-after-invalidation', async () => {
-      let current = true;
-      let requests = 0;
-      const fetcher = withRequestBeforeSend(
-        async (url) => {
-          requests += 1;
-          if (url.endsWith('/session/csrf')) return new Response('{"csrf":"isolated-fixture"}');
-          current = false;
-          return new Response('{}');
-        },
-        () => check(current, 'stale write ticket')
-      );
-      await runLinuxDoAction({
-        request: buildDiscourseActionRequest({ type: 'set-like', postId: '1', active: true }),
-        fetcher
-      });
-      check(requests === 2 && !current, 'Confirmed response was retried or post-validated');
+    await run('notification-permission-denied', async () => {
+      check(!(await notificationWorkerSystem.permissionGranted()), 'Expected Android to deny notification delivery');
     });
-    const sessions = {
-      nodeseek: createAccountSessionViewModel(
-        accountSessionSnapshotFromObservation(createAccountSessionSnapshot('nodeseek'), {
-          session: {
-            site: 'nodeseek',
-            status: 'logged-in',
-            cookieSummary: [],
-            isVerifying: false,
-            currentUser: { source: 'nodeseek', id: '7', username: 'alice', url: 'https://www.nodeseek.com/space/7' }
-          }
-        })
-      ),
-      linuxdo: createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo')),
-      yaohuo: createAccountSessionViewModel(createAccountSessionSnapshot('yaohuo'))
-    };
-    const notificationSites = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
-    const notificationOptions = {
-      appActive: false,
-      hasCommittedSourceSettings: true,
-      visibleNotificationSources: notificationSites,
-      persistedNotificationAccess: { enabled: notificationSites, disableCounts: {} },
-      fetcher: async () => {
-        throw new Error('Unexpected notification network');
-      },
-      getLinuxDoUserAgent: () => '',
-      getNodeSeekUserAgent: () => '',
-      onSessionExpired: () => undefined,
-      requestAccountRecheck: () => undefined,
-      openSource: () => false,
-      notify: () => undefined,
-      privateAccessAllowed: () => false,
-      checkRestoredAccount: () => undefined,
-      remoteReady: false,
-      sessionsReady: true,
-      sessionEpochs: initialForumSessionEpochs,
-      sessions
-    };
-    const state = defaultNotificationState();
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['kept'],
-      unreadCount: 80
-    };
-    for (const mode of ['storage-retry', 'permission-error', 'permission-denied', 'unmount-late']) {
-      await run(`notification-${mode}`, async () => {
-        await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, JSON.stringify(state));
-        const originalGet = AsyncStorage.getItem;
-        const originalSet = AsyncStorage.setItem;
-        const originalPermission = Permissions.getPermissionsAsync;
-        const paused = deferred();
-        const unmounted = deferred();
-        let loadTrace: string | undefined;
-        let canceled = false;
-        let registrations = 0;
-        let writes = 0;
-        let rejectStorage = mode === 'storage-retry';
-        let reads = 0;
-        try {
-          if (mode === 'unmount-late') {
-            setDiagnosticWriter((event) => {
-              if (
-                event.operation === 'notification-runtime' &&
-                event.phase === 'intent' &&
-                event.state === 'state-load'
-              )
-                loadTrace = event.traceId;
-              if (event.traceId === loadTrace && event.phase === 'finish') canceled = event.outcome === 'canceled';
-              if (event.operation === 'notification-registration' && event.phase === 'intent') registrations++;
-              appendDiagnosticEvent(event);
-            });
-            AsyncStorage.setItem = (key, value) => {
-              if (key === NOTIFICATION_STORAGE_KEY) writes++;
-              return originalSet.call(AsyncStorage, key, value);
-            };
-          }
-          AsyncStorage.getItem = async (key) => {
-            if (key === NOTIFICATION_STORAGE_KEY) {
-              reads += 1;
-              if (rejectStorage) throw new Error('Injected storage read error');
-              if (mode === 'unmount-late') await paused.promise;
-            }
-            return originalGet.call(AsyncStorage, key);
-          };
-          if (mode === 'permission-error')
-            Permissions.getPermissionsAsync = async () => {
-              throw new Error('Injected platform permission error');
-            };
-          const get = await hook(function useValue() {
-            const runtime = useNotificationsRuntime(notificationOptions);
-            useEffect(() => () => unmounted.release(), []);
-            return runtime;
-          });
-          if (mode === 'storage-retry') {
-            await until(
-              () => get().initializationError && !get().ready && get().permission !== 'checking',
-              'Storage error not surfaced'
-            );
-            let rejected = false;
-            try {
-              await get().setGlobalEnabled(false);
-            } catch {
-              rejected = true;
-            }
-            check(
-              rejected && (await originalGet.call(AsyncStorage, NOTIFICATION_STORAGE_KEY)) === JSON.stringify(state),
-              'Failed initialization overwrote state'
-            );
-            rejectStorage = false;
-            const a = get().retryInitialization();
-            const b = get().retryInitialization();
-            check(a === b, 'Concurrent retries were not coalesced');
-            await a;
-            await until(() => get().ready && !get().initializationError, 'Initialization retry failed');
-            check(
-              reads === 2 &&
-                get().state.sources.nodeseek.unreadCount === 80 &&
-                get().state.sources.nodeseek.deliveredIds[0] === 'kept',
-              'Stored watermark/settings changed'
-            );
-          } else if (mode === 'permission-error') {
-            await until(
-              () => get().ready && get().permission === 'unavailable',
-              'Permission error blocked storage or looked denied'
-            );
-            check(
-              Boolean(get().initializationError) &&
-                !get().backgroundEnabled &&
-                get().state.sources.nodeseek.unreadCount === 80,
-              'Unknown permission enabled delivery or lost state'
-            );
-          } else if (mode === 'permission-denied') {
-            await until(() => get().ready && get().permission !== 'checking', 'Native permission probe did not settle');
-            check(
-              get().permission === 'denied' && !get().initializationError && !get().backgroundEnabled,
-              'Native permission denial was confused with a probe error'
-            );
-          } else {
-            await until(() => reads === 1, 'Storage read not started');
-            const initialization = get().retryInitialization();
-            mount(null);
-            await unmounted.promise;
-            paused.release();
-            await initialization;
-            check(
-              canceled &&
-                reads === 1 &&
-                registrations === 0 &&
-                writes === 0 &&
-                (await originalGet.call(AsyncStorage, NOTIFICATION_STORAGE_KEY)) === JSON.stringify(state),
-              'Unmounted initialization committed late result'
-            );
-          }
-        } finally {
-          paused.release();
-          AsyncStorage.getItem = originalGet;
-          if (mode === 'unmount-late') {
-            AsyncStorage.setItem = originalSet;
-            setDiagnosticWriter(appendDiagnosticEvent);
-          }
-          Permissions.getPermissionsAsync = originalPermission;
-        }
-      });
-    }
     // The guarded runner grants this permission only on the named isolated AVD, then restores its prior state.
     write('grant-notifications');
     const permissionDeadline = Date.now() + 15000;

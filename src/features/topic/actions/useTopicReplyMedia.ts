@@ -47,7 +47,7 @@ const YAOHUO_REPLY_FILE_LIMIT_MESSAGE = `妖火文件回复最多选择 ${YAOHUO
 
 type ReplyMediaUpload = {
   controller: AbortController;
-  phase: 'preparing' | 'picking' | 'uploading';
+  phase: 'active' | 'picking';
 };
 
 export function useTopicReplyMedia(
@@ -87,8 +87,27 @@ export function useTopicReplyMedia(
   const replyDismissal = topicComposer.dismissal;
   const notifyCurrent = useLatestCallback(notify);
   const replyUpload = useRef<ReplyMediaUpload | null>(null);
-  const [replyUploadProgress, setReplyUploadProgress] = useState<UploadProgressEvent>();
-  const [replyFilePickerPending, setReplyFilePickerPending] = useState(false);
+  const [activity, setActivity] = useState<'files' | UploadProgressEvent>();
+  const beginMedia = useCallback(
+    (intent: typeof replyComposerIntent) => {
+      const controller = new AbortController();
+      const operation: ReplyMediaUpload = { controller, phase: 'active' };
+      replyUpload.current = operation;
+      const isCurrent = () =>
+        !controller.signal.aborted &&
+        !replyDismissal.isClosing() &&
+        currentViewRef.current.replyComposerIntent === intent &&
+        isRouteFocused() &&
+        focusManager.isFocused();
+      const finish = () => {
+        if (replyUpload.current !== operation) return;
+        replyUpload.current = null;
+        setActivity(undefined);
+      };
+      return { operation, controller, isCurrent, finish };
+    },
+    [currentViewRef, replyDismissal, isRouteFocused]
+  );
   const cancelReplyUpload = useCallback(() => replyUpload.current?.controller.abort(), []);
   useLayoutEffect(
     () => cancelReplyUpload,
@@ -148,23 +167,14 @@ export function useTopicReplyMedia(
       notify(YAOHUO_REPLY_FILE_LIMIT_MESSAGE);
       return;
     }
-    const controller = new AbortController();
-    const operation: ReplyMediaUpload = { controller, phase: 'preparing' };
-    replyUpload.current = operation;
-    setReplyFilePickerPending(true);
+    const { operation, controller, isCurrent, finish } = beginMedia(intent);
+    setActivity('files');
     const copies: YaohuoReplyFile[] = [];
     let accepted = false;
     try {
       const ticket = await ensureWritableSession('yaohuo');
       const assertPickerOwner = () => {
-        if (
-          controller.signal.aborted ||
-          !focusManager.isFocused() ||
-          !isRouteFocused() ||
-          replyDismissal.isClosing() ||
-          currentViewRef.current.replyComposerIntent !== intent
-        )
-          throw new RequestCanceledError();
+        if (!isCurrent()) throw new RequestCanceledError();
         assertWritableTicket(ticket);
       };
       assertPickerOwner();
@@ -180,7 +190,7 @@ export function useTopicReplyMedia(
           maxFilesMessage: YAOHUO_REPLY_FILE_LIMIT_MESSAGE
         },
         async (result) => {
-          operation.phase = 'preparing';
+          operation.phase = 'active';
           if (result.canceled) return;
           if (result.assets.length > maxFiles) throw new Error(YAOHUO_REPLY_FILE_LIMIT_MESSAGE);
           for (const asset of result.assets) {
@@ -204,10 +214,7 @@ export function useTopicReplyMedia(
       if (!controller.signal.aborted && !(error instanceof RequestCanceledError)) notifyCurrent(errorMessage(error));
     } finally {
       if (!accepted && copies.length) removeReplyAttachmentFiles(copies);
-      if (replyUpload.current === operation) {
-        replyUpload.current = null;
-        setReplyFilePickerPending(false);
-      }
+      finish();
     }
   }, [
     active,
@@ -217,7 +224,7 @@ export function useTopicReplyMedia(
     notify,
     notifyCurrent,
     ensureWritableSession,
-    isRouteFocused,
+    beginMedia,
     currentViewRef,
     assertWritableTicket,
     topicComposer,
@@ -248,18 +255,10 @@ export function useTopicReplyMedia(
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'busy' });
         return;
       }
-      const controller = new AbortController();
-      const operation: ReplyMediaUpload = { controller, phase: 'preparing' };
-      replyUpload.current = operation;
+      const { operation, controller, isCurrent, finish } = beginMedia(intent);
       const signal = controller.signal;
-      const isCurrent = () =>
-        !signal.aborted &&
-        !replyDismissal.isClosing() &&
-        currentViewRef.current.replyComposerIntent === intent &&
-        isRouteFocused() &&
-        focusManager.isFocused();
       const reportProgress = (progress: UploadProgressEvent) => {
-        if (replyUpload.current === operation && !signal.aborted) setReplyUploadProgress(progress);
+        if (replyUpload.current === operation && !signal.aborted) setActivity(progress);
       };
       const actionTopicKey = topicKey(actionTopic);
       let uploaded: { ticket: WritableSessionTicket; markup: string } | undefined;
@@ -321,7 +320,7 @@ export function useTopicReplyMedia(
                 maxBytes: kind === 'video' ? MAX_YAOHUO_VIDEO_UPLOAD_BYTES : MAX_REPLY_IMAGE_UPLOAD_BYTES
               },
               async (picked) => {
-                operation.phase = 'uploading';
+                operation.phase = 'active';
                 const assertUploadOwner = () => {
                   if (!isCurrent()) throw new RequestCanceledError();
                   assertWritableTicket(ticket);
@@ -460,10 +459,7 @@ export function useTopicReplyMedia(
         return uploaded.markup;
       } finally {
         if (!isCurrent()) controller.abort();
-        if (replyUpload.current === operation) {
-          replyUpload.current = null;
-          setReplyUploadProgress(undefined);
-        }
+        finish();
       }
     },
     [
@@ -477,7 +473,7 @@ export function useTopicReplyMedia(
       fetcher,
       linuxDoUserAgent,
       currentWritableTicket,
-      isRouteFocused,
+      beginMedia,
       notify,
       notifyCurrent,
       queryClient,
@@ -490,8 +486,8 @@ export function useTopicReplyMedia(
   const uploadReplyImageMarkup = useCallback(() => uploadReplyMediaMarkup('image'), [uploadReplyMediaMarkup]);
   const uploadReplyVideoMarkup = useCallback(() => uploadReplyMediaMarkup('video'), [uploadReplyMediaMarkup]);
   return {
-    ...(replyFilePickerPending ? { replyFilePickerPending: true } : {}),
-    replyUploadProgress,
+    ...(activity === 'files' ? { replyFilePickerPending: true } : {}),
+    replyUploadProgress: activity === 'files' ? undefined : activity,
     cancelReplyUpload,
     replyUploadUncertain,
     pickReplyFiles,

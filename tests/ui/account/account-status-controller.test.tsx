@@ -73,12 +73,8 @@ type ReadManagedCookieHeader = NonNullable<StatusControllerOptions['readManagedC
 const settledSession = {
   accountActivity: () => undefined,
   isSessionTransitionPending: () => false,
-  isSourceIdentityReady: () => true,
-  onNodeSeekHomepage: () => undefined
-} satisfies Pick<
-  StatusControllerOptions,
-  'accountActivity' | 'isSessionTransitionPending' | 'isSourceIdentityReady' | 'onNodeSeekHomepage'
->;
+  isSourceIdentityReady: () => true
+} satisfies Pick<StatusControllerOptions, 'accountActivity' | 'isSessionTransitionPending' | 'isSourceIdentityReady'>;
 
 type StatusTestOptions = {
   readNodeSeekCookieHeader?: () => Promise<string | undefined>;
@@ -89,7 +85,6 @@ async function renderStatusController({
   accountActivity = settledSession.accountActivity,
   isSessionTransitionPending = settledSession.isSessionTransitionPending,
   isSourceIdentityReady = settledSession.isSourceIdentityReady,
-  onNodeSeekHomepage = settledSession.onNodeSeekHomepage,
   enabledSources = sessionSources,
   enabledSourcesReady = false,
   fetcher = jest.fn(async () => new Response('{}')),
@@ -112,7 +107,6 @@ async function renderStatusController({
     accountActivity,
     isSessionTransitionPending,
     isSourceIdentityReady,
-    onNodeSeekHomepage,
     fetcher,
     enabledSources,
     getLinuxDoUserAgent,
@@ -120,10 +114,7 @@ async function renderStatusController({
     notify,
     readManagedCookieHeader,
     enabledSourcesReady,
-    onAccountStatusChanged: (source) => {
-      onAccountStatusChanged(source);
-      resetForumSourceQueries(source, appQueryClient);
-    }
+    onAccountStatusChanged
   };
   type StatusChanges = Partial<Pick<StatusControllerOptions, 'enabledSources' | 'enabledSourcesReady' | 'fetcher'>>;
   const hook = await renderNativeHook(

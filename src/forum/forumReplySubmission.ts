@@ -1,4 +1,4 @@
-import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
+import { replyAccepted, type ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { sha256Hex } from '@/domain/network/sha256';
 import type { RequestDispatchState } from '@/platform/network/request';
 import { writeFailureOutcome, type WriteFailureReceipt } from '@/platform/network/writeOutcome';
@@ -79,16 +79,11 @@ export async function deliverForumReply(
   } catch (error) {
     return { accepted: false, outcome: settleReplyFailure(attempt, error, failureEvidence(error)), error } as const;
   }
-  switch (receipt.kind) {
-    case 'rejected':
-    case 'unconfirmed': {
-      const outcome = receipt.kind === 'rejected' ? 'rejected' : 'uncertain';
-      attempt.settle(outcome);
-      return { accepted: false, outcome, message: receipt.message } as const;
-    }
-    case 'confirmed':
-    case 'enqueued':
-      attempt.settle('confirmed');
-      return { accepted: true, receipt } as const;
+  if (replyAccepted(receipt)) {
+    attempt.settle('confirmed');
+    return { accepted: true, receipt } as const;
   }
+  const outcome = receipt.kind === 'rejected' ? 'rejected' : 'uncertain';
+  attempt.settle(outcome);
+  return { accepted: false, outcome, message: receipt.message } as const;
 }

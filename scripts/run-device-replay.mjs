@@ -2,7 +2,7 @@ import { evidence, evidenceKey } from './verification-evidence.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { spawnSync } from 'node:child_process';
 import { apkDigest, checkAndroidArtifact } from './android-artifact.mjs';
-import { isWithinCanonicalDirectory, selectReplayFiles } from './replay-selection.mjs';
+import { guestReplayDirectory, isWithinCanonicalDirectory, selectReplayFiles } from './replay-selection.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -20,7 +20,6 @@ import {
 import { runProofCleanup } from './proof-cleanup.mjs';
 import { isSensitiveReplay, runSensitiveReplay } from './sensitive-replay.mjs';
 
-export { isLoggedOutReplay, listReplayFiles, selectReplayFiles } from './replay-selection.mjs';
 const rootDir = projectRootFromScript(import.meta.url);
 const {
   appPackage,
@@ -143,7 +142,7 @@ function recoverOwnedReplayRecording(device, replaySession, checkInstallation) {
   }
 }
 
-function resolveExpectedApkPath(value = process.argv[2] || process.env.WZ_ANDROID_TEST_APK) {
+function resolveExpectedApkPath(value) {
   const candidate = value && !String(value).startsWith('-') ? value : process.env.WZ_ANDROID_TEST_APK;
   const apkPath = candidate ? path.resolve(rootDir, candidate) : '';
   if (!apkPath || path.extname(apkPath).toLowerCase() !== '.apk' || !existsSync(apkPath)) {
@@ -183,10 +182,18 @@ export function parseDeviceReplayCliArgs(argv = process.argv.slice(2)) {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { replay: { type: 'string' }, 'artifacts-dir': { type: 'string' }, historical: { type: 'boolean' } }
+    options: {
+      'logged-out': { type: 'boolean' },
+      replay: { type: 'string' },
+      'artifacts-dir': { type: 'string' },
+      historical: { type: 'boolean' }
+    }
   });
   if (positionals.length > 1) throw new Error('run-device-replay 仅接受最多一个位置参数 [apkPath]。');
+  if (values['logged-out'] && (values.replay !== undefined || values.historical))
+    throw new Error('游客整批回放不能改选单个文件或历史包。');
   return {
+    ...(values['logged-out'] && { replayDirectory: guestReplayDirectory }),
     ...(values.historical && { historical: true }),
     apkPath: positionals[0],
     replayFile: values.replay,
@@ -194,7 +201,7 @@ export function parseDeviceReplayCliArgs(argv = process.argv.slice(2)) {
   };
 }
 
-export function normalizedAndroidDeviceName(value) {
+function normalizedAndroidDeviceName(value) {
   return String(value)
     .trim()
     .toLowerCase()
@@ -210,7 +217,7 @@ export function matchingAndroidDevices(devices, selectedDevice) {
   );
 }
 
-export function resolveAndroidDevice(selectedDevice) {
+function resolveAndroidDevice(selectedDevice) {
   const output = runAgentDevice(['devices', '--platform', 'android', '--json'], {
     capture: true,
     cwd: rootDir,

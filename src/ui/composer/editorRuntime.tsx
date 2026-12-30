@@ -39,7 +39,7 @@ import {
 } from '@/domain/forum/structuredComposer';
 import { flushSync } from 'react-dom';
 import { EditorView, placeholder, keymap } from '@codemirror/view';
-import { createEditorRuntimePanels } from './editorRuntimePanels';
+import { createEditorRuntimePanels, type PanelSnapshot } from './editorRuntimePanels';
 import { parseLinuxDoPoll, serializeLinuxDoPoll } from '@/domain/forum/linuxDoPoll';
 import { createLinuxDoPollForm, LinuxDoPollPanel } from './LinuxDoPollPanel';
 import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
@@ -308,14 +308,9 @@ function ActiveComposerEditorRuntime({
   const stateTimerRef = useRef<number | null>(null);
   const scheduleSignalsRef = useRef<() => void>(() => undefined);
   const toolbarActionRef = useRef<(action: ComposerToolbarAction) => void>(() => undefined);
-  const [runtimePanels] = useState(createEditorRuntimePanels);
-  const [panelSnapshot, setPanelSnapshot] = useState(runtimePanels.snapshot);
-  const { builder, pending: panelPending } = panelSnapshot;
-  const publishPanel = useCallback(() => setPanelSnapshot(runtimePanels.snapshot), [runtimePanels]);
-  const closeBuilder = useCallback(() => {
-    runtimePanels.close();
-    publishPanel();
-  }, [runtimePanels, publishPanel]);
+  const [{ builder, pending: panelPending }, setPanelSnapshot] = useState<PanelSnapshot>({ builder: null });
+  const [runtimePanels] = useState(() => createEditorRuntimePanels(setPanelSnapshot));
+  const closeBuilder = runtimePanels.close;
   const yaohuoReply = config?.site === 'yaohuo' && config.intentKind === 'reply';
   const expandedPanel =
     builder === 'link' ||
@@ -336,13 +331,16 @@ function ActiveComposerEditorRuntime({
     document.addEventListener('visibilitychange', updateVisibility);
     return () => document.removeEventListener('visibilitychange', updateVisibility);
   }, []);
+  const panelLayout = expandedPanel ? 'form' : expressionPanel ? 'expression' : undefined;
   useEffect(() => {
+    // begin() announces the pending panel synchronously before the keyboard moves.
+    if (panelPending) return;
     postMessage('PANEL_CHANGED', {
       documentEpoch: config?.documentEpoch ?? 0,
-      open: builder !== null || panelPending,
-      ...(expandedPanel ? { layout: 'form' } : expressionPanel ? { layout: 'expression' } : {})
+      open: builder !== null,
+      layout: panelLayout
     });
-  }, [builder, config?.documentEpoch, expandedPanel, expressionPanel, panelPending]);
+  }, [builder, config?.documentEpoch, panelLayout, panelPending]);
   useEffect(() => {
     if (!builder || expandedPanel || (!topicEditor && !yaohuoReply && !expressionPanel)) return;
     const closePanel = (event: FocusEvent) => {
@@ -870,7 +868,6 @@ function ActiveComposerEditorRuntime({
   const changeMode = useCallback(
     (nextMode: ComposerMode) => {
       runtimePanels.cancelPending();
-      publishPanel();
       if (!runtimeDocument.editableConfig) return;
       flushSync(closeBuilder);
       if (nextMode === runtimeDocument.mode) return postSnapshot();
@@ -931,7 +928,6 @@ function ActiveComposerEditorRuntime({
       runtimeDocument,
       runtimeError,
       runtimePanels,
-      publishPanel,
       pendingUpload,
       publishDocument
     ]
@@ -943,7 +939,6 @@ function ActiveComposerEditorRuntime({
     autosaveTimerRef.current = null;
     stateTimerRef.current = null;
     runtimePanels.cancelPending();
-    publishPanel();
     restoreImageKeyboardPolicy();
     const editor = editorRef.current;
     if (editor && !editor.isDestroyed && imageUploadKey.getState(editor.state)) {
@@ -954,7 +949,7 @@ function ActiveComposerEditorRuntime({
     setImageBusy(false);
     pollCapabilities.retire();
     templateCatalog.retire();
-  }, [editorRef, restoreImageKeyboardPolicy, runtimePanels, publishPanel, pollCapabilities, templateCatalog]);
+  }, [editorRef, restoreImageKeyboardPolicy, runtimePanels, pollCapabilities, templateCatalog]);
 
   const applyInit = useCallback(
     (next: RuntimeConfig) => {
@@ -1258,31 +1253,24 @@ function ActiveComposerEditorRuntime({
   const showBuilder = (next: Exclude<ComposerBuilder, null>) => {
     const current = runtimeDocument.editableConfig;
     if (!current) return;
-    const open = (target: Exclude<ComposerBuilder, null>) => {
-      if (target === 'emoji' || target === 'stickers') setExpressionsOpened(true);
-      setBuilderError('');
-      blurPanes();
-      runtimePanels.present(target);
-      publishPanel();
-    };
     const request = runtimePanels.begin(next, runtimeDocument.generation);
     if (!request) return;
-    publishPanel();
     // Keep Topic metadata folded before the host starts hiding the keyboard.
     postMessage('PANEL_CHANGED', {
       documentEpoch: current.documentEpoch ?? 0,
       open: true,
-      ...(expandedPanel ? { layout: 'form' } : expressionPanel ? { layout: 'expression' } : {})
+      layout: panelLayout
     });
     void runtimeDocument.requestHostAction(current, 'prepare-panel').then(
       () => {
-        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-        publishPanel();
-        if (runtimeDocument.editableConfig) open(request.target);
+        const show = !!runtimeDocument.editableConfig;
+        if (!runtimePanels.settle(request, runtimeDocument.generation, show) || !show) return;
+        if (request.target === 'emoji' || request.target === 'stickers') setExpressionsOpened(true);
+        setBuilderError('');
+        blurPanes();
       },
       (error: unknown) => {
-        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-        publishPanel();
+        if (!runtimePanels.settle(request, runtimeDocument.generation, false)) return;
         runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
       }
     );

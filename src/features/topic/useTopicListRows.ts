@@ -3,7 +3,8 @@ import type { Reply, TopicDetail, Source } from '@/domain/forum/models';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { quotedPostReferenceKey, replyForQuotedPost, topicOpeningPostAsReply } from '@/domain/forum/quotedPosts';
 import { markCurrentNodeSeekOwnRepliesUnlikable } from './actions/actionHelpers';
-import { filterTopicSessionReplies, type TopicSessionController } from './useTopicSessionController';
+import type { TopicSessionController } from './useTopicSessionController';
+import { filterTopicReplies } from './model/topicDerivedData';
 import type { TopicScreenRead } from './useTopicController';
 import { useTopicQuoteLayout } from './useTopicQuoteLayout';
 import { useTopicAcceptedAnswer } from './useTopicAcceptedAnswer';
@@ -215,7 +216,7 @@ export function useTopicListRows({
   useEffect(() => () => searchCache?.clear(), [searchCache]);
   const replies = useMemo(() => {
     if (!showReplies) return [];
-    const visible = filterTopicSessionReplies({
+    const visible = filterTopicReplies({
       commentQuery: replyHighlightQuery,
       replyFilter,
       source,

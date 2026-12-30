@@ -398,13 +398,11 @@ function notificationDeliveryPlanMatches(
 // The validated identity includes the source. Android can reuse a slot after two commits.
 const currentDelivery = new Map<string, symbol>();
 
-type DeliveryRecording =
-  | { phase: 'uncommitted'; newIds: string[] }
-  | {
-      phase: 'committed';
-      newIds: string[];
-      previous: Pick<NotificationSourceState, 'baselineReady' | 'deliveredIds' | 'chat' | 'nodeSeekDeliveryVersion'>;
-    };
+// Rollback may restore delivery progress, never a newer permission or unread snapshot.
+type DeliveryProgress = Pick<
+  NotificationSourceState,
+  'baselineReady' | 'deliveredIds' | 'chat' | 'nodeSeekDeliveryVersion'
+>;
 
 export function recordNotificationDelivery(
   source: NotificationSource,
@@ -414,25 +412,17 @@ export function recordNotificationDelivery(
   delivery?: NotificationDeliveryCommit,
   assertCurrent?: () => Promise<unknown>
 ) {
-  let recording: DeliveryRecording = { phase: 'uncommitted', newIds: [] };
+  let newIds: string[] = [];
+  let previous: DeliveryProgress | undefined;
   const operation = updateNotificationState(async (current) => {
     const sourceState = current.sources[source];
     if (!notificationDeliveryAllowed(current, source, scope)) return current;
     if (assertCurrent) await assertCurrent();
     const advanced = advanceNotificationDelivery(sourceState, scope.identityKey, scannedIds, fields);
-    const newIds = advanced.newIds;
-    recording = { phase: 'uncommitted', newIds };
+    newIds = advanced.newIds;
     if (!notificationDeliveryPlanMatches(advanced, delivery)) return current;
-    recording = {
-      phase: 'committed',
-      newIds,
-      previous: {
-        baselineReady: sourceState.baselineReady,
-        chat: sourceState.chat,
-        nodeSeekDeliveryVersion: sourceState.nodeSeekDeliveryVersion,
-        deliveredIds: sourceState.deliveredIds
-      }
-    };
+    const { baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds } = sourceState;
+    previous = { baselineReady, chat, nodeSeekDeliveryVersion, deliveredIds };
     return replaceSourceState(current, source, {
       ...advanced.state,
       lastSuccessAt: fields.lastSuccessAt,
@@ -440,18 +430,17 @@ export function recordNotificationDelivery(
     });
   });
   return operation.then((state) => {
-    const receipt = recording;
     const token = delivery ? Symbol() : undefined;
-    if (receipt.phase === 'committed') {
+    if (previous) {
       if (token) currentDelivery.set(scope.identityKey, token);
       else currentDelivery.delete(scope.identityKey);
     }
     return {
       state,
-      newIds: receipt.newIds,
-      committed: receipt.phase === 'committed',
+      newIds,
+      committed: previous !== undefined,
       rollback() {
-        if (receipt.phase !== 'committed' || !delivery) return Promise.resolve(state);
+        if (!previous || !delivery) return Promise.resolve(state);
         return updateNotificationState((current) => {
           const sourceState = current.sources[source];
           if (
@@ -464,7 +453,7 @@ export function recordNotificationDelivery(
           }
           return replaceSourceState(current, source, {
             ...sourceState,
-            ...receipt.previous,
+            ...previous,
             notificationIdentifier: delivery.previousIdentifier
           });
         }).then((restored) => {

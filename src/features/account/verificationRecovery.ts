@@ -45,21 +45,20 @@ export function nodeSeekAfterCheck(
   sameAccount: boolean
 ) {
   if (status === 'unknown' || status === 'stale') return 'wait';
-  if (!read) return status === 'changed' ? 'new-account' : status === 'same' ? 'signed-in' : 'wait';
+  if (!read) return status === 'anonymous' ? 'wait' : 'success';
   if (!sameAccount || !valid(read)) return 'cancel';
   return status === 'anonymous' && read.plans && !canResumePublicRead('nodeseek', read.plans) ? 'wait' : 'resume';
 }
-
-type VerifiedRead =
-  | { site: 'linuxdo'; read: LinuxDoVerificationRecovery }
-  | { site: 'yaohuo' | 'connect' | 'nodeseek'; read: ReadRecovery };
 
 export type VerificationAction =
   | { purpose: 'website'; read?: never }
   | { purpose: 'logout' | 'account'; recheck: () => Promise<void>; read?: never }
   | { purpose: 'read'; read: ReadRecovery };
 
-export async function resumeVerifiedRead({ read }: VerifiedRead, signal: AbortSignal): Promise<ReadResumeOutcome> {
+export async function resumeVerifiedRead(
+  read: LinuxDoVerificationRecovery,
+  signal: AbortSignal
+): Promise<ReadResumeOutcome> {
   if (signal.aborted || !valid(read)) return 'stale';
   const outcome = await read.resume(signal);
   return signal.aborted ? 'stale' : outcome;
@@ -67,18 +66,9 @@ export async function resumeVerifiedRead({ read }: VerifiedRead, signal: AbortSi
 
 export async function continueWebsiteVerification(
   action: VerificationAction,
-  site: VerifiedRead['site'],
   signal: AbortSignal
-): Promise<ReadResumeOutcome | 'manual' | 'checked'> {
-  if (signal.aborted) return 'stale';
-  switch (action.purpose) {
-    case 'website':
-      return 'manual';
-    case 'read':
-      return resumeVerifiedRead({ site, read: action.read }, signal);
-    case 'account':
-    case 'logout':
-      await action.recheck();
-      return signal.aborted ? 'stale' : 'checked';
-  }
+): Promise<ReadResumeOutcome> {
+  if (action.purpose === 'read') return resumeVerifiedRead(action.read, signal);
+  if (!signal.aborted && action.purpose !== 'website') await action.recheck();
+  return signal.aborted ? 'stale' : 'completed';
 }

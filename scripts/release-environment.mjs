@@ -268,7 +268,7 @@ export function restorePackageJsonAfterPrebuild(packageJsonPath, originalContent
   writeFileSync(packageJsonPath, originalContents);
 }
 
-export const releaseNativeTask = ':app:testReleaseUnitTest';
+const releaseNativeTask = ':app:testReleaseUnitTest';
 
 export function releaseVerification(root, options) {
   const standard = path.join(root, 'tests', 'device');
@@ -287,8 +287,7 @@ export function releaseVerification(root, options) {
 
 export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtAbis, ordinaryEnv, releaseEnv, run }) {
   if (!path.isAbsolute(appBuildDir)) throw new Error('An absolute release build directory is required.');
-  const task = releaseNativeTask;
-  const nativeTest = nativeTestTasks[task];
+  const nativeTest = nativeTestTasks[releaseNativeTask];
   const expected = nativeUnitTestCases(path.resolve(androidDir, '..'), nativeTest);
   const releaseBuildEnv = { ...ordinaryEnv, NODE_ENV: 'production' };
   const commonArgs = [
@@ -301,7 +300,15 @@ export function runReleaseBuildStages({ androidDir, appBuildDir, buildId, builtA
   const reportRun = beginNativeTestReportRun(reports);
   run(
     'java',
-    ['-jar', 'gradle/wrapper/gradle-wrapper.jar', '--no-daemon', task, '-I', nativeTest.initScript, ...commonArgs],
+    [
+      '-jar',
+      'gradle/wrapper/gradle-wrapper.jar',
+      '--no-daemon',
+      releaseNativeTask,
+      '-I',
+      nativeTest.initScript,
+      ...commonArgs
+    ],
     { cwd: androidDir, env: releaseBuildEnv }
   );
   verifyNativeTestReports(reports, reportRun, expected);

@@ -42,8 +42,6 @@ import {
   markDiagnosticStage
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import type { QueryClient } from '@tanstack/react-query';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { ScopedSiteSessionEvent, SessionSite, SiteSessionEvent } from '@/domain/session/siteSessionState';
 import {
@@ -54,7 +52,6 @@ import {
   type BrowserFetchRequestView
 } from './browserFetchQueue';
 import type { BrowserMessages } from './useHiddenBrowserFetchController';
-import { forumSessionEpochsAfterSourceChange, resetForumSourceQueries } from './sessionQueryOwnership';
 
 const LINUXDO_BROWSER_FETCH_TIMEOUT_MS = 15000;
 
@@ -70,7 +67,6 @@ type PendingBrowserFetchRequest = BrowserFetchQueueRequest & {
   credentialGeneration: number;
 };
 
-type MutableRef<T> = { current: T };
 type WebViewStopRef = { current: { stopLoading: () => void } | null };
 
 function diagnosticBrowserIntent(intent?: BrowserFetchIntent) {
@@ -119,26 +115,24 @@ function finishBrowserFetchSuccess(
 }
 
 export function useSessionController({
-  client,
   refreshAnonymousUserAgent,
   commitLinuxDoWebViewUserAgent,
   commitNodeSeekWebViewUserAgent,
   defaultFetcher,
   networkReads,
-  forumSessionEpochsRef,
+  readSessionEpoch,
   linuxDoBrowserWebViewRef,
   nodeSeekBrowserWebViewRef,
   nodeSeekRecoveryThreshold,
   notify,
   onSiteSessionEvent
 }: {
-  client: QueryClient;
   refreshAnonymousUserAgent: (source: SessionSite, isCurrent: () => boolean) => Promise<void>;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   defaultFetcher: Fetcher;
   networkReads?: NetworkReads;
-  forumSessionEpochsRef: MutableRef<ForumSessionEpochs>;
+  readSessionEpoch: (source: SessionSite) => number;
   linuxDoBrowserWebViewRef: WebViewStopRef;
   nodeSeekBrowserWebViewRef: WebViewStopRef;
   nodeSeekRecoveryThreshold: number;
@@ -153,7 +147,6 @@ export function useSessionController({
     linuxdo: createCredentialWriteGate(),
     yaohuo: createCredentialWriteGate()
   }));
-  const [forumSessionEpochs, setForumSessionEpochs] = useState(forumSessionEpochsRef.current);
   const browserWebViewRefs = useCommittedRef({
     linuxdo: linuxDoBrowserWebViewRef,
     nodeseek: nodeSeekBrowserWebViewRef
@@ -219,16 +212,6 @@ export function useSessionController({
       if (failures.length > 1) throw new AggregateError(failures, '隐藏浏览器请求清理失败');
     };
   }, [browserSessionRef, createBrowserSession]);
-
-  const commitAccountStatusChange = useCallback(
-    (site: SessionSite) => {
-      resetForumSourceQueries(site, client);
-      const nextScope = forumSessionEpochsAfterSourceChange(forumSessionEpochsRef.current, site);
-      forumSessionEpochsRef.current = nextScope;
-      setForumSessionEpochs(nextScope);
-    },
-    [client, forumSessionEpochsRef]
-  );
 
   const dispatchSiteSessionEvent = useCallback(
     (event: ScopedSiteSessionEvent) => {
@@ -422,12 +405,10 @@ export function useSessionController({
     async (source: SessionSite, isAccountCurrent: () => boolean) => {
       const trace = beginDiagnosticTrace('credential', 'clear', { source });
       const gate = credentialGates[source];
-      const sessionEpoch = forumSessionEpochsRef.current[source];
+      const sessionEpoch = readSessionEpoch(source);
       const generation = gate.generation + 1;
       const isCurrent = () =>
-        isCredentialWriteCurrent(gate, generation) &&
-        forumSessionEpochsRef.current[source] === sessionEpoch &&
-        isAccountCurrent();
+        isCredentialWriteCurrent(gate, generation) && readSessionEpoch(source) === sessionEpoch && isAccountCurrent();
       const finishStale = () => {
         finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
         return false;
@@ -464,7 +445,7 @@ export function useSessionController({
         throw error;
       }
     },
-    [credentialGates, forumSessionEpochsRef, notify, refreshAnonymousUserAgent]
+    [credentialGates, readSessionEpoch, notify, refreshAnonymousUserAgent]
   );
 
   const clearManagedLoginState = useCallback(
@@ -487,12 +468,10 @@ export function useSessionController({
     cancelLinuxDoBrowserHandoff,
     clearManagedLoginState,
     clearManagedLoginCredentials,
-    commitAccountStatusChange,
     completeLinuxDoBrowserFetch,
     completeNodeSeekBrowserFetch,
     ...browserQueueControls,
     ...browserReads,
-    forumSessionEpochs,
     hiddenBrowserFetchRequests: {
       linuxDo: linuxDoBrowserFetchRequest,
       nodeSeek: nodeSeekBrowserFetchRequest

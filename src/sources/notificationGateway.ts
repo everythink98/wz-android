@@ -1,3 +1,4 @@
+import { replyAccepted } from '@/domain/forum/replyReceipt';
 import { forumSessionFailure, linuxDoRecheck, reportForumSessionFailure } from './sessionFailure';
 import {
   accountUserIdentityKey,
@@ -567,7 +568,7 @@ export function createNotificationGateway({
           if (!content.trim()) throw new Error('请输入回复内容');
           return adapter.replyToConversation(item, content, trackNotificationWrite(access, request.dispatchState));
         },
-        (receipt) => ({ isConfirmed: receipt.kind === 'confirmed' || receipt.kind === 'enqueued' })
+        (receipt) => ({ isConfirmed: replyAccepted(receipt) })
       );
     },
 

@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { topicMediaLanes } from '@/domain/forum/readPlan';
 import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -16,8 +16,6 @@ import { useAppDiagnosticsRuntime } from './useAppDiagnosticsRuntime';
 import { useAppLifecycleRuntime } from './useAppLifecycleRuntime';
 import { currentRecoveryRoute, hasAppRoute, isAccountCenterFocused } from './appNavigation';
 import { useContentSourceQueryCleanup } from './useContentSourceQueryCleanup';
-import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
-import { useDiscourseVisited } from '@/forum/useDiscourseVisited';
 import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useAppTopicNavigationRuntime } from './useAppTopicNavigationRuntime';
@@ -26,19 +24,16 @@ import { useNotificationRoute } from './routes/useNotificationRoute';
 import { useTopicRoutes } from './routes/useTopicRoutes';
 import { useReadingRoutes } from './routes/useReadingRoutes';
 
-type CatalogOptions = Omit<ForumCatalogRuntimeOptions, 'active' | 'deferSecondary'> &
-  Pick<ReturnType<typeof useAppLifecycleRuntime>, 'getCurrentScreen' | 'subscribeNavigation' | 'feedContentReady'> & {
-    ready: boolean;
-    titleEmojiAllowed: boolean;
-    readGateway: Pick<ReadGateway, 'getEmojiUrls'>;
-  };
+type CatalogOptions = ForumCatalogRuntimeOptions & {
+  titleEmojiActive: boolean;
+  readGateway: Pick<ReadGateway, 'getEmojiUrls'>;
+};
 
 export function useAppRuntime() {
   const lifecycle = useAppLifecycleRuntime();
   const {
     appActive,
     getCurrentScreen,
-    height,
     feedContentReady,
     initialForegroundReady,
     notify,
@@ -53,8 +48,7 @@ export function useAppRuntime() {
   const reader = useReaderRuntime({ notify });
   const { commitReaderData, contentSources, readerData, readerDataLoaded, readerDataRef } = reader;
 
-  const { favorites, history, settings } = readerData;
-  const { fontScale, listDensity } = readerData.settings;
+  const { favorites, settings } = readerData;
   const typographySettings = useEffectiveReaderFontSettings(settings);
   const { appStyles, contentWidth, navigationTheme, readerStyleContext, theme } = useAppTheme(
     typographySettings,
@@ -71,7 +65,7 @@ export function useAppRuntime() {
   const { hasCommittedSourceSettings, visibleContentSources, visibleSessionSources } = contentSources;
   useContentSourceQueryCleanup(visibleContentSources);
 
-  const moreSectionActive = useSyncExternalStore(subscribeNavigation, () => getCurrentScreen() === 'more');
+  const screen = useSyncExternalStore(subscribeNavigation, getCurrentScreen);
   const accountRuntime = useAccountRuntime({
     appActive,
     beforeRequest: ensureNetworkProxyReady,
@@ -99,7 +93,7 @@ export function useAppRuntime() {
       subscribe: subscribeNavigation,
       tabBarHeight: lifecycle.tabBarHeight
     },
-    moreSectionActive,
+    moreSectionActive: screen === 'more',
     webViewBlockMessage: networkProxyWebViewBlockMessage
   });
   const updateRuntime = useAppUpdateRuntime({
@@ -108,28 +102,18 @@ export function useAppRuntime() {
     fetcher: networkProxyFetcher,
     notify
   });
-  const readingState = useDiscourseVisited(accountRuntime.read.readGateway.reading?.scope());
-  const nextTopicStateIndex = useMemo(
-    () => createTopicListItemStateIndex({ favorites, history, settings: { listDensity }, reading: readingState }),
-    [favorites, history, listDensity, readingState]
-  );
   const { accountSessionViewModels, forumSessionEpochs, readGateway, sessionsReady, statusBusy } = accountRuntime.read;
   const mediaReadLanes = useStableQueryValue(topicMediaLanes(readGateway.getReadPlan));
   const { closeTopmostSurface: closeTopmostAccountSurface, linuxDoVerificationVisible: showLinuxDoPanel } =
     accountRuntime.hosts;
   const openAccountSurface = useLatestCallback(createAccountSurfaceOpener(accountRuntime));
-  const {
-    entryPrefetch,
-    topicStateIndex,
-    onScreenChange: handleNavigationScreenChange
-  } = useAppTopicNavigationRuntime({
+  const { entryPrefetch, onScreenChange } = useAppTopicNavigationRuntime({
     appActive,
     enabledSources: visibleContentSources,
     readGateway,
     sessions: accountSessionViewModels,
     sessionsReady,
-    publishNavigationScreen,
-    cardIndex: nextTopicStateIndex
+    publishNavigationScreen
   });
   const {
     notificationRouteRuntime,
@@ -145,36 +129,39 @@ export function useAppRuntime() {
     notify,
     openAccountSurface
   });
-  const onNavigationReady = useMemo(
-    () => () => {
-      handleNotificationNavigationReady();
-      handleNavigationReady();
-    },
-    [handleNavigationReady, handleNotificationNavigationReady]
-  );
+  const onNavigationReady = useCallback(() => {
+    handleNotificationNavigationReady();
+    handleNavigationReady();
+  }, [handleNavigationReady, handleNotificationNavigationReady]);
 
   const { linuxdo, nodeseek, yaohuo } = accountRuntime.hosts.surfaces;
   const accountSurfaceActive = linuxdo || nodeseek || yaohuo;
+  const catalogReady = hasCommittedSourceSettings && sessionsReady && !accountSurfaceActive;
+  const listScreen = screen === 'feed' || screen === 'search';
+  const firstFeed = screen === 'feed' && !feedContentReady;
   const forumCatalog: CatalogOptions = {
-    ready: hasCommittedSourceSettings && sessionsReady && !accountSurfaceActive,
-    feedContentReady,
+    active: catalogReady && listScreen,
+    deferSecondary: firstFeed,
     enabledFeedSources: visibleContentSources,
-    getCurrentScreen,
     onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
     readGateway,
-    subscribeNavigation,
-    titleEmojiAllowed: appActive && canReadTitleEmoji(visibleContentSources, accountSessionViewModels.linuxdo)
+    titleEmojiActive:
+      catalogReady &&
+      appActive &&
+      !firstFeed &&
+      (listScreen || screen === 'user') &&
+      canReadTitleEmoji(visibleContentSources, accountSessionViewModels.linuxdo)
   };
   const { appUpdateBusy, appUpdateInfo } = updateRuntime;
-  const { metadata: diagnosticMetadata } = useAppDiagnosticsRuntime({
+  const diagnosticMetadata = useAppDiagnosticsRuntime({
     accountSessionViewModels,
     appUpdateBusy,
-    dimensions: { height, width },
-    fontScale,
-    getCurrentScreen,
+    height: lifecycle.height,
+    width,
+    fontScale: settings.fontScale,
+    screen,
     proxyEnabled: networkProxyState.enabled,
     statusBusy,
-    subscribeNavigation,
     themeDark: theme.dark
   });
 
@@ -221,8 +208,7 @@ export function useAppRuntime() {
     reader,
     notifications: notificationRouteRuntime,
     onFeedInitialContentReady,
-    notify,
-    topicStateIndex
+    notify
   });
   const { moreRouteRuntime, storeRouteRuntime } = useMoreRoutes({
     appActive,
@@ -253,7 +239,7 @@ export function useAppRuntime() {
         navigationTheme,
         notificationRouteRuntime,
         onReady: onNavigationReady,
-        onScreenChange: handleNavigationScreenChange,
+        onScreenChange,
         onBottomTabBarLayout: lifecycle.onBottomTabBarLayout,
         searchRouteRuntime,
         styles: appStyles,
@@ -266,11 +252,7 @@ export function useAppRuntime() {
     forumCatalog,
     accountHost: accountRuntime.hosts.element,
     ...(showExitHint ? { exitHintBottom: lifecycle.tabBarHeight ?? 72 } : {}),
-    ...(accountRuntime.hosts.startupRecovery
-      ? {
-          startupRecovery: accountRuntime.hosts.startupRecovery
-        }
-      : {}),
+    startupRecovery: accountRuntime.hosts.startupRecovery,
     onUserInteraction: lifecycle.onUserInteraction,
     appStyles,
     mediaTransportIdentity: networkRuntime.applyStatus,

@@ -1,15 +1,13 @@
-import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { storePurchaseBlock, type StoreProduct } from '@/domain/store/catalog';
 import { isStoreQuantity, sameStoreOrderIntent } from '@/domain/store/commerce';
 import { StoreError, formatStorePrice } from '@/domain/store/store';
 import type { StoreSubmission } from '@/sources/storeGateway';
 import { AppDialog } from '@/ui/controls/appDialog';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { StoreContextValue } from './StoreContext';
 import { confirmProductSummary } from './productStock';
 import { orderError, useOrderVisit } from './useOrderVisit';
-import { maximum, offerChange, terms, type Offer, type Selection } from './offer';
+import { maximum, confirmOffer, terms, type Offer, type Selection } from './offer';
 
 type Pending = Exclude<StoreSubmission, { state: 'created' }>;
 type Checkout = { selection: Selection; message?: string } & (
@@ -47,9 +45,8 @@ export function checkoutAvailability(
 }
 
 function retrySummary(offer: Offer) {
-  const { product: p, selection, quote } = offer;
-  const intent = terms(offer);
-  const coupon = quote.coupons.find((c) => c.claimId === intent.couponClaimId);
+  const { product: p, selection } = offer;
+  const { intent, coupon } = terms(offer);
   const summary = [
     p.name,
     p.sellerUsername && '@' + p.sellerUsername,
@@ -67,13 +64,14 @@ function retrySummary(offer: Offer) {
 
 export function useCheckout(productId: string) {
   const client = useQueryClient();
-  const { state, store, live, ready, begin, invalidateOrder } = useOrderVisit<Checkout>(initial, ({ selection }) => ({
-    phase: 'paused',
-    selection
-  }));
-  const { gateway, active } = store;
+  const { state, store, live, edit, begin, invalidateOrder } = useOrderVisit<Checkout>(
+    initial,
+    ({ selection }) => ({ phase: 'paused', selection }),
+    () => run('open')
+  );
+  const { gateway } = store;
 
-  async function run(command: Command) {
+  async function run(command: Command): Promise<void> {
     let selection = state.selection;
     let busy: Checkout;
     const pending = state.phase === 'pending' ? state.pending : undefined;
@@ -154,7 +152,7 @@ export function useCheckout(productId: string) {
         const matches =
           previous &&
           !checkoutAvailability(previous, live.current).block &&
-          sameStoreOrderIntent(pending.intent, terms(previous));
+          sameStoreOrderIntent(pending.intent, terms(previous).intent);
         if (!matches) {
           const yes = previous
             ? await AppDialog.ask(
@@ -187,16 +185,16 @@ export function useCheckout(productId: string) {
       else return;
 
       const fresh = await price();
-      const change = offerChange(offer, fresh);
       const { block } = checkoutAvailability(fresh, live.current);
-      if (change || block) {
-        const message = block ?? change + '，请核对后重新确认。';
+      const confirmed = block ?? confirmOffer(offer, fresh);
+      if (typeof confirmed === 'string') {
+        const message = block ?? confirmed + '，请核对后重新确认。';
         return pending ? pendingView(pending, message) : set({ ...fresh, phase: 'editing', message });
       }
       try {
         if (!pending) set({ ...fresh, phase: 'submitting' });
         const result =
-          pending?.state === 'missing' ? await pending.retry(signal) : await gateway.submitOrder(terms(fresh), signal);
+          pending?.state === 'missing' ? await pending.retry(signal) : await gateway.submitOrder(confirmed, signal);
         opened(result);
       } catch (error) {
         if (!current(error) || (error instanceof StoreError && error.code === 'ORDER_CHANGED')) throw error;
@@ -212,24 +210,13 @@ export function useCheckout(productId: string) {
     }
   }
 
-  const start = useLatestCallback(() => {
-    void run('open');
-  });
-  useEffect(() => {
-    if (active && state.phase === 'paused') start();
-  }, [active, state, start]);
-  const intent = 'quote' in state ? terms(state) : undefined;
   return {
     state,
-    terms:
-      intent && 'quote' in state
-        ? { intent, coupon: state.quote.coupons.find((item) => item.claimId === intent.couponClaimId) }
-        : undefined,
+    terms: 'quote' in state ? terms(state) : undefined,
     reload: () => void run('open'),
     setQuantity: (quantity: number) => void run(quantity),
     selectCoupon: (coupon: string | null) => {
-      if (state.phase === 'editing' && ready())
-        begin({ ...state, selection: { ...state.selection, coupon }, message: undefined });
+      if (state.phase === 'editing') edit({ ...state, selection: { ...state.selection, coupon }, message: undefined });
     },
     submit: () => void run('submit'),
     lookup: () => void run('recovering'),

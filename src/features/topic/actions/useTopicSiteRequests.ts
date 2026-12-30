@@ -9,7 +9,7 @@ import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/
 import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 import { materializePendingNodeSeekPolls, PendingNodeSeekPollError } from '@/sources/pendingNodeSeekPolls';
 import { extractYaohuoSid, readLinuxDoReplyEditTarget, readLinuxDoReplyTarget } from '@/sources/replyContent';
-import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
+import { replyAccepted, type ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { discourseReplyChangeReceipt } from '@/sources/replyReceipt';
 import { forumSessionFailure } from '@/sources/sessionFailure';
 import {
@@ -31,7 +31,7 @@ import {
   canceledRequest,
   HandledMutationError,
   isLoginRequiredError,
-  observeWriteDelivery,
+  writeFetcher,
   type TopicWriteDelivery,
   mutationFailure,
   TopicWriteFailure,
@@ -43,32 +43,31 @@ import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRunti
 type SiteWriteArgs = [trace: DiagnosticTrace, ticket: WritableSessionTicket];
 type BeforeSend = { beforeSend: () => void };
 type InteractionDelivery = { dispatchState: RequestDispatchState };
+type WithReceipt = { delivery: TopicWriteDelivery };
 type NodeSeekCall =
-  | [NodeSeekTopicAction<'reply' | 'edit-reply'>, ...SiteWriteArgs, BeforeSend & { replyDelivery: TopicWriteDelivery }]
+  | [NodeSeekTopicAction<'reply' | 'edit-reply'>, ...SiteWriteArgs, BeforeSend & WithReceipt]
   | [NodeSeekTopicAction<'prepare-stardust'>, ...SiteWriteArgs, BeforeSend]
   | [NodeSeekTopicAction<'create-poll' | 'send-stardust'>, ...SiteWriteArgs, BeforeSend & InteractionDelivery]
   | [NodeSeekTopicAction<'interaction'>, ...SiteWriteArgs, Partial<BeforeSend> & InteractionDelivery];
 
-type YaohuoReplyDelivery = BeforeSend & { delivery: TopicWriteDelivery };
-type YaohuoInteractionDelivery = { delivery: TopicWriteDelivery };
+type YaohuoCall =
+  | [YaohuoTopicAction<'delete-reply'>, ...SiteWriteArgs, BeforeSend & WithReceipt]
+  | [YaohuoTopicAction<'favorite' | 'vote'>, ...SiteWriteArgs, WithReceipt];
 
-type LinuxDoRequestOptions = {
-  delivery?: TopicWriteDelivery;
-  beforeSend?: () => void;
-  dispatchState?: RequestDispatchState;
-  replyDelivery?: TopicWriteDelivery;
-  replyTopic?: Topic;
-  editedReply?: ReplyEditTarget;
-  signal?: AbortSignal;
-  onUploadProgress?: (event: UploadProgressEvent) => void;
-};
-
-type ReplyWriteOptions = Required<Pick<LinuxDoRequestOptions, 'replyTopic' | 'replyDelivery' | 'beforeSend'>>;
-type UploadOptions = Required<
-  Pick<LinuxDoRequestOptions, 'replyTopic' | 'beforeSend' | 'dispatchState' | 'signal' | 'onUploadProgress'>
-> &
-  Pick<LinuxDoRequestOptions, 'editedReply'>;
-type LinuxDoReply = Extract<DiscourseAction, { type: 'reply' }>;
+type ReplyWriteOptions = BeforeSend & WithReceipt & { replyTopic: Topic };
+type UploadOptions = BeforeSend &
+  InteractionDelivery & {
+    replyTopic: Topic;
+    editedReply?: ReplyEditTarget;
+    signal: AbortSignal;
+    onUploadProgress: (event: UploadProgressEvent) => void;
+  };
+type LinuxDoAction<K extends DiscourseAction['type']> = Extract<DiscourseAction, { type: K }>;
+type LinuxDoCall =
+  | [LinuxDoAction<'edit-post'>, ...SiteWriteArgs, ReplyWriteOptions & { editedReply: ReplyEditTarget }]
+  | [LinuxDoAction<'delete-post'>, ...SiteWriteArgs, ReplyWriteOptions]
+  | [LinuxDoAction<'upload'>, ...SiteWriteArgs, UploadOptions]
+  | [LinuxDoAction<'get-post'>, ...SiteWriteArgs];
 
 export function useTopicSiteRequests(
   {
@@ -91,7 +90,7 @@ export function useTopicSiteRequests(
     async (...[request, trace, ticket, options]: NodeSeekCall) => {
       const beforeSend = 'beforeSend' in options ? options.beforeSend : undefined;
       const dispatchState = 'dispatchState' in options ? options.dispatchState : undefined;
-      const replyDelivery = 'replyDelivery' in options ? options.replyDelivery : undefined;
+      const delivery = 'delivery' in options ? options.delivery : undefined;
       assertWritableTicket(ticket);
       markDiagnosticStage(trace, 'credential', {
         source: 'nodeseek',
@@ -101,13 +100,13 @@ export function useTopicSiteRequests(
       });
       try {
         const result = await request.send({
-          fetcher: withRequestBeforeSend(
-            observeWriteDelivery(withDiagnosticFetcher(trace, reject401Fetcher), replyDelivery),
+          fetcher: writeFetcher(
+            withDiagnosticFetcher(trace, reject401Fetcher),
             () => {
               assertWritableTicket(ticket);
               beforeSend?.();
             },
-            replyDelivery?.dispatchState ?? dispatchState
+            delivery ?? dispatchState
           ),
           userAgent: getNodeSeekUserAgent()
         });
@@ -174,33 +173,19 @@ export function useTopicSiteRequests(
     type Result = Extract<Awaited<ReturnType<YaohuoTopicAction['send']>>, { status: 'confirmed' }>;
     function run(
       request: YaohuoTopicAction<'reply'>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      operation: YaohuoReplyDelivery
+      ...args: [...SiteWriteArgs, BeforeSend & WithReceipt]
     ): Promise<NonNullable<Result['replyReceipt']>>;
-    function run(
-      request: YaohuoTopicAction<'delete-reply'>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      operation: YaohuoReplyDelivery
-    ): Promise<Result>;
-    function run(
-      request: YaohuoTopicAction<'favorite' | 'vote'>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      operation: YaohuoInteractionDelivery
-    ): Promise<Result>;
+    function run(...args: YaohuoCall): Promise<Result>;
     async function run(
       request: YaohuoTopicAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
-      operation: YaohuoReplyDelivery | YaohuoInteractionDelivery
+      operation: WithReceipt & Partial<BeforeSend>
     ) {
       assertWritableTicket(ticket);
       const writingReply = request.kind === 'reply';
-      const replyOperation = 'beforeSend' in operation ? operation : undefined;
       try {
-        if (replyOperation) {
+        if (operation.beforeSend) {
           const cookieRead = await readManagedCookieHeader(request.cookieUrl);
           assertWritableTicket(ticket);
           if (cookieRead.status !== 'ok')
@@ -216,16 +201,12 @@ export function useTopicSiteRequests(
         const assertBeforeSend = () => {
           assertWritableTicket(ticket);
           if (writingReply) assertReplyNotEnded();
-          replyOperation?.beforeSend();
+          operation.beforeSend?.();
         };
         const result = await request.send({
           trace,
           fetcher: withRequestBeforeSend(actionFetcher, assertBeforeSend),
-          submit: withRequestBeforeSend(
-            observeWriteDelivery(actionFetcher, operation.delivery),
-            assertBeforeSend,
-            operation.delivery.dispatchState
-          )
+          submit: writeFetcher(actionFetcher, assertBeforeSend, operation.delivery)
         });
         if (result.status === 'unknown') {
           assertWritableTicket(ticket);
@@ -247,72 +228,41 @@ export function useTopicSiteRequests(
   }, [assertReplyNotEnded, assertWritableTicket, reject401Fetcher]);
   const runLinuxDoRequest = useMemo(() => {
     function request(
-      action: LinuxDoReply,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      options: ReplyWriteOptions
+      action: LinuxDoAction<'reply'>,
+      ...args: [...SiteWriteArgs, ReplyWriteOptions]
     ): Promise<ReplyWriteReceipt>;
     function request<Action extends LinuxDoInteraction>(
       action: Action,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      options: { delivery: TopicWriteDelivery } & Partial<BeforeSend>
+      ...args: [...SiteWriteArgs, WithReceipt & Partial<BeforeSend>]
     ): Promise<Extract<LinuxDoInteractionReceipt, { type: Action['type'] }>>;
-    function request(
-      action: Extract<DiscourseAction, { type: 'edit-post' }>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      options: ReplyWriteOptions & { editedReply: ReplyEditTarget }
-    ): ReturnType<typeof runDiscourseTopicAction>;
-    function request(
-      action: Extract<DiscourseAction, { type: 'delete-post' }>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      options: ReplyWriteOptions
-    ): ReturnType<typeof runDiscourseTopicAction>;
-    function request(
-      action: Extract<DiscourseAction, { type: 'upload' }>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket,
-      options: UploadOptions
-    ): ReturnType<typeof runDiscourseTopicAction>;
-    function request(
-      action: Extract<DiscourseAction, { type: 'get-post' }>,
-      trace: DiagnosticTrace,
-      ticket: WritableSessionTicket
-    ): ReturnType<typeof runDiscourseTopicAction>;
+    function request(...args: LinuxDoCall): ReturnType<typeof runDiscourseTopicAction>;
     async function request(
       action: DiscourseAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
       {
-        delivery: interactionDelivery,
+        delivery,
         beforeSend,
         dispatchState,
-        replyDelivery,
         replyTopic,
         editedReply,
         signal,
         onUploadProgress
-      }: LinuxDoRequestOptions = {}
+      }: Partial<ReplyWriteOptions & UploadOptions> = {}
     ) {
       assertWritableTicket(ticket);
       beforeSend?.();
-      const delivery = replyDelivery ?? interactionDelivery;
+      const change = action.type === 'edit-post' || action.type === 'delete-post';
+      const writingReply = change || action.type === 'reply';
       try {
         assertWritableTicket(ticket);
         const assertBeforeSend = () => {
           assertWritableTicket(ticket);
           beforeSend?.();
         };
-        const change = action.type === 'edit-post' || action.type === 'delete-post';
         const actionFetcher = withDiagnosticFetcher(trace, reject401Fetcher);
         const read = withRequestBeforeSend(actionFetcher, assertBeforeSend);
-        const write = withRequestBeforeSend(
-          observeWriteDelivery(actionFetcher, delivery),
-          assertBeforeSend,
-          dispatchState ?? delivery?.dispatchState
-        );
+        const write = writeFetcher(actionFetcher, assertBeforeSend, delivery ?? dispatchState);
         const transport: Parameters<typeof runDiscourseTopicAction>[1] = {
           fetcher: (input, init) => (init?.method && init.method !== 'GET' ? write : read)(input, init),
           signal,
@@ -327,7 +277,7 @@ export function useTopicSiteRequests(
           });
           assertWritableTicket(ticket, serverConfirmed);
         };
-        if (change || action.type === 'reply' || action.type === 'upload') {
+        if (writingReply || action.type === 'upload') {
           if (
             !replyTopic ||
             replyTopic.source !== 'linuxdo' ||
@@ -358,7 +308,7 @@ export function useTopicSiteRequests(
                       }
                     }
               );
-              finishTransport(receipt.kind === 'confirmed' || receipt.kind === 'enqueued');
+              finishTransport(replyAccepted(receipt));
               return receipt;
             }
             const options = {
@@ -415,7 +365,7 @@ export function useTopicSiteRequests(
         }
         // The upload may now belong to the same draft in a new foreground visit.
         if (action.type === 'upload') throw error;
-        if (!replyDelivery && !uncertain) notify(failure.message);
+        if (!writingReply && !uncertain) notify(failure.message);
         throw failure;
       }
     }

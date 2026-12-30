@@ -7,7 +7,7 @@ import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 
 export type WriteOwner = Readonly<WritableSessionTicket>;
 export type ReplyAttempt = { phase: 'sending' | 'uncertain' };
-type PollAttempt = { phase: 'sending' | 'awaiting-read'; token: symbol };
+type PollAttempt = { phase: 'sending' | 'awaiting-read' };
 type PolicyReceipt = Pick<DiscoursePostPolicy, 'postId' | 'version' | 'accepted'>;
 export type PolicyRecord =
   | { phase: 'sending' | 'awaiting-readback' | 'unconfirmed'; receipt: PolicyReceipt; operation: symbol }
@@ -74,22 +74,34 @@ function createInteractionChecks() {
   };
 }
 
-function createSession(owner: WriteOwner, interactions: ReturnType<typeof createInteractionChecks>) {
+function createSession(source: WriteOwner['source'], interactions: ReturnType<typeof createInteractionChecks>) {
   const changes = createListenerSet();
+  function updatePoll(key: string, attempt?: PollAttempt) {
+    const next = new Map(session.polls);
+    if (attempt) next.set(key, attempt);
+    else next.delete(key);
+    session.polls = next;
+    changes.notify();
+  }
   const policies: PolicyState = {};
   const session = {
-    owner,
+    source,
     active: true,
     replies: new Map<string, ReplyAttempt>(),
     replyChanges: new Map<string, ReplyAttempt>(),
     polls: new Map<string, PollAttempt>() as ReadonlyMap<string, PollAttempt>,
-    updatePoll(key: string, attempt: PollAttempt | null) {
-      if (!session.active) return;
-      const next = new Map(session.polls);
-      if (attempt) next.set(key, attempt);
-      else next.delete(key);
-      session.polls = next;
-      changes.notify();
+    beginPoll(key: string, verify: boolean) {
+      const prior = session.polls.get(key);
+      if (!session.active || prior?.phase === 'sending' || verify !== !!prior) return;
+      const active: PollAttempt = { phase: 'sending' };
+      updatePoll(key, active);
+      const current = () => session.active && session.polls.get(key) === active;
+      return {
+        current,
+        finish(needsRead: boolean) {
+          if (current()) updatePoll(key, needsRead ? { phase: 'awaiting-read' } : undefined);
+        }
+      };
     },
     uploads: new Map<string, readonly symbol[]>(),
     interactions,
@@ -120,18 +132,34 @@ type ApplicationWrites = {
 };
 const applications = new WeakMap<QueryClient, ApplicationWrites>();
 
-export function forumWrites(client: QueryClient, { source, identityKey, sessionEpoch }: WriteOwner) {
+function writeKey({ source, identityKey, sessionEpoch }: WriteOwner) {
+  return JSON.stringify([source, identityKey, sessionEpoch]);
+}
+
+// Disabling a source withdraws permission to send. Already dispatched writes still need their receipts.
+export function retainForumWriteReceipts(client: QueryClient, previous: WriteOwner, nextEpoch: number) {
+  const sessions = applications.get(client)?.sessions;
+  if (!sessions) return;
+  const key = writeKey(previous);
+  const receipts = sessions.get(key);
+  if (!receipts) return;
+  sessions.delete(key);
+  sessions.set(writeKey({ ...previous, sessionEpoch: nextEpoch }), receipts);
+}
+
+export function forumWrites(client: QueryClient, owner: WriteOwner) {
+  const { source, identityKey } = owner;
   let app = applications.get(client);
   if (!app) {
     app = { sessions: new Map(), nodeSeekChecks: new Map() };
     applications.set(client, app);
   }
-  const key = JSON.stringify([source, identityKey, sessionEpoch]);
+  const key = writeKey(owner);
   let session = app.sessions.get(key);
   if (!session) {
     // NodeSeek reactions and collections must still be checked after the same user logs back in.
     const checks = source === 'nodeseek' ? app.nodeSeekChecks.get(identityKey) : undefined;
-    session = createSession({ source, identityKey, sessionEpoch }, checks ?? createInteractionChecks());
+    session = createSession(source, checks ?? createInteractionChecks());
     if (source === 'nodeseek') app.nodeSeekChecks.set(identityKey, session.interactions);
     app.sessions.set(key, session);
   }
@@ -143,7 +171,7 @@ export function endForumWrites(client: QueryClient, source?: Source) {
   if (!app) return;
   if (!source) applications.delete(client);
   for (const [key, session] of [...app.sessions]) {
-    if (source && session.owner.source !== source) continue;
+    if (source && session.source !== source) continue;
     app.sessions.delete(key);
     session.end();
   }

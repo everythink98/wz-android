@@ -1542,7 +1542,7 @@ describe('Android local sources', () => {
     expectLinuxDoSearchRequests(fetcher, 'fallback keyword', [1]);
   });
 
-  it('maps Discourse first-post authors and paginates results', async () => {
+  it('maps all Discourse first-post authors in one origin page', async () => {
     const fetcher = routeFetcher([
       csrfRoute(),
       searchRoute({
@@ -1560,20 +1560,18 @@ describe('Android local sources', () => {
       })
     ]);
 
-    const first = await searchLinuxDo('keyword', fetcher, { limit: 1 });
-    const second = await searchLinuxDo('keyword', fetcher, { page: first.nextPage ?? 2, limit: 1 });
-
-    expect(first.items).toEqual([
-      expect.objectContaining({
-        id: '501',
-        author: 'author-501',
-        authorAvatar: 'https://linux.do/user_avatar/linux.do/author-501/96/1.png'
-      })
-    ]);
-    expect(first.hasMore).toBe(true);
-    expect(first.nextPage).toBe(2);
-    expect(second.items.map((item) => item.id)).toEqual(['502']);
-    expectLinuxDoSearchRequests(fetcher, 'keyword', [1, 1]);
+    const result = await searchLinuxDo('keyword', fetcher);
+    expect(result.items).toEqual(
+      [501, 502, 503].map((id) =>
+        expect.objectContaining({
+          id: String(id),
+          author: `author-${id}`,
+          authorAvatar: `https://linux.do/user_avatar/linux.do/author-${id}/96/1.png`
+        })
+      )
+    );
+    expect(result).toMatchObject({ hasMore: false, nextPage: null });
+    expectLinuxDoSearchRequests(fetcher, 'keyword', [1]);
   });
 
   it('does not treat Cloudflare marker text inside Discourse JSON as a challenge', async () => {
@@ -1920,7 +1918,6 @@ describe('Android local sources', () => {
     const result = await semanticSearch('nothing', fetcher);
 
     expect(result.items).toEqual([]);
-    expect(result.errors).toEqual({});
     expect(result.hasMore).toBe(false);
   });
 

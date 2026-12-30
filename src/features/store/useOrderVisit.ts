@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { StoreError } from '@/domain/store/store';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -14,16 +14,16 @@ export function orderError(error: unknown) {
 function orderVisit<S>(initial: S) {
   let value = initial;
   let controller = new AbortController();
-  let notify = () => {};
+  let notify: (() => void) | undefined;
   function set(next: S) {
     value = next;
-    notify();
+    notify?.();
   }
   return {
     subscribe(listener: () => void) {
       notify = listener;
       return () => {
-        notify = () => {};
+        notify = undefined;
       };
     },
     read: () => value,
@@ -38,7 +38,11 @@ function orderVisit<S>(initial: S) {
   };
 }
 
-export function useOrderVisit<S>(initial: S, suspend: (current: S) => S | undefined) {
+export function useOrderVisit<S extends { phase: string }>(
+  initial: S,
+  suspend: (current: S) => S | undefined,
+  open: () => Promise<void>
+) {
   const store = useStore();
   const live = useCommittedRef(store);
   const client = useQueryClient();
@@ -64,13 +68,27 @@ export function useOrderVisit<S>(initial: S, suspend: (current: S) => S | undefi
     else if (!store.active) pause();
   }, [store.owned, store.active, pause, initial, visit]);
 
+  // 挂载的收银台未回到初始阶段，恢复前台时不抢先查单。
+  const resume = useLatestCallback(open);
+  const readable = store.active && !!store.status?.features.orderRead;
+  useEffect(() => {
+    if (readable && state.phase === initial.phase) void resume();
+  }, [readable, state, initial, resume]);
+
+  function activeSignal() {
+    const signal = visit.signal();
+    if (state === visit.read() && !signal.aborted && live.current.active) return signal;
+  }
   function ready() {
-    if (state === visit.read() && !visit.signal().aborted && live.current.active && live.current.isCurrent())
-      return visit.signal();
+    const signal = activeSignal();
+    if (signal && live.current.isCurrent()) return signal;
+  }
+  function edit(next: S) {
+    if (ready()) visit.set(next);
   }
   function begin(next: S) {
-    if (state !== visit.read() || visit.signal().aborted || !live.current.active) return;
-    const signal = visit.signal();
+    const signal = activeSignal();
+    if (!signal) return;
     visit.set(next);
     return {
       signal,
@@ -89,5 +107,5 @@ export function useOrderVisit<S>(initial: S, suspend: (current: S) => S | undefi
     for (const key of keys)
       void client.invalidateQueries({ queryKey: [...store.queryKey, ...key], refetchType: 'none' });
   }
-  return { store, live, state, ready, begin, invalidateOrder };
+  return { store, live, state, ready, edit, begin, invalidateOrder };
 }

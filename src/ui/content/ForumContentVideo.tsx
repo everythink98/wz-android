@@ -12,11 +12,10 @@ import {
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useEvent } from 'expo';
 import { VideoView, createVideoPlayer, type VideoPlayer } from 'expo-video';
-import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
-import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import {
-  forumMediaPlayerSourceFromUrl,
-  imageRequestHeadersForUrl,
+  type ForumContentMediaSource,
+  forumMediaPlayerSource,
+  playerRequestHeaders,
   mediaReferrerIdentity
 } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
@@ -53,14 +52,6 @@ function videoAspectRatio(size: { height?: number; width?: number } | null | und
     : DEFAULT_VIDEO_ASPECT_RATIO;
 }
 
-export type ForumContentMediaSource = {
-  contentType?: 'hls';
-  mediaContext: ForumMediaRequestContext;
-  nodeSeekMediaUserAgent?: string;
-  referrerPolicy?: MediaReferrerPolicy;
-  src: string;
-};
-
 export type ForumContentMediaProps = ForumContentMediaSource & {
   boundarySpacing?: StyleProp<ViewStyle>;
   theme: ReaderTheme;
@@ -71,7 +62,7 @@ type ForumContentVideoProps = ForumContentMediaProps & {
   poster?: ReactNode;
 };
 
-type ForumMediaPlayerSource = Awaited<ReturnType<typeof forumMediaPlayerSourceFromUrl>>;
+type ForumMediaPlayerSource = Awaited<ReturnType<typeof forumMediaPlayerSource>>;
 
 type VideoRuntimeLeaseSnapshot =
   | { owner: VideoRuntimeLease; status: 'acquiring' | 'failed' }
@@ -117,12 +108,7 @@ class VideoRuntimeLease {
     private publish: Dispatch<SetStateAction<VideoRuntimeLeaseSnapshot | null>>,
     private retryGeneration: (generation: number) => void
   ) {
-    const { mediaContext, src, contentType, nodeSeekMediaUserAgent, referrerPolicy } = profile;
-    const headers = imageRequestHeadersForUrl(src, {
-      mediaContext,
-      nodeSeekUserAgent: nodeSeekMediaUserAgent,
-      referrerPolicy
-    });
+    const { mediaContext, src, contentType } = profile;
     this.id = JSON.stringify([
       mediaContext.sessionIdentity,
       mediaContext.contentSource,
@@ -130,7 +116,7 @@ class VideoRuntimeLease {
       admission.rowKey,
       src,
       contentType ?? 'auto',
-      mediaReferrerIdentity(headers)
+      mediaReferrerIdentity(playerRequestHeaders(profile))
     ]);
     this.diagnostic = playerLoadDiagnosticAttempt(src, 'video', generation);
   }
@@ -170,14 +156,7 @@ class VideoRuntimeLease {
         return;
       }
       this.state = { phase: 'resolving' };
-      const source = await forumMediaPlayerSourceFromUrl(this.profile.src, {
-        kind: 'video',
-        contentType: this.profile.contentType,
-        mediaContext: this.profile.mediaContext,
-        nodeSeekUserAgent: this.profile.nodeSeekMediaUserAgent,
-        referrerPolicy: this.profile.referrerPolicy,
-        runtimeGeneration: this.generation
-      });
+      const source = await forumMediaPlayerSource(this.profile, 'video', this.generation);
       if (this.isRetired()) return;
       this.diagnostic.stage('player-replace');
       const player = createVideoPlayer(null);

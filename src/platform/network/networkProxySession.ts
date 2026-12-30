@@ -37,7 +37,8 @@ import {
 
 type Confirmation = { settings: NetworkProxyState; mode: NetworkMode };
 type Connection =
-  | { kind: 'loading' | 'applying'; settled: Promise<unknown>; confirmed?: Confirmation }
+  | { kind: 'loading'; confirmed?: Confirmation }
+  | { kind: 'applying'; settled: Promise<unknown>; confirmed?: Confirmation }
   | { kind: 'disabled' | 'applied'; reads: AbortController }
   | { kind: 'failed'; cause: 'storage' | 'damaged' | 'unapplied' | 'apply'; error: string; confirmed?: Confirmation };
 
@@ -245,7 +246,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
   const saves = createKeyedSerialRunner<null>();
   let owner = createProxyOwner();
   let bootstrapRead: Promise<NetworkProxyState> | undefined;
-  let snapshot = snapshotOf(createEmptyNetworkProxyState(), { kind: 'loading', settled: owner.loaded });
+  let snapshot = snapshotOf(createEmptyNetworkProxyState(), { kind: 'loading' });
 
   function currentOwner() {
     owner.assertActive();
@@ -393,7 +394,6 @@ export function createNetworkProxySession(notify: (message: string) => void) {
       owner = createProxyOwner();
       publish(snapshot.view.proxyState, {
         kind: 'loading',
-        settled: owner.loaded,
         confirmed: snapshot.confirmed
       });
     }
@@ -576,44 +576,46 @@ export function createNetworkProxySession(notify: (message: string) => void) {
   }
 
   function pendingConnection(active: ProxyOwner) {
-    if ('settled' in snapshot.connection) return snapshot.connection.settled;
+    if (snapshot.connection.kind === 'applying') return snapshot.connection.settled;
     if ('reads' in snapshot.connection && needsVpnConfirmation(snapshot.view.proxyState))
       return active.networkConfirmation;
   }
 
-  async function ensureNetworkProxyReady() {
+  async function withReadyConnection<T>(send: (assertActive: () => void) => T | Promise<T>): Promise<T> {
     const active = currentOwner();
-    await withAbortableTimeout(
-      async () => {
-        active.assertActive();
-        for (let pending = pendingConnection(active); pending; pending = pendingConnection(active)) {
-          await pending;
-          active.assertActive();
-        }
-        const { message, reason } = snapshot.admission;
-        if (!reason) return;
-        const trace = beginDiagnosticTrace('proxy', 'guard', {
-          isEnabled: snapshot.view.proxyState.enabled,
-          hasProxy: Boolean(snapshot.view.activeProfile),
-          state: snapshot.connection.kind
-        });
-        finishDiagnosticTrace(trace, 'blocked', { reason });
-        throw Object.assign(new Error(message), { reason });
-      },
-      { signal: active.signal, canceledError: () => new Error(NETWORK_PROXY_RUNTIME_ENDED_MESSAGE) }
-    );
+    // 请求排队后仍可能收到切网通知。等本次启动结束，再按发送时的线路决定是否放行。
+    await active.loaded;
+    active.assertActive();
+    for (let pending = pendingConnection(active); pending; pending = pendingConnection(active)) {
+      await withAbortableTimeout(pending, {
+        signal: active.signal,
+        canceledError: () => new Error(NETWORK_PROXY_RUNTIME_ENDED_MESSAGE)
+      });
+      active.assertActive();
+    }
+    const { message, reason } = snapshot.admission;
+    if (!reason) return send(active.assertActive);
+    const trace = beginDiagnosticTrace('proxy', 'guard', {
+      isEnabled: snapshot.view.proxyState.enabled,
+      hasProxy: Boolean(snapshot.view.activeProfile),
+      state: snapshot.connection.kind
+    });
+    finishDiagnosticTrace(trace, 'blocked', { reason });
+    throw Object.assign(new Error(message), { reason });
+  }
+
+  function ensureNetworkProxyReady() {
+    return withReadyConnection(() => undefined);
   }
 
   const networkReads: NetworkReads = {
     // A queued browser read belongs to the route that admitted it.
     async signal() {
-      const active = currentOwner();
-      if (!('reads' in snapshot.connection) || pendingConnection(active)) {
-        await ensureNetworkProxyReady();
-        active.assertActive();
-      }
-      if (!('reads' in snapshot.connection)) throw new RequestCanceledError();
-      return snapshot.connection.reads.signal;
+      if ('reads' in snapshot.connection && !pendingConnection(currentOwner())) return snapshot.connection.reads.signal;
+      return withReadyConnection(() => {
+        if (!('reads' in snapshot.connection)) throw new RequestCanceledError();
+        return snapshot.connection.reads.signal;
+      });
     },
     // Under DoH only an actual response can authorize browser fallback.
     allowWebViewFallback: (_url, trigger) => trigger === 'response' || snapshot.mode !== 'doh'
@@ -621,7 +623,7 @@ export function createNetworkProxySession(notify: (message: string) => void) {
 
   return {
     start,
-    captureRequestGuard: () => currentOwner().assertActive,
+    withReadyConnection,
     getSnapshot: () => snapshot.view,
     subscribe: listeners.subscribe,
     actions: {

@@ -17,9 +17,8 @@ import {
   type TimeUpdateEventPayload,
   type VideoPlayer
 } from 'expo-video';
-import type { ForumContentMediaSource } from '@/ui/content/ForumContentVideo';
 import type { ForumContentMediaAdmission } from '@/ui/content/mediaAdmission';
-import { forumMediaPlayerSourceFromUrl } from '@/platform/media/imageRequestSource';
+import { type ForumContentMediaSource, forumMediaPlayerSource } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
   type MediaPlaybackSession,
@@ -204,12 +203,16 @@ class TopicAudioSession {
     };
   }
 
-  private select(card?: AudioCard, retry = false) {
+  private releaseSelection() {
     const previous = this.selection;
     // Revoke the old attempt before publishing a new one, even for A → B → A in one commit.
     this.selection = undefined;
     previous?.release?.();
-    const pending = previous && this.playback.takePendingPlay(previous);
+    return previous && { id: previous.card.id, pending: this.playback.takePendingPlay(previous) };
+  }
+
+  private select(card?: AudioCard, retry = false) {
+    const previous = this.releaseSelection();
     const run = this.currentRun;
     if (run && this.prepared && (!card || card.id === run.id)) {
       run.admission = null;
@@ -217,7 +220,7 @@ class TopicAudioSession {
       this.rememberActivePosition();
       this.retireSource();
     }
-    if (pending) this.updateSnapshot(previous.card.id, { playWhenReady: false });
+    if (previous?.pending) this.updateSnapshot(previous.id, { playWhenReady: false });
     if (card) {
       this.suspendedTrack = undefined;
       const selection: AudioSelection = {
@@ -232,10 +235,10 @@ class TopicAudioSession {
         }
       };
       this.selection = selection;
-      if (pending && previous.card.id === card.id) this.play(card);
+      if (previous?.pending && previous.id === card.id) this.play(card);
     }
-    if (previous) this.notify(previous.card.id);
-    if (card && card.id !== previous?.card.id) this.notify(card.id);
+    if (previous) this.notify(previous.id);
+    if (card && card.id !== previous?.id) this.notify(card.id);
   }
 
   attach(selection: AudioSelection, descriptor: ForumContentMediaSource, admission: ForumContentMediaAdmission) {
@@ -318,9 +321,7 @@ class TopicAudioSession {
     const run = this.currentRun;
     const handle = this.playbackHandle;
     this.sourceState = { phase: 'disposed' };
-    this.selection?.release?.();
-    if (this.selection) this.playback.takePendingPlay(this.selection);
-    this.selection = undefined;
+    this.releaseSelection();
     if (run) {
       this.finishPreparation(run);
       run.diagnostic.canceled();
@@ -403,14 +404,7 @@ class TopicAudioSession {
       previousGeneration = null;
     }
     try {
-      const source = await forumMediaPlayerSourceFromUrl(run.descriptor.src, {
-        kind: 'audio',
-        contentType: run.descriptor.contentType,
-        mediaContext: run.descriptor.mediaContext,
-        nodeSeekUserAgent: run.descriptor.nodeSeekMediaUserAgent,
-        referrerPolicy: run.descriptor.referrerPolicy,
-        runtimeGeneration: targetGeneration
-      });
+      const source = await forumMediaPlayerSource(run.descriptor, 'audio', targetGeneration);
       if (!this.owns(run)) return;
       run.diagnostic.stage('player-replace');
       const player = this.ensurePlayer();

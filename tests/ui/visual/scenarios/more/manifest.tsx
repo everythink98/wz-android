@@ -9,7 +9,7 @@ import { MoreUtilityPanels } from '@/features/more/components/MoreUtilityPanels'
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
 import { createMoreScreenStyles } from '@/features/more/styles';
 import { type NetworkProxyProfile, type NetworkProxyState } from '@/platform/network/networkProxy';
-import { formatAppUpdateDownloadProgress, type AppUpdateInfo } from '@/platform/update/appUpdate';
+import { appUpdateProgress, type AppUpdateInfo } from '@/platform/update/appUpdate';
 import { createAppUpdateProgress } from '@/platform/update/appUpdateOperation';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createVisualMoreUtilityCapabilities, noop, noopAsync, noStyles } from '../../scenarioFixtures';
@@ -148,9 +148,7 @@ function UpdateProgressScenario({
               : { kind: 'partial', update: updateInfo, totalBytes: unknownTotal ? null : 80_000_000, downloadedBytes },
           info: updateInfo,
           message: '',
-          progress: createAppUpdateProgress(
-            formatAppUpdateDownloadProgress(updateInfo.version, downloadedBytes, unknownTotal ? -1 : 80_000_000)
-          ),
+          progress: createAppUpdateProgress(appUpdateProgress(downloadedBytes, unknownTotal ? -1 : 80_000_000)),
           ...updateActions
         }}
       />

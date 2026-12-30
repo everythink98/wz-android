@@ -85,7 +85,7 @@ export function useNodeSeekRecoveryIntent() {
         }
         if (next === 'resume' && read) {
           attempt.resume = new AbortController();
-          const result = await resumeVerifiedRead({ site: 'nodeseek', read }, attempt.resume.signal);
+          const result = await resumeVerifiedRead(read, attempt.resume.signal);
           if (!current()) return false;
           if (!sameAccount() || result === 'stale') {
             close('cancel');

@@ -64,7 +64,7 @@ describe('topic reading entry', () => {
         detail: firstDetail,
         replies: firstDetail.replies,
         choose: () => ({ location: { kind: 'reply', target: { floor: 20 } }, waitFor: 'window' }),
-        async load(_, __, recovery) {
+        async load(_, recovery) {
           attempts.push(recovery);
           return 'verification-required';
         }
@@ -80,9 +80,9 @@ describe('topic reading entry', () => {
     await hook.rerender(undefined);
     expect(attempts).toHaveLength(2);
     await act(() => attempts[0].settle('completed'));
-    expect(hook.result.current.resolvingTarget).toBe(true);
+    expect(hook.result.current.entry.canResolveTarget).toBe(false);
     await act(() => attempts[1].settle('completed'));
-    expect(hook.result.current.resolvingTarget).toBe(false);
+    expect(hook.result.current.entry.canResolveTarget).toBe(true);
     await act(() => hook.result.current.entry.onViewportConfirmed());
     expect(hook.result.current.target).toBeUndefined();
   });

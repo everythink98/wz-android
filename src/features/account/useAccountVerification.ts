@@ -58,11 +58,11 @@ export function useAccountVerification(
     try {
       await surface.close();
       if (controller.signal.aborted) return;
-      if (!resume || !request.isCurrent()) return void cancel(op);
+      if (!resume || !surface.isCurrent() || !request.isCurrent()) return void cancel(op);
       op.phase = 'resuming';
-      const result = await continueWebsiteVerification(request, request.target, controller.signal);
+      const result = await continueWebsiteVerification(request, controller.signal);
       if (controller.signal.aborted) return;
-      if (result === 'completed' || result === 'checked' || result === 'manual') {
+      if (result === 'completed') {
         active.current = undefined;
         return;
       }
@@ -72,9 +72,9 @@ export function useAccountVerification(
         notify(request.target === 'connect' ? '等级读取失败，请稍后重试。' : '妖火读取失败，请稍后重试。');
     } catch (error) {
       if (controller.signal.aborted || active.current !== op) return;
-      if (isCancelledError(error) || !request.isCurrent()) return void cancel(op);
+      if (isCancelledError(error) || !surface.isCurrent() || !request.isCurrent()) return void cancel(op);
       if (op.phase === 'closing' && request.onHandoffFailure) {
-        if (surface.isCurrent()) request.onHandoffFailure();
+        request.onHandoffFailure();
         cancel(op);
       } else if (cancel(op))
         notify(op.phase === 'closing' ? '验证会话交接未完成，请稍后重试。' : '验证后核对未完成，请稍后重试。');

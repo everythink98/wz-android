@@ -11,7 +11,7 @@ import {
 import { beginDiagnosticTrace, finishDiagnosticTrace, setDiagnosticWriter } from './diagnostics';
 import {
   normalizeNativeReadNetworkDiagnosticEvents,
-  readNativeReadNetworkDiagnosticLines
+  readNativeReadNetworkDiagnosticEvents
 } from './nativeReadNetworkDiagnostics';
 import {
   beforeDiagnosticDeadline,
@@ -356,6 +356,15 @@ function addDiagnosticSource(timeline: DiagnosticTimeline, content: string, stat
   return sourceCoverage(source, status, damagedLineCount);
 }
 
+function indexNetworkEvents(
+  timeline: DiagnosticTimeline,
+  events: ReturnType<typeof normalizeNativeReadNetworkDiagnosticEvents>,
+  source = new Set<DiagnosticLine>()
+) {
+  for (const event of events) source.add(indexDiagnosticLine(timeline, JSON.stringify(event), event));
+  return source;
+}
+
 function addNativeSource(timeline: DiagnosticTimeline, content: string, status: string) {
   const source = new Set<DiagnosticLine>();
   const network: unknown[] = [];
@@ -371,7 +380,7 @@ function addNativeSource(timeline: DiagnosticTimeline, content: string, status: 
     }
   }
   const normalized = normalizeNativeReadNetworkDiagnosticEvents(network);
-  for (const event of normalized) source.add(indexDiagnosticLine(timeline, JSON.stringify(event), event));
+  indexNetworkEvents(timeline, normalized, source);
   // Native damage is reported separately, before network normalization.
   return {
     damaged,
@@ -399,20 +408,19 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
     // Dispatch the queued append before requesting the Native journal's ordered snapshot.
     await Promise.resolve();
     const persisted = await readDiagnosticJournal(deadline).catch(() => undefined);
-    let legacyNativeLines = '';
-    let legacyNativeStatus = 'not-needed';
-    if (persisted?.status !== 'available') {
-      try {
-        const value = await beforeDiagnosticDeadline(readNativeReadNetworkDiagnosticLines, deadline);
-        legacyNativeLines = value || '';
-        legacyNativeStatus = value === undefined ? 'unavailable' : 'available';
-      } catch (error) {
-        legacyNativeStatus = error instanceof DiagnosticDeadlineError ? 'timeout' : 'failed';
-      }
+    if (persisted?.status === 'available') return { persisted, legacyEvents: [], legacyNativeStatus: 'not-needed' };
+    try {
+      const events = await beforeDiagnosticDeadline(readNativeReadNetworkDiagnosticEvents, deadline);
+      return { persisted, legacyEvents: events ?? [], legacyNativeStatus: events ? 'available' : 'unavailable' };
+    } catch (error) {
+      return {
+        persisted,
+        legacyEvents: [],
+        legacyNativeStatus: error instanceof DiagnosticDeadlineError ? 'timeout' : 'failed'
+      };
     }
-    return { persisted, legacyNativeLines, legacyNativeStatus };
   })();
-  const [writerStatus, [previous, current], { persisted, legacyNativeLines, legacyNativeStatus }] = await Promise.all([
+  const [writerStatus, [previous, current], { persisted, legacyEvents, legacyNativeStatus }] = await Promise.all([
     writer,
     local,
     native
@@ -443,7 +451,7 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
     persisted?.nativeLines || '',
     persisted?.health.nativeReadFailureCount ? 'partial' : journalStatus
   );
-  const legacyNative = addDiagnosticSource(timeline, legacyNativeLines, legacyNativeStatus);
+  const legacyNative = sourceCoverage(indexNetworkEvents(timeline, legacyEvents), legacyNativeStatus, 0);
   const sources = { legacyPrevious, legacyCurrent, js, native: nativeSource.coverage, crash, legacyNative };
   const events = [...timeline.values()].sort((a, b) => a.timestamp - b.timestamp || a.index - b.index);
   let lastCheck: DiagnosticLine | undefined;

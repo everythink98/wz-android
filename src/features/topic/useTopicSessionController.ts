@@ -2,11 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
-import { createReplySearchCache, filterRepliesByQuery } from './model/replySearch';
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
-import { filterRepliesWithImages } from './model/topicDerivedData';
-import type { Reply, ReplyOrder, Source, Topic, TopicDetail } from '@/domain/forum/models';
-import { nodeSeekAuthorId, userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
+import type { Reply, ReplyOrder, Topic } from '@/domain/forum/models';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { replyEditRecoveryText, sameDraftItems } from '@/domain/forum/structuredComposer';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
@@ -136,47 +133,6 @@ export function transitionReplyComposer(
       return reply === state.reply ? state : { ...state, reply };
     }
   }
-}
-
-export function filterTopicSessionReplies({
-  commentQuery,
-  replyFilter,
-  source,
-  topicDetail,
-  topicReplies,
-  searchCache
-}: {
-  commentQuery: string;
-  replyFilter: ReplyFilter;
-  source: Source;
-  topicDetail: TopicDetail | null;
-  topicReplies: Reply[];
-  searchCache?: ReturnType<typeof createReplySearchCache>;
-}) {
-  searchCache?.retain(topicReplies);
-  let replies = topicReplies;
-  if (replyFilter === 'author') {
-    if (source === 'linuxdo') {
-      const owner = topicDetail && userFromTopic(topicDetail)?.username?.toLowerCase();
-      replies = owner
-        ? replies.filter(
-            (reply) => (reply.authorId?.trim() || userFromReply(reply, source)?.username)?.toLowerCase() === owner
-          )
-        : [];
-    } else if (topicDetail) {
-      const ownerId = source === 'nodeseek' ? userFromTopic(topicDetail)?.id : topicDetail.authorId?.trim();
-      replies = replies.filter((reply) => {
-        const replyId =
-          source === 'nodeseek' ? nodeSeekAuthorId(reply.authorId, reply.authorUrl) : reply.authorId?.trim();
-        return ownerId && replyId
-          ? ownerId === replyId
-          : Boolean(topicDetail.author) && reply.author === topicDetail.author;
-      });
-    }
-  } else if (replyFilter === 'images') {
-    replies = filterRepliesWithImages(replies, source);
-  }
-  return filterRepliesByQuery(replies, commentQuery, searchCache);
 }
 
 export function useTopicSessionController({

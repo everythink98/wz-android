@@ -339,7 +339,6 @@ jest.mock('expo-notifications', () => ({
 
 jest.mock('react-native-webview', () => require('../webViewMock').createWebViewMock({ testID: 'mock-webview' }));
 
-jest.mock('@/app/useAppDiagnosticsRuntime', () => ({ useAppDiagnosticsRuntime: () => ({ metadata: {} }) }));
 jest.mock('@/app/AppNavigator', () => ({ AppNavigator: jest.fn(() => null) }));
 jest.mock('@/app/useAppBackHandler', () => ({ useAppBackHandler: jest.fn() }));
 jest.mock('@/app/useContentSourceQueryCleanup', () => ({ useContentSourceQueryCleanup: jest.fn() }));
@@ -1033,7 +1032,11 @@ describe('app runtime startup', () => {
         persistedNotificationAccess: expect.objectContaining({ enabled: [] })
       })
     );
-    expect(hook.result.current.forumCatalog).toEqual(expect.objectContaining({ ready: false, enabledFeedSources: [] }));
+    expect(hook.result.current.forumCatalog).toMatchObject({
+      active: false,
+      titleEmojiActive: false,
+      enabledFeedSources: []
+    });
     mockImportReader.mockRejectedValueOnce(new Error('bad backup'));
     await actAndWait(() => expect(routes.moreRouteRuntime.reader.importBackup('bad')).rejects.toThrow('bad backup'));
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual([]);
@@ -1148,7 +1151,7 @@ describe('app runtime startup', () => {
   it('starts foreground transport immediately and background work after first Feed content', async () => {
     const { result: app, rerender } = await renderAppWithRevision();
 
-    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: true, feedContentReady: false }));
+    expect(app.current.forumCatalog).toMatchObject({ active: true, deferSecondary: true, titleEmojiActive: false });
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: false }));
 
@@ -1177,7 +1180,7 @@ describe('app runtime startup', () => {
 
     await act(async () => app.current.routes!.feedRouteRuntime.onInitialContentReady());
     await act(async () => rerender({ revision: 1 }));
-    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ feedContentReady: true }));
+    expect(app.current.forumCatalog).toMatchObject({ active: true, deferSecondary: false });
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
     expect(mockUseAppUpdateRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ autoCheck: true }));
   });
@@ -1254,7 +1257,7 @@ describe('app runtime startup', () => {
     const { result: app, rerender } = await renderAppWithRevision();
 
     expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ readerDataLoaded: true }));
-    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: false }));
+    expect(app.current.forumCatalog).toMatchObject({ active: false, titleEmojiActive: false });
     expect(app.current.routes?.feedRouteRuntime.enabledSources).toEqual(['v2ex']);
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
       expect.objectContaining({ sessionsReady: false, remoteReady: false })
@@ -1263,7 +1266,7 @@ describe('app runtime startup', () => {
     mockSessionsReady = true;
     await act(async () => rerender({ revision: 1 }));
 
-    expect(app.current.forumCatalog).toEqual(expect.objectContaining({ ready: true }));
+    expect(app.current.forumCatalog.active).toBe(true);
     expect(app.current.routes).not.toBeNull();
   });
 });

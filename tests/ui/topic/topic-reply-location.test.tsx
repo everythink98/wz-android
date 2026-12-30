@@ -407,9 +407,7 @@ describe('topic reply location', () => {
     try {
       await waitForReplies(hook, [firstReply]);
       const originalReplies = hook.result.current.controller.topicReplies;
-      ({ pending: request } = await actStart(() =>
-        hook.result.current.controller.requestReplyLocation({ floor: 50 }, { silent: true })
-      ));
+      ({ pending: request } = await actStart(() => hook.result.current.controller.requestReplyLocation({ floor: 50 })));
       await waitFor(() =>
         expect(getReplies.mock.calls.some(([value]) => replyRequestTarget(value)?.floor === 50)).toBe(true)
       );
@@ -533,9 +531,7 @@ describe('topic reply location', () => {
     const { pending: refreshRequest } = await actStart(() => hook.result.current.controller.refreshWholeTopic());
     await waitForState(() => expect(getTopic).toHaveBeenCalledTimes(2));
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 50 }, { silent: true })).resolves.toBe(
-        'window-ready'
-      )
+      expect(hook.result.current.controller.requestReplyLocation({ floor: 50 })).resolves.toBe('window-ready')
     );
     await waitForReplies(hook, [target]);
     const pendingEntry = hook.result.current.controller.readingEntry;
@@ -776,9 +772,7 @@ describe('topic reply location', () => {
 
     await waitForTopicDetail(hook, detail);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 90 }, { silent: true })).resolves.toBe(
-        'failed'
-      )
+      expect(hook.result.current.controller.requestReplyLocation({ floor: 90 })).resolves.toBe('failed')
     );
 
     expect(getReplies).toHaveBeenCalledWith(
@@ -807,10 +801,7 @@ describe('topic reply location', () => {
       await waitForReplies(hook, [firstReply]);
       await actAndWait(() =>
         expect(
-          hook.result.current.controller.requestReplyLocation(
-            { floor: 101, expectedAuthorUsername: 'alice' },
-            { silent: true }
-          )
+          hook.result.current.controller.requestReplyLocation({ floor: 101, expectedAuthorUsername: 'alice' })
         ).resolves.toBe('failed')
       );
       expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
@@ -844,9 +835,7 @@ describe('topic reply location', () => {
       hook.result.current.controller.requestReplyLocation({ floor: 12, expectedAuthorUsername: 'BOB' })
     ).resolves.toBe('window-ready');
     expect(getReplies).not.toHaveBeenCalled();
-    await expect(hook.result.current.controller.requestReplyLocation({ floor: 99 }, { silent: true })).resolves.toBe(
-      'failed'
-    );
+    await expect(hook.result.current.controller.requestReplyLocation({ floor: 99 })).resolves.toBe('failed');
     expect(getReplies).toHaveBeenCalledTimes(1);
     expect(getReplies).toHaveBeenCalledWith(
       expect.objectContaining({ position: { kind: 'target', target: { floor: 99 } } }),
@@ -945,9 +934,7 @@ describe('topic reply location', () => {
 
     await waitForReplies(hook, [firstReply]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 99 }, { silent: true })).resolves.toBe(
-        'failed'
-      )
+      expect(hook.result.current.controller.requestReplyLocation({ floor: 99 })).resolves.toBe('failed')
     );
     expect(hook.result.current.controller.topicReplies).toEqual([firstReply]);
   });

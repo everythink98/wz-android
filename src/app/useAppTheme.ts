@@ -1,53 +1,31 @@
 import { useMemo } from 'react';
 import { DarkTheme, DefaultTheme } from '@react-navigation/native';
 import type { ReaderSettings } from '@/domain/reader/readerData';
+import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
 import { readerContentInset } from '@/ui/theme/layout';
 import { contentWidthValue, createTheme, fontFamilyValue, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { createAppStyles } from './styles';
 
 export function useAppTheme(settings: ReaderSettings, width: number) {
-  const {
-    theme: mode,
-    fontFamily,
-    fontScale,
-    lineHeight,
-    listDensity,
-    showUnreadDot,
-    contentWidth,
-    uiFontFamily,
-    uiFontScale
-  } = settings;
-  const theme = useMemo(() => createTheme({ theme: mode }), [mode]);
-  const readerStyleContext = useMemo(
-    () => ({
-      theme,
-      settings: resolveReaderStyleSettings({
-        theme: mode,
-        fontFamily,
-        fontScale,
-        lineHeight,
-        listDensity,
-        showUnreadDot,
-        contentWidth,
-        uiFontFamily,
-        uiFontScale
-      })
-    }),
-    [
-      theme,
-      mode,
-      fontFamily,
-      fontScale,
-      lineHeight,
-      listDensity,
-      showUnreadDot,
-      contentWidth,
-      uiFontFamily,
-      uiFontScale
-    ]
+  // Only visual preferences may invalidate the style provider.
+  const style = useStableQueryValue(
+    resolveReaderStyleSettings({
+      theme: settings.theme,
+      fontFamily: settings.fontFamily,
+      fontScale: settings.fontScale,
+      lineHeight: settings.lineHeight,
+      listDensity: settings.listDensity,
+      showUnreadDot: settings.showUnreadDot,
+      contentWidth: settings.contentWidth,
+      uiFontFamily: settings.uiFontFamily,
+      uiFontScale: settings.uiFontScale
+    })
   );
-  const family = fontFamilyValue(uiFontFamily);
-  const scale = readerStyleContext.settings.uiFontScale;
+  const mode = style.theme;
+  const theme = useMemo(() => createTheme({ theme: mode }), [mode]);
+  const readerStyleContext = useMemo(() => ({ theme, settings: style }), [theme, style]);
+  const family = fontFamilyValue(style.uiFontFamily);
+  const scale = style.uiFontScale;
   const appStyles = useMemo(() => createAppStyles(theme, family, scale), [theme, family, scale]);
   const navigationTheme = useMemo(() => {
     const base = theme.dark ? DarkTheme : DefaultTheme;
@@ -71,6 +49,6 @@ export function useAppTheme(settings: ReaderSettings, width: number) {
     readerStyleContext,
     theme,
     navigationTheme,
-    contentWidth: Math.min(contentWidthValue(contentWidth), width - 2 * readerContentInset)
+    contentWidth: Math.min(contentWidthValue(style.contentWidth), width - 2 * readerContentInset)
   };
 }

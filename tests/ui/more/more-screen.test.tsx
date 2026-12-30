@@ -66,11 +66,7 @@ import { localReaderFontRegistration } from '@/ui/theme/useReaderFonts';
 import { NetworkSettingsRoute } from '@/features/more/NetworkSettingsRoute';
 import { useNodeSeekCheckInController } from '@/features/account/useNodeSeekCheckInController';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
-import {
-  CURRENT_APP_VERSION,
-  CURRENT_ANDROID_VERSION_CODE,
-  formatAppUpdateDownloadProgress
-} from '@/platform/update/appUpdate';
+import { CURRENT_APP_VERSION, CURRENT_ANDROID_VERSION_CODE, appUpdateProgress } from '@/platform/update/appUpdate';
 import { createAppUpdateProgress } from '@/platform/update/appUpdateOperation';
 import { capturePress, layoutEvent } from '../../helpers/nativeEvents';
 import {
@@ -828,7 +824,7 @@ function createMoreRouteRuntime(overrides: MoreRouteRuntimeOverrides = {}): More
       artifact: null,
       restoreFailed: false,
       appUpdateBusy: true,
-      downloadProgress: createAppUpdateProgress(formatAppUpdateDownloadProgress('2.0.0', 0, 100)),
+      downloadProgress: createAppUpdateProgress(appUpdateProgress(0, 100)),
       appUpdateInfo: null,
       appUpdateMessage: '',
       checkAppUpdate: jest.fn(async () => undefined),
@@ -2348,7 +2344,8 @@ describe('More screen state and actions', () => {
 
   it('keeps download progress and the appearance controls responsive on the same page', async () => {
     const queryClient = createMoreTestQueryClient();
-    const runtime = createMoreRouteRuntime();
+    const downloadProgress = createAppUpdateProgress(appUpdateProgress(0, 100));
+    const runtime = createMoreRouteRuntime({ update: { downloadProgress } });
     const reader = runtime.reader;
     const navigator = (
       <NavigationContainer>
@@ -2365,7 +2362,7 @@ describe('More screen state and actions', () => {
     expect(view.getAllByText('100%')).toHaveLength(2);
     for (const percent of [10, 100]) {
       await act(async () => {
-        runtime.update.downloadProgress.set(formatAppUpdateDownloadProgress('2.0.0', percent, 100));
+        downloadProgress.set(appUpdateProgress(percent, 100));
       });
       expect(view.getByRole('button', { name: '暂停下载' }).props.accessibilityValue.now).toBe(percent);
     }

@@ -33,7 +33,7 @@ import {
 import type { PreparedRead } from './forumSourceReadAttempt';
 import { collectSourceResults } from './readAggregation';
 import type { ReadOwner, ReadRequest, SiteReadAccess } from './readSession';
-import type { RetainedFeedWindow } from './feedPages';
+import { previewFeed, type startFeed } from './feedPages';
 
 export type CategoryRequest = ReadRequest & { source: Source; v2exNodeDirectory?: boolean };
 type Directory = CategoryRequest & SiteReadAccess & { yaohuoLocalCategories?: boolean };
@@ -45,16 +45,13 @@ export type FeedRequest = ReadRequest & {
   categories?: readonly Category[];
   feedFilter?: SourceFeedFilter;
   limit?: number;
-  visiblePrefix?: readonly Topic[];
-  /** Completed sites to leave untouched while adding or retrying a source. */
-  retained?: RetainedFeedWindow;
+  opening?: ReturnType<typeof startFeed>;
   previousPins?: readonly Topic[];
 };
 type List = FeedRequest & SiteReadAccess & { source: Source; siteScope?: string };
 type Aggregate = FeedRequest & {
   sites: readonly [Source, string][];
   isCurrent: () => boolean;
-  onProgress?: (response: FeedResponse) => void;
   readSite: (source: Source, position: PagePosition) => Promise<PreparedRead<FeedResponse<string>>>;
 };
 
@@ -190,19 +187,20 @@ export async function getFeed(input: List & { beforeRequest?: () => Promise<void
   return copySourceDiagnosticSummary({ ...page, ...localPage(page.items, binding, position.page, limit, next) }, page);
 }
 
-function advance(prior: FeedSourcePosition, page: FeedResponse<string>, pinned: Set<string>): FeedSourcePosition {
+function advance(prior: FeedSourcePosition, page: FeedResponse<string>): FeedSourcePosition {
   const { source } = prior;
   const continuation = nextPagePosition(page, prior.continuation!);
-  const updates = new Map(page.topicUpdates?.map((row) => [topicKey(row), row]));
+  const updates = new Map(page.topicUpdates?.map((row) => [row.id, row]));
   const candidates = mergeTopicsWithLinuxDoMetadata(prior.buffer, page.items);
-  for (const row of [...page.items, ...updates.values()]) if (row.pinned) pinned.add(topicKey(row));
+  const pinned = new Set(prior.pinnedIds);
+  for (const row of [...page.items, ...updates.values()]) if (row.pinned) pinned.add(row.id);
   const buffer = candidates
-    .filter((row) => !pinned.has(topicKey(row)))
+    .filter((row) => !pinned.has(row.id))
     .map((row) => {
-      const update = updates.get(topicKey(row));
+      const update = updates.get(row.id);
       return update ? applyFeedTopicUpdate(row, update) : row;
     });
-  return { source, buffer, continuation, manualContinuation: page.manualContinuation };
+  return { source, buffer, continuation, pinnedIds: [...pinned], manualContinuation: page.manualContinuation };
 }
 
 function unshown(rows: Topic[], excluded: Set<string>) {
@@ -221,26 +219,20 @@ export async function getAggregateFeed(input: Aggregate): Promise<FeedResponse> 
   const binding = scopeOf(input, input.sites);
   const old =
     typeof cursor === 'object' && cursor.kind === 'aggregate' && cursor.binding === binding ? cursor : undefined;
-  const retained = cursor ? undefined : input.retained;
+  const opening = cursor ? undefined : input.opening;
+  const retained = opening?.phase === 'joining' ? opening : undefined;
+  const preview = opening?.phase === 'preview' ? opening : undefined;
   const previous = old ?? retained?.nextCursor;
-  const page = old ? (input.page ?? 1) : (retained?.throughPage ?? 1);
-  const pinned = new Set(previous?.pinnedKeys);
+  const page = old ? (input.page ?? 1) : (retained?.aggregatePage ?? 1);
   const states = new Map<Source, FeedSourcePosition>();
-  const keep = new Set(retained?.retainedSources);
+  const keep = new Set(retained?.sources);
   for (const source of sites) {
     const prior = previous?.states.find((s) => s.source === source);
     states.set(
       source,
-      prior
-        ? {
-            ...prior,
-            buffer: unshown(prior.buffer, pinned)
-          }
-        : { source, buffer: [], continuation: old || keep.has(source) ? undefined : { page: 1 } }
+      prior ?? { source, buffer: [], continuation: old || keep.has(source) ? undefined : { page: 1 } }
     );
   }
-  const available = () => [...states.values()].flatMap((s) => (keep.has(s.source) ? [] : s.buffer));
-
   const reads = sites.filter((source) => {
     const lane = states.get(source)!;
     return !keep.has(source) && lane.continuation && lane.failed !== 'parse' && lane.buffer.length < limit;
@@ -248,10 +240,8 @@ export async function getAggregateFeed(input: Aggregate): Promise<FeedResponse> 
   const valid = new Set<Source>();
   const parseFailures = new Set<Source>();
   const visible = new Map<string, Topic>();
-  if (input.onProgress) {
-    for (const item of input.visiblePrefix ?? []) {
-      if (states.has(item.source) && !item.pinned && visible.size < limit) visible.set(topicKey(item), item);
-    }
+  for (const item of preview?.items ?? []) {
+    if (states.has(item.source) && !item.pinned && visible.size < limit) visible.set(topicKey(item), item);
   }
   const { fulfilled, errors, facts } = await aggregate(
     input.isCurrent,
@@ -264,15 +254,15 @@ export async function getAggregateFeed(input: Aggregate): Promise<FeedResponse> 
         return;
       }
       valid.add(source);
-      const next = advance(states.get(source)!, response, pinned);
+      const next = advance(states.get(source)!, response);
       states.set(source, next);
-      if (!input.onProgress) return;
-      const partial = rank(next.buffer).slice(0, Math.floor(limit / sites.length));
+      if (!preview) return;
+      const partial = sortTopicsByTime(next.buffer).slice(0, Math.floor(limit / sites.length));
       if (!partial.length) return;
       for (const item of partial) {
         if (visible.size < limit || visible.has(topicKey(item))) visible.set(topicKey(item), item);
       }
-      input.onProgress({ items: [...visible.values()], errors: {} });
+      preview.publish(previewFeed([...visible.values()]));
     }
   );
   for (const source of parseFailures) {
@@ -287,7 +277,7 @@ export async function getAggregateFeed(input: Aggregate): Promise<FeedResponse> 
     if (!error) continue;
     states.set(source, { ...states.get(source)!, failed: error.reason === 'parse_empty' ? 'parse' : 'request' });
   }
-  const all = rank(available());
+  const all = rank([...states.values()].flatMap((s) => (keep.has(s.source) ? [] : s.buffer)));
   let items = all.slice(0, limit);
   if (retained) {
     const fixed = retained.items.filter((row) => states.has(row.source));
@@ -311,10 +301,11 @@ export async function getAggregateFeed(input: Aggregate): Promise<FeedResponse> 
   const hasMore = hasFeedContinuation(positions);
   const retryable = (old || retained || valid.size) && positions.some((lane) => lane.failed && lane.continuation);
   const nextCursor: AggregateFeedCursor | undefined =
-    hasMore || retryable ? { kind: 'aggregate', binding, states: positions, pinnedKeys: [...pinned] } : undefined;
+    hasMore || retryable ? { kind: 'aggregate', binding, states: positions } : undefined;
   const updates = fulfilled.flatMap((p) => (sourceDiagnosticSummary(p)?.isParseEmpty ? [] : (p.topicUpdates ?? [])));
   const result: FeedResponse = {
     items,
+    aggregatePage: page,
     errors,
     validSources: sites.filter((source) => valid.has(source)),
     hasMore,

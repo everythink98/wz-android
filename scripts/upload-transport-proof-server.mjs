@@ -2,14 +2,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { parseArgs } from 'node:util';
 
-export const DEFAULT_ORIGIN_PORT = 39082;
-export const DEFAULT_SINK_PORT = 39083;
-
-export function uploadProofPorts(
-  portA = DEFAULT_ORIGIN_PORT,
-  portB = DEFAULT_SINK_PORT,
-  { allowDynamic = false } = {}
-) {
+export function uploadProofPorts(portA = 39082, portB = 39083, { allowDynamic = false } = {}) {
   const parse = (raw) => {
     const port = Number(raw);
     if (!/^\d+$/.test(String(raw)) || !Number.isSafeInteger(port) || port > 65535 || (!allowDynamic && port === 0))

@@ -49,12 +49,9 @@ jest.mock('react-native-safe-area-context', () => ({
 
 describe('App composition bootstrap', () => {
   const forumCatalog = {
-    ready: false,
-    feedContentReady: false,
+    active: false,
     enabledFeedSources: [],
-    titleEmojiAllowed: false,
-    getCurrentScreen: () => 'feed' as const,
-    subscribeNavigation: () => () => undefined,
+    titleEmojiActive: false,
     readGateway: {
       getReadPlan: jest.fn<ReadGateway['getReadPlan']>(),
       getCategories: jest.fn<ReadGateway['getCategories']>(),
@@ -80,6 +77,7 @@ describe('App composition bootstrap', () => {
     const theme = createTheme(settings);
     return {
       forumCatalog,
+      startupRecovery: null,
       onUserInteraction: jest.fn(),
       accountHost: (<Text>{label}</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
       appStyles: createAppStyles(theme),
@@ -200,7 +198,7 @@ describe('App composition bootstrap', () => {
     expect(globalThis.requestIdleCallback).not.toHaveBeenCalled();
     await fireEvent.press(retryButton);
     expect(retry).toHaveBeenCalledTimes(1);
-    jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, startupRecovery: undefined });
+    jest.mocked(useAppRuntime).mockReturnValue({ ...runtime, startupRecovery: null });
     await view.rerender(<AppComposition />);
     expect(view.queryByRole('button', { name: '重试启动' })).toBeNull();
     expect(view.getByRole('status').props.accessibilityState).toEqual({ busy: true });

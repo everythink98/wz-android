@@ -51,7 +51,7 @@ it.each(casePairs(['close', 'continue'], ['success', 'failure']))(
   }
 );
 
-it.each(casePairs(['connect', 'yaohuo'], ['current', 'unmounted']))(
+it.each(casePairs(['connect', 'yaohuo'], ['current', 'session-changed', 'unmounted']))(
   'continues the original %s read once after native handoff and reports failure only while current (%s)',
   async (target, state) => {
     const { promise: closed, resolve: handoff } = Promise.withResolvers<void>();
@@ -61,9 +61,10 @@ it.each(casePairs(['connect', 'yaohuo'], ['current', 'unmounted']))(
     const cancel = jest.fn();
     const notify = jest.fn();
     const read: ReadRecovery = { queryKey: ['one'], isCurrent: () => true, resume, cancel };
+    let sameSession = true;
     const hook = await renderHook(() =>
       useAccountVerification(
-        () => ({ ready: Promise.resolve(), isCurrent: () => true, close }),
+        () => ({ ready: Promise.resolve(), isCurrent: () => sameSession, close }),
         () => false,
         notify
       )
@@ -80,8 +81,15 @@ it.each(casePairs(['connect', 'yaohuo'], ['current', 'unmounted']))(
     expect(close).toHaveBeenCalledTimes(1);
     expect(resume).toHaveBeenCalledTimes(0);
     await act(async () => {
+      sameSession = state !== 'session-changed';
       handoff();
     });
+    if (state === 'session-changed') {
+      expect(resume).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(notify).not.toHaveBeenCalled();
+      return;
+    }
     await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
     const signal = resume.mock.calls[0]![0];
     expect(signal?.aborted).toBe(false);

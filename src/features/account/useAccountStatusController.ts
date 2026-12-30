@@ -8,7 +8,6 @@ import {
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
   type AccountSessionSnapshot as Snapshot,
-  type AccountStatusObservation,
   type ScopedSiteSessionEvent,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
@@ -34,7 +33,10 @@ import {
 } from '@/platform/storage/accountSessionStore';
 import { readAccountStatus } from '@/sources/accountRead';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { removeUnconfirmedForumSourceQueries } from './sessionQueryOwnership';
+import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import { retainForumWriteReceipts } from '@/forum/forumWrites';
+import { removeUnconfirmedForumSourceQueries, resetForumSourceQueries } from './sessionQueryOwnership';
 import { nodeSeekLoginCookies } from './accountSessionSnapshot';
 
 type Result = AccountReconcileResult & { persisted?: boolean };
@@ -53,7 +55,6 @@ type Inputs = {
   fetcher: Fetcher;
   notify(message: string): void;
   onAccountStatusChanged(site: Site): void;
-  onNodeSeekHomepage(overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>): void;
   readManagedCookieHeader?: CookieReader;
 };
 type CookieReader = NonNullable<Parameters<typeof readAccountStatus>[1]['readManagedCookieHeader']>;
@@ -141,6 +142,7 @@ function createAccountOwner(client: QueryClient) {
   const accounts = new Map<Site, Account>();
   const listeners = new Set<() => void>();
   let revision = 0;
+  let epochs = initialForumSessionEpochs;
   let startup: Startup | undefined;
 
   const site = (source: Site) => accounts.get(source)!;
@@ -173,14 +175,28 @@ function createAccountOwner(client: QueryClient) {
     });
   }
 
+  const readSessionEpoch = (source: Site) => epochs[source];
+  function retireAccess(source: Site, reason: 'disabled' | 'identity' | 'reauthentication') {
+    const sessionEpoch = epochs[source];
+    epochs = { ...epochs, [source]: sessionEpoch + 1 };
+    if (reason === 'disabled') {
+      const identityKey = accountSessionIdentityKey(snapshot(source));
+      retainForumWriteReceipts(client, { source, identityKey, sessionEpoch }, epochs[source]);
+    } else {
+      resetForumSourceQueries(source, client);
+      if (reason === 'identity') inputs.onAccountStatusChanged(source);
+    }
+    changed();
+  }
+
   function publish(next: Snapshot, invalidate = false) {
     const source = next.site;
     const previous = snapshot(source);
     site(source).snapshot = next;
     client.setQueryData(remountKey(source), next);
     if (invalidate && accountSessionIdentityKey(previous) !== accountSessionIdentityKey(next))
-      inputs.onAccountStatusChanged(source);
-    changed();
+      retireAccess(source, 'identity');
+    else changed();
     return snapshot(source);
   }
 
@@ -307,7 +323,8 @@ function createAccountOwner(client: QueryClient) {
       }
       const committed = publish(account, changedIdentity);
       if (previous.identityTrust === 'unknown') removeUnconfirmedForumSourceQueries(source, client);
-      if (observed.nodeSeekHomepage) inputs.onNodeSeekHomepage(observed.nodeSeekHomepage);
+      const overview = observed.nodeSeekHomepage;
+      if (overview) client.setQueryData(forumQueryKeys.nodeSeekHomepage(overview.userId, epochs.nodeseek), overview);
       const persisted = settlingLogout || (await save(committed));
       if (!owns()) return stale;
       if (!persisted) publish({ ...committed, lastError: '本机账号记录保存失败，请重试' });
@@ -609,7 +626,7 @@ function createAccountOwner(client: QueryClient) {
     inputs = next;
     for (const source of prior?.enabledSources ?? []) {
       const account = site(source);
-      if (enabled(source)) {
+      if (next.enabledSources.includes(source)) {
         // A lost default route makes this automatic probe stale. Its owner releases
         // isVerifying and the normal foreground consumers resume on the next network.
         const { work } = account;
@@ -635,6 +652,7 @@ function createAccountOwner(client: QueryClient) {
         }
         continue;
       }
+      retireAccess(source, 'disabled');
       replace(source, { phase: 'idle' });
       if (account.snapshot.isVerifying)
         publish(accountSessionSnapshotFromEvent(account.snapshot, { type: 'recovery-failed', message: '验证已取消' }));
@@ -660,6 +678,8 @@ function createAccountOwner(client: QueryClient) {
   }
   const commands = {
     readAccountSessionSnapshot: snapshot,
+    readSessionEpoch,
+    onConfirmedReauthentication: (source: Site) => retireAccess(source, 'reauthentication'),
     canResumeInterrupted(source: Site) {
       const { work, snapshot } = site(source);
       return (
@@ -705,6 +725,9 @@ function createAccountOwner(client: QueryClient) {
       };
     },
     revision: () => revision,
+    get epochs() {
+      return epochs;
+    },
     get hydrated() {
       return startup?.phase === 'complete';
     },
@@ -774,6 +797,7 @@ export function useAccountStatusController(options: Inputs, owner: ReturnType<ty
   return {
     ...owner.commands,
     accountSessionViewModels,
+    forumSessionEpochs: owner.epochs,
     hydrated: owner.hydrated,
     restoreFailed: owner.failed,
     statusBusy: sessionSources.some(owner.commands.isProbeRunning)

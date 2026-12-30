@@ -1,5 +1,5 @@
 import type { HTMLElement } from 'node-html-parser';
-import type { Category, FeedResponse, SearchResponse, Topic } from '@/domain/forum/models';
+import type { Category, FeedResponse, Topic } from '@/domain/forum/models';
 import { sortFeedTopicsByTime } from '@/domain/forum/feed';
 import {
   absoluteUrl,
@@ -307,7 +307,7 @@ export function parseYaohuoSearchDocument(
   root: ReturnType<typeof parseHtml>,
   html: string,
   { classId, limit, page, categories, pagination }: YaohuoListPage = {}
-): SearchResponse {
+): FeedResponse<string> {
   const result = parseYaohuoListDocument(root, html, {
     classId: classId === '0' ? undefined : classId,
     limit,

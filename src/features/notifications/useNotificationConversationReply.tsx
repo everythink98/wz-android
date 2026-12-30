@@ -95,8 +95,8 @@ export function useNotificationConversationReply({
   showDetailVerification
 }: ReplyOptions) {
   const queryClient = useQueryClient();
-  const item = route.params.notification;
-  const { identityKey, sessionEpoch: replySessionEpoch } = writes.owner;
+  const { notification: item, identityKey } = route.params;
+  const replySessionEpoch = runtime.sessionEpochs[item.source];
   const currentIdentityKey = runtime.identityKeys[item.source];
   const currentEpoch = useCommittedRef(replySessionEpoch);
   const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(null);

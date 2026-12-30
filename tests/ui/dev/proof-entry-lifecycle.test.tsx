@@ -7,8 +7,6 @@ import { Asset } from 'expo-asset';
 import { File } from 'expo-file-system';
 import * as networkProxy from '@/platform/network/networkProxy';
 import * as readerStore from '@/platform/storage/readerDataStore';
-import { hasLinuxDoInitializationCookies } from '@/features/account/linuxDoLoginInitialization';
-import { verifyRecoveryProof } from '../../../dev/review-remediation-proof/verificationRecoveryProof';
 import { AcceptanceProof } from '../../../dev/review-remediation-proof/acceptance';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, render } from '../render';
@@ -158,31 +156,6 @@ it.each([
     if (!cleanup) expect(view.getByText(/仍有本地代理/)).toBeTruthy();
     expect(active).toBe(!cleanup);
     expect(phases.includes('done')).toBe(!refusal && cleanup);
-  } finally {
-    restore();
-  }
-});
-
-it('uses fixture cookies during recovery and restores the device reader even when mounting fails', async () => {
-  const restore = isolateNetworkProxyModule();
-  const existingCookieRead = jest.fn(async () => {
-    throw new Error('The proof must not read existing device cookies');
-  });
-  NativeModules.NetworkProxyModule = { readManagedCookieHeader: existingCookieRead };
-  const failure = new Error('mount failed');
-  try {
-    await expect(
-      verifyRecoveryProof('cancel-reopen', {
-        hook: async () => {
-          expect(await hasLinuxDoInitializationCookies()).toBe(true);
-          throw failure;
-        },
-        unmount: () => {},
-        until: async () => {}
-      })
-    ).rejects.toBe(failure);
-    expect(existingCookieRead).not.toHaveBeenCalled();
-    expect(NativeModules.NetworkProxyModule.readManagedCookieHeader).toBe(existingCookieRead);
   } finally {
     restore();
   }

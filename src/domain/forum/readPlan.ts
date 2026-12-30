@@ -174,6 +174,23 @@ export function sameReadAccess(
   return current.state === 'ready' && expected.lane === current.lane && expected.transport === current.transport;
 }
 
+// An already parsed guest list never acquired account rights. Expiry can
+// invalidate the surrounding query without changing this transport.
+export function sameHomeAccess(prior: ForumReadPlan, current?: ForumReadPlan) {
+  return (
+    sameReadAccess(prior, current) ||
+    (prior.state === 'ready' &&
+      prior.lane === 'public' &&
+      current?.state === 'ready' &&
+      current.lane === 'public' &&
+      prior.source === current.source &&
+      prior.operation === 'feed' &&
+      current.operation === 'feed' &&
+      prior.transport === current.transport &&
+      prior.cacheScope === current.cacheScope)
+  );
+}
+
 /** Each step touching this site must have been admitted for an anonymous network read. */
 export function canResumePublicRead(source: Source, plans: readonly ForumReadPlan[] | undefined) {
   const steps = plans?.filter((plan) => plan.source === source);

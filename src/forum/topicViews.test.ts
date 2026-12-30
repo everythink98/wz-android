@@ -1,4 +1,5 @@
 import { queryPlan, aggregateQueryPlan } from '../../tests/helpers/readPlans';
+import type { SearchPages } from './searchPages';
 import { InfiniteQueryObserver } from '@tanstack/react-query';
 import { expect, it } from 'vitest';
 import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
@@ -298,7 +299,7 @@ it('keeps a deleted topic out of pending feeds and both search views without los
   const isolated = forumQueryKeys.topic(queryPlan(source, 'topic', '', otherSession.yaohuo), deleted.id);
   client.setQueryData(isolated, deleted);
   client.setQueryData(preview, hit);
-  client.setQueryData(results, { pages: [hit], pageParams: [1] });
+  client.setQueryData<SearchPages>(results, { pages: [hit], pageParams: [{ page: 1 }] });
   client.setQueryData(feed, oldFeed);
   const pending = Promise.withResolvers<typeof oldFeed>();
   const late = client.fetchQuery({ queryKey: feed, queryFn: () => pending.promise, staleTime: 0 });
@@ -315,7 +316,7 @@ it('keeps a deleted topic out of pending feeds and both search views without los
     pageParams: [1]
   });
   expect(client.getQueryData(preview)).toMatchObject({ items: [other] });
-  expect(client.getQueryData(results)).toMatchObject({ pages: [{ items: [other] }], pageParams: [1] });
+  expect(client.getQueryData(results)).toMatchObject({ pages: [{ items: [other] }], pageParams: [{ page: 1 }] });
   expect(client.getQueryData(isolated)).toEqual(deleted);
   client.clear();
 });
@@ -326,23 +327,19 @@ const foreign = createTestTopic('v2ex', deleted.id, {});
 const receipt = { sessionEpoch: 0, topicId: deleted.id, authorId: '7' };
 const aggregate = forumQueryKeys.feed(aggregateQueryPlan('feed', ['yaohuo', 'v2ex']));
 
-it.each([['preview'], ['group', 'featured']])(
-  'applies a confirmed receipt to the %s list regardless of presentation (FEED-02, WRITE-02)',
-  async (...presentation) => {
-    const client = createAppQueryClient();
-    const key = [...aggregate, ...presentation];
-    const data = { pages: [{ items: [foreign, deleted] }], pageParams: [1] };
-    client.setQueryData(key, data);
-    const result = Promise.withResolvers<typeof data>();
-    const active = client.fetchQuery({ queryKey: key, queryFn: () => result.promise, staleTime: 0 });
-    removeDeletedYaohuoTopic(client, receipt);
-    expect(client.getQueryData(key)).toEqual({ pages: [{ items: [foreign] }], pageParams: [1] });
-    result.resolve({ ...data, pages: [{ items: [foreign, deleted, kept] }] });
-    await active;
-    expect(client.getQueryData(key)).toEqual({ pages: [{ items: [foreign, kept] }], pageParams: [1] });
-    client.clear();
-  }
-);
+it('removes a deleted aggregate row during a read and keeps the other site’s matching ID (FEED-02, WRITE-02)', async () => {
+  const client = createAppQueryClient();
+  const data = { pages: [{ items: [foreign, deleted] }], pageParams: [1] };
+  client.setQueryData(aggregate, data);
+  const result = Promise.withResolvers<typeof data>();
+  const active = client.fetchQuery({ queryKey: aggregate, queryFn: () => result.promise, staleTime: 0 });
+  removeDeletedYaohuoTopic(client, receipt);
+  expect(client.getQueryData(aggregate)).toEqual({ pages: [{ items: [foreign] }], pageParams: [1] });
+  result.resolve({ ...data, pages: [{ items: [foreign, deleted, kept] }] });
+  await active;
+  expect(client.getQueryData(aggregate)).toEqual({ pages: [{ items: [foreign, kept] }], pageParams: [1] });
+  client.clear();
+});
 
 it.each(['first', 'absent', 'next', 'cancel', 'newer', 'different session'] as const)(
   'deletion and an overlapping %s page preserve other rows (WRITE-07, FEED-01)',
@@ -439,7 +436,6 @@ it.each([true, false])(
     const cursor = {
       kind: 'aggregate',
       binding: 'all',
-      pinnedKeys: [],
       states: [
         { source, buffer: [deleted] },
         { source: 'v2ex', buffer: [], ...(more ? { continuation: { page: 2 } } : {}) }
@@ -484,9 +480,13 @@ it('keeps a deleted topic out of unfinished search previews and an author refres
     client.fetchQuery({ queryKey: user, queryFn: async () => ({ topics: { items }, replies: { items: [] } }) }),
     client.fetchQuery({ queryKey: topics, queryFn: async () => ({ pages: [{ items }], pageParams: [1] }) }),
     client.fetchQuery({ queryKey: search('preview'), queryFn: async () => ({ items }) }),
-    client.fetchQuery({
+    client.fetchQuery<SearchPages>({
       queryKey: search('pages'),
-      queryFn: async () => ({ pages: [{ items }], pageParams: [1], unfinished: [{ param: 2, items }] })
+      queryFn: async () => ({
+        pages: [{ items }],
+        pageParams: [{ page: 1 }],
+        unfinished: [{ param: { page: 2 }, items }]
+      })
     })
   ];
   removeDeletedYaohuoTopic(client, receipt);

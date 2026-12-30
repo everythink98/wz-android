@@ -1,6 +1,6 @@
 import type { FeedResponse, Source } from '@/domain/forum/models';
 import type { PagePosition } from '@/domain/forum/pagination';
-import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
+import { sameHomeAccess, sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { currentReadNetworkRuntimeGeneration } from '@/platform/network/readNetworkRuntime';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { isCanceledRequest } from '@/platform/network/errors';
@@ -41,23 +41,6 @@ type Task = {
 
 export function isOrdinaryHome({ category, feedFilter }: Pick<FeedRequest, 'category' | 'feedFilter'>) {
   return !category && !feedFilter?.startsWith('new-');
-}
-
-// An already parsed guest list never acquired account rights. Expiry can
-// invalidate the surrounding query without changing this transport.
-export function sameHomeAccess(prior: ForumReadPlan, current?: ForumReadPlan) {
-  return (
-    sameReadAccess(prior, current) ||
-    (prior.state === 'ready' &&
-      prior.lane === 'public' &&
-      current?.state === 'ready' &&
-      current.lane === 'public' &&
-      prior.source === current.source &&
-      prior.operation === 'feed' &&
-      current.operation === 'feed' &&
-      prior.transport === current.transport &&
-      prior.cacheScope === current.cacheScope)
-  );
 }
 
 // A selection owns its first provider pages while access to siblings settles.

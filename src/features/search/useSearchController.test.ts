@@ -8,9 +8,9 @@ describe('search pagination', () => {
     const cached = { pages: [partial], pageParams: [{ page: 2, cursor: 'a' }] };
     expect(retainedSearchHits(cached, { cursor: 'a', page: 2 })).toEqual(partial.items);
     expect(retainedSearchHits(cached, { cursor: 'b', page: 2 })).toBeUndefined();
-    expect(retainedSearchHits(cached, 1)).toBeUndefined();
+    expect(retainedSearchHits(cached, { page: 1 })).toBeUndefined();
     const completed = { items: [] };
-    const restored = { pages: [completed, partial, completed], pageParams: [1, 3, 2] };
-    expect(retainedSearchHits(restored, 3)).toEqual(partial.items);
+    const restored = { pages: [completed, partial, completed], pageParams: [{ page: 1 }, { page: 3 }, { page: 2 }] };
+    expect(retainedSearchHits(restored, { page: 3 })).toEqual(partial.items);
   });
 });

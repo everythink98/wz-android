@@ -37,29 +37,27 @@ export function useNetworkProxyRuntime({
   const defaultTransport = useMemo(() => decorateTransport?.(transport) ?? transport, [transport, decorateTransport]);
 
   const networkProxyFetcher: Fetcher = useCallback(
-    async (input, init) => {
-      const assertActive = session.captureRequestGuard();
-      await session.actions.ensureNetworkProxyReady();
-      assertActive();
-      const requestInit = Platform.OS === 'android' ? withNativeDiagnosticRequest(init) : init;
-      const withReadIntent = withNativeForumReadIntent(input, requestInit);
-      const uploadSpec = baseFetcher ? undefined : uploadTransportFromInit(withReadIntent);
-      if (uploadSpec) {
-        const prepared = prepareDeferredRequestToSend(withReadIntent);
-        const uploadTransport: Fetcher = (url, transportInit) =>
-          sendUploadViaXhr(url, transportInit, uploadSpec, undefined, {
-            onBeforeSend: () => {
-              assertActive();
-              prepared.commitBeforeSend();
-              cancelRequestTimeoutForFallback(withReadIntent);
-            }
-          });
-        const dispatch = decorateTransport ? decorateTransport(uploadTransport) : uploadTransport;
-        return dispatch(input, prepared.init);
-      }
-      const preparedInit = prepareRequestToSend(withReadIntent);
-      return defaultTransport(input, preparedInit);
-    },
+    (input, init) =>
+      session.withReadyConnection((assertActive) => {
+        const requestInit = Platform.OS === 'android' ? withNativeDiagnosticRequest(init) : init;
+        const withReadIntent = withNativeForumReadIntent(input, requestInit);
+        const uploadSpec = baseFetcher ? undefined : uploadTransportFromInit(withReadIntent);
+        if (uploadSpec) {
+          const prepared = prepareDeferredRequestToSend(withReadIntent);
+          const uploadTransport: Fetcher = (url, transportInit) =>
+            sendUploadViaXhr(url, transportInit, uploadSpec, undefined, {
+              onBeforeSend: () => {
+                assertActive();
+                prepared.commitBeforeSend();
+                cancelRequestTimeoutForFallback(withReadIntent);
+              }
+            });
+          const dispatch = decorateTransport ? decorateTransport(uploadTransport) : uploadTransport;
+          return dispatch(input, prepared.init);
+        }
+        const preparedInit = prepareRequestToSend(withReadIntent);
+        return defaultTransport(input, preparedInit);
+      }),
     [baseFetcher, decorateTransport, defaultTransport, session]
   );
 

@@ -1,4 +1,4 @@
-import { isWithinCanonicalDirectory } from './replay-selection.mjs';
+import { guestReplayDirectory, isWithinCanonicalDirectory, mainReplayDirectory } from './replay-selection.mjs';
 import { deviceBlockCode } from './agent-device-runtime.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const officialSensitiveDirs = ['device', 'device-logged-out'].map((dir) => path.join(rootDir, 'tests', dir));
+const officialSensitiveDirs = [mainReplayDirectory, guestReplayDirectory];
 const sensitiveNames = new Set(
   'feed-gesture-priority,feed-source-controls,library-return,more-readonly,notifications-readonly,search-multi-source,logged-out-readonly'
     .split(',')

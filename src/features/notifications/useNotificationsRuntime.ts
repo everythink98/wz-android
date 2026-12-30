@@ -52,7 +52,7 @@ import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
 import { createNotificationBootstrap, type NotificationPermissionState } from './notificationBootstrap';
 import { createNotificationForegroundDeliveries, type ForegroundDelivery } from './notificationForegroundDeliveries';
 import { createNotificationReadBlocks, notificationReadAction } from './notificationReadBlocks';
-import { createNotificationNavigation } from './notificationNavigation';
+import { createNotificationNavigation } from './notificationOpenIntent';
 
 type BySource<T> = Partial<Record<NotificationSource, T>>;
 type Input = {

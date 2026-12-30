@@ -41,42 +41,16 @@ function pagedSearch(dropped: ReadonlySet<number> = new Set(), lengths = [50, 50
     });
     return Response.json(searchPage(topics, page < lengths.length));
   });
-  const read = (
-    page: number,
-    limit: number,
-    continuation?: Awaited<ReturnType<typeof searchLinuxDo>>['continuation']
-  ) =>
+  const read = (page: number) =>
     searchLinuxDo('pagination', {
       fetcher,
-      limit,
       page,
-      continuation,
       linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
     });
   return { requests, read };
 }
 
 describe('linux.do search', () => {
-  it('returns a fully buffered tail without hitting a rate-limited transport', async () => {
-    const source = pagedSearch(new Set(), [35, 40]);
-    const first = await source.read(1, 50);
-    expect(first.items).toHaveLength(50);
-    expect(first.hasMore).toBe(true);
-
-    const fetcher = vi.fn(async () => new Response('', { status: 429 }));
-    const last = await searchLinuxDo('pagination', {
-      fetcher,
-      limit: 50,
-      page: 2,
-      continuation: first.continuation,
-      linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
-    });
-    expect(last.items.map((item) => Number(item.id))).toEqual(Array.from({ length: 25 }, (_, index) => index + 51));
-    expect(last).toMatchObject({ hasMore: false, nextPage: null });
-    expect(source.requests).toEqual([1, 2]);
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
   it.each([
     [25, 25, 25, 25],
     [25, 50, 10, 30]
@@ -84,11 +58,15 @@ describe('linux.do search', () => {
     'continues through origin pages of lengths %i, %i, %i, %i without overlapping or reloading them',
     async (...lengths) => {
       const source = pagedSearch(new Set(), lengths);
-      const first = await source.read(1, 50);
-      const second = await source.read(2, 50, first.continuation);
-      const responses = second.hasMore
-        ? [first, second, await source.read(3, 50, second.continuation)]
-        : [first, second];
+      const responses = [];
+      let next: number | null = 1;
+      for (const length of lengths) {
+        const response = await source.read(next!);
+        responses.push(response);
+        expect(response.items).toHaveLength(length);
+        expect(source.requests).toHaveLength(responses.length);
+        next = response.nextPage ?? null;
+      }
       const count = lengths.reduce((sum, length) => sum + length, 0);
       expect(responses.flatMap((part) => part.items.map((item) => Number(item.id)))).toEqual(
         Array.from({ length: count }, (_, index) => index + 1)
@@ -115,12 +93,16 @@ describe('linux.do search', () => {
     ['semantic', searchLinuxDoSemantic, {}]
   ] as const)(
     'distinguishes the %s zero-match envelope from an incomplete or failed response',
-    async (_name, search, expected) => {
+    async (name, search, expected) => {
       const read = (body: string) =>
         search('android', {
           linuxDoAccess: { authenticated: true, userAgent: 'search-test' },
           fetcher: async (url: string) => (url.endsWith('/session/csrf.json') ? Response.json({}) : new Response(body))
         });
+      await expect(read(JSON.stringify(searchPage([searchTopic(1, true)], false)))).rejects.toMatchObject({
+        reason: 'parse_empty',
+        message: name === 'semantic' ? '无法解析 AI 搜索结果，请重试' : '无法解析搜索结果，请重试'
+      });
       const empty = { posts: [], grouped_search_result: { post_ids: [], error: null } };
       await expect(read(JSON.stringify(empty))).resolves.toMatchObject({
         items: [],
@@ -182,93 +164,28 @@ describe('linux.do search', () => {
     expect(new Headers(secondFetcher.mock.calls[1]?.[1]?.headers).get('X-CSRF-Token')).toBe('second-account-token');
   });
 
-  it('trusts the search cursor instead of probing one extra result', async () => {
-    const topics = Array.from({ length: 30 }, (_, index) => searchTopic(index + 1));
-    const fetcher = vi.fn(
-      async (input: string) =>
-        new Response(
-          JSON.stringify(input.endsWith('/session/csrf.json') ? { csrf: 'token' } : searchPage(topics, true))
-        )
-    );
-
-    const result = await searchLinuxDo('performance', {
-      fetcher,
-      limit: 30,
-      linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
-    });
-
-    expect(result.items).toHaveLength(30);
-    expect(result).toMatchObject({ hasMore: true, nextPage: 2 });
-    expect(fetcher).toHaveBeenCalledTimes(2);
+  it('skips malformed rows without filling from a later page or losing its continuation', async () => {
+    const dropped = new Set([1, 3, 4, 5]);
+    const source = pagedSearch(dropped, [3, 2, 1]);
+    const first = await source.read(1);
+    expect(first.items.map((item) => item.id)).toEqual(['2']);
+    expect(sourceDiagnosticSummary(first)).toMatchObject({ candidateCount: 3, validCount: 1 });
+    expect(source.requests).toEqual([1]);
+    await expect(source.read(first.nextPage!)).rejects.toMatchObject({ reason: 'parse_empty' });
+    expect(source.requests).toEqual([1, 2]);
+    dropped.clear();
+    const second = await source.read(first.nextPage!);
+    expect(second.items.map((item) => item.id)).toEqual(['4', '5']);
+    const last = await source.read(second.nextPage!);
+    expect(last.items.map((item) => item.id)).toEqual(['6']);
+    expect(last.nextPage).toBeNull();
+    expect(source.requests).toEqual([1, 2, 2, 3]);
   });
 
-  async function checkSearchWindows(limit: number, dropped = new Set<number>()) {
-    const source = pagedSearch(dropped);
-    let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
-    for (const page of [1, 2, 3, 4]) {
-      const result = await source.read(page, limit, continuation);
-      continuation = result.continuation;
-      const pageIds = result.items.map((topic) => Number(topic.id));
-      expect(pageIds).toEqual(
-        Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1).filter((id) => !dropped.has(id))
-      );
-      expect(result).toMatchObject({ hasMore: page * limit < 200, nextPage: page * limit < 200 ? page + 1 : null });
-    }
-    expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
-  }
-
-  it.each([30, 50])('preserves raw search windows and their requests when all rows parse (limit %s)', async (limit) => {
-    await checkSearchWindows(limit);
-  });
-
-  it.each([30, 50])(
-    'consumes malformed rows in their raw search window without overlapping later pages (limit %s)',
-    async (limit) => checkSearchWindows(limit, new Set([1, 12, 25]))
-  );
-
-  it.each([30, 50])(
-    'continues after a completely malformed raw window without filling from the next window (limit %s)',
-    async (limit) => {
-      const source = pagedSearch(new Set(Array.from({ length: limit }, (_, index) => index + 1)));
-      const first = await source.read(1, limit);
-      expect(first).toMatchObject({ items: [], hasMore: true, nextPage: 2 });
-      expect(source.requests).toEqual([1]);
-      const next = await source.read(2, limit, first.continuation);
-      expect(next.items.map((topic) => Number(topic.id))).toEqual(
-        Array.from({ length: limit }, (_, index) => limit + index + 1)
-      );
-    }
-  );
-
-  it('ends at an exhausted raw tail even when every returned row is malformed', async () => {
-    const source = pagedSearch(new Set(Array.from({ length: 20 }, (_, index) => 181 + index)));
-    await expect(source.read(7, 30)).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
-    expect(source.requests).toEqual([1, 2, 3, 4]);
-  });
-
-  it('retains fractional Array.slice endpoints without fetching past the requested raw interval', async () => {
+  it.each([-1e20, Infinity, 1.5])('stops invalid page %s before dispatching a search request', async (page) => {
     const source = pagedSearch();
-    expect((await source.read(1, 2.5)).items.map((topic) => topic.id)).toEqual(['1', '2']);
-    expect((await source.read(2, 2.5)).items.map((topic) => topic.id)).toEqual(['3', '4', '5']);
-    expect(source.requests).toEqual([1, 1]);
-  });
-
-  it('stops invalid pages and nonfinite intervals before dispatching a search request', async () => {
-    for (const options of [
-      { page: -1e20, limit: 30 },
-      { page: Infinity, limit: 30 },
-      { page: 1, limit: Infinity }
-    ]) {
-      const fetcher = vi.fn(async () => searchResponse());
-      await expect(
-        searchLinuxDo('number boundary', {
-          ...options,
-          fetcher,
-          linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
-        })
-      ).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
-      expect(fetcher).not.toHaveBeenCalled();
-    }
+    await expect(source.read(page)).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
+    expect(source.requests).toEqual([]);
   });
 
   it('preserves text that only resembles a callout after removing a marker from a search excerpt', async () => {
@@ -317,7 +234,6 @@ describe('linux.do search', () => {
 
     const result = await searchLinuxDo('copy', {
       fetcher,
-      limit: 30,
       linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
     });
 

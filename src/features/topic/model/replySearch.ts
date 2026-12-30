@@ -16,35 +16,28 @@ export function createReplySearchCache() {
     size -= entry.html.length + entry.text.length;
   }
 
-  function read(reply: Reply, scan: boolean) {
+  function read(reply: Reply) {
     const html = reply.contentHtml;
     const saved = entries.get(reply);
     if (saved?.html === html) return saved.text;
     if (saved) remove(reply);
     const text = stripHtml(html).toLowerCase();
     const cost = html.length + text.length;
-    if (cost > UTF16_LIMIT) return text;
-    // A long scan keeps its working set. An individual lookup can displace the oldest entry.
-    while (entries.size >= CAPACITY || size + cost > UTF16_LIMIT) {
-      if (scan) return text;
-      const first = entries.keys().next();
-      if (first.done) break;
-      remove(first.value);
-    }
+    // A long scan must not evict the unchanged bodies it will revisit on the next keystroke.
+    if (entries.size >= CAPACITY || size + cost > UTF16_LIMIT) return text;
     entries.set(reply, { html, text });
     size += cost;
     return text;
   }
 
   return {
-    text: (reply: Reply) => read(reply, false),
     scan(replies: Reply[], terms: string[]) {
       const narrowing = previous?.terms.every((old) => terms.some((term) => term.includes(old)));
       const skip = narrowing ? previous?.misses : undefined;
       const misses = new WeakMap<Reply, string>();
       const result = replies.filter((reply) => {
         if (skip?.get(reply) !== reply.contentHtml) {
-          const text = read(reply, true);
+          const text = read(reply);
           if (terms.every((term) => text.includes(term))) return true;
         }
         if (!entries.has(reply)) misses.set(reply, reply.contentHtml);
@@ -54,6 +47,7 @@ export function createReplySearchCache() {
       return result;
     },
     retain(replies: Reply[]) {
+      if (!entries.size) return;
       const retained = new Set(replies);
       for (const reply of entries.keys()) if (!retained.has(reply)) remove(reply);
     },

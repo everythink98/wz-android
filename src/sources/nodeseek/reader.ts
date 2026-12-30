@@ -1,4 +1,5 @@
 import { deferOpening } from '@/sources/readContract';
+import { parsedSearchPage } from '@/sources/searchResult';
 import { mergeTopics } from '@/domain/forum/feed';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import {
@@ -1207,21 +1208,11 @@ export async function getNodeSeekCurrentUserIdentity(
 
 export async function searchNodeSeek(
   query: string,
-  options: NodeSeekOptions & { limit?: number; page?: number; filter?: NodeSeekSearchFilter } = {}
+  options: NodeSeekOptions & { page?: number; filter?: NodeSeekSearchFilter } = {}
 ): Promise<SearchResponse> {
   const trimmedQuery = query.trim();
   const page = options.page || 1;
-  if (!trimmedQuery) {
-    return annotateSourceDiagnosticSummary(
-      { items: [], errors: {}, hasMore: false, nextPage: null },
-      {
-        parserVariant: 'search-empty-query',
-        candidateCount: 0,
-        validCount: 0,
-        isExpectedEmpty: true
-      }
-    );
-  }
+  if (!trimmedQuery) return parsedSearchPage('search-empty-query', 0, { items: [], nextPage: null });
   if (options.authenticated !== true) {
     throw Object.assign(new Error('NodeSeek 匿名搜索由外部浏览器提供'), {
       kind: 'login-required' as const,
@@ -1233,27 +1224,11 @@ export async function searchNodeSeek(
 
   const sourceResult = await fetchNodeSeekTextResult(searchPath(trimmedQuery, page, options.filter), options);
   const document = sourceResult.pageDocument ?? parseNodeSeekPageDocument(sourceResult.text);
-  const parsedSearch = parseNodeSeekSearchTopics(document);
-  const candidateCount = parsedSearch.candidateCount;
-  const items = parsedSearch.items;
+  const { candidateCount, items } = parseNodeSeekSearchTopics(document);
   if (isIncompleteNodeSeekSearchPage(document, items)) {
     throw new Error('NodeSeek 搜索页结果没有加载完成，请重试');
   }
   const nextPage = nextSearchPath(document, page + 1) ? page + 1 : null;
-
-  const result = {
-    items,
-    errors: {},
-    hasMore: Boolean(nextPage),
-    nextPage
-  };
-  const parsed = annotateSourceDiagnosticSummary(result, {
-    parserVariant: 'rendered-search',
-    candidateCount,
-    validCount: result.items.length,
-    isExpectedEmpty: candidateCount === 0,
-    hasRepeatedCursor: nextPage === page
-  });
   acceptForumReadResponse(sourceResult.response);
-  return parsed;
+  return parsedSearchPage('rendered-search', candidateCount, { items, nextPage });
 }

@@ -1,40 +1,28 @@
-import { hashKey, replaceEqualDeep, type InfiniteData } from '@tanstack/react-query';
-import type { LinuxDoSearchContinuation, SearchTopic, Topic } from '@/domain/forum/models';
+import { replaceEqualDeep, type InfiniteData } from '@tanstack/react-query';
+import type { SearchTopic, Topic } from '@/domain/forum/models';
 import type { createTopicPageProjection, SearchSort } from '@/domain/forum/feed';
 import { sortTopicsByCreatedAt } from '@/domain/forum/html';
 import { mapChanged } from '@/domain/forum/mapChanged';
-import { nextPagePosition } from '@/domain/forum/pagination';
+import { nextPagePosition, type PagePosition } from '@/domain/forum/pagination';
 import { removeTopic } from '@/domain/forum/feed';
 import type { FilteredSearchResponse } from '@/domain/forum/searchFilters';
 
-export type SearchPage = Omit<FilteredSearchResponse, 'errors'> & {
+export type SearchPage = FilteredSearchResponse & {
   earlierHits?: { items: SearchTopic[]; sort: SearchSort };
 };
-export type SearchPageParam = number | { page: number; continuation?: LinuxDoSearchContinuation; cursor?: string };
-export type SearchPages = InfiniteData<SearchPage, SearchPageParam> & {
-  unfinished?: { param: SearchPageParam; items: SearchTopic[] }[];
+export type SearchPages = InfiniteData<SearchPage, PagePosition> & {
+  unfinished?: { param: PagePosition; items: SearchTopic[] }[];
 };
 
-export function searchPageNumber(param: SearchPageParam) {
-  return typeof param === 'number' ? param : param.page;
+export function nextSearchPageParam(result: SearchPage, previous: PagePosition) {
+  return result.timedOut ? previous : nextPagePosition(result, previous);
 }
 
-export function nextSearchPageParam(result: SearchPage, previous: SearchPageParam): SearchPageParam | undefined {
-  if (result.timedOut) return previous;
-  const page = nextPagePosition(result, { page: searchPageNumber(previous) })?.page;
-  return page !== undefined && (result.continuation || result.nextCursor)
-    ? { page, continuation: result.continuation, cursor: result.nextCursor ?? undefined }
-    : page;
+function sameSearchPage(left: PagePosition, right: PagePosition) {
+  return left.page === right.page && left.cursor === right.cursor;
 }
 
-function sameSearchPage(left: SearchPageParam, right: SearchPageParam) {
-  if (left === right) return true;
-  // Unrelated cursors can carry an entire buffered page. Compare their numbers before hashing.
-  if (left != null && right != null && searchPageNumber(left) !== searchPageNumber(right)) return false;
-  return hashKey([left]) === hashKey([right]);
-}
-
-export function retainedSearchHits(data: SearchPages | undefined, param: SearchPageParam) {
+export function retainedSearchHits(data: SearchPages | undefined, param: PagePosition) {
   if (!data) return;
   const index = data.pageParams.findLastIndex((previous) => sameSearchPage(previous, param));
   return index >= 0
@@ -138,11 +126,11 @@ export function shareV2exSearchPages(previous: unknown, next: unknown) {
   // until their exact cursor is reached again, or the new chain ends.
   const tail = data.pages.at(-1);
   if (cached && (tail?.timedOut || tail?.hasMore)) {
-    const lastPage = searchPageNumber(data.pageParams.at(-1)!);
-    const unfinished = (cached.unfinished ?? []).filter(({ param }) => searchPageNumber(param) > lastPage);
+    const lastPage = data.pageParams.at(-1)!.page;
+    const unfinished = (cached.unfinished ?? []).filter(({ param }) => param.page > lastPage);
     const items = timedOutHits(cached.pages.at(-1));
     const param = cached.pageParams.at(-1);
-    if (items && param !== undefined && searchPageNumber(param) > lastPage) unfinished.push({ param, items });
+    if (items && param !== undefined && param.page > lastPage) unfinished.push({ param, items });
     if (unfinished.length) data = { ...data, unfinished };
   }
   return replaceEqualDeep(previous, tail ? updateSearchHits(data, tail) : data);

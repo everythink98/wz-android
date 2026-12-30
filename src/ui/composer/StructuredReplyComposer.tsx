@@ -15,7 +15,6 @@ import {
   useRef,
   useState,
   type ReactNode,
-  useSyncExternalStore,
   type Ref
 } from 'react';
 import type { WebView, WebViewMessageEvent, WebViewNavigation } from 'react-native-webview';
@@ -54,7 +53,7 @@ import {
   createComposerDocumentLifecycle,
   type ComposerDocumentEvent
 } from './composerDocumentLifecycle';
-import { createComposerHandoffs, type ComposerImageHandoff } from './composerHandoffs';
+import { createComposerHandoffs, type ComposerHandoff, type ComposerImageHandoff } from './composerHandoffs';
 import { createStructuredReplyComposerStyles } from './styles';
 
 function bodySummary(markdown: string) {
@@ -291,9 +290,10 @@ export const StructuredReplyComposer = forwardRef<
     );
     const [localError, setLocalError] = useState('');
 
-    const [handoffs] = useState(createComposerHandoffs);
-    const handoffView = useSyncExternalStore(handoffs.subscribe, () => handoffs.snapshot);
-    const { image: uploadHandoff, submitting } = handoffView;
+    const [handoff, setHandoff] = useState<ComposerHandoff>(null);
+    const [handoffs] = useState(() => createComposerHandoffs(setHandoff));
+    const uploadHandoff = handoff?.kind === 'toolbar' ? handoff.image : null;
+    const submitting = handoff?.kind === 'submit';
     const [panelLayout, setPanelLayout] = useState<'compact' | 'form' | 'expression'>('compact');
     const expandedPanel = panelLayout === 'form';
     const compactPanel = panelLayout === 'compact';
@@ -1190,7 +1190,7 @@ export const StructuredReplyComposer = forwardRef<
     const displayError = localError || error || disabledReason;
     const CloseIcon = closeLabel.includes('收起') ? ChevronDown : X;
     const embedded = presentation === 'embedded';
-    const controlsDisabled = !ready || actionBusy || submitting || handoffView.panelPending || Boolean(uploadHandoff);
+    const controlsDisabled = !ready || actionBusy || submitting || handoff?.kind === 'panel' || Boolean(uploadHandoff);
     const yaohuoToolOpen = yaohuoReply && Boolean(toolbarState?.builder);
     const sendBusy = submitting || (actionBusy && !mediaBusy && !(inlineUpload && (uploadId || uploadProgress)));
     const modeSwitch = (

@@ -170,7 +170,6 @@ type ReadGatewayDependencies = ReadSessionDependencies & {
   getRestoringFeedSession?: (source: SessionSource) => RestoringFeedSession | undefined;
   reading: DiscourseReadingRuntime;
   beforeRequest: () => Promise<void>;
-  getReadRouteSignal?: () => Promise<AbortSignal>;
   getVisibleContentSources: () => readonly Source[];
   linuxDoUserAgent: () => string;
   nodeSeekUserAgent: () => string;
@@ -206,7 +205,6 @@ type ReadResultContext = Pick<ReadGatewayReadContext, 'trace' | 'getSelectedFeed
 type FeedContext = ReadResultContext & {
   plan: ForumReadPlan | AggregateForumReadPlan;
   pageReads: FeedPageReads;
-  onProgress?: (result: FeedResponse) => void;
 };
 
 function siteScope(plan: ForumReadPlan, session?: ForumReadSession) {
@@ -277,22 +275,31 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     return { userId: expected.identityKey.slice('nodeseek:'.length), commentId: expected.commentId };
   }
   const currentEnabledSources = dependencies.getVisibleContentSources;
-  function captureAccess(source: Source, enabled: readonly Source[]) {
+  function captureAccess(source: Source, enabled = currentEnabledSources()) {
     const session = isSessionSource(source) ? dependencies.readSessionRuntimeSnapshot(source) : undefined;
     const included = enabled.includes(source);
     return {
       session,
+      included,
       plan: (operation: ForumReadOperation) => resolveForumReadPlan(source, operation, included, session)
     };
   }
-  function captureSite(source: Source, operation: ForumReadOperation, enabled: readonly Source[]) {
-    const access = captureAccess(source, enabled);
-    return { session: access.session, plan: access.plan(operation) };
+  function captureSite(
+    source: Source,
+    operation: ForumReadOperation,
+    enabled = currentEnabledSources(),
+    restoring?: RestoringFeedAccess
+  ) {
+    const { session, included, plan } = captureAccess(source, enabled);
+    const pending =
+      operation === 'feed' && restoring?.source === source && session && included
+        ? restoringFeedPlan(session, restoring)
+        : undefined;
+    return { session, plan: pending ?? plan(operation) };
   }
-  const getReadPlan = (source: Source, operation: ForumReadOperation) =>
-    captureAccess(source, currentEnabledSources()).plan(operation);
+  const getReadPlan = (source: Source, operation: ForumReadOperation) => captureAccess(source).plan(operation);
   const getReadPlans = <Op extends ForumReadOperation>(source: Source, ...operations: Op[]) =>
-    forumReadPlans(operations, captureAccess(source, currentEnabledSources()).plan);
+    forumReadPlans(operations, captureAccess(source).plan);
   function feedReadingScope(plan: ForumReadPlan, session?: ForumReadSession) {
     return `${plan.cacheScope}:${session?.identityKey ?? ''}:${dependencies.reading.scope() ?? ''}`;
   }
@@ -415,18 +422,10 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             }
           }
         : dependencies,
-      source,
-      readOperation,
+      () => captureSite(source, readOperation, currentEnabledSources(), restoring),
       context?.plan,
       trace.traceId,
       () => (signal?.aborted ? signal : activeSignal),
-      (site, enabled) => {
-        const current = captureSite(site, readOperation, enabled);
-        if (readOperation !== 'feed' || restoring?.source !== site || !current.session || !enabled.includes(site))
-          return current;
-        const pending = restoringFeedPlan(current.session, restoring);
-        return pending ? { session: current.session, plan: pending } : current;
-      },
       owner
     );
     if (!sessions) return cancel(true);
@@ -603,11 +602,12 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     if (!current) return cancel(true);
     if (options.signal?.aborted) return cancel(false);
     const isCurrent = () => !options.signal?.aborted && !!currentSites();
-    const linuxDo = options.retained?.retainedSources.includes('linuxdo')
-      ? undefined
-      : current.find(
-          ({ plan }) => plan.source === 'linuxdo' && plan.state === 'ready' && plan.lane === 'authenticated'
-        );
+    const linuxDo =
+      options.opening?.phase === 'joining' && options.opening.sources.includes('linuxdo')
+        ? undefined
+        : current.find(
+            ({ plan }) => plan.source === 'linuxdo' && plan.state === 'ready' && plan.lane === 'authenticated'
+          );
     const readingRequest = linuxDo && dependencies.reading.startRequest();
     const scope = linuxDo && feedReadingScope(linuxDo.plan, linuxDo.session);
     try {
@@ -617,7 +617,6 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           .filter(({ plan }) => plan.state === 'ready')
           .map(({ plan, session }) => [plan.source, siteScope(plan, session)]),
         isCurrent,
-        onProgress: page.onProgress,
         readSite: (source, position) => {
           const site = plans.get(source)!;
           return page.pageReads.read(site, position, (signal) =>
@@ -709,7 +708,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           listener.backgroundWindow?.() === 'expired'
         )
           return false;
-        const current = captureSite('linuxdo', 'feed', currentEnabledSources());
+        const current = captureSite('linuxdo', 'feed');
         // Restoring a local account candidate doesn't replace an anonymous feed.
         // Only a signed subscription belongs to a particular identity.
         return (

@@ -46,7 +46,7 @@
     "test:visual:device": "node scripts/run-visual-device.mjs",
     "test:composer:device": "node scripts/run-composer-device-proof.mjs",
     "test:device": "node scripts/run-device-replay.mjs",
-    "test:device:logged-out": "node scripts/run-logged-out-device-replay.mjs",
+    "test:device:logged-out": "node scripts/run-device-replay.mjs --logged-out",
     "test:native:forum-selection": "node scripts/run-forum-selection-native-tests.mjs unit",
     "test:instrumented:forum-selection": "node scripts/run-forum-selection-native-tests.mjs instrumented",
     "test:scripts": "node scripts/run-node-tests.mjs \"scripts/**/*.test.mjs\" \"tests/tooling/**/*.test.mjs\"",

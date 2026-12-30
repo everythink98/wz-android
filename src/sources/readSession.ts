@@ -1,9 +1,7 @@
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import type { Source } from '@/domain/forum/models';
 import {
   authenticatedReadAt,
   sameReadAccess,
-  type ForumReadOperation,
   type ForumReadPlan,
   type ForumReadSession
 } from '@/domain/forum/readPlan';
@@ -41,6 +39,7 @@ export type SiteReadAccess = {
 
 export type ReadSessionDependencies = {
   anonymousFetcher: Fetcher;
+  getReadRouteSignal?: () => Promise<AbortSignal>;
   fetcher: Fetcher;
   onSessionExpired: (source: SessionSource, requestSessionEpoch: number) => void;
   requestAccountRecheck: RequestAccountRecheck;
@@ -54,20 +53,15 @@ const local: Fetcher = async () => {
 };
 
 export function captureReadSession(
-  dependencies: ReadSessionDependencies & {
-    getReadRouteSignal?: () => Promise<AbortSignal>;
-    getVisibleContentSources: () => readonly Source[];
-  },
-  source: Source,
-  readOperation: ForumReadOperation,
+  dependencies: ReadSessionDependencies,
+  capture: () => { plan: ForumReadPlan; session?: ForumReadSession },
   expected: ForumReadPlan | undefined,
   traceId: string,
   signal: () => AbortSignal | undefined,
-  captureSite: (site: Source, enabled: readonly Source[]) => { plan: ForumReadPlan; session?: ForumReadSession },
   owner: ReadOwner = 'request'
 ) {
-  if (expected && (expected.source !== source || expected.operation !== readOperation)) return;
-  const { plan, session } = captureSite(source, dependencies.getVisibleContentSources());
+  const { plan, session } = capture();
+  const { source, operation: readOperation } = plan;
   if (expected && !sameReadAccess(expected, plan)) return;
   const authenticated =
     session?.authenticated && session.identityTrust === 'confirmed' && authenticatedReadAt(plan, session.sessionEpoch)
@@ -89,9 +83,7 @@ export function captureReadSession(
   };
   const readIsCurrent = () => {
     if (route?.aborted) return false;
-    const enabled = dependencies.getVisibleContentSources();
-    if (!enabled.includes(source)) return false;
-    const current = captureSite(source, enabled);
+    const current = capture();
     return (
       sameReadAccess(plan, current.plan) &&
       (!identityScoped || (current.session !== undefined && current.session.identityKey === session?.identityKey))

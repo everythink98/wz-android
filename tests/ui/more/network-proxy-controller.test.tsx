@@ -17,7 +17,6 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { useSessionController } from '@/features/account/useSessionController';
-import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import {
   NETWORK_PROXY_STORAGE_KEY,
@@ -648,6 +647,7 @@ describe('network proxy controller', () => {
       const { result, unmount } = await renderProxyRuntime({ baseFetcher });
       try {
         const existing = phase === 'ready' ? await result.current.networkReads.signal() : undefined;
+        const queued = trackOutcome(result.current.networkProxyFetcher('https://example.com/'));
         await act(async () => DeviceEventEmitter.emit('forumDefaultNetworkChanged'));
         const request = trackOutcome(result.current.networkProxyFetcher('https://example.com/'));
         const read = trackOutcome(result.current.networkReads.signal());
@@ -658,6 +658,7 @@ describe('network proxy controller', () => {
             DeviceEventEmitter.emit('forumDefaultNetworkChanged');
           }
         });
+        expect(queued.state.outcome).toBe('rejected');
         expect([request.state.outcome, read.state.outcome]).toEqual(['rejected', 'rejected']);
         expect(result.current.applyError).toContain('VPN');
         if (existing) expect(existing.aborted).toBe(true);
@@ -828,7 +829,6 @@ describe('network proxy controller', () => {
     ['nodeseek', 'system failure']
   ] as const)('keeps %s browser fallback tied to the original route and response on %s', async (site, scenario) => {
     const system = scenario === 'system failure';
-    const client = createAppQueryClient();
     readStoredSettings.mockResolvedValue(system ? EMPTY_PROXY_STATE : DOH_STATE);
     const direct = deferred<Response>();
     const started = deferred<void>();
@@ -839,7 +839,6 @@ describe('network proxy controller', () => {
     const { result } = await renderHook(() => {
       const network = useNetworkProxyRuntime({ notify: jest.fn(), baseFetcher });
       const session = useSessionController({
-        client,
         networkReads: network.networkReads,
         defaultFetcher: network.networkProxyFetcher,
         linuxDoBrowserWebViewRef: { current: null },
@@ -848,7 +847,7 @@ describe('network proxy controller', () => {
         onSiteSessionEvent: () => true,
         commitLinuxDoWebViewUserAgent: jest.fn(),
         commitNodeSeekWebViewUserAgent: jest.fn(),
-        forumSessionEpochsRef: { current: initialForumSessionEpochs },
+        readSessionEpoch: () => 0,
         nodeSeekRecoveryThreshold: 1,
         notify: jest.fn()
       });

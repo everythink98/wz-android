@@ -1,11 +1,12 @@
 import { hashKey, skipToken } from '@tanstack/react-query';
+import type { PagePosition } from '@/domain/forum/pagination';
 import type { FeedSource, Source } from '@/domain/forum/models';
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { DEFAULT_SEARCH_FILTERS, snapshotSearchFilter, type SearchFilterState } from '@/domain/forum/searchFilters';
 import type { SearchSort } from '@/domain/forum/feed';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { FirstPageInfiniteQueryOptions } from '@/platform/query/useFirstPageInfiniteQuery';
-import { shareV2exSearchPages, nextSearchPageParam, type SearchPage, type SearchPageParam } from '@/forum/searchPages';
+import { shareV2exSearchPages, nextSearchPageParam, type SearchPage } from '@/forum/searchPages';
 
 export type SearchRunOptions = {
   filters: SearchFilterState;
@@ -37,7 +38,7 @@ export function searchRequest(plan: ForumReadPlan, input: SiteSearch, lane: 'pre
   return { input, plan, lane, queryKey };
 }
 export type SearchRequest = ReturnType<typeof searchRequest>;
-type ReadSearchPage = (request: SearchRequest, param: SearchPageParam, signal: AbortSignal) => Promise<SearchPage>;
+type ReadSearchPage = (request: SearchRequest, param: PagePosition, signal: AbortSignal) => Promise<SearchPage>;
 
 export function canPromotePreview(preview: SearchRequest, pages: SearchRequest) {
   return (
@@ -49,12 +50,8 @@ export function canPromotePreview(preview: SearchRequest, pages: SearchRequest) 
   );
 }
 
-export function searchPreview(plan: ForumReadPlan, query: string, read: ReadSearchPage) {
-  const request = searchRequest(plan, siteSearch(plan.source, query, DEFAULT_SEARCH_FILTERS), 'preview');
-  return {
-    request,
-    options: { queryKey: request.queryKey, queryFn: ({ signal }: { signal: AbortSignal }) => read(request, 1, signal) }
-  };
+export function searchPreview(plan: ForumReadPlan, query: string) {
+  return searchRequest(plan, siteSearch(plan.source, query, DEFAULT_SEARCH_FILTERS), 'preview');
 }
 
 const idleSearchKey = ['forum', 'all', 'search', 'idle'] as const;
@@ -63,8 +60,8 @@ export function searchPagesQuery(request: SearchRequest | null, read: ReadSearch
   return {
     queryKey: request?.queryKey ?? idleSearchKey,
     ...(request?.plan.source === 'v2ex' ? { structuralSharing: shareV2exSearchPages } : {}),
-    initialPageParam: 1 as SearchPageParam,
+    initialPageParam: { page: 1 } as PagePosition,
     queryFn: request ? ({ pageParam, signal }) => read(request, pageParam, signal) : skipToken,
     getNextPageParam: (last, _pages, param) => nextSearchPageParam(last, param)
-  } satisfies Omit<FirstPageInfiniteQueryOptions<SearchPage, SearchPageParam>, 'enabled'>;
+  } satisfies Omit<FirstPageInfiniteQueryOptions<SearchPage, PagePosition>, 'enabled'>;
 }

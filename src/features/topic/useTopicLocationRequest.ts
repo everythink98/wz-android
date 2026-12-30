@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useReducer } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { findReadingResumeReply } from '@/domain/forum/discourseReading';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { replyKey } from '@/domain/forum/feed';
 import { resolveTopicLocation, topicLocationForReply } from '@/domain/forum/topicLocation';
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
@@ -18,8 +19,6 @@ import type { RefreshAnchor } from './model/replyPagination';
 export type EntryChoice = {
   location?: TopicLocationTarget;
   anchor?: ReadingAnchor;
-  baseline?: number;
-  highest?: number;
   waitFor?: 'window' | 'viewport';
 };
 export type PositionCommand =
@@ -38,33 +37,24 @@ type Options = {
   detail: TopicDetail | null;
   replies: readonly Reply[];
   choose: () => EntryChoice | undefined;
-  load: (target: ReplyLocationTarget, silent: boolean, recovery: LocationRecovery) => Promise<ReadResumeOutcome>;
+  load: (target: ReplyLocationTarget, recovery: LocationRecovery) => Promise<ReadResumeOutcome>;
   clearFilters: () => void;
 };
 
-function positive(n: number | undefined): n is number {
-  return n !== undefined && Number.isSafeInteger(n) && n > 0;
-}
-
-export function resolveReplyTarget(replies: readonly Reply[], target: ReplyLocationTarget) {
-  const { commentId, floor, readingResume, expectedAuthorUsername } = target;
-  if (readingResume && floor != null) return findReadingResumeReply(replies, floor);
-  if (!positive(commentId) && !positive(floor)) return;
-  const hits = replies.filter((row) => (commentId != null ? row.commentId === commentId : row.floor === floor));
-  if (hits.length !== 1) return;
-  const [reply] = hits;
-  if (reply.replyLocationConflict === 'identity' || (commentId == null && reply.replyLocationConflict === 'floor'))
-    return;
-  if (expectedAuthorUsername && reply.author.toLowerCase() !== expectedAuthorUsername.toLowerCase()) return;
-  return reply;
-}
-export function cachedReplyTarget(replies: readonly Reply[], target: ReplyLocationTarget) {
-  if (target.readingResume && !replies.some((row) => row.floor === target.floor)) return;
-  return resolveReplyTarget(replies, target);
+// A cache miss cannot prove a resume floor disappeared. Only the requested
+// window may choose the next readable row. Explicit jumps always require an exact hit.
+export function resolveReplyTarget(replies: readonly Reply[], target: ReplyLocationTarget, from: 'cache' | 'window') {
+  const { floor, commentId } = target;
+  if (target.readingResume && floor != null) {
+    if (from === 'cache' && !replies.some((row) => row.floor === floor)) return;
+    return findReadingResumeReply(replies, floor);
+  }
+  const id = commentId ?? floor;
+  if (id !== undefined && Number.isSafeInteger(id) && id > 0) return findReplyLocation(replies, target);
 }
 
 type Position = Pick<Options, 'input' | 'order'> &
-  Pick<EntryChoice, 'baseline' | 'highest' | 'anchor' | 'waitFor'> & {
+  Pick<EntryChoice, 'anchor' | 'waitFor'> & {
     command?: PositionCommand;
     opened?: Extract<TopicLocationTarget, { kind: 'opening' }>;
     phase: 'choose' | 'requested' | 'loading' | 'verifying' | 'positioning' | 'finished';
@@ -73,8 +63,8 @@ type Position = Pick<Options, 'input' | 'order'> &
 function destination(state: Position) {
   return state.command?.kind === 'order' ? undefined : (state.command?.location ?? state.opened);
 }
-function finished({ input, order, baseline, highest }: Position): Position {
-  return { input, order, baseline, highest, phase: 'finished' };
+function finished({ input, order }: Position): Position {
+  return { input, order, phase: 'finished' };
 }
 function requeue(state: Position): Position {
   const { command } = state;
@@ -118,29 +108,24 @@ export function useTopicLocationRequest(options: Options) {
       state = start({ ...state, ...rest }, 'entry', resolveTopicLocation(detail, location));
     }
   }
-  const { command, anchor, baseline, highest, phase, waitFor } = state;
+  const { command, anchor, phase, waitFor } = state;
   const location = destination(state);
   const target = location?.kind === 'reply' ? location.target : undefined;
 
-  const finish = useCallback(() => {
-    const current = owner.get();
-    if (current?.command === command && current && current.phase !== 'finished') owner.set(finished(current));
-  }, [command, owner]);
-  const confirm = useCallback(() => {
-    const current = owner.get();
-    if (!current || !command || current.command !== command) return;
-    owner.set({ ...finished(current), opened: location?.kind === 'opening' ? location : undefined });
-  }, [command, owner, location]);
+  const finish = useCallback(
+    (confirmed = false) => {
+      const current = owner.get();
+      if (!current || current.command !== command || current.phase === 'finished') return;
+      owner.set({ ...finished(current), opened: confirmed && location?.kind === 'opening' ? location : undefined });
+    },
+    [command, owner, location]
+  );
   const forgetWindow = useCallback(() => {
     const current = owner.get();
     if (current && current.phase !== 'requested') owner.set(requeue(current));
   }, [owner]);
 
-  async function read(
-    request: Position,
-    target: ReplyLocationTarget,
-    silent: boolean
-  ): Promise<ReplyLocationRequestOutcome> {
+  async function read(request: Position, target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
     const pending: Position = { ...request, phase: 'loading' };
     owner.set(pending);
     function settle(outcome: ReadResumeOutcome) {
@@ -157,7 +142,7 @@ export function useTopicLocationRequest(options: Options) {
           owner.set(finished(latest));
       }
     }
-    const result = await load(target, silent, {
+    const result = await load(target, {
       settle,
       defer(present) {
         const current = owner.get();
@@ -175,7 +160,7 @@ export function useTopicLocationRequest(options: Options) {
     if (!focused && (phase === 'loading' || phase === 'verifying')) {
       owner.set(requeue(state));
     } else if (focused && active && detail && target && phase === 'requested') {
-      void read(state, target, true);
+      void read(state, target);
     } else owner.set(state);
   });
   const present = active && phase === 'verifying' ? state.present : undefined;
@@ -187,46 +172,38 @@ export function useTopicLocationRequest(options: Options) {
     present();
   }, [owner, command, present]);
 
-  async function requestReplyLocation(
-    target: ReplyLocationTarget,
-    { silent = false } = {}
-  ): Promise<ReplyLocationRequestOutcome> {
+  async function requestReplyLocation(target: ReplyLocationTarget): Promise<ReplyLocationRequestOutcome> {
     if (!detail || !visit.isCurrent() || !ownsVisit()) return 'stale';
     const location = topicLocationForReply(detail.source, target, detail);
     clearFilters();
     const next = start(finished(state), 'manual', location);
-    if (location.kind === 'reply') return read(next, location.target, silent);
+    if (location.kind === 'reply') return read(next, location.target);
     owner.set(next);
     return 'window-ready';
   }
 
   const manual = useCommittedRef(requestReplyLocation);
   const request = useCallback(
-    (...args: Parameters<typeof requestReplyLocation>) =>
-      visit.isCurrent() ? manual.current(...args) : Promise.resolve('stale' as const),
+    (target: ReplyLocationTarget) => (visit.isCurrent() ? manual.current(target) : Promise.resolve('stale' as const)),
     [visit, manual]
   );
-  const resolvingTarget = !!target && phase !== 'positioning';
   const ready = phase !== 'choose';
-  const canResolveTarget = ready && (!resolvingTarget || waitFor !== 'window');
+  const canResolveTarget = ready && (waitFor !== 'window' || phase === 'positioning');
   // Only a confirmed resume window can tell us which row replaces a missing floor.
-  const match = canResolveTarget && target && resolveReplyTarget(options.replies, target);
+  const match = canResolveTarget && target && resolveReplyTarget(options.replies, target, 'window');
   return {
     entry: {
       command,
       location,
       anchor,
-      baseline,
-      highest,
       ready,
       canResolveTarget,
       targetReplyKey: match ? replyKey(match) : undefined,
       canShowTopic: ready && (!waitFor || phase === 'finished'),
-      onViewportConfirmed: confirm,
-      failed: finish
+      onViewportConfirmed: () => finish(true),
+      failed: () => finish()
     },
     target,
-    resolvingTarget,
     requestReplyLocation: request,
     restoreRefreshPosition(anchor: RefreshAnchor) {
       const current = owner.get();
@@ -238,7 +215,7 @@ export function useTopicLocationRequest(options: Options) {
         command: { kind: 'refresh', location: { kind: 'reply', target: { commentId, floor } }, anchor, filters }
       });
     },
-    cancel: finish,
+    cancel: () => finish(),
     forgetWindow
   };
 }

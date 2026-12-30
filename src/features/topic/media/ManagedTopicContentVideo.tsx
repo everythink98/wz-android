@@ -1,11 +1,11 @@
 import { useLayoutEffect, useMemo } from 'react';
-import { imageRequestHeadersForUrl, mediaReferrerIdentity } from '@/platform/media/imageRequestSource';
-import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import {
-  ForumContentVideo,
-  type ForumContentMediaProps,
-  type ForumContentMediaSource
-} from '@/ui/content/ForumContentVideo';
+  type ForumContentMediaSource,
+  playerRequestHeaders,
+  mediaReferrerIdentity
+} from '@/platform/media/imageRequestSource';
+import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
+import { ForumContentVideo, type ForumContentMediaProps } from '@/ui/content/ForumContentVideo';
 import { StyleSheet } from 'react-native';
 import { useTopicBodyMediaLease, useTopicMediaRowVisible } from './TopicBodyMediaCoordinator';
 import { useTopicAudioControl, useTopicAudioSelection } from './TopicAudioSession';
@@ -57,11 +57,7 @@ function useMediaIdentity(
   { contentType, src, mediaContext, nodeSeekMediaUserAgent, referrerPolicy }: ForumContentMediaSource
 ) {
   const requestIdentity = useMemo(() => {
-    const headers = imageRequestHeadersForUrl(src, {
-      mediaContext,
-      nodeSeekUserAgent: nodeSeekMediaUserAgent,
-      referrerPolicy
-    });
+    const headers = playerRequestHeaders({ src, mediaContext, nodeSeekMediaUserAgent, referrerPolicy });
     return `${kind}:${contentType ?? 'auto'}:${mediaContext.sessionIdentity}:${src}:referrer:${mediaReferrerIdentity(headers)}`;
   }, [contentType, kind, mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src]);
   useLayoutEffect(() => {

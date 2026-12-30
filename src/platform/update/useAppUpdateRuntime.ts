@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, NativeModules } from 'react-native';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
-import { createAppUpdateOperations, createAppUpdateProgress, type AppUpdateOperation } from './appUpdateOperation';
+import { createAppUpdateOperations, type AppUpdateOperation } from './appUpdateOperation';
 import {
   type ApkInstaller,
   checkGithubAppUpdate,
   CURRENT_APP_VERSION,
-  formatAppUpdateDownloadProgress,
   openApkInstaller,
   isApkDigestMismatch,
   isInvalidApk,
@@ -48,7 +47,7 @@ const updateWriter = createKeyedSerialRunner<null>();
 export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher, notify }: UseAppUpdateRuntimeOptions) {
   const [operations] = useState(createAppUpdateOperations);
   const snapshot = useSyncExternalStore(operations.subscribe, operations.getSnapshot);
-  const [downloadProgress] = useState(createAppUpdateProgress);
+  const { downloadProgress } = operations;
   const notifyRef = useRef(notify);
   useEffect(() => {
     notifyRef.current = notify;
@@ -111,10 +110,10 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
           notifyRef.current(message);
         }
       } finally {
-        if (request.finished()) downloadProgress.set(null);
+        request.finished();
       }
     },
-    [downloadProgress, operations]
+    [operations]
   );
 
   const checkAppUpdate = useCallback(
@@ -137,7 +136,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
 
   const openVerifiedArtifact = useCallback(async (uri: string, request: AppUpdateOperation, trace: UpdateTrace) => {
     if (!request.canInstall() || AppState.currentState !== 'active') return;
-    request.stage('installing');
+    request.update({ phase: 'installing' });
     await openApkInstaller(NativeModules.ApkInstallerModule as ApkInstaller | undefined, uri);
     if (!request.current()) return;
     markDiagnosticStage(trace, 'apply', { state: 'installer-opened' });
@@ -150,7 +149,6 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       request: AppUpdateOperation,
       trace: UpdateTrace
     ) => {
-      request.stage('verifying');
       const file = appUpdateFile(target.update, true);
       try {
         await verifyAppUpdateFile(file, target.update, trace);
@@ -187,18 +185,12 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
                 retryCount: 1,
                 downloadedBytes: 0
               });
-              downloadProgress.set(null);
-              request.update({ artifact: latest, appUpdateMessage: '断点已失效，正在重新下载' });
+              request.restart(latest);
             }
-            request.stage('downloading');
             const { task, offset } = createAppUpdateDownload(latest, (data) => {
-              if (!request.acceptsProgress(task) || latest.kind !== 'partial') return;
-              const progress = formatAppUpdateDownloadProgress(
-                target.update.version,
-                data.bytesWritten,
-                data.totalBytes
-              );
-              downloadProgress.set(progress);
+              if (latest.kind !== 'partial') return;
+              const progress = request.recordProgress(task, data.bytesWritten, data.totalBytes);
+              if (!progress) return;
               // A resumed request can report a replacement's size while the old prefix remains on disk.
               if (!resuming && progress.totalBytes !== latest.totalBytes) {
                 latest = { ...latest, totalBytes: progress.totalBytes };
@@ -226,8 +218,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
               if (!request.current()) return;
               if (!result) break;
               await pendingSave;
-              request.stage('verifying');
-              request.update({ appUpdateMessage: '' });
+              request.update({ phase: 'verifying', appUpdateMessage: '' });
               latest = await finishAppUpdateDownload(latest, result, trace);
               if (saveError) throw saveError;
               break;
@@ -275,6 +266,7 @@ export function useAppUpdateRuntime({ autoCheck = false, beforeRequest, fetcher,
       if (!request.current()) return;
       request.update({ appUpdateMessage: '' });
       if (latest.kind === 'verified' && request.canInstall() && AppState.currentState === 'active') {
+        request.update({ phase: 'verifying' });
         await installArtifact(latest, request, trace);
       }
     },

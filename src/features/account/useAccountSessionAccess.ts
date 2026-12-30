@@ -1,4 +1,3 @@
-import type { Source } from '@/domain/forum/sourceCatalog';
 import type { ForumReadSession } from '@/domain/forum/readPlan';
 import {
   accountCheck,
@@ -13,21 +12,20 @@ import {
 } from '@/domain/session/authSurfaceCoordinator';
 import type { NotificationSessionAccess } from '@/domain/session/sessionContracts';
 import { isConfirmedWritableSnapshot, type SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
-import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { ReadAccountSnapshot } from './accountSessionSnapshot';
 import type { useNodeSeekRecoveryIntent } from './useNodeSeekRecoveryIntent';
 
 export type AccountSessionScope = {
   readAccountSessionSnapshot: ReadAccountSnapshot;
-  getVisibleContentSources: () => readonly Source[];
+  isSourceEnabled: (source: SessionSite) => boolean;
   enabledSessionSources: readonly SessionSite[];
   isLoggingOut: (source: SessionSite) => boolean;
   registry: ReturnType<typeof createAuthSurfaceRegistry>;
   isSourceIdentityReady: (source: SessionSite) => boolean;
   isSiteRestoreFailed: (source: SessionSite) => boolean;
   isSiteReady: (source: SessionSite) => boolean;
-  forumSessionEpochsRef: { readonly current: ForumSessionEpochs };
+  readSessionEpoch: (source: SessionSite) => number;
 };
 type Inputs = {
   scope: AccountSessionScope;
@@ -46,7 +44,7 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
       identityKey,
       identityTrust: identityReady ? identityTrust : 'unknown',
       authenticated: identityReady && authenticated,
-      sessionEpoch: scope.forumSessionEpochsRef.current[source],
+      sessionEpoch: scope.readSessionEpoch(source),
       sessionTransitionPending: !!(
         record.handoffPending ||
         record.logoutPending ||
@@ -58,7 +56,7 @@ export function useAccountSessionAccess({ scope, verificationAppActiveRef, nodeS
   }
   const sessionForRender = (site: SessionSite) => session(site, scope.enabledSessionSources.includes(site));
   const readSessionRuntimeSnapshot = useLatestCallback((site: SessionSite) =>
-    session(site, scope.getVisibleContentSources().includes(site))
+    session(site, scope.isSourceEnabled(site))
   );
   const getLinuxDoRecoveryScope = useLatestCallback(() => {
     const current = readSessionRuntimeSnapshot('linuxdo');

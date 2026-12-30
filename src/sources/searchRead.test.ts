@@ -64,10 +64,11 @@ describe('search read', () => {
   it.each(['v2ex', 'linuxdo'] as const)(
     'keeps all matching %s results across pages with an excluded search term',
     async (source) => {
+      const pageSize = 2;
       const hits = Array.from({ length: 8 }, (_, index) => ({
         _source: {
           id: index + 1,
-          title: 'keep match',
+          title: index === 2 || index === 3 ? 'keep excluded' : 'keep match',
           member: 'alice',
           created: '2026-09-01T00:00:00.000Z',
           replies: 0
@@ -77,15 +78,15 @@ describe('search read', () => {
         const url = new URL(input);
         if (url.pathname === '/session/csrf.json') return Response.json({ csrf: 'fixture-token' });
         if (url.hostname === 'linux.do') {
-          const offset = (Number(url.searchParams.get('page')) - 1) * 50;
+          const offset = (Number(url.searchParams.get('page')) - 1) * pageSize;
           return Response.json({
-            topics: hits.slice(offset, offset + 50).map(({ _source: hit }) => ({
+            topics: hits.slice(offset, offset + pageSize).map(({ _source: hit }) => ({
               id: hit.id,
               title: hit.title,
               created_at: hit.created,
               posts_count: 1
             })),
-            grouped_search_result: { more_full_page_results: offset + 50 < hits.length }
+            grouped_search_result: { more_full_page_results: offset + pageSize < hits.length }
           });
         }
         const from = Number(url.searchParams.get('from'));
@@ -98,16 +99,20 @@ describe('search read', () => {
         const result = await searchTopics({
           source,
           query: 'keep -excluded',
-          limit: 2,
+          limit: source === 'v2ex' ? pageSize : undefined,
           page,
           fetcher,
           discourseAuth: { authenticated: true, userAgent: 'fixture' }
         });
+        if (page === 2) {
+          expect(result).toMatchObject({ items: [], hasMore: true, nextPage: 3 });
+          expect(sourceDiagnosticSummary(result)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
+        }
         ids.push(...result.items.map((item) => item.id));
         page = result.hasMore ? (result.nextPage ?? null) : null;
       }
       expect(page).toBeNull();
-      expect(ids).toEqual(['1', '2', '3', '4', '5', '6', '7', '8']);
+      expect(ids).toEqual(['1', '2', '5', '6', '7', '8']);
     }
   );
 
@@ -120,6 +125,16 @@ describe('search read', () => {
       fetcher: async () => Response.json({ hits: { total: 200, hits: [] } })
     });
     expect(result).toMatchObject({ items: [], hasMore: false, nextPage: null });
+  });
+
+  it('rejects a malformed SOV2EX page even if the server reports more matches', async () => {
+    await expect(
+      searchTopics({
+        source: 'v2ex',
+        query: 'partial',
+        fetcher: async () => Response.json({ hits: [{ _source: { title: 'missing id' } }], total: 42 })
+      })
+    ).rejects.toMatchObject({ reason: 'parse_empty' });
   });
 
   it('rejects blank V2EX titles at the searchRead boundary', async () => {

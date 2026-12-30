@@ -39,7 +39,6 @@ export type ReplyRefreshCommand =
       kind: 'edited';
       target: ReplyCommentIdRefreshTarget;
       contentMarkdown: string;
-      position?: ReplyCursorPosition;
       silent?: boolean;
     }
   | (ReplyDeletion & {

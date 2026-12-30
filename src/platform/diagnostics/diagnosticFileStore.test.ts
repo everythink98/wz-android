@@ -187,13 +187,13 @@ import { diagnosticRef, type DiagnosticEvent, type DiagnosticFields } from './di
 import { createDiagnosticExport, pruneDiagnosticExports } from './diagnosticExportFiles';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
 import { readNetworkLog } from './networkLog';
-import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnostics';
+import { readNativeReadNetworkDiagnosticEvents } from './nativeReadNetworkDiagnostics';
 import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 it('retains socket failure categories and actual request budgets without exporting exception text', async () => {
   const budgets = { connectTimeoutMs: 0, readTimeoutMs: 15000, writeTimeoutMs: 20000, callTimeoutMs: 0 };
   const reset = { callId: 'abc123', socketFailure: 'reset', socketErrno: 'ECONNRESET' };
-  const lines = await readNativeReadNetworkDiagnosticLines({
+  const events = await readNativeReadNetworkDiagnosticEvents({
     readNetworkDiagnosticEvents: async () => [
       {
         timeMs: 1000,
@@ -222,16 +222,13 @@ it('retains socket failure categories and actual request budgets without exporti
       }
     ]
   });
-  const events = lines!
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
+  if (!events) throw new Error('Missing network events');
   expect(events).toHaveLength(3);
   expect(events[0]).toMatchObject({ nativePhase: 'request-config', callId: 'abc123', ...budgets });
   expect(events[1]).toMatchObject(reset);
   for (const key of ['socketFailure', 'socketErrno', ...Object.keys(budgets)])
     expect(events[2]).not.toHaveProperty(key);
-  expect(lines).not.toContain('PRIVATE_HOST_AND_TOKEN');
+  expect(JSON.stringify(events)).not.toContain('PRIVATE_HOST_AND_TOKEN');
 });
 
 const fileEvent: DiagnosticEvent = {
@@ -435,17 +432,17 @@ describe('diagnostic file store', () => {
   });
 
   it('distinguishes missing and failed legacy collection from an available empty window', async () => {
-    expect(await readNativeReadNetworkDiagnosticLines({})).toBeUndefined();
-    expect(await readNativeReadNetworkDiagnosticLines({ readNetworkDiagnosticEvents: async () => [] })).toBe('');
+    expect(await readNativeReadNetworkDiagnosticEvents({})).toBeUndefined();
+    expect(await readNativeReadNetworkDiagnosticEvents({ readNetworkDiagnosticEvents: async () => [] })).toEqual([]);
     await expect(
-      readNativeReadNetworkDiagnosticLines({
+      readNativeReadNetworkDiagnosticEvents({
         readNetworkDiagnosticEvents: async () => {
           throw new Error('failed');
         }
       })
     ).rejects.toThrow();
     await expect(
-      readNativeReadNetworkDiagnosticLines({ readNetworkDiagnosticEvents: async () => ({}) })
+      readNativeReadNetworkDiagnosticEvents({ readNetworkDiagnosticEvents: async () => ({}) })
     ).rejects.toThrow();
   });
 

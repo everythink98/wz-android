@@ -44,12 +44,13 @@ import { MoreAccountPanel } from '@/features/more/components/MoreAccountPanel';
 
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { forumWrites } from '@/forum/forumWrites';
+import { prepareForumReplySubmission } from '@/forum/forumReplySubmission';
 import type { ReadRecovery } from '../../../src/forum/readRecovery';
 import { resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
 import { discourseReadingQueryKey } from '../../../src/sources/discourseReadingRuntime';
 import { createAccountSessionSnapshot, type SessionSite } from '@/domain/session/siteSessionState';
-import * as authSurfaceCoordinator from '@/domain/session/authSurfaceCoordinator';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { readManagedCookieHeader, setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 import { LINUXDO_WEBVIEW_PROBE_SCRIPT } from '../../../src/sources/loginWebViewScripts';
@@ -60,6 +61,7 @@ import { createNotificationGateway, readForegroundNotificationAccess } from '@/s
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import {
   REQUEST_CANCELED_MESSAGE,
+  RequestCanceledError,
   RequestTimeoutError,
   prepareRequestToSend,
   type Fetcher
@@ -304,6 +306,44 @@ afterEach(() => {
   jest.restoreAllMocks();
   restoreNetworkProxy();
 });
+
+it.each(['linuxdo', 'nodeseek'] as const)(
+  'keeps both accounts on reorder but retires only %s access on disable (MORE-05)',
+  async (source) => {
+    await saveNodeSeekAccount();
+    const fetcher = mockFetcher(async () => {
+      throw new Error('Unexpected site request');
+    });
+    const hook = await renderRuntime(fetcher, ['linuxdo', 'nodeseek']);
+    const runtime = () => hook.result.current;
+    await confirmFixtureAccounts(runtime, 'nodeseek');
+    const { write, read } = runtime();
+    const kept = source === 'linuxdo' ? 'nodeseek' : 'linuxdo';
+    const ticket = await write.ensureWritableSession(source);
+    const other = await write.ensureWritableSession(kept);
+    const plan = read.readGateway.getReadPlan(source, 'feed');
+    const reply = (session: typeof ticket) =>
+      prepareForumReplySubmission(forumWrites(appQueryClient, session), 'topic-11', '回复');
+    reply(ticket).begin()!.settle('uncertain');
+
+    await hook.rerender({ visibleContentSources: ['nodeseek', 'linuxdo'] });
+    expect(write.isWritableSessionTicketCurrent(ticket)).toBe(true);
+    expect(read.readGateway.getReadPlan(source, 'feed')).toEqual(plan);
+
+    await hook.rerender({ visibleContentSources: [kept] });
+    expect(write.isWritableSessionTicketCurrent(ticket)).toBe(false);
+    expect(write.isWritableSessionTicketCurrent(other)).toBe(true);
+
+    await hook.rerender({ visibleContentSources: ['nodeseek', 'linuxdo'] });
+    const current = await write.ensureWritableSession(source);
+    expect(current.identityKey).toBe(ticket.identityKey);
+    expect(reply(current).phase).toBe('uncertain');
+    expect(write.isWritableSessionTicketCurrent(other)).toBe(true);
+    expect(write.isWritableSessionTicketCurrent(ticket)).toBe(false);
+    await expect(read.readGateway.getFeed({ source }, { plan })).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).not.toHaveBeenCalled();
+  }
+);
 
 describe('LDC website authorization', () => {
   async function renderCreditHosts(
@@ -3402,7 +3442,7 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo', 'nodeimage'] as const)(
     const fetcher = jest.fn(async () => response());
     const { view, runtime, enabled } = await renderSiteRuntime(site, fetcher);
     await confirmFixtureAccounts(runtime, site);
-    const epoch = runtime().read.forumSessionEpochs[site];
+    const ticket = await runtime().write.ensureWritableSession(site);
     await startAuthorization({ view, runtime }, entry);
     const previousProbes = fetcher.mock.calls.length;
     expect(canReadNotifications(runtime(), site, id)).toBe(false);
@@ -3414,7 +3454,10 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo', 'nodeimage'] as const)(
 
     await act(async () => runtime().center.handleAccountCenterCommand({ type: 'refresh' }));
     await waitFor(() => expect(canReadNotifications(runtime(), site, id)).toBe(true));
-    expect(runtime().read.forumSessionEpochs[site]).toBe(epoch);
+    expect(runtime().write.isWritableSessionTicketCurrent(ticket)).toBe(false);
+    await expect(runtime().write.ensureWritableSession(site)).resolves.toMatchObject({
+      identityKey: ticket.identityKey
+    });
     expect(runtime().read.accountSessionViewModels[site].currentUser?.id).toBe(id);
     expect(fetcher).toHaveBeenCalledTimes(previousProbes + 1);
   }
@@ -4350,7 +4393,7 @@ it('cancels an exact NodeSeek page when verification closes before its response'
     sort: 'relevance',
     filter: DEFAULT_SEARCH_FILTERS.nodeseek
   });
-  const oldPage: SearchResponse = { errors: {}, items: [], hasMore: true, nextPage: 2 };
+  const oldPage: SearchResponse = { items: [], hasMore: true, nextPage: 2 };
   appQueryClient.setQueryData(queryKey, { pages: [oldPage], pageParams: [1] });
   let recoveryRead: ReturnType<typeof resumeInfiniteQueryPage<SearchResponse, number>> | undefined;
   try {
@@ -5689,8 +5732,8 @@ describe('account ownership after a read requires login', () => {
     source: 'linuxdo' as const,
     path: '/session/csrf.json',
     read: (gateway: Gateway) => gateway.searchTopics({ source: 'linuxdo', query: 'AI' }),
-    blocked: { items: [], errors: {} },
-    recovered: { items: [{ id: '900', title: 'Recovered AI topic' }], errors: {} }
+    blocked: { items: [] },
+    recovered: { items: [{ id: '900', title: 'Recovered AI topic' }] }
   };
   const vote = {
     source: 'nodeseek' as const,
@@ -6939,7 +6982,6 @@ it.each([
 
 it('settles the LDC companion without clearing a packet handoff left pending by source disable', async () => {
   const { view, runtime, enabled, fetcher: identityFetch, resume, canRead } = await renderCompanionAuthorization();
-  const release = jest.spyOn(authSurfaceCoordinator, 'releaseAuthSurface');
   const savedAccount = async () => accountSessionStore.loadAccountSessionSnapshot('linuxdo');
   await actAndWait(() => runtime().hosts.beginLinuxDoPacketAuthorization()!.ready);
   await reenableForReading(enabled);
@@ -6954,14 +6996,12 @@ it('settles the LDC companion without clearing a packet handoff left pending by 
   expect(identityFetch).toHaveBeenCalledTimes(1);
   expect(await savedAccount()).toMatchObject({ handoffPending: true });
   expect(canRead()).toBe(false);
-  expect(release.mock.calls.map(([, surface]) => surface)).toEqual(['linuxdo-credit']);
 
   await actAndWait(() =>
     expect(runtime().write.ensureWritableSession('linuxdo')).resolves.toMatchObject({
       identityKey: 'linuxdo:alice'
     })
   );
-  expect(release.mock.calls.map(([, surface]) => surface)).toEqual(['linuxdo-credit', 'linuxdo-packet']);
   expect((await savedAccount())?.handoffPending).toBeUndefined();
   expect(canRead()).toBe(true);
 });

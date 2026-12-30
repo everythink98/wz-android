@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { topicListContentScope, topicListReadingFloor } from './topicListModel';
 import {
-  buildVirtualizedReplyItems,
   createReplyListProjector,
   getReplyKey,
   imagePreviewDescriptorsForReplies,
@@ -20,9 +19,9 @@ import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/top
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
-function preparedReplyRows(options: Parameters<typeof buildVirtualizedReplyItems>[0] & { source: Source }) {
+function preparedReplyRows(options: Parameters<ReturnType<typeof createReplyListProjector>>[0] & { source: Source }) {
   const { source, replies, loadedQuotedReplies } = options;
-  return buildVirtualizedReplyItems({
+  return createReplyListProjector()({
     ...options,
     replies: replies.map((reply) => prepareReplyContent(reply, source)),
     loadedQuotedReplies: Object.fromEntries(

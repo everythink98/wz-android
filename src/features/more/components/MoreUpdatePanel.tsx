@@ -17,7 +17,7 @@ import type { AppUpdateArtifact } from '@/platform/update/appUpdateDownload';
 import type { AppUpdatePhase, AppUpdateProgressSource } from '@/platform/update/appUpdateOperation';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
-import { CURRENT_APP_VERSION, formatAppUpdateDownloadProgress, sameAppUpdate } from '@/platform/update/appUpdate';
+import { CURRENT_APP_VERSION, appUpdateProgress, sameAppUpdate } from '@/platform/update/appUpdate';
 import { SettingsAction } from './SettingsControls';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { ExpandablePanel } from '@/ui/controls/ExpandableControls';
@@ -71,12 +71,26 @@ function updateStatus({ phase, artifact, restoreFailed }: MoreUpdateCapabilities
   return 'Android 安装包';
 }
 
-function updateProgress(artifact: AppUpdateArtifact | null, progress: AppUpdateDownloadProgress | null) {
-  if (artifact?.kind === 'verified') {
-    return formatAppUpdateDownloadProgress(artifact.update.version, artifact.bytes, artifact.bytes);
+function formatDownloadBytes(bytes: number) {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
-  if (progress || !artifact?.downloadedBytes) return progress;
-  return formatAppUpdateDownloadProgress(artifact.update.version, artifact.downloadedBytes, artifact.totalBytes ?? -1);
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+function updateProgress(artifact: AppUpdateArtifact | null, progress: AppUpdateDownloadProgress | null) {
+  if (artifact?.kind === 'verified') return appUpdateProgress(artifact.bytes, artifact.bytes);
+  return progress ?? (artifact?.downloadedBytes ? artifact : null);
+}
+
+function progressAmount({ downloadedBytes, totalBytes }: AppUpdateDownloadProgress, hideTotal: boolean) {
+  const downloaded = formatDownloadBytes(downloadedBytes);
+  return hideTotal || totalBytes === null
+    ? '已下载 ' + downloaded
+    : downloaded + ' / ' + formatDownloadBytes(totalBytes);
 }
 
 const transferTiming = { duration: 180, easing: Easing.out(Easing.quad), reduceMotion: ReduceMotion.System };
@@ -204,13 +218,11 @@ function UpdateDownloadButton({
   const ready = current?.kind === 'verified';
   const progress = updateProgress(current, transferring || phase === 'verifying' ? liveProgress : null);
   const fraction = progress?.totalBytes ? Math.min(1, progress.downloadedBytes / progress.totalBytes) : null;
-  const percent = progress?.percent;
-  const percentLabel = progress?.percentLabel;
+  // 最后几个字节到达前，四舍五入也不能把进度显示成已完成。
+  const percent = fraction === null ? null : fraction === 1 ? 100 : Math.min(99, Math.round(fraction * 100));
+  const percentLabel = percent === null ? '' : percent + '%';
   const showProgress = !stage && !ready;
-  const amount =
-    progress && current && !showProgress
-      ? formatAppUpdateDownloadProgress(current.update.version, progress.downloadedBytes, -1).sizeLabel
-      : progress?.sizeLabel;
+  const amount = progress ? progressAmount(progress, !!current && !showProgress) : undefined;
   const determinate = showProgress && fraction !== null;
   const sweeping = !reducedMotion && !determinate && (phase === 'downloading' || Boolean(stage));
   const { label, icon: ActionIcon, run } = action;

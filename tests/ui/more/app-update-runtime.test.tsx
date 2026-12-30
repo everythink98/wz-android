@@ -289,9 +289,13 @@ describe('recoverable app updates', () => {
         expect(active).toBe(1);
         expect(hook.result.current.downloadProgress.getSnapshot()?.downloadedBytes).toBe(round + 1);
         const writes = jest.mocked(AsyncStorage.setItem).mock.calls.length;
+        const refresh = jest.fn();
+        const unsubscribe = hook.result.current.downloadProgress.subscribe(refresh);
         await act(async () => {
           for (let event = 0; event < 100; event++) mockLastProgress!({ bytesWritten: round + 1, totalBytes: 100 });
         });
+        unsubscribe();
+        expect(refresh).not.toHaveBeenCalled();
         expect(AsyncStorage.setItem).toHaveBeenCalledTimes(writes);
         await act(async () => {
           await Promise.all(Array.from({ length: 100 }, () => hook.result.current.pauseAppUpdateDownload()));

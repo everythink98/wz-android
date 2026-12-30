@@ -1,17 +1,18 @@
 import { openDatabaseAsync } from 'expo-sqlite';
+import { submitTopicDraft } from '@/features/topic-composer/topicSubmission';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
-import { draftFromTopicEdit, type TopicSubmissionAttempt } from '@/domain/forum/topicComposer';
+import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import {
-  beginTopicSubmissionAttempt,
   loadTopicDraft,
   readTopicSubmissionAttempt,
   saveTopicDraft,
   settleTopicSubmissionAttempt
 } from '@/platform/persistence/topicDrafts';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { editYaohuoTopic, loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
+import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import {
+  authenticatedReadPlan,
   projectTestAccountSessions,
   testAccountUser,
   createSiteSessionStates
@@ -35,17 +36,6 @@ export async function verifyEditorReceiptReview(host: {
   const options = { fetcher: transport.fetcher, userAgent: 'isolated-editor-receipt' };
   const context = await loadYaohuoTopicEditContext({ ...options, identityKey, topicId });
   const first = { ...draftFromTopicEdit(context), additionalReward: '1000' };
-  const sent: TopicSubmissionAttempt = {
-    id: `reward-${userId}`,
-    source,
-    identityKey,
-    target,
-    draftId: first.id,
-    additionalReward: first.additionalReward,
-    revision: first.revision,
-    startedAt: Date.now(),
-    status: 'sending'
-  };
   const sessions = createSiteSessionStates();
   sessions.yaohuo = {
     ...sessions.yaohuo,
@@ -67,7 +57,7 @@ export async function verifyEditorReceiptReview(host: {
       ticket.source === source && ticket.identityKey === identityKey && ticket.sessionEpoch === 0,
     getUserAgent: () => options.userAgent,
     getTopicEditContext: (request) => loadYaohuoTopicEditContext({ ...options, ...request }),
-    getReadPlan: unexpected,
+    getReadPlan: authenticatedReadPlan(identityKey),
     getTopic: unexpected,
     getEmojiUrls: unexpected,
     getLinuxDoTopicCreationContext: unexpected,
@@ -92,13 +82,21 @@ export async function verifyEditorReceiptReview(host: {
         active: true,
         onPosted: unexpected,
         isRouteFocused: () => true,
-        closeEditor: unexpected
+        closeEditor: () => {}
       });
     });
     await host.until(() => get().editContext && !get().loading, 'Retained editor did not hydrate');
     check(get().draft?.additionalReward === '1000', 'Retained editor did not observe the original reward');
-    await beginTopicSubmissionAttempt(sent);
-    const receipt = await editYaohuoTopic({ ...options, draft: first });
+    // Hold the real submission outcome until the retained editor has saved a newer revision.
+    const { sent, result: receipt } = await submitTopicDraft({
+      draft: first,
+      editing: context,
+      access: options,
+      assertCurrent: () => {},
+      confirmReplacement: unexpected,
+      notify: unexpected,
+      onSending: () => {}
+    });
     check(receipt.status === 'saved', 'Isolated source did not acknowledge the reward');
     const latest = '旧回执落盘前由另一个编辑器保存的新正文';
     get().change((value) => ({ ...value, body: latest }));
@@ -107,15 +105,11 @@ export async function verifyEditorReceiptReview(host: {
     check(await settleTopicSubmissionAttempt(sent, receipt), 'Could not settle the original reward');
     await get().submit();
     const writes = transport.writes().map((write) => new URLSearchParams(write.body));
-    check(
-      writes.length === 2 &&
-        writes[0]?.getAll('additionalReward').length === 1 &&
-        writes[0].get('additionalReward') === '1000' &&
-        writes[1]?.getAll('additionalReward').length === 1 &&
-        writes[1].get('additionalReward') === '' &&
-        writes[1]?.get('book_content') === latest,
-      'Retained editor lost the new content or repeated the settled reward'
-    );
+    check(writes.length === 2, `Expected two editor saves, observed ${writes.length}`);
+    const [firstReward, secondReward] = writes.map((write) => write.getAll('additionalReward'));
+    check(firstReward.length === 1 && firstReward[0] === '1000', 'Original reward was not sent exactly once');
+    check(secondReward.length === 1 && secondReward[0] === '', 'Retained editor did not clear the settled reward');
+    check(writes[1].get('book_content') === latest, 'Retained editor lost the new content');
     check(transport.blockedRequests() === 0, 'Unexpected transport in isolated edit');
     check(!(await loadTopicDraft(source, identityKey, target)), 'Submitted revision remained in SQLite');
     check((await readTopicSubmissionAttempt(source, identityKey, target))?.status === 'saved', 'Missing final receipt');

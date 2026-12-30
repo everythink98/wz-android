@@ -18,7 +18,7 @@ export function changedSince(before, after) {
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((file) => before[file] !== after[file]);
 }
 
-export function relativeFile(name) {
+function relativeFile(name) {
   const relative = path.relative(root, path.resolve(root, name)).replaceAll('\\', '/');
   if (
     !relative ||

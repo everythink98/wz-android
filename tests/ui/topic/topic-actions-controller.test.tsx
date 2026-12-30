@@ -688,34 +688,42 @@ describe('topic action query mutations', () => {
     }
   );
 
-  it.each(['identity', 'epoch', 'source-disabled', 'auth-surface'])(
-    'does not send an edit when the ticket becomes stale during CSRF (%s)',
-    async (change) => {
-      const { snapshot, ticket } = writableTicketFixture('linuxdo');
-      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
-      const fetcher = jest.fn<typeof fetch>(async (input) => {
-        const csrf = String(input).endsWith('/session/csrf');
-        if (csrf) {
-          if (change === 'identity') snapshot.identityKey = 'linuxdo:8';
-          if (change === 'epoch') snapshot.sessionEpoch += 1;
-          if (change === 'source-disabled') snapshot.sourceEnabled = false;
-          if (change === 'auth-surface') snapshot.sessionTransitionPending = true;
-        }
-        return jsonTextResponse(csrf ? { csrf: 'fixture' } : {});
-      });
-      const topic = detailFor('linuxdo', { polls: [], replies: [editableReply] });
-      const { hook } = await seedAndRender({
-        topicDetail: topic,
-        topicReplies: [editableReply],
-        fetcher,
-        ensureWritableSession: async () => ticket,
-        isWritableSessionTicketCurrent: (candidate) => validateWritableSessionTicket(candidate, snapshot)
-      });
+  it.each(
+    ['identity', 'epoch', 'source-disabled', 'auth-surface'].flatMap((change) =>
+      ['edit', 'like'].map((action) => ({ action, change }))
+    )
+  )('blocks $action when the ticket becomes stale during CSRF ($change)', async ({ action, change }) => {
+    const { snapshot, ticket } = writableTicketFixture('linuxdo');
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    const fetcher = jest.fn<typeof fetch>(async (input) => {
+      const csrf = String(input).endsWith('/session/csrf');
+      if (csrf) {
+        if (change === 'identity') snapshot.identityKey = 'linuxdo:8';
+        if (change === 'epoch') snapshot.sessionEpoch += 1;
+        if (change === 'source-disabled') snapshot.sourceEnabled = false;
+        if (change === 'auth-surface') snapshot.sessionTransitionPending = true;
+      }
+      return jsonTextResponse(csrf ? { csrf: 'fixture' } : {});
+    });
+    const { hook } = await seedAndRender({
+      topicDetail:
+        action === 'like'
+          ? linuxDoLikeTopic({ liked: false })
+          : detailFor('linuxdo', { polls: [], replies: [editableReply] }),
+      interactionReads: likeReads,
+      topicReplies: [editableReply],
+      fetcher,
+      ensureWritableSession: async () => ticket,
+      isWritableSessionTicketCurrent: (candidate) => validateWritableSessionTicket(candidate, snapshot)
+    });
+    if (action === 'like') {
+      await actAndWait(() => hook.result.current.actions.reactToPost(987654));
+    } else {
       const draft = await editReplyDraft(hook, editableReply, 'preserved draft');
       await submitReplyDraft(hook, draft);
-      expect(fetchPathnames(fetcher)).toEqual(['/session/csrf']);
     }
-  );
+    expect(fetchPathnames(fetcher)).toEqual(['/session/csrf']);
+  });
 
   it.each(['POST', 'GET'])(
     'keeps verification read-only when publishing the %s reaction fails (WRITE-03)',
@@ -1324,7 +1332,7 @@ describe('topic action query mutations', () => {
     const transport = holdNodeSeekAction();
     const reply = { ...editableReply, canLike: true, upvoted: false };
     const { hook, detailKey, repliesKey } = await seedAndRender({
-      topicDetail: { ...detail, replyCount: 1 },
+      topicDetail: { ...detail, replyCount: 1, replies: [reply], upvoted: false },
       topicReplies: [reply]
     });
     const newestKey = forumQueryKeys.replies(detailKey, 'newest', '');
@@ -1356,9 +1364,9 @@ describe('topic action query mutations', () => {
     await actResolveAndWait(transport, () => interaction, { success: true, current: 37 });
     await actResolveAndWait(read, () => refresh, stalePage);
 
-    for (const key of [repliesKey, newestKey, staged]) {
-      expect(cachedFirstReply(key)).toMatchObject({ commentId: reply.commentId, upvoted: true, upvoteCount: 37 });
-    }
+    const voted = { commentId: reply.commentId, upvoted: true, upvoteCount: 37 };
+    expect(cachedTopic(detailKey)).toMatchObject({ upvoted: false, replies: [voted] });
+    for (const key of [repliesKey, newestKey, staged]) expect(cachedFirstReply(key)).toMatchObject(voted);
   });
 
   it('keeps the current order cache when a pending submit crosses an order change', async () => {
@@ -1425,6 +1433,34 @@ describe('topic action query mutations', () => {
     );
   const linuxDoLikeTopic = (patch: Partial<TopicDetail> = {}) =>
     detailFor('linuxdo', { canLike: true, commentId: 987654, liked: true, likeCount: 4, polls: [], ...patch });
+
+  it('keeps a confirmed like without replay or applying it to a replacement session (WRITE-03)', async () => {
+    const events = captureDiagnosticEvents();
+    const reply = Promise.withResolvers<Response>();
+    const topic = linuxDoLikeTopic({ liked: false });
+    const nextScope = epochsWith({ linuxdo: initialForumSessionEpochs.linuxdo + 1 });
+    let current = true;
+    const fetcher = linuxDoCsrfFetcher(() => reply.promise);
+    const { hook } = await seedAndRender({
+      fetcher,
+      interactionReads: likeReads,
+      topicDetail: topic,
+      isWritableSessionTicketCurrent: () => current
+    });
+    const { pending } = await actStart(() => hook.result.current.actions.reactToPost(987654));
+    await waitFor(() => expect(fetchPathnames(fetcher)).toContain('/post_actions'));
+    current = false;
+    const replacement = seedTopicCache(topic, [], nextScope).detailKey;
+    await hook.rerender({ sessionEpochs: nextScope });
+    await actResolveAndWait(
+      reply,
+      () => pending,
+      Response.json({ id: 987654, actions_summary: [{ id: 2, acted: true }] })
+    );
+    expect(fetchPathnames(fetcher)).toEqual(['/session/csrf', '/post_actions']);
+    expect(cachedTopic(replacement)?.liked).toBe(false);
+    expectConfirmedStaleWrite(events, 'topic', 'interaction');
+  });
 
   it('blocks cancellation when permission to undo a like has expired (P3-LD-1)', async () => {
     const fetcher = linuxDoCsrfFetcher(() => new Response(null, { status: 204 }));

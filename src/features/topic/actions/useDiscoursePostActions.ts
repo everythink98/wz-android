@@ -1,4 +1,3 @@
-import { projectQueryData } from '@/platform/query/queryEntry';
 import {
   canReconcileDiscoursePost,
   type DiscoursePostCheck,
@@ -9,7 +8,6 @@ import {
   discourseReactionPreview
 } from '@/domain/forum/discourseInteractions';
 import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
-import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/forum/entityKeys';
@@ -42,7 +40,7 @@ import type {
 import type { ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { TopicSiteRequests } from './useTopicSiteRequests';
 import type { ReplyWindow } from '../model/replyPagination';
-import { type ReplyViewKeys, updateReplyWindows } from '../model/topicReplyViews';
+import { type ReplyViewKeys, updatePostViews } from '../model/topicReplyViews';
 
 type PostAction = Extract<DiscourseAction, { type: 'set-like' | 'toggle-reaction' | 'create-boost' | 'delete-boost' }>;
 
@@ -114,20 +112,13 @@ export function useDiscoursePostActions({
       confirmed?: 'reaction' | 'boost'
     ) => {
       // Boosts and reactions serialize on the same post but confirm different fields.
-      const confirmedTarget = confirmed && `${confirmed}:${postId}`;
-      const update = <T extends Reply | TopicDetail>(post: T) =>
-        post.commentId === postId ? { ...post, ...(typeof patch === 'function' ? patch(post) : patch) } : post;
-      projectQueryData<TopicDetail>(
+      updatePostViews(
         queryClient,
-        keys.detailKey,
-        (current) => {
-          const detail = update(current);
-          const replies = mapChanged(detail.replies, update);
-          return replies === detail.replies ? detail : { ...detail, replies };
-        },
-        confirmedTarget
+        keys,
+        postId,
+        (post) => ({ ...post, ...(typeof patch === 'function' ? patch(post) : patch) }),
+        confirmed && `${confirmed}:${postId}`
       );
-      updateReplyWindows(queryClient, keys, (replies) => mapChanged(replies, update), confirmedTarget);
     },
     [queryClient]
   );

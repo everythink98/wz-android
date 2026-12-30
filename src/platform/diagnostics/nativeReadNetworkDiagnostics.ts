@@ -372,8 +372,3 @@ export async function readNativeReadNetworkDiagnosticEvents(
   if (!Array.isArray(raw)) throw new Error('Native diagnostic collection unavailable');
   return normalizeNativeReadNetworkDiagnosticEvents(raw);
 }
-export async function readNativeReadNetworkDiagnosticLines(module?: NativeReadNetworkModule) {
-  const events = await readNativeReadNetworkDiagnosticEvents(module);
-  if (!events) return undefined;
-  return events.length ? `${events.map((event) => JSON.stringify(event)).join('\n')}\n` : '';
-}

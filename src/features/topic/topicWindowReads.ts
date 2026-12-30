@@ -3,6 +3,7 @@ import type { ReplyLocationTarget, ReplyOrder, TopicDetail } from '@/domain/foru
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
   firstReplyData,
+  refreshMessage,
   nextReplyPage,
   replyCursor,
   pageCursor,
@@ -18,12 +19,7 @@ import {
   type ReplyCursorPosition,
   type ReplyPageParam
 } from './model/replyPagination';
-import {
-  loadTopicQuery,
-  type TopicReadRun,
-  type useTopicReplyWindow,
-  type RefreshRequest
-} from './useTopicReplyWindow';
+import type { useTopicReplyWindow, RefreshRequest } from './useTopicReplyWindow';
 import { readAfterReplyWrite, replyCursorFor, type ReplyWrite } from './actions/replyWriteRefresh';
 import {
   replyDeletionsFromError,
@@ -37,13 +33,20 @@ import { forumQueryKeys } from '@/platform/query/serverState';
 import { projectQueryData, markQueryStale } from '@/platform/query/queryEntry';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import type { Visit } from './topicAccess';
-import { samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
+import { RequestCanceledError } from '@/platform/network/request';
+import { resumeExactQuery, samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
 import { pageReader } from './topicPages';
 import { checkedTopic } from './model/topicEntryQuery';
-import { resolveReplyTarget } from './useTopicLocationRequest';
-import { filterTopicSessionReplies } from './useTopicSessionController';
+import { findReplyLocation } from '@/domain/forum/replyLocation';
+import { filterTopicReplies } from './model/topicDerivedData';
 
-type Receipt = { page?: ReplyPage; visible?: ReplyPage; anchor?: RefreshAnchor; removed?: boolean };
+export type TopicReadRun = {
+  isCurrent: () => boolean;
+  recovery?: { owns: () => boolean; signal?: AbortSignal };
+  pending?: Set<QueryKey>;
+};
+
+type Receipt = { page?: ReplyPage; feedback?: { message: string; anchor?: RefreshAnchor } };
 
 function retainIndexedReplies(page: ReplyPage, live?: ReplyWindow) {
   if (!page.partialReplyIds) return page;
@@ -53,30 +56,41 @@ function retainIndexedReplies(page: ReplyPage, live?: ReplyWindow) {
   return { ...page, items: page.partialReplyIds.flatMap((id) => rows.get(id) ?? []) };
 }
 
-function refreshContinuation(page: ReplyPage, live: ReplyWindow | undefined, anchor: RefreshAnchor, order: ReplyOrder) {
-  const prior = live?.pages.find((p) => resolveReplyTarget(p.items, anchor));
-  const sameStart =
-    prior && prior.currentPage === page.currentPage && (prior.currentOffset ?? 0) === (page.currentOffset ?? 0);
-  // Truncating the bottom of the viewport clamps the top even when the anchor survives.
-  const inOpening = resolveReplyTarget(page.items, anchor);
-  const needsNext = inOpening
-    ? anchor.lastVisible && !resolveReplyTarget(page.items, anchor.lastVisible)
-    : sameStart &&
-      order === 'oldest' &&
-      prior.streamEndOffset != null &&
-      page.streamEndOffset != null &&
-      page.streamEndOffset < prior.streamEndOffset;
-  const adjacent = !page.preview && needsNext ? nextReplyPage(page) : undefined;
-  if (adjacent) return { cursor: adjacent, adjacent: true };
-  if (!inOpening && prior && !sameStart && !pageHasAllReplies(page))
-    return { cursor: replyCursor(prior.currentPage, prior.currentOffset, prior.streamEndOffset), adjacent: false };
+// The opening always refreshes. Spend the one follow-up read on the visible tail
+// or on the old anchor's interval, never on the gap between two windows.
+function planRefresh(page: ReplyPage, live: ReplyWindow | undefined, order: ReplyOrder, anchor?: RefreshAnchor) {
+  if (!anchor) return;
+  const match = findReplyLocation(page.items, anchor);
+  if (match) {
+    const tail = anchor.lastVisible;
+    const cursor = tail && !page.preview && !findReplyLocation(page.items, tail) ? nextReplyPage(page) : undefined;
+    return { match, follow: cursor && { cursor, adjacent: true } };
+  }
+  const prior = live?.pages.find((p) => findReplyLocation(p.items, anchor));
+  if (!prior) return;
+  if (prior.currentPage !== page.currentPage || (prior.currentOffset ?? 0) !== (page.currentOffset ?? 0)) {
+    if (pageHasAllReplies(page)) return;
+    const cursor = replyCursor(prior.currentPage, prior.currentOffset, prior.streamEndOffset);
+    return { follow: { cursor, adjacent: false } };
+  }
+  // A shorter first Discourse interval can move the old anchor into the next interval.
+  if (
+    !page.preview &&
+    order === 'oldest' &&
+    prior.streamEndOffset != null &&
+    page.streamEndOffset != null &&
+    page.streamEndOffset < prior.streamEndOffset
+  ) {
+    const cursor = nextReplyPage(page);
+    if (cursor) return { follow: { cursor, adjacent: true } };
+  }
 }
 
 export function topicWindowReads(
   client: QueryClient,
   visit: Visit,
   window: ReturnType<typeof useTopicReplyWindow>,
-  task: { run: TopicReadRun; pending: Set<QueryKey> },
+  task: TopicReadRun,
   trace: DiagnosticTrace
 ) {
   const { reads, publish } = window;
@@ -84,8 +98,7 @@ export function topicWindowReads(
   const { topic, input } = visit;
   const { source } = topic;
   const { replyOrder: order } = input.topicSession.state;
-  const ticket = task.run;
-  const current = ticket.isCurrent;
+  const { isCurrent: current, recovery } = task;
   const read = pageReader(client, visit);
   const readDetail = async (signal: AbortSignal) => {
     const loaded = await input.readGateway.getTopic(
@@ -102,12 +115,23 @@ export function topicWindowReads(
     return checkedTopic(loaded, topic, !!client.getQueryData(detailKey));
   };
 
-  function stage<T>(queryKey: QueryKey, request: (signal: AbortSignal) => Promise<T>) {
+  async function stage<T>(queryKey: QueryKey, request: (signal: AbortSignal) => Promise<T>) {
     if (client.getQueryState(queryKey)?.fetchStatus === 'idle') markQueryStale(client, queryKey);
-    return loadTopicQuery(client, ticket, { queryKey, queryFn: ({ signal }) => request(signal) });
+    const query = { queryKey, queryFn: ({ signal }: { signal: AbortSignal }) => request(signal) };
+    if (recovery) {
+      const result = await resumeExactQuery(client, query, current, recovery.signal);
+      if (result.kind === 'failed') throw result.error;
+      if (result.kind === 'stale') throw new RequestCanceledError();
+    } else await client.query(query);
+    // Read at publication time. A confirmed edit can arrive after the response.
+    return () => {
+      const data = current() ? client.getQueryData<T>(queryKey) : undefined;
+      if (data === undefined) throw new RequestCanceledError();
+      return data;
+    };
   }
   async function stageWindow(queryKey: QueryKey, work: TopicDetail, position: ReplyPageParam, pending?: ReplyPage) {
-    task.pending.add(queryKey);
+    task.pending?.add(queryKey);
     try {
       const result = await stage<ReplyWindow>(queryKey, async (signal) => ({
         pages: [await read(work, order, position, signal, trace, pending)]
@@ -118,7 +142,7 @@ export function topicWindowReads(
       if (current() && deletions?.size) publish.deletions(deletions);
       throw error;
     } finally {
-      task.pending.delete(queryKey);
+      task.pending?.delete(queryKey);
     }
   }
 
@@ -168,7 +192,7 @@ export function topicWindowReads(
     if (!current()) return;
     await reads.cancelRefresh();
     if (!current()) return;
-    const readResult = await stage(reads.afterWrite(command, position, ticket), (signal) =>
+    const readResult = await stage(reads.afterWrite(command, position, !!recovery), (signal) =>
       readAfterReplyWrite(command, refreshed.replyCount, order, position, trace, (order, cursor) =>
         read(refreshed, order, cursor, signal, trace)
       )
@@ -263,11 +287,13 @@ export function topicWindowReads(
       const matching =
         command.kind === 'created'
           ? undefined
-          : (command.position ?? replyCursorFor(client.getQueryData<ReplyWindow>(repliesKey), command.target));
+          : ((command.kind === 'deleted' ? command.position : undefined) ??
+            replyCursorFor(client.getQueryData<ReplyWindow>(repliesKey), command.target));
       if (matching || command.kind !== 'edited') return afterWrite(command, detail, matching);
     }
     const whole = command.kind === 'whole';
-    const partial = command.kind === 'partial';
+    const menu = whole || command.kind === 'manual' ? command.menu : undefined;
+    const before = menu && detail ? reads.beforeRefresh() : undefined;
     const updatedDetail = whole ? await stage(detailKey, readDetail) : undefined;
     if (!current()) return;
     const work = updatedDetail?.() ?? detail;
@@ -276,7 +302,7 @@ export function topicWindowReads(
       publish.restricted();
       return {};
     }
-    if (partial) {
+    if (command.kind === 'partial') {
       const live = client.getQueryData<ReplyWindow>(repliesKey);
       if (!live || !live.pages.some((p) => needsPartialReplyRead(source, p))) return;
       return repair(work, live);
@@ -289,7 +315,7 @@ export function topicWindowReads(
       seed && !needsIndex
         ? (detail: TopicDetail) => firstReplyData(detail, order)?.pages[0]
         : await stageWindow(reads.rebuild, work, { kind: 'start' });
-    const anchor = command.menu?.anchor;
+    const anchor = menu?.anchor;
     function snapshot() {
       if (!current()) return;
       const topic = updatedDetail?.() ?? client.getQueryData<TopicDetail>(detailKey);
@@ -302,7 +328,8 @@ export function topicWindowReads(
       const opening = firstPage(topic);
       if (!opening) throw new Error('回复窗口已变化，仍显示上次内容，请重试');
       const page = retainIndexedReplies(opening, live);
-      return { topic, live, page, follow: anchor && refreshContinuation(page, live, anchor, order) };
+      const { match, follow } = planRefresh(page, live, order, anchor) ?? {};
+      return { topic, live, page, match, follow };
     }
     const initial = snapshot();
     if (!initial) return;
@@ -312,54 +339,61 @@ export function topicWindowReads(
     // opening. Publish that version only if it still requests the same window.
     const final = extra ? snapshot() : initial;
     if (!final) return;
-    const { page, live, topic: topicNow } = final;
-    const receipt: Receipt = { page };
+    const { page, live, topic: topicNow, match: inOpening } = final;
     let visible: ReplyWindow | undefined;
-    if (anchor) {
-      if (follow && extra) {
-        const { cursor, adjacent } = follow;
-        const result = extra();
-        // An index shift can put a newly confirmed deletion in a retained
-        // neighbour. Retire it even when the new boundary cannot be joined.
-        const removed = [...(page.deletedReplyIds ?? []), ...(result.deletedReplyIds ?? [])];
-        if (removed.length) publish.deletions(new Map(removed.map((id) => [id, null])));
-        if (
-          !samePageParam(follow, final.follow) ||
-          result.currentPage !== cursor.page ||
-          (cursor.offset != null && result.currentOffset !== cursor.offset)
-        )
-          throw new Error('原站未确认回复窗口，仍显示上次内容，请重试');
-        const retained = removed.length ? client.getQueryData<ReplyWindow>(repliesKey) : live;
-        receipt.visible = retainIndexedReplies(result, retained);
-        visible = adjacent
-          ? { pages: [page, receipt.visible] }
-          : refreshedTargetWindow(retained, receipt.visible, anchor);
-        if (!visible) throw new Error('当前窗口未能完整更新，仍显示上次内容，请重试');
-      }
-      const displayed = resolveReplyTarget(page.items, anchor) ? page : (receipt.visible ?? page);
+    let second: ReplyPage | undefined;
+    if (anchor && follow && extra) {
+      const { cursor, adjacent } = follow;
+      const result = extra();
+      // A shifted index can reveal a deletion even when its pages no longer join.
+      const removed = [...(page.deletedReplyIds ?? []), ...(result.deletedReplyIds ?? [])];
+      if (removed.length) publish.deletions(new Map(removed.map((id) => [id, null])));
+      if (
+        !samePageParam(follow, final.follow) ||
+        result.currentPage !== cursor.page ||
+        (cursor.offset != null && result.currentOffset !== cursor.offset)
+      )
+        throw new Error('原站未确认回复窗口，仍显示上次内容，请重试');
+      const retained = removed.length ? client.getQueryData<ReplyWindow>(repliesKey) : live;
+      second = retainIndexedReplies(result, retained);
+      visible = adjacent ? { pages: [page, second] } : refreshedTargetWindow(retained, second, anchor);
+      if (!visible) throw new Error('当前窗口未能完整更新，仍显示上次内容，请重试');
+    }
+    function menuFeedback(): Receipt['feedback'] {
+      if (!before || !detail) return;
+      const message = refreshMessage(before, second ? [page, second] : [page], detail, whole ? topicNow : undefined);
+      if (!anchor) return { message };
+      const displayed = inOpening || !second ? page : second;
       const { replyFilter, commentQuery } = input.topicSession.state;
-      const rows = filterTopicSessionReplies({
+      const rows = filterTopicReplies({
         source,
         topicDetail: topicNow,
         topicReplies: displayed.items,
         replyFilter,
         commentQuery
       });
-      const match = resolveReplyTarget(rows, anchor);
-      if (match) receipt.anchor = { ...anchor, commentId: match.commentId, floor: match.floor };
-      else {
-        const confirmed =
-          (anchor.commentId != null && displayed.deletedReplyIds?.includes(anchor.commentId)) ||
-          (pageHasAllReplies(displayed) && !resolveReplyTarget(displayed.items, anchor));
-        if (!confirmed) throw new Error('当前楼层未能更新，仍显示上次内容，请重试');
-        receipt.removed = true;
-        const distance = (floor?: number) => Math.abs((floor ?? Infinity) - (anchor.floor ?? 0));
-        const nearest = rows.reduce((best, row) => (distance(row.floor) < distance(best?.floor) ? row : best), rows[0]);
-        if (nearest) receipt.anchor = { floor: nearest.floor, commentId: nearest.commentId, offset: 0 };
-      }
+      const match = findReplyLocation(rows, anchor);
+      if (match) return { message, anchor: { ...anchor, commentId: match.commentId, floor: match.floor } };
+      // A filter or a gap alone cannot prove deletion.
+      const confirmed =
+        (anchor.commentId != null && displayed.deletedReplyIds?.includes(anchor.commentId)) ||
+        (pageHasAllReplies(displayed) && !findReplyLocation(displayed.items, anchor));
+      if (!confirmed) throw new Error('当前楼层未能更新，仍显示上次内容，请重试');
+      const distance = (floor?: number) => Math.abs((floor ?? Infinity) - (anchor.floor ?? 0));
+      const nearest = rows.reduce((best, row) => (distance(row.floor) < distance(best?.floor) ? row : best), rows[0]);
+      return {
+        message:
+          (second ?? page).completeness === 'partial'
+            ? '原回复已删除，部分评论未更新，请重试'
+            : nearest
+              ? '原回复已删除，已定位到相邻回复'
+              : '原回复已删除',
+        anchor: nearest && { floor: nearest.floor, commentId: nearest.commentId, offset: 0 }
+      };
     }
-    publish.rebuild({ pages: [page] }, whole ? 'topic' : 'replies', whole ? undefined : topicNow, visible);
-    return receipt;
+    const feedback = menuFeedback();
+    publish.rebuild(page, topicNow, whole, visible);
+    return { page, feedback };
   }
   return { target, extend, refresh };
 }

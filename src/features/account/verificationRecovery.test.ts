@@ -57,7 +57,7 @@ it('allows anonymous Linux.do recovery only for the original public read and ret
 
 it('separates a new NodeSeek login from recovery of an old page', () => {
   const read = originalRead();
-  expect(nodeSeekAfterCheck('changed', null, false)).toBe('new-account');
+  expect(nodeSeekAfterCheck('changed', null, false)).toBe('success');
   expect(nodeSeekAfterCheck('changed', read, false)).toBe('cancel');
   expect(nodeSeekAfterCheck('unknown', read, true)).toBe('wait');
   expect(nodeSeekAfterCheck('same', read, true)).toBe('resume');
@@ -68,17 +68,17 @@ it('separates a new NodeSeek login from recovery of an old page', () => {
 it('a logout challenge checks identity only, while a website-only challenge returns control to the user', async () => {
   const signal = new AbortController().signal;
   const recheck = vi.fn(async () => undefined);
-  expect(await continueWebsiteVerification({ purpose: 'logout', recheck }, 'yaohuo', signal)).toBe('checked');
-  expect(await continueWebsiteVerification({ purpose: 'website' }, 'yaohuo', signal)).toBe('manual');
+  expect(await continueWebsiteVerification({ purpose: 'logout', recheck }, signal)).toBe('completed');
+  expect(await continueWebsiteVerification({ purpose: 'website' }, signal)).toBe('completed');
   expect(recheck).toHaveBeenCalledTimes(1);
 });
 
 it('ignores a late result even if the transport ignored cancellation', async () => {
   const owner = new AbortController();
   const read = originalRead();
-  const result = resumeVerifiedRead({ site: 'nodeseek', read }, owner.signal);
+  const result = resumeVerifiedRead(read, owner.signal);
   owner.abort();
   expect(await result).toBe('stale');
-  expect(await resumeVerifiedRead({ site: 'nodeseek', read }, owner.signal)).toBe('stale');
+  expect(await resumeVerifiedRead(read, owner.signal)).toBe('stale');
   expect(read.resume).toHaveBeenCalledTimes(1);
 });

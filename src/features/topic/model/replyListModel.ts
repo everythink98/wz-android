@@ -12,7 +12,6 @@ import {
 } from '@/domain/forum/topicContentSplit';
 import { quotedPostsForSource, replyForQuotedPost, replyQuotedPostInstanceKey } from '@/domain/forum/quotedPosts';
 import { stableTextHash } from './contentIdentity';
-import { requireReplyContentPlans } from './topicDerivedData';
 
 type ReplyQuoteContent = Exclude<CompiledForumContentRow, { type: 'quote' }>;
 export type ReplyRenderableContent = Exclude<ReplyQuoteContent, { type: 'poll' }>;
@@ -72,7 +71,9 @@ type QuoteSlot = { type: 'quote'; key: string; quote: QuotedPostMetadata };
 type PlannedReplyRow = Exclude<ReplyRow, { type: 'replyQuoteSummary' | 'replyQuoteContent' }> | QuoteSlot;
 
 // The gallery covers every loaded reply. Only replies matching the filter need layout rows.
-type ReplyContent = ReturnType<typeof requireReplyContentPlans> & {
+type ReplyContent = {
+  body: CompiledForumContent;
+  signature: CompiledForumContent;
   quotes?: readonly QuoteSlot[];
   previewWithReadingOrigin?: { topicId: string; floor: number; descriptors: readonly ForumImagePreviewDescriptor[] };
 };
@@ -103,11 +104,21 @@ function revisionFor(reply: Reply, source: Source): ReplyRevision {
 }
 
 function replyContent(reply: Reply, source: Source): ReplyContent {
-  return (revisionFor(reply, source).display ??= requireReplyContentPlans(reply, source));
+  return (revisionFor(reply, source).display ??= {
+    body: requirePreparedForumContent(reply.preparedContent, reply.contentHtml, {
+      polls: reply.polls,
+      role: 'reply',
+      source
+    }),
+    signature: requirePreparedForumContent(reply.preparedSignature, reply.signatureHtml, { role: 'signature', source })
+  });
 }
 
 export function replyQuoteSlots(reply: Reply, source: Source | undefined): readonly QuoteSlot[] {
-  const entry = source && reply.preparedContent ? replyContent(reply, source) : undefined;
+  return quoteSlots(reply, source, source && reply.preparedContent ? replyContent(reply, source) : undefined);
+}
+
+function quoteSlots(reply: Reply, source: Source | undefined, entry?: ReplyContent) {
   if (entry?.quotes) return entry.quotes;
   const slots = quotedPostsForSource(reply, source).map((quote): QuoteSlot => ({
     type: 'quote',
@@ -152,10 +163,10 @@ export function replyCopyText(
   { source, topicId }: { source?: Source; topicId?: string },
   { expandedQuotes, repliesByFloor, loadedQuotedReplies }: ReplyQuoteState
 ): string {
-  const slots = replyQuoteSlots(reply, source);
+  const content = source && reply.preparedContent ? replyContent(reply, source) : undefined;
+  const slots = quoteSlots(reply, source, content);
   if (!slots.length) return replyBodyCopyText(reply);
-  const body = source && reply.preparedContent ? replyContent(reply, source).body.rows : [];
-  const { parts, inline } = orderedReplyBody(body, slots);
+  const { parts, inline } = orderedReplyBody(content?.body.rows ?? [], slots);
   const text: string[] = [];
   const run: ReplyQuoteContent[] = [];
   function appendBody() {
@@ -186,11 +197,10 @@ function replyRowKey(row: ReplyQuoteContent) {
 }
 
 // A reply owns its row order and keys. Only the quote slots depend on the current window and expansion state.
-function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRow[] {
-  const content = !reply.systemAction && source ? replyContent(reply, source) : undefined;
+function planReplyRows(reply: Reply, source: Source | undefined, content?: ReplyContent): PlannedReplyRow[] {
   const key = getReplyKey(reply);
   const replyFloor = reply.floor ?? 0;
-  const quotes = !reply.systemAction && reply.quotedPosts?.length ? replyQuoteSlots(reply, source) : [];
+  const quotes = !reply.systemAction && reply.quotedPosts?.length ? quoteSlots(reply, source, content) : [];
   const { parts, bodyCount } = orderedReplyBody(content?.body.rows ?? [], quotes);
   const bodyContent = parts[0];
   const signature = content?.signature.rows.filter((row) => row.type !== 'poll' && row.type !== 'quote') ?? [];
@@ -251,23 +261,25 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
 }
 
 export function imagePreviewDescriptorsForReplies(replies: readonly Reply[], source: Source, topicId?: string) {
-  return replies.flatMap((reply) => {
-    const content = replyContent(reply, source);
-    const floor = discourseReplyReadingFloor(reply);
-    const cached = content.previewWithReadingOrigin;
-    if (cached && cached.topicId === topicId && cached.floor === floor) return cached.descriptors;
-    const { body, signature } = content;
-    const images = signature.previewImages.length
-      ? body.previewImages.concat(signature.previewImages)
-      : body.previewImages;
-    if (!images.length || source !== 'linuxdo' || !topicId || !floor) return images;
-    const descriptors = images.map((descriptor) => ({
-      ...descriptor,
-      readingOrigin: { topicId, floor }
-    }));
-    content.previewWithReadingOrigin = { topicId, floor, descriptors };
-    return descriptors;
-  });
+  return replies.flatMap((reply) => replyPreviewImages(reply, source, topicId));
+}
+
+export function replyPreviewImages(reply: Reply, source: Source, topicId?: string) {
+  const content = replyContent(reply, source);
+  const floor = discourseReplyReadingFloor(reply);
+  const cached = content.previewWithReadingOrigin;
+  if (cached && cached.topicId === topicId && cached.floor === floor) return cached.descriptors;
+  const { body, signature } = content;
+  const images = signature.previewImages.length
+    ? body.previewImages.concat(signature.previewImages)
+    : body.previewImages;
+  if (!images.length || source !== 'linuxdo' || !topicId || !floor) return images;
+  const descriptors = images.map((descriptor) => ({
+    ...descriptor,
+    readingOrigin: { topicId, floor }
+  }));
+  content.previewWithReadingOrigin = { topicId, floor, descriptors };
+  return descriptors;
 }
 
 function quotedPostContent(reply: Reply, source: Source) {
@@ -339,27 +351,23 @@ function appendQuoteRows(rows: ReplyRow[], reply: Reply, { key, quote }: QuoteSl
 // can keep the original replies long after the user has filtered them out.
 export function createReplyListProjector() {
   const plans = new WeakMap<ReplyContent, PlannedReplyRow[]>();
-  return (options: ReplyListOptions) =>
-    buildVirtualizedReplyItems(options, (reply, source) => {
-      if (!source || reply.systemAction) return planReplyRows(reply, source);
-      const content = replyContent(reply, source);
-      const existing = plans.get(content);
-      if (existing) return existing;
-      const rows = planReplyRows(reply, source);
-      plans.set(content, rows);
-      return rows;
-    });
-}
-
-export function buildVirtualizedReplyItems(options: ReplyListOptions, getPlan = planReplyRows): ReplyRow[] {
-  const rows: ReplyRow[] = [];
-  for (const reply of options.replies) {
-    for (const row of getPlan(reply, options.source)) {
-      if (row.type === 'quote') appendQuoteRows(rows, reply, row, options);
-      else rows.push(row);
+  return (options: ReplyListOptions) => {
+    const { source } = options;
+    const rows: ReplyRow[] = [];
+    for (const reply of options.replies) {
+      const content = source && !reply.systemAction ? replyContent(reply, source) : undefined;
+      let plan = content && plans.get(content);
+      if (!plan) {
+        plan = planReplyRows(reply, source, content);
+        if (content) plans.set(content, plan);
+      }
+      for (const row of plan) {
+        if (row.type === 'quote') appendQuoteRows(rows, reply, row, options);
+        else rows.push(row);
+      }
     }
-  }
-  return rows;
+    return rows;
+  };
 }
 
 export function topicListItemSpacing(leading: TopicReplyListItem, trailing: TopicReplyListItem) {

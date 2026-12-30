@@ -122,22 +122,20 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
   const confirmationIdentity = confirmationSession && confirmedAccountIdentityKey(confirmationSession);
   const confirmationEpoch = confirmationSource ? sessionEpochs[confirmationSource] : undefined;
   const confirmationTopic = active ? topicKey(actionTopic) : undefined;
-  const writes =
-    confirmationSource && confirmationTopic && confirmationIdentity && confirmationEpoch !== undefined
-      ? forumWrites(queryClient, {
-          source: confirmationSource,
-          identityKey: confirmationIdentity,
-          sessionEpoch: confirmationEpoch
-        })
-      : undefined;
-  const actionVisit = useScopedVisit(
-    writes ? JSON.stringify([writes.owner, confirmationTopic]) : null,
-    subscribeBackground
+  const owner = useMemo(
+    () =>
+      confirmationSource && confirmationIdentity && confirmationEpoch !== undefined
+        ? { source: confirmationSource, identityKey: confirmationIdentity, sessionEpoch: confirmationEpoch }
+        : undefined,
+    [confirmationSource, confirmationIdentity, confirmationEpoch]
   );
+  const writes = owner && confirmationTopic ? forumWrites(queryClient, owner) : undefined;
+  const actionVisit = useScopedVisit(writes ? JSON.stringify([owner, confirmationTopic]) : null, subscribeBackground);
   const actionDialogSignal = useDialogSignal(writes ? actionVisit : null);
   const ownsActionVisit = useCallback(
-    () => actionVisit.isCurrent() && isRouteFocused() && writes?.active === true && currentWritableTicket(writes.owner),
-    [actionVisit, currentWritableTicket, isRouteFocused, writes]
+    () =>
+      actionVisit.isCurrent() && isRouteFocused() && writes?.active === true && !!owner && currentWritableTicket(owner),
+    [actionVisit, currentWritableTicket, isRouteFocused, owner, writes]
   );
   const notify = useCallback(
     (message: string) => {
@@ -210,7 +208,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         const key = forumQueryKeys.linuxDoPollCapabilities(confirmationIdentity, confirmationEpoch);
         if (!claimReadError(queryClient, handledPollErrors, key, error)) return;
       }
-      reportAccountError(error, writes?.owner, undefined, ownsActionVisit);
+      reportAccountError(error, owner, undefined, ownsActionVisit);
     },
     [
       confirmationEpoch,
@@ -219,7 +217,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       ownsActionVisit,
       queryClient,
       reportAccountError,
-      writes
+      owner
     ]
   );
   useEffect(() => {

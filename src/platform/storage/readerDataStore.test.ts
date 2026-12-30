@@ -2690,6 +2690,27 @@ describe('reader data storage authority', () => {
     }
   );
 
+  it('keeps a new follow when an old list still offers removal of the same account (LIBRARY-02)', async () => {
+    const store = await openLoadedStore();
+    const user = testForumUser('linuxdo', '88', 'alice');
+    const follow = { type: 'follow', user, enabled: true, at } as const;
+    await store.commitReaderCommand(follow);
+    const page = await store.queryReaderPage({
+      collection: 'followedUsers',
+      sources: ['linuxdo'],
+      source: 'all',
+      category: 'all'
+    });
+    const [record] = page.records;
+    if (!record || !('user' in record)) throw new Error('Missing follow');
+    await store.commitReaderCommand({ ...follow, enabled: false, at: '2026-09-11T00:00:00Z' });
+    await store.commitReaderCommand({ ...follow, at: '2026-09-12T00:00:00Z' });
+    await store.commitReaderCommand({ type: 'unfollow', record, at: '2026-09-13T00:00:00Z' });
+    const saved = await exportedData(await reopen());
+    expect(saved.followedUsers['linuxdo:88']?.followedAt).toBe('2026-09-12T00:00:00Z');
+    expect(saved.deletedRecords.followedUsers).toEqual({ 'linuxdo:alice': '2026-09-11T00:00:00Z' });
+  });
+
   it.each(['linuxdo:88', 'linuxdo:alice'])(
     'removes only the selected row when two numbered accounts share a username (%s)',
     async (storageKey) => {

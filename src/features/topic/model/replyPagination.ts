@@ -7,6 +7,7 @@ import type {
   TopicDetail
 } from '@/domain/forum/models';
 import { createUniquePageProjection, replyKey } from '@/domain/forum/feed';
+import { mapChanged } from '@/domain/forum/mapChanged';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
 
@@ -133,12 +134,11 @@ export function removeReplyFromDetail(
 }
 
 export function mapReplyPages(pages: ReplyPage[], update: ReplyPageChange) {
-  const mapped = pages.map((page) => {
+  return mapChanged(pages, (page) => {
     if (typeof update !== 'function') return removeReplyFromPage(page, update);
     const items = update(page.items);
     return items === page.items ? page : { ...page, items };
   });
-  return mapped.some((page, i) => page !== pages[i]) ? mapped : pages;
 }
 
 export function pageHasAllReplies(page: ReplyPage) {

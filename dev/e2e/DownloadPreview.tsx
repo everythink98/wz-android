@@ -4,7 +4,7 @@ import type { DownloadProgress } from 'expo-file-system';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { MoreUpdatePanel, type MoreUpdateCapabilities } from '@/features/more/components/MoreUpdatePanel';
 import { createMoreScreenStyles } from '@/features/more/styles';
-import { formatAppUpdateDownloadProgress, type AppUpdateInfo } from '@/platform/update/appUpdate';
+import { appUpdateProgress, type AppUpdateInfo } from '@/platform/update/appUpdate';
 import { createAppUpdateProgress } from '@/platform/update/appUpdateOperation';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { wrappedRow } from '@/ui/theme/layout';
@@ -34,8 +34,7 @@ function sample(
   info = target,
   message = ''
 ) {
-  const format = ({ bytesWritten, totalBytes }: DownloadProgress) =>
-    formatAppUpdateDownloadProgress(target.version, bytesWritten, totalBytes);
+  const format = ({ bytesWritten, totalBytes }: DownloadProgress) => appUpdateProgress(bytesWritten, totalBytes);
   const snapshot = format(transfer);
   const { downloadedBytes, totalBytes } = snapshot;
   const progress = createAppUpdateProgress(phase === 'idle' ? null : snapshot);

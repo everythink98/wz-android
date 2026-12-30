@@ -285,12 +285,15 @@ export function finishAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSu
   return { ticket, shouldReconcile, companions };
 }
 
-export function releaseAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface, generation: number) {
-  const lifecycle = registry.active[surface];
-  if (lifecycle?.generation !== generation || lifecycle.phase === 'open') return false;
-  delete registry.active[surface];
-  registry.publish();
-  return true;
+export function releaseAuthSurfaceTickets(registry: AuthSurfaceRegistry, tickets: readonly AuthSurfaceTicket[]) {
+  let changed = false;
+  for (const { surface, generation } of tickets) {
+    const lifecycle = registry.active[surface];
+    if (lifecycle?.generation !== generation || lifecycle.phase === 'open') continue;
+    delete registry.active[surface];
+    changed = true;
+  }
+  if (changed) registry.publish();
 }
 
 export function hasOpenAuthSurfaceTicket(

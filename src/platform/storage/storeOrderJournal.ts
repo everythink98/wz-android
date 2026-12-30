@@ -77,13 +77,13 @@ export async function reserveStoreOrder(uid: string, input: StoreOrderIntent) {
   return rows[rows.length - 1];
 }
 
-function matches(row: PendingStoreOrder, target: PendingStoreOrder) {
+export function sameStoreSubmission(row: PendingStoreOrder, target: PendingStoreOrder) {
   return row.submissionToken === target.submissionToken && sameStoreOrderIntent(row.intent, target.intent);
 }
 
 export async function bindStoreOrder(uid: string, pending: PendingStoreOrder, orderNo: string) {
   await journal(uid, (rows) => {
-    const target = rows.find((row) => matches(row, pending));
+    const target = rows.find((row) => sameStoreSubmission(row, pending));
     if (!target || (target.orderNo && target.orderNo !== orderNo))
       throw new StoreError('订单记录已变化，请重新核对。', 'ORDER_CHANGED');
     return target.orderNo ? rows : rows.map((row) => (row === target ? { ...row, orderNo } : row));
@@ -96,7 +96,7 @@ export async function resolveStoreOrder(uid: string, match: BuyerDetail | Pendin
   let removed = false;
   await journal(uid, (rows) => {
     const target = rows.find((row) =>
-      'submissionToken' in match ? !row.orderNo && matches(row, match) : row.orderNo === match.orderNo
+      'submissionToken' in match ? !row.orderNo && sameStoreSubmission(row, match) : row.orderNo === match.orderNo
     );
     if (!target) return rows;
     if (!('submissionToken' in match)) {

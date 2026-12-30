@@ -1401,7 +1401,7 @@ describe('Android local sources', () => {
     async ({ payload }) => {
       await expect(
         searchTopics({ source: 'v2ex', query: 'topic', fetcher: async () => jsonResponse(payload) })
-      ).resolves.toMatchObject({ items: [], errors: {}, hasMore: false });
+      ).resolves.toMatchObject({ items: [], hasMore: false });
     }
   );
 

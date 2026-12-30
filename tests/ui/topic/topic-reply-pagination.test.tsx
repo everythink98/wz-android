@@ -1107,9 +1107,7 @@ describe('topic reply pagination', () => {
     await act(async () => hook.result.current.session.commands.view.changeReplyOrder('newest'));
     await waitForReplies(hook, [tail]);
     await actAndWait(() =>
-      expect(hook.result.current.controller.requestReplyLocation({ floor: 35 }, { silent: true })).resolves.toBe(
-        'window-ready'
-      )
+      expect(hook.result.current.controller.requestReplyLocation({ floor: 35 })).resolves.toBe('window-ready')
     );
     await waitForReplies(hook, [target]);
 

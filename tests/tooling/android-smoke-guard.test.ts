@@ -24,15 +24,14 @@ import {
   withSmokeSession
 } from '../../scripts/smoke-android.mjs';
 import {
-  isLoggedOutReplay,
-  listReplayFiles,
+  resolveLoggedOutDevice,
   matchingAndroidDevices,
   parseAgentDeviceList,
   parseAndroidRecordingScratchPaths,
   parseDeviceReplayCliArgs,
   replayRecordingRecoverySession
 } from '../../scripts/run-device-replay.mjs';
-import { resolveLoggedOutDevice } from '../../scripts/run-logged-out-device-replay.mjs';
+import { isLoggedOutReplay, listReplayFiles, selectReplayFiles } from '../../scripts/replay-selection.mjs';
 import {
   isSensitiveReplay,
   probeVerificationPanel,
@@ -318,10 +317,24 @@ describe('Android release evidence guards', () => {
     expect(String(failure)).toMatch(/UID/);
   });
 
-  it('provides separate normal and logged-out Replay commands', () => {
-    const packageJson = JSON.parse(readProjectFile('package.json'));
-    expect(packageJson.scripts['test:device']).toBe('node scripts/run-device-replay.mjs');
-    expect(packageJson.scripts['test:device:logged-out']).toBe('node scripts/run-logged-out-device-replay.mjs');
+  it('selects separate main and guest batches and cannot redirect a guest run to the main device', () => {
+    const { scripts } = JSON.parse(readProjectFile('package.json'));
+    const select = (command: string, ...extra: string[]) => {
+      const [, , ...args] = scripts[command].split(/\s+/);
+      return selectReplayFiles(parseDeviceReplayCliArgs([...args, ...extra]));
+    };
+    const guest = 'test:device:logged-out';
+    const main = select('test:device');
+    expect(main.scope).toBe('default');
+    expect(main.replayFiles.length).toBeGreaterThan(0);
+    expect(main.needsGuest).toBe(false);
+    expect(select(guest)).toMatchObject({
+      scope: 'logged-out',
+      needsGuest: true,
+      replayFiles: listReplayFiles(path.join(rootDir, 'tests', 'device-logged-out'))
+    });
+    expect(() => select(guest, '--replay', main.replayFiles[0])).toThrow();
+    expect(() => select(guest, '--historical')).toThrow();
   });
 
   it('compares logged-out replay and protected device selectors against the resolved device', () => {
@@ -955,36 +968,6 @@ describe('Android release evidence guards', () => {
     expect(selectIndex).toBeLessThan(loaded);
     expect(loaded).toBeLessThan(screenshots[1]);
     expect(screenshots.map((i) => commands[i])).toEqual(['screenshot "${BEFORE}"', 'screenshot "${AFTER}"']);
-  });
-
-  it('delegates guest device selection to Replay with the logged-out directory', async () => {
-    const device = { ...smokeAndroidDevice, id: 'emulator-5556', name: 'Guest' };
-    const resolve = vi.fn(() => device);
-    const run = vi.fn().mockResolvedValue(undefined);
-    const argv = process.argv;
-    vi.resetModules();
-    try {
-      vi.stubEnv('WZ_ANDROID_LOGGED_OUT_DEVICE', device.name);
-      vi.stubEnv('WZ_ANDROID_TEST_DEVICE', 'Main');
-      vi.stubEnv('WZ_ANDROID_SMOKE_DEVICE', 'Smoke');
-      vi.doMock('../../scripts/run-device-replay.mjs', async (importOriginal) => ({
-        ...(await importOriginal<typeof import('../../scripts/run-device-replay.mjs')>()),
-        resolveAndroidDevice: resolve,
-        runDeviceReplay: run
-      }));
-      process.argv = [process.execPath, path.join(rootDir, 'scripts', 'run-logged-out-device-replay.mjs')];
-      const { runLoggedOutDeviceReplay } = await import('../../scripts/run-logged-out-device-replay.mjs');
-      await runLoggedOutDeviceReplay();
-      expect(resolve).not.toHaveBeenCalled();
-      expect(run).toHaveBeenCalledExactlyOnceWith({
-        replayDirectory: path.join(rootDir, 'tests', 'device-logged-out')
-      });
-    } finally {
-      process.argv = argv;
-      vi.doUnmock('../../scripts/run-device-replay.mjs');
-      vi.unstubAllEnvs();
-      vi.resetModules();
-    }
   });
 
   it('requires the selected file, current session and all authored steps in the ordinary CLI report', () => {

@@ -1,17 +1,8 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type RefObject
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Keyboard } from 'react-native';
 import * as WebBrowser from 'expo-web-browser';
 import type { WebViewMessageEvent } from 'react-native-webview';
-import type { Source, UserIdentity } from '@/domain/forum/models';
+import type { UserIdentity } from '@/domain/forum/models';
 import { LINUXDO_URL, YAOHUO_URL } from '@/domain/forum/sourceUrls';
 import type { AuthSurface, AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
 import {
@@ -288,7 +279,7 @@ type UseCustomLoginControllerOptions = {
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   credentialSummaries: CredentialSummaries;
-  enabledSourcesRef: RefObject<readonly Source[]>;
+  isSourceEnabled: (site: SessionSite) => boolean;
   ensureNetworkProxyReady: () => Promise<void>;
   fetcher: Fetcher;
   fillNativeForm: (
@@ -329,7 +320,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
     credentialSummaries,
-    enabledSourcesRef,
     loginNavigation,
     nativeFillPendingSite,
     prepareAuthSurfaceOpen,
@@ -535,7 +525,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const openCustomLogin = useCallback(
     (site: CustomLoginSite, fill = false, options?: { notice?: CustomLoginNotice | null; restart?: boolean }) => {
       if (login.signal.aborted || !canOpenAuthSurface(site)) return false;
-      if (!enabledSourcesRef.current.includes(site)) return false;
       const prior = login.current;
       if (prior?.site === site && isLoginOpen(prior) && !options?.restart) {
         // A late route prompt must not replace credentials, verification or an in-flight submit.
@@ -634,7 +623,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       clearInMemoryOtp,
       commitState,
       dispatch,
-      enabledSourcesRef,
       fillCredential,
       login,
       nextSessionId,
@@ -693,8 +681,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     (event: DiscourseAuthRedirectInput) =>
       authRedirects.run('linuxdo', async () => {
         const lifetime = login.signal;
-        if (lifetime.aborted || !canOpenAuthSurface('linuxdo') || !enabledSourcesRef.current.includes('linuxdo'))
-          return;
+        if (lifetime.aborted || !canOpenAuthSurface('linuxdo')) return;
         const current = login.current;
         const waiting = awaitsBrowserOtpCallback(current) ? current : null;
         if (isLoginOpen(current) && !waiting) return;
@@ -714,12 +701,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
             isCustomLoginAttemptCurrent(latest, waiting.sessionId, waiting.attemptId) &&
             waiting.attemptId === claimed.attemptId
           : latest === current;
-        if (
-          lifetime.aborted ||
-          !stillOwnsClaim ||
-          !canOpenAuthSurface('linuxdo') ||
-          !enabledSourcesRef.current.includes('linuxdo')
-        ) {
+        if (lifetime.aborted || !stillOwnsClaim || !canOpenAuthSurface('linuxdo')) {
           pendingRevokes.set(claimed.attemptId, {
             sessionId: null,
             phase: 'ready',
@@ -767,7 +749,6 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       canOpenAuthSurface,
       commitState,
       dispatch,
-      enabledSourcesRef,
       flushDeferredRevokes,
       login,
       nextSessionId,
@@ -1051,7 +1032,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       current.attemptId !== state.attemptId ||
       current.inlineCaptchaGeneration !== state.inlineCaptchaGeneration ||
       login.signal.aborted ||
-      !optionsRef.current.enabledSourcesRef.current.includes(current.site)
+      !optionsRef.current.isSourceEnabled(current.site)
     )
       return;
     return current;

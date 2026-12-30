@@ -3,10 +3,7 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReplyItem } from '@/features/topic/components/ReplyItem';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { createTopicStyles } from '@/features/topic/styles';
-import {
-  buildVirtualizedReplyItems as buildVirtualizedReplyItemsFromPlan,
-  getReplyKey
-} from '@/features/topic/model/replyListModel';
+import { createReplyListProjector, getReplyKey } from '@/features/topic/model/replyListModel';
 import { prepareReplyContent, type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import type { Reply } from '@/domain/forum/models';
 import type { TopicActionDecision, TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
@@ -15,7 +12,8 @@ const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
 const styles = createTopicStyles(theme, resolveReaderStyleSettings(readerData.settings));
 
-function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
+function buildVirtualizedReplyItems(options: Parameters<ReturnType<typeof createReplyListProjector>>[0]) {
+  const buildVirtualizedReplyItemsFromPlan = createReplyListProjector();
   const source = options.source;
   if (!source) return buildVirtualizedReplyItemsFromPlan(options);
   return buildVirtualizedReplyItemsFromPlan({

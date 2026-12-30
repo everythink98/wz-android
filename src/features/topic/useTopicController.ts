@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { hashKey, skipToken, useQueryClient, useQuery, type Query, type QueryKey } from '@tanstack/react-query';
+import { hashKey, skipToken, useQueryClient, useQuery, type Query } from '@tanstack/react-query';
 import type { ReplyLocationTarget, TopicDetail, Topic } from '@/domain/forum/models';
 import { samePageParam } from '@/platform/query/useFirstPageInfiniteQuery';
 import { topicKey } from '@/domain/forum/entityKeys';
@@ -10,7 +10,6 @@ import {
   firstReplyData,
   mergedReplyPages,
   needsPartialReplyRead,
-  refreshMessage,
   pageCursor,
   createReplyPageProjection,
   reverseCompleteWindow,
@@ -21,22 +20,11 @@ import {
 } from './model/replyPagination';
 import { topicEntryVisibility } from './model/topicEntryVisit';
 import { useTopicReadingEntry } from './useTopicReadingEntry';
-import {
-  useTopicLocationRequest,
-  resolveReplyTarget,
-  cachedReplyTarget,
-  type LocationRecovery
-} from './useTopicLocationRequest';
-import {
-  useTopicReplyWindow,
-  type TopicReadRun,
-  type ReplyWindowRun,
-  type ReplyFailure,
-  type RefreshRequest
-} from './useTopicReplyWindow';
+import { useTopicLocationRequest, resolveReplyTarget, type LocationRecovery } from './useTopicLocationRequest';
+import { useTopicReplyWindow, type ReplyFailure, type RefreshRequest } from './useTopicReplyWindow';
 import { useTopicExtras } from './useTopicExtras';
 import { useYaohuoOpeningPage } from './useYaohuoOpeningPage';
-import { topicWindowReads } from './topicWindowReads';
+import { topicWindowReads, type TopicReadRun } from './topicWindowReads';
 import { RestrictedTopicError, sourceErrorFromUnknown, sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { claimReadError, markQueryStale } from '@/platform/query/queryEntry';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
@@ -49,10 +37,9 @@ import { yaohuoReadBlock } from '@/ui/yaohuoReadAccess';
 import { useTopicQuotes } from './topicQuotes';
 import { floorMenu, pageReader, readMenuWindow } from './topicPages';
 
-type Move = { kind: 'location'; target: ReplyLocationTarget; silent: boolean; recovery: LocationRecovery };
+type Move = { kind: 'location'; target: ReplyLocationTarget; recovery: LocationRecovery };
 type Read = RefreshRequest | Move | (Extract<ReplyFailure['retry'], { kind: 'edge' }> & { silent?: boolean });
-type Recovery = { owns: () => boolean; original?: ReplyWindowRun };
-type Progress = { read: Read; run: TopicReadRun; owner: string; pending: Set<QueryKey> };
+type Progress = TopicReadRun & { read: Read; owner: string };
 
 export type TopicScreenRead = Omit<ReturnType<typeof useTopicController>, 'replyView'>;
 
@@ -159,7 +146,7 @@ export function useTopicController(input: TopicAccess) {
     visit: admission.visit,
     gateway: readGateway,
     commit: input.commitReaderData,
-    hasCachedFloor: (floor) => !!cachedReplyTarget(topicReplies, { floor, readingResume: true })
+    hasCachedFloor: (floor) => !!resolveReplyTarget(topicReplies, { floor, readingResume: true }, 'cache')
   });
   const selection = JSON.stringify([admission.owner, location, input.locationRequestId]);
   const selectionVisit = useScopedVisit(focused ? selection : null);
@@ -170,14 +157,15 @@ export function useTopicController(input: TopicAccess) {
   const orderVisit = useScopedVisit(focused ? JSON.stringify([key, access.topic.sessionEpoch, order]) : null);
   const owner = hashKey(repliesKey);
   const stopPages = useCallback(
-    (task: Progress) => {
+    (task?: Progress) => {
+      if (!task?.pending) return;
       for (const queryKey of task.pending) void client.cancelQueries({ queryKey, exact: true });
       task.pending.clear();
     },
     [client]
   );
   useEffect(() => {
-    if (!progress || (progress.read.kind !== 'edge' && progress.read.kind !== 'partial')) return;
+    if (!progress?.pending) return;
     if (!focused || owner !== progress.owner) stopPages(progress);
     return () => stopPages(progress);
   }, [progress, owner, focused, stopPages]);
@@ -192,7 +180,7 @@ export function useTopicController(input: TopicAccess) {
     ownsVisit: owns,
     choose: reading.choose,
     clearFilters: topicSession.commands.view.clearReplyFilters,
-    load: (target, silent, recovery) => run({ kind: 'location', target, silent, recovery })
+    load: (target, recovery) => run({ kind: 'location', target, recovery })
   });
 
   function cancelReplyLocation() {
@@ -212,7 +200,7 @@ export function useTopicController(input: TopicAccess) {
             explicit: true,
             isCurrent,
             resume: (signal) =>
-              isCurrent() ? run({ kind: 'whole' }, signal, { owns: isCurrent }) : Promise.resolve('stale')
+              isCurrent() ? run({ kind: 'whole' }, { owns: isCurrent, signal }) : Promise.resolve('stale')
           });
         }
       : undefined;
@@ -224,7 +212,7 @@ export function useTopicController(input: TopicAccess) {
         queryKey: topicQueryKey,
         plans: [access.topic],
         isCurrent: owns,
-        resume: (signal) => (owns() ? run({ kind: 'whole' }, signal, { owns }) : Promise.resolve('stale'))
+        resume: (signal) => (owns() ? run({ kind: 'whole' }, { owns, signal }) : Promise.resolve('stale'))
       },
       true
     );
@@ -236,18 +224,16 @@ export function useTopicController(input: TopicAccess) {
 
   async function run(
     command: Read,
-    signal?: AbortSignal,
-    resuming?: Recovery,
+    resuming?: TopicReadRun['recovery'],
     incoming?: DiagnosticTrace
   ): Promise<ReadResumeOutcome> {
     const whole = command.kind === 'whole';
     const edge = command.kind === 'edge';
     const moving = command.kind === 'location';
     const menu = (whole || command.kind === 'manual') && command.menu;
-    const opening = menu && window.owner ? reads.opening() : undefined;
     const slot = edge ? command.edge : 'refresh';
     const plan = whole ? access.topic : access.replies;
-    if (!owns() || signal?.aborted) return 'stale';
+    if (!owns() || resuming?.signal?.aborted) return 'stale';
     if (plan.state === 'blocked') {
       if (plan.reason === 'identity-unavailable' && source !== 'v2ex') {
         await input.onRetryIdentityStatus(source);
@@ -261,22 +247,25 @@ export function useTopicController(input: TopicAccess) {
     if (!whole && (!readable || !ownsRead() || client.getQueryData<TopicDetail>(topicQueryKey)?.accessRequirement))
       return 'stale';
     if (edge) {
-      if (progress?.owner === owner && progress.run.isCurrent()) return 'stale';
+      if (progress?.owner === owner && progress.isCurrent()) return 'stale';
       const cursor = pageCursor(command.edge, client.getQueryData<ReplyWindow>(repliesKey));
       if (!cursor || !samePageParam(command.position, cursor)) return 'stale';
     }
     const targetKey = moving ? [...reads.target, command.target] : undefined;
-    function startRead(): TopicReadRun {
-      if (resuming) return { isCurrent: () => resuming.owns() && !signal?.aborted && ownsRead(), signal };
-      const run = menu
-        ? lifecycle.beginRead(() => ownsRead() && menuVisit.isCurrent(), reads.rebuild)
-        : lifecycle.beginRead(moving ? () => ownsRead() && selectionVisit.isCurrent() : ownsRead, targetKey);
-      return signal ? { isCurrent: () => run.isCurrent() && !signal.aborted, signal } : run;
-    }
-    const ticket = startRead();
-    const token: Progress = { read: command, run: ticket, owner, pending: new Set() };
-    if (progress?.read.kind === 'edge' || progress?.read.kind === 'partial') stopPages(progress);
-    const current = ticket.isCurrent;
+    const ownsIntent = resuming?.owns ?? lifecycle.beginRead(menu ? reads.rebuild : targetKey);
+    const current = () => {
+      if (!ownsIntent() || !ownsRead()) return false;
+      if (resuming) return !resuming.signal?.aborted;
+      return menu ? menuVisit.isCurrent() : !moving || selectionVisit.isCurrent();
+    };
+    stopPages(progress);
+    const token: Progress = {
+      read: command,
+      owner,
+      isCurrent: current,
+      recovery: resuming,
+      pending: edge || command.kind === 'partial' ? new Set() : undefined
+    };
     const queryKey = targetKey ?? (whole ? topicQueryKey : reads.rebuild);
     const trace =
       incoming ??
@@ -314,14 +303,17 @@ export function useTopicController(input: TopicAccess) {
       if (moving) {
         if (!detail) return outcome;
         window.setEntrySettled(true);
-        if (!client.getQueryState(repliesKey)?.isInvalidated && cachedReplyTarget(topicReplies, command.target))
+        if (
+          !client.getQueryState(repliesKey)?.isInvalidated &&
+          resolveReplyTarget(topicReplies, command.target, 'cache')
+        )
           return commit();
         if (!available && fallback) {
           publish.opening(fallback, seedUpdatedAt);
-          if (cachedReplyTarget(mergedReplyPages(fallback), command.target)) return commit();
+          if (resolveReplyTarget(mergedReplyPages(fallback), command.target, 'cache')) return commit();
         }
         const staged = readMenuWindow(client, replyFloorMenuQuery, order);
-        if (staged && cachedReplyTarget(staged.items, command.target)) page = staged;
+        if (staged && resolveReplyTarget(staged.items, command.target, 'cache')) page = staged;
         let target = command.target;
         if (!page && target.readingResume && !resuming) page = await preview(target, current);
         while (!page && current()) {
@@ -330,48 +322,25 @@ export function useTopicController(input: TopicAccess) {
             page = result();
           } catch (error) {
             if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
-            const continuation = 'ownsIntent' in ticket ? ticket : resuming?.original;
-            const abort = () => {
-              if (resuming?.owns()) lifecycle.dismissContinuation();
-            };
-            signal?.addEventListener('abort', abort, { once: true });
-            try {
-              if (!continuation || !current() || !(await lifecycle.waitForContinuation(continuation)) || !current())
-                return outcome;
-            } finally {
-              signal?.removeEventListener('abort', abort);
-            }
+            const ownsScan = () => current() && selectionVisit.isCurrent();
+            if (!(await lifecycle.waitForContinuation(ownsScan, resuming?.signal))) return outcome;
             target = { ...target, nodeSeekScan: error.cursor };
             retry = { ...command, target };
           }
         }
         if (!current() || !page) return outcome;
-        if (!resolveReplyTarget(page.items, command.target)) throw new Error('目标楼层未找到');
+        if (!resolveReplyTarget(page.items, command.target, 'window')) throw new Error('目标楼层未找到');
         publish.location(detail, page, entry.ordinaryLinuxDoTopic && !location && !!readGateway.reading.scope());
         return commit();
       }
       const receipt = edge
-        ? detail && command.position.kind === 'cursor'
-          ? await requests.extend(detail, command.edge, command.position)
-          : undefined
+        ? detail && (await requests.extend(detail, command.edge, command.position))
         : await requests.refresh(command, detail);
       if (!receipt) return outcome;
       page = receipt.page;
-      if (menu && !resuming && detail && page && current() && menuVisit.isCurrent()) {
-        const refreshed = whole ? client.getQueryData<TopicDetail>(topicQueryKey) : undefined;
-        if (receipt.anchor) intent.restoreRefreshPosition(receipt.anchor);
-        if (receipt.removed && (receipt.visible ?? page).completeness === 'partial')
-          input.notify('原回复已删除，部分评论未更新，请重试');
-        else if (receipt.removed) input.notify(receipt.anchor ? '原回复已删除，已定位到相邻回复' : '原回复已删除');
-        else
-          input.notify(
-            refreshMessage(
-              [...(available?.pages ?? []), ...(opening?.pages ?? [])],
-              receipt.visible ? [page, receipt.visible] : [page],
-              detail,
-              refreshed
-            )
-          );
+      if (receipt.feedback && !resuming && current()) {
+        if (receipt.feedback.anchor) intent.restoreRefreshPosition(receipt.feedback.anchor);
+        input.notify(receipt.feedback.message);
       }
       return commit();
     } catch (error) {
@@ -400,7 +369,7 @@ export function useTopicController(input: TopicAccess) {
           hasTarget: typeof command.createdTarget === 'object'
         });
       if (!resuming) {
-        const isCurrent = () => owns() && ('ownsIntent' in ticket ? ticket.ownsIntent() : current());
+        const isCurrent = () => owns() && ownsIntent();
         const show = () =>
           visit.failure(
             error,
@@ -416,10 +385,7 @@ export function useTopicController(input: TopicAccess) {
               },
               async resume(signal) {
                 if (!isCurrent()) return 'stale';
-                const status = await run(retry, signal, {
-                  owns: isCurrent,
-                  original: 'ownsIntent' in ticket ? ticket : undefined
-                });
+                const status = await run(retry, { owns: isCurrent, signal });
                 if (moving && isCurrent()) command.recovery.settle(status);
                 return status;
               }
@@ -453,10 +419,9 @@ export function useTopicController(input: TopicAccess) {
     focused &&
     !!detail &&
     !window.entrySettled &&
-    !intent.resolvingTarget &&
     intent.entry.ready &&
     !intent.target &&
-    !(progress?.owner === owner && progress.run.isCurrent());
+    !(progress?.owner === owner && progress.isCurrent());
   const enterWindow = useLatestCallback(() => {
     if (!detail) return;
     window.setEntrySettled(true);
@@ -487,7 +452,7 @@ export function useTopicController(input: TopicAccess) {
     reading.baseline?.replyCount === undefined
       ? 0
       : Math.max(0, (detail?.replyCount ?? 0) - reading.baseline.replyCount);
-  const pending = progress?.run.isCurrent() ? progress.read : undefined;
+  const pending = progress?.isCurrent() ? progress.read : undefined;
   function loadEdge(edge: ReplyWindowEdge, options?: { silent?: boolean }) {
     const position = cursors[edge];
     if (!position) return Promise.resolve<ReadResumeOutcome>('stale');
@@ -509,8 +474,8 @@ export function useTopicController(input: TopicAccess) {
       if (owns() && topicKey(target) !== key) input.onOpenTopic(target);
     },
     refreshTopicReplies: (command: ReplyRefreshCommand = { kind: 'manual' }, trace?: DiagnosticTrace) =>
-      run(command, undefined, undefined, trace),
-    refreshWholeTopic: (signal?: AbortSignal) => run({ kind: 'whole' }, signal),
+      run(command, undefined, trace),
+    refreshWholeTopic: () => run({ kind: 'whole' }),
     refreshFromMenu: (section: 'topic' | 'replies', anchor?: RefreshAnchor) =>
       run({ kind: section === 'topic' ? 'whole' : 'manual', menu: { anchor } }),
     verifyOpening,

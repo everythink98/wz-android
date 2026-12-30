@@ -409,6 +409,7 @@ export interface UserProfile extends UserDetails {
 export type FeedSourcePosition = {
   source: Source;
   buffer: Topic[];
+  pinnedIds?: readonly string[];
   continuation?: PagePosition;
   /** Keep the failed position for a retry without advertising it as another page. */
   failed?: 'parse' | 'request';
@@ -419,7 +420,6 @@ export type AggregateFeedCursor = {
   kind: 'aggregate';
   binding: string;
   states: readonly FeedSourcePosition[];
-  pinnedKeys: readonly string[];
 };
 
 // Only provider cursors cross a transport boundary. Local feed positions retain the unread rows.
@@ -430,6 +430,8 @@ export type FeedCursor =
 
 export interface FeedResponse<Cursor = FeedCursor> {
   items: Topic[];
+  /** Last displayed aggregate page, including earlier pages kept when a site joins. */
+  aggregatePage?: number;
   /** The ordinary linux.do list succeeded, but its optional pin index could not be confirmed. */
   pinIndex?: 'incomplete';
   carouselTopics?: Topic[];
@@ -482,20 +484,12 @@ export interface SearchTopic extends Topic {
   matchedReplyAuthor?: Pick<Topic, 'author' | 'authorAvatar'>;
 }
 
-export type LinuxDoSearchContinuation = {
-  page: number;
-  offset: number;
-  bufferedPage?: { rawItems: (SearchTopic | null)[]; hasMore: boolean };
-};
-
 export interface SearchResponse {
   items: SearchTopic[];
-  errors: SourceErrors;
   /** The source confirmed zero matches on the first page before local filtering. */
   noMatches?: true;
   hasMore?: boolean;
   nextPage?: number | null;
   nextCursor?: string | null;
   timedOut?: true;
-  continuation?: LinuxDoSearchContinuation;
 }

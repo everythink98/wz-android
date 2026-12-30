@@ -724,6 +724,52 @@ describe('notification runtime', () => {
     expect(await loadNotificationState()).toEqual(stored);
   });
 
+  it.each(['unavailable', 'denied'])(
+    'keeps the saved unread count when startup permission is %s',
+    async (permission) => {
+      mockNotificationPersistence(optedInNodeSeekState({ unreadCount: 80 }));
+      if (permission === 'unavailable') probePermission.mockRejectedValueOnce(new Error('permission unavailable'));
+      else probePermission.mockResolvedValueOnce(false);
+      const runtime = await mountNodeSeekRuntime({ remoteReady: false });
+      await waitFor(() =>
+        expect(runtime.current).toMatchObject({
+          ready: true,
+          permission,
+          backgroundEnabled: false,
+          state: { sources: { nodeseek: { unreadCount: 80 } } }
+        })
+      );
+      expect(Boolean(runtime.current.initializationError)).toBe(permission === 'unavailable');
+      expectRegistration(['nodeseek'], { permissionGranted: false, shouldRun: false });
+    }
+  );
+
+  it('does not write, register or replace new state when held initialization settles after unmount', async () => {
+    const pending = Promise.withResolvers<string>();
+    mockNotificationPersistence(optedInNodeSeekState({ unreadCount: 3 }));
+    jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(pending.promise);
+    probePermission.mockResolvedValue(true);
+    const runtime = await mountNodeSeekRuntime({ remoteReady: false });
+    try {
+      await waitFor(() => expect(loadNotificationState).toHaveBeenCalledTimes(1));
+      const retry = runtime.current.retryInitialization();
+      await runtime.unmount();
+      expect(loadNotificationState).toHaveBeenCalledTimes(1);
+      const replacement = await mountNodeSeekRuntime({ remoteReady: false });
+      await waitFor(() => expect(replacement.current.backgroundEnabled).toBe(true));
+      syncRegistration.mockClear();
+      await act(async () => {
+        pending.resolve(JSON.stringify(nodeSeekNotificationState({ unreadCount: 80 })));
+        await retry;
+      });
+      expect(replacement.current.state.sources.nodeseek.unreadCount).toBe(3);
+      expect(replacement.current.backgroundEnabled).toBe(true);
+      expectNoCalls({ syncRegistration, persist: AsyncStorage.setItem });
+    } finally {
+      pending.resolve('{}');
+    }
+  });
+
   it('checks Android permission once at startup and revalidates revocation when returning to the App', async () => {
     jest
       .mocked(AsyncStorage.getItem)

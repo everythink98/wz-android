@@ -10,7 +10,7 @@ vi.mock('@/platform/android/androidWebViewUserAgent', () => ({
 }));
 
 import {
-  forumMediaPlayerSourceFromUrl,
+  forumMediaPlayerSource,
   imageRequestHeadersForUrl,
   imageSourceFromUrl,
   isHttpOrHttpsUrl
@@ -41,11 +41,11 @@ describe('image request source', () => {
             resolveUserAgent = resolve;
           })
       );
-      const source = forumMediaPlayerSourceFromUrl('https://cdn.example.com/media', {
+      const source = forumMediaPlayerSource(
+        { src: 'https://cdn.example.com/media', mediaContext: nodeSeekMediaContext },
         kind,
-        mediaContext: nodeSeekMediaContext,
-        runtimeGeneration: 7
-      });
+        7
+      );
       let prepared = false;
       void source.then(() => {
         prepared = true;
@@ -62,12 +62,11 @@ describe('image request source', () => {
   );
 
   it('requests the declared HLS representation separately from old cached video bytes', async () => {
-    const source = await forumMediaPlayerSourceFromUrl('https://www.yaohuo.me/video/play?id=9', {
-      kind: 'video',
-      contentType: 'hls',
-      mediaContext: publicMediaContext,
-      runtimeGeneration: 7
-    });
+    const source = await forumMediaPlayerSource(
+      { src: 'https://www.yaohuo.me/video/play?id=9', contentType: 'hls', mediaContext: publicMediaContext },
+      'video',
+      7
+    );
     expect(source).toMatchObject({
       contentType: 'hls',
       useCaching: true,
@@ -219,12 +218,11 @@ describe('image request source', () => {
       referrer: { documentUrl: 'https://same.test/t/42?q=1#reply', documentPolicy: 'same-origin' }
     } as const;
     const image = imageRequestHeadersForUrl('https://same.test/image', { mediaContext });
-    const video = await forumMediaPlayerSourceFromUrl('https://same.test/live.m3u8', {
-      kind: 'video',
-      runtimeGeneration: 7,
-      mediaContext,
-      referrerPolicy: 'origin-when-cross-origin'
-    });
+    const video = await forumMediaPlayerSource(
+      { src: 'https://same.test/live.m3u8', mediaContext, referrerPolicy: 'origin-when-cross-origin' },
+      'video',
+      7
+    );
     expect(image).toMatchObject({
       Referer: 'https://same.test/t/42?q=1',
       'X-WZ-Forum-Media-Referrer-Policy': 'same-origin'

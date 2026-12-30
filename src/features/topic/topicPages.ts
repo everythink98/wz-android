@@ -1,8 +1,7 @@
-import { type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { type QueryClient, type QueryFunction, type QueryKey } from '@tanstack/react-query';
 import { nodeSeekReplyFloorLimit } from '@/domain/forum/replyLocation';
 import type { ReplyOrder, TopicDetail, Topic, ReplyWindowPosition } from '@/domain/forum/models';
 import { type ReplyPage, REPLY_PAGE_SIZE, type ReplyWindow } from './model/replyPagination';
-import type { TopicQuery } from './useTopicReplyWindow';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { captureDiscoursePolicyRead } from '@/forum/discoursePolicyCache';
 import { forumQueryKeys } from '@/platform/query/serverState';
@@ -68,6 +67,7 @@ export function pageReader(client: QueryClient, visit: Visit) {
 }
 
 type FloorMenuWindow = { order: ReplyOrder; pages: ReplyPage[] };
+type FloorMenuQuery = { queryKey: QueryKey; queryFn: QueryFunction<FloorMenuWindow> };
 
 export function floorMenu(
   client: QueryClient,
@@ -76,7 +76,7 @@ export function floorMenu(
   detail: TopicDetail | null,
   owner: string | undefined,
   read: ReturnType<typeof pageReader>
-): TopicQuery<FloorMenuWindow> | undefined {
+): FloorMenuQuery | undefined {
   if (
     !detail ||
     detail.source !== 'nodeseek' ||
@@ -111,7 +111,7 @@ export function floorMenu(
   };
 }
 
-export function readMenuWindow(client: QueryClient, query: TopicQuery<FloorMenuWindow> | undefined, order: ReplyOrder) {
+export function readMenuWindow(client: QueryClient, query: FloorMenuQuery | undefined, order: ReplyOrder) {
   if (!query) return;
   const state = client.getQueryState<FloorMenuWindow>(query.queryKey);
   return !state?.isInvalidated && state?.data?.order === order ? state.data.pages[0] : undefined;

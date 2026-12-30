@@ -1,6 +1,6 @@
 import { createTopicPageProjection, TopicMerge } from '@/domain/forum/feed';
-import { topicKey } from '@/domain/forum/entityKeys';
-import type { FeedResponse, FeedSource, Source, SourceErrors } from '@/domain/forum/models';
+import type { FeedResponse, FeedSource, Source, SourceErrors, Topic } from '@/domain/forum/models';
+import { authenticatedReadAt, sameHomeAccess, sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { applyFeedTopicUpdate } from '@/sources/linuxdo/feedReadingEvidence';
 
 export function feedSourceErrors(pages: readonly FeedResponse[]) {
@@ -29,35 +29,58 @@ export function createFeedPageProjection() {
   };
 }
 
-// When a new aggregate includes a previously committed window, its first
-// result represents all pages through this point. Later pages append normally.
-export type FeedPage = FeedResponse & { throughPage?: number };
-export function feedPageCount(pages: readonly FeedPage[]) {
-  return pages.length + (pages[0]?.throughPage ?? 1) - 1;
+export function previewFeed(items: Topic[]) {
+  return { phase: 'preview' as const, items, errors: {} };
 }
 
-export function retainFeedWindow(pages: readonly FeedPage[], retainedSources: readonly Source[]) {
+export function retainFeedWindow(pages: readonly FeedResponse[], sources: readonly Source[]) {
   const { items, errors } = createFeedPageProjection()(pages, 'all');
   const retainedErrors: SourceErrors = {};
-  for (const source of retainedSources) if (errors[source]) retainedErrors[source] = errors[source];
+  for (const source of sources) if (errors[source]) retainedErrors[source] = errors[source];
   const cursor = pages.at(-1)?.nextCursor;
   const nextCursor =
     typeof cursor === 'object' && cursor?.kind === 'aggregate'
-      ? {
-          ...cursor,
-          states: cursor.states.filter(({ source }) => retainedSources.includes(source)),
-          pinnedKeys: cursor.pinnedKeys.filter((key) =>
-            retainedSources.some((source) => key.startsWith(topicKey({ source, id: '' })))
-          )
-        }
+      ? { ...cursor, states: cursor.states.filter(({ source }) => sources.includes(source)) }
       : undefined;
   return {
-    retainedSources,
-    items: items.filter((item) => retainedSources.includes(item.source)),
+    phase: 'joining' as const,
+    sources,
+    items: items.filter((item) => sources.includes(item.source)),
     errors: retainedErrors,
     nextCursor,
-    throughPage: feedPageCount(pages)
+    aggregatePage: pages.at(-1)?.aggregatePage ?? pages.length
   };
 }
 
-export type RetainedFeedWindow = ReturnType<typeof retainFeedWindow>;
+type Preview = ReturnType<typeof previewFeed>;
+type OpeningPage = Preview | ReturnType<typeof retainFeedWindow>;
+export type FeedPage = FeedResponse & ({ phase?: undefined } | OpeningPage);
+
+export function startFeed(publish: (page: Preview) => void, pending?: OpeningPage) {
+  if (pending?.phase === 'joining') return pending;
+  return { phase: 'preview' as const, items: pending?.items ?? [], publish };
+}
+
+// Only a confirmation in the same session can carry pagination. A preview
+// can preserve row order, but has no settled provider positions to pass on.
+export function carryFeed(
+  pages: readonly FeedPage[],
+  previous: readonly ForumReadPlan[],
+  sites: readonly ForumReadPlan[]
+) {
+  const head = pages[0];
+  if (!head) return;
+  const retained: Source[] = [];
+  let confirmed = head.phase !== 'preview' && previous.length === sites.length;
+  for (const prior of previous) {
+    const current = sites.find((site) => site.source === prior.source);
+    if (!current || !(sameReadAccess(prior, current, 'all') || authenticatedReadAt(current, prior.sessionEpoch)))
+      confirmed = false;
+    if (prior.state !== 'ready' || !sameHomeAccess(prior, current)) continue;
+    // Two accounts may finish in succession. The first addition is still pending.
+    if (head.phase !== 'joining' || head.sources.includes(prior.source)) retained.push(prior.source);
+  }
+  if (!retained.length) return;
+  const window = retainFeedWindow(pages, retained);
+  if (window.items.length) return confirmed ? window : previewFeed(window.items);
+}

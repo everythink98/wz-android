@@ -4,14 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { buildComposerEditor } from './build-composer-editor.mjs';
-import {
-  buildVerifyChildEnv,
-  resolveStepCommand,
-  runVerify,
-  runVerifyStep,
-  verificationOutcome,
-  VERIFY_CHECKS
-} from './run-verify.mjs';
+import { buildVerifyChildEnv, runVerify, runVerifyStep, verificationOutcome, VERIFY_CHECKS } from './run-verify.mjs';
 
 test('release requires complete checks against current inputs while local historical evidence remains available (RELEASE-01)', () => {
   const before = { source: 'with-original-tests' };
@@ -66,7 +59,7 @@ test('verify requires all suites, while a fast run must include every selected f
   ]) {
     const result = await runVerify({
       rootDir,
-      waves: [{ steps: [{ name, script: name }] }],
+      waves: [[name]],
       packageScripts: { [name]: 'node runner.cjs ' + mode },
       writeStdout: () => {},
       writeStderr: () => {}
@@ -95,40 +88,39 @@ test('runVerify runs waves in order, caps parallel lint workers on high-core CPU
     'test:ui': 'jest --randomize --showSeed'
   };
 
-  const pass = await runVerify({
+  const options = {
     packageScripts: scripts,
     parallelism: 24,
     writeStdout: () => {},
     writeStderr: () => {},
-    executeStep: async ({ name, command }) => {
-      started.push(`${name}:${command}`);
+    executeStep: async ({ name, command, stream }) => {
+      started.push({ name, command, stream });
       return { exitCode: 0, durationMs: 12, stdout: '', stderr: '' };
     }
-  });
+  };
+  const pass = await runVerify(options);
   assert.equal(pass.ok, true);
-  const expected = {
+  assert.deepEqual(Object.fromEntries(started.map(({ name, command }) => [name, command])), {
     ...scripts,
     lint: 'eslint . --max-warnings=0 --concurrency=6',
     'check-version': 'node scripts/check-version.mjs'
-  };
-  assert.equal(pass.results.length, Object.keys(expected).length);
+  });
   assert.deepEqual(
-    started.toSorted(),
-    Object.entries(expected)
-      .map(([name, command]) => name + ':' + command)
-      .sort()
+    started.map(({ name }) => name),
+    VERIFY_CHECKS
   );
-  assert.equal(started[0], 'build:composer:node scripts/build-composer-editor.mjs');
-  assert.equal(started.at(-1), 'test:ui:jest --randomize --showSeed');
+  assert.equal(started[0].name, 'build:composer');
+  assert.equal(started.at(-1).name, 'test:ui');
+  assert.deepEqual(
+    started.filter((step) => step.stream).map((step) => step.name),
+    ['test:ui']
+  );
 
-  for (const options of [
-    { parallel: true, parallelism: 8 },
-    { parallel: false, parallelism: 24 }
-  ]) {
-    assert.equal(
-      resolveStepCommand({ name: 'lint', script: 'lint' }, scripts, options),
-      'eslint . --max-warnings=0 --concurrency=auto'
-    );
+  for (const mode of [{ parallelism: 8 }, { sequential: true }]) {
+    started.length = 0;
+    await runVerify({ ...options, ...mode });
+    assert.equal(started.find((step) => step.name === 'lint').command, scripts.lint);
+    if (mode.sequential) assert.ok(started.every((step) => step.stream));
   }
 
   const failStarted = [];
@@ -153,8 +145,8 @@ test('runVerify runs waves in order, caps parallel lint workers on high-core CPU
   assert.match(failErr.join(''), /TS2322 error/);
 });
 
-test('resolveStepCommand rejects missing package scripts and buildVerifyChildEnv prepends node_modules/.bin', () => {
-  assert.throws(() => resolveStepCommand({ name: 'lint', script: 'lint' }, {}), /missing required verify script/);
+test('verify rejects missing package scripts and prepends node_modules/.bin', async () => {
+  await assert.rejects(runVerify({ packageScripts: {} }), /missing required verify script/);
   const env = buildVerifyChildEnv('/repo', { PATH: '/usr/bin' });
   const key = Object.keys(env).find((name) => name.toLowerCase() === 'path');
   assert.ok(key);

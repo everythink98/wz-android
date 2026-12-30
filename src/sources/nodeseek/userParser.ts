@@ -232,6 +232,8 @@ export function parseNodeSeekUserDetails(requestedId: string, user: Record<strin
 }
 
 function userActivityPage(candidateCount: number, validCount: number, total: number | undefined, page: number) {
+  if (candidateCount && !validCount)
+    throw Object.assign(new Error('无法解析用户动态，请重试'), { reason: 'parse_empty' });
   const hasMore =
     validCount > 0 &&
     (total === undefined ? candidateCount >= USER_ACTIVITY_PAGE_SIZE : page * USER_ACTIVITY_PAGE_SIZE < total);

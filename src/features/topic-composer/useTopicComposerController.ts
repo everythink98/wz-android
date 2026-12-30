@@ -586,25 +586,27 @@ export function useTopicComposerController(input: Input) {
     }
   }
   async function travel(next?: Site) {
-    if (files.hasAttachmentWork() && !files.isAttachmentUploadInProgress()) return false;
-    const waiting = files.isAttachmentUploadInProgress();
-    const run = operation.begin(waiting ? 'waiting-upload' : 'travel');
-    if (!run) return false;
+    const wait = files.hasAttachmentWork() ? () => files.waitForUploads(signal()) : undefined;
     try {
-      if (waiting && (!(await files.waitForUploads(signal())) || !operation.travelAfterUploads(run))) return false;
-      await flush('travel');
-      if (next && ownsFocus()) {
-        store.installDraft(null);
-        site.setSource(next);
-      }
-      return true;
+      return (
+        (await operation.run(
+          'travel',
+          async () => {
+            await flush('travel');
+            if (next && ownsFocus()) {
+              store.installDraft(null);
+              site.setSource(next);
+            }
+            return true;
+          },
+          wait
+        )) ?? false
+      );
     } catch (cause) {
       if (cause instanceof TopicDraftConflictError && !next)
         return ask(['草稿发生冲突', cause.message, '放弃本页修改并返回']);
       setError(errorMessage(cause));
       return false;
-    } finally {
-      operation.release(run);
     }
   }
   async function discard() {
@@ -615,22 +617,20 @@ export function useTopicComposerController(input: Input) {
       : '';
     if (!(await ask(['丢弃当前草稿', warning + '删除本机草稿及其附件？', '丢弃']))) return;
     if (files.hasAttachmentWork()) return;
-    const run = operation.begin('discarding');
-    if (!run) return;
-    try {
-      assertOwner(value);
-      const latest = getDraft();
-      if (latest && ownsFocus() && (await store.discard(latest))) {
-        setErrors({});
-        display(isUnresolvedSubmission(getAttempt()) ? getAttempt() : null);
-        for (const file of latest.attachments) await removeTopicDraftAttachmentFile(latest, file);
-        if (editing) input.closeEditor();
+    return operation.run('discarding', async () => {
+      try {
+        assertOwner(value);
+        const latest = getDraft();
+        if (latest && ownsFocus() && (await store.discard(latest))) {
+          setErrors({});
+          display(isUnresolvedSubmission(getAttempt()) ? getAttempt() : null);
+          for (const file of latest.attachments) await removeTopicDraftAttachmentFile(latest, file);
+          if (editing) input.closeEditor();
+        }
+      } catch (cause) {
+        setError(errorMessage(cause));
       }
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      operation.release(run);
-    }
+    });
   }
   const linuxAccess = async (signal: AbortSignal) => {
     const value = getDraft();
@@ -762,32 +762,32 @@ export function useTopicComposerController(input: Input) {
   }
   async function rebaseEdit() {
     if (isUnresolvedSubmission(getAttempt())) return false;
-    const run = operation.begin('rebasing');
-    if (!run) return false;
-    try {
-      const initial = await flush();
-      if (!initial?.edit) return false;
-      const latest = await latestEdit(initial);
-      if (!(await ask(['使用原站最新内容', '将保留本机已修改的字段，并使用最新原文作为比较依据。', '继续编辑'])))
-        return false;
-      const value = getDraft();
-      if (!value || value.id !== initial.id) return false;
-      const changes = topicEditChanges(value);
-      const next = store.revise({
-        ...value,
-        ...latest.original,
-        ...changes,
-        edit: { ...value.edit!, original: latest.original }
-      });
-      await store.persist(next);
-      setError('');
-      return true;
-    } catch (cause) {
-      handleAccessFailure(cause);
-      return false;
-    } finally {
-      operation.release(run);
-    }
+    return (
+      (await operation.run('rebasing', async () => {
+        try {
+          const initial = await flush();
+          if (!initial?.edit) return false;
+          const latest = await latestEdit(initial);
+          if (!(await ask(['使用原站最新内容', '将保留本机已修改的字段，并使用最新原文作为比较依据。', '继续编辑'])))
+            return false;
+          const value = getDraft();
+          if (!value || value.id !== initial.id) return false;
+          const changes = topicEditChanges(value);
+          const next = store.revise({
+            ...value,
+            ...latest.original,
+            ...changes,
+            edit: { ...value.edit!, original: latest.original }
+          });
+          await store.persist(next);
+          setError('');
+          return true;
+        } catch (cause) {
+          handleAccessFailure(cause);
+          return false;
+        }
+      })) ?? false
+    );
   }
   function publishReceipt(
     submitted: TopicDraft,
@@ -849,18 +849,16 @@ export function useTopicComposerController(input: Input) {
             ownsFocus() && ownsVisibleDraft(outstanding.submitted) && store.snapshot().retry === outstanding;
           const current = getDraft();
           if (!current || !ownsRecovery()) return;
-          const run = operation.begin('submitting');
-          if (!run) return;
-          try {
-            // Capture unsynced input first. A failed save of the newer draft
-            // must not prevent recording the already confirmed site result.
-            await sync();
-            if (ownsRecovery()) await record(outstanding);
-          } catch (cause) {
-            handleAccessFailure(cause);
-          } finally {
-            operation.release(run);
-          }
+          return operation.run('submitting', async () => {
+            try {
+              // Capture unsynced input first. A failed save of the newer draft
+              // must not prevent recording the already confirmed site result.
+              await sync();
+              if (ownsRecovery()) await record(outstanding);
+            } catch (cause) {
+              handleAccessFailure(cause);
+            }
+          });
         }
       }
     : undefined;
@@ -876,67 +874,65 @@ export function useTopicComposerController(input: Input) {
     )
       return;
     if (editing && !editContext) return;
-    const run = operation.begin('submitting');
-    if (!run) return;
-    let ticket: Ticket | undefined;
-    try {
-      setError('');
-      setErrors({});
-      let value = await flush();
-      if (!value || !ownsFocus()) return;
-      const previous = await readTopicSubmissionAttempt(value.source, value.identityKey, target);
-      if (!ownsFocus()) return;
-      if (isUnresolvedSubmission(previous) || isUnresolvedSubmission(getAttempt())) {
-        if (previous) installAttempt(previous);
-        setError(editing ? '请先核对上次保存结果' : '请先核对上次发布结果');
-        return;
-      }
-      if (previous && editing) value = await store.mergeReceipt(value, previous);
-      if (editing && !hasTopicEditChanges(value)) {
-        runtimeRef.current.notify('没有需要保存的修改');
-        return;
-      }
-      const submitted = value;
-      const assertCurrent = () => {
-        assertOwner(submitted, ticket);
-        if (!ownsFocus() || getDraft() !== submitted) throw new Error('草稿已变化，请重新提交');
-      };
-      const failures = validateTopicSubmission(value, context, editContext, issue.current, session?.currentUser?.id);
-      if (Object.keys(failures).length) {
-        setErrors(failures);
-        return;
-      }
-      for (const prompt of topicSubmissionConfirmations(value, context)) if (!(await ask(prompt))) return;
-      assertCurrent();
-      const access = await requestAccess(value);
-      ticket = access.ticket;
-      assertCurrent();
-      if (value.source === 'linuxdo') {
-        const badTag = await linuxDoSubmissionTagIssue(value, editContext, access, assertCurrent);
-        assertCurrent();
-        if (badTag) {
-          setErrors({ tags: badTag });
+    return operation.run('submitting', async () => {
+      let ticket: Ticket | undefined;
+      try {
+        setError('');
+        setErrors({});
+        let value = await flush();
+        if (!value || !ownsFocus()) return;
+        const previous = await readTopicSubmissionAttempt(value.source, value.identityKey, target);
+        if (!ownsFocus()) return;
+        if (isUnresolvedSubmission(previous) || isUnresolvedSubmission(getAttempt())) {
+          if (previous) installAttempt(previous);
+          setError(editing ? '请先核对上次保存结果' : '请先核对上次发布结果');
           return;
         }
-      }
-      const checked = editContext && value.source === 'linuxdo' ? await latestEdit(value) : editContext;
-      const submittedResult = await submitTopicDraft({
-        draft: value,
-        editing: checked,
-        access,
-        assertCurrent,
-        confirmReplacement: () => ask(['重新创建投票', '投票内容已变化，确定重新创建？', '重新创建']),
-        notify: runtimeRef.current.notify,
-        onSending(sent) {
-          if (currentDraftOwner.current(submitted)) installAttempt(sent);
+        if (previous && editing) value = await store.mergeReceipt(value, previous);
+        if (editing && !hasTopicEditChanges(value)) {
+          runtimeRef.current.notify('没有需要保存的修改');
+          return;
         }
-      });
-      await record({ submitted, ticket, ...submittedResult });
-    } catch (cause) {
-      handleAccessFailure(cause, ticket);
-    } finally {
-      operation.release(run);
-    }
+        const submitted = value;
+        const assertCurrent = () => {
+          assertOwner(submitted, ticket);
+          if (!ownsFocus() || getDraft() !== submitted) throw new Error('草稿已变化，请重新提交');
+        };
+        const failures = validateTopicSubmission(value, context, editContext, issue.current, session?.currentUser?.id);
+        if (Object.keys(failures).length) {
+          setErrors(failures);
+          return;
+        }
+        for (const prompt of topicSubmissionConfirmations(value, context)) if (!(await ask(prompt))) return;
+        assertCurrent();
+        const access = await requestAccess(value);
+        ticket = access.ticket;
+        assertCurrent();
+        if (value.source === 'linuxdo') {
+          const badTag = await linuxDoSubmissionTagIssue(value, editContext, access, assertCurrent);
+          assertCurrent();
+          if (badTag) {
+            setErrors({ tags: badTag });
+            return;
+          }
+        }
+        const checked = editContext && value.source === 'linuxdo' ? await latestEdit(value) : editContext;
+        const submittedResult = await submitTopicDraft({
+          draft: value,
+          editing: checked,
+          access,
+          assertCurrent,
+          confirmReplacement: () => ask(['重新创建投票', '投票内容已变化，确定重新创建？', '重新创建']),
+          notify: runtimeRef.current.notify,
+          onSending(sent) {
+            if (currentDraftOwner.current(submitted)) installAttempt(sent);
+          }
+        });
+        await record({ submitted, ticket, ...submittedResult });
+      } catch (cause) {
+        handleAccessFailure(cause, ticket);
+      }
+    });
   }
   async function acknowledgeUnknown(decision: 'posted' | 'saved' | 'not-posted' = 'not-posted') {
     if (
@@ -947,44 +943,43 @@ export function useTopicComposerController(input: Input) {
       store.snapshot().retry
     )
       return;
-    const run = operation.begin('submitting');
-    if (!run) return;
-    try {
-      if (!(await ask(submissionReviewPrompt(decision, editing)))) return;
-      const value = await flush();
-      if (!value || !ownsVisibleDraft(value) || !ownsFocus()) return;
-      const ticket = await runtimeRef.current.ensureWritableSession(value.source);
-      assertOwner(value, ticket);
-      const current = await readTopicSubmissionAttempt(value.source, value.identityKey, target);
-      if (!current || !sameTopicSubmission(current, attempt) || !ownsFocus() || !ownsVisibleDraft(value, ticket))
-        return;
-      const allowed = manualSubmissionOutcome(current);
-      if (!allowed || (decision !== 'not-posted' && allowed !== decision)) return;
-      if (decision === 'not-posted') {
-        if (await acknowledgeTopicSubmissionAttempt(value.source, value.identityKey, attempt.id, target)) display(null);
-        return;
-      }
-      // Read back the body against the actual first-step receipt, including
-      // any normalized title or server-assigned tag IDs.
-      const expected = current.submitted && { ...current.submitted, ...current.confirmed };
-      if (decision === 'saved') {
-        const remote = await latestEdit(value);
-        if (!ownsVisibleDraft(value, ticket)) return;
-        if (!expected || topicEditConflict(expected, remote.original)) {
-          setError('原站内容与提交版本不一致');
+    return operation.run('submitting', async () => {
+      try {
+        if (!(await ask(submissionReviewPrompt(decision, editing)))) return;
+        const value = await flush();
+        if (!value || !ownsVisibleDraft(value) || !ownsFocus()) return;
+        const ticket = await runtimeRef.current.ensureWritableSession(value.source);
+        assertOwner(value, ticket);
+        const current = await readTopicSubmissionAttempt(value.source, value.identityKey, target);
+        if (!current || !sameTopicSubmission(current, attempt) || !ownsFocus() || !ownsVisibleDraft(value, ticket))
+          return;
+        const allowed = manualSubmissionOutcome(current);
+        if (!allowed || (decision !== 'not-posted' && allowed !== decision)) return;
+        if (decision === 'not-posted') {
+          if (await acknowledgeTopicSubmissionAttempt(value.source, value.identityKey, attempt.id, target))
+            display(null);
           return;
         }
+        // Read back the body against the actual first-step receipt, including
+        // any normalized title or server-assigned tag IDs.
+        const expected = current.submitted && { ...current.submitted, ...current.confirmed };
+        if (decision === 'saved') {
+          const remote = await latestEdit(value);
+          if (!ownsVisibleDraft(value, ticket)) return;
+          if (!expected || topicEditConflict(expected, remote.original)) {
+            setError('原站内容与提交版本不一致');
+            return;
+          }
+        }
+        const result =
+          decision === 'posted'
+            ? ({ status: 'posted', message: '已核对原站发布结果' } as const)
+            : ({ status: 'saved', confirmed: expected, message: '已核对原站保存结果' } as const);
+        await record({ submitted: value, sent: current, ticket, result });
+      } catch (cause) {
+        handleAccessFailure(cause);
       }
-      const result =
-        decision === 'posted'
-          ? ({ status: 'posted', message: '已核对原站发布结果' } as const)
-          : ({ status: 'saved', confirmed: expected, message: '已核对原站保存结果' } as const);
-      await record({ submitted: value, sent: current, ticket, result });
-    } catch (cause) {
-      handleAccessFailure(cause);
-    } finally {
-      operation.release(run);
-    }
+    });
   }
   // 只有重新进入这一页才需要重新读取回执，输入和自动保存不会启动额外查询。
   const reconcileOnEntry = useCommittedRef(() => {

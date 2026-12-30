@@ -15,7 +15,7 @@ vi.mock('@/platform/network/networkProxy', () => ({
 
 import { createReadGateway, getTopic } from './readGateway';
 import { createFeedPageReads } from './feedPageReads';
-import { retainFeedWindow } from './feedPages';
+import { retainFeedWindow, startFeed } from './feedPages';
 import { aggregateForumReadPlan } from '@/domain/forum/readPlan';
 import { registerForumReadResponseEvidence } from './forumSourceReadAttempt';
 import { readingResumeAnchor, selectDiscourseVisited } from '@/domain/forum/discourseReading';
@@ -351,7 +351,10 @@ describe('bounded source preparation', () => {
       const onProgress = vi.fn(() => {
         if (disable) enabled = [];
       });
-      const read = gateway.getFeed({ source: 'all' }, { onProgress, ...aggregateFeedContext(gateway, enabled) });
+      const read = gateway.getFeed(
+        { source: 'all', opening: startFeed(onProgress) },
+        aggregateFeedContext(gateway, enabled)
+      );
       if (disable) await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
       else await expect(read).resolves.toMatchObject({ items: [{ source: 'nodeseek', id: '42' }] });
       expect(fetcher).toHaveBeenCalledTimes(1);
@@ -385,12 +388,11 @@ describe('bounded source preparation', () => {
     const previews: string[][] = [];
     const { plan, pageReads } = aggregateFeedContext(gateway, enabled);
     const request = gateway.getFeed(
-      { source: 'all' },
       {
-        plan,
-        pageReads,
-        onProgress: (result) => previews.push(result.items.map((row) => row.id))
-      }
+        source: 'all',
+        opening: startFeed((result) => previews.push(result.items.map((row) => row.id)))
+      },
+      { plan, pageReads }
     );
     try {
       await vi.advanceTimersByTimeAsync(14_999);
@@ -435,7 +437,7 @@ describe('bounded source preparation', () => {
     const plan = aggregateForumReadPlan('feed', [gateway.getReadPlan('nodeseek', 'feed')]);
     const onProgress = vi.fn();
     const request = gateway
-      .getFeed({ source: 'all', signal: controller.signal }, { pageReads, plan, onProgress })
+      .getFeed({ source: 'all', signal: controller.signal, opening: startFeed(onProgress) }, { pageReads, plan })
       .catch((error) => error);
     try {
       await vi.advanceTimersByTimeAsync(14_999);
@@ -494,7 +496,7 @@ describe('bounded source preparation', () => {
           enabled.map((site) => gateway.getReadPlan(site, 'feed'))
         );
         pageReads.retain(plan.sites);
-        return gateway.getFeed({ source: 'all', signal }, { plan, pageReads, onProgress: preview });
+        return gateway.getFeed({ source: 'all', signal, opening: startFeed(preview) }, { plan, pageReads });
       };
       const old = load(first.signal).catch((error) => error);
       await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
@@ -552,7 +554,7 @@ describe('bounded source preparation', () => {
     const plan = aggregateForumReadPlan('feed', [gateway.getReadPlan('nodeseek', 'feed')]);
     const pageReads = createFeedPageReads();
     const onProgress = vi.fn();
-    const load = () => gateway.getFeed({ source: 'all' }, { pageReads, plan, onProgress });
+    const load = () => gateway.getFeed({ source: 'all', opening: startFeed(onProgress) }, { pageReads, plan });
     const initial = load();
     await published.promise;
     const samePage = load();
@@ -634,7 +636,7 @@ describe('bounded source preparation', () => {
       const onProgress = vi.fn();
       const context = aggregateFeedContext(gateway, enabled);
       const result = gateway
-        .getFeed({ source: 'all', signal: controller.signal }, { ...context, onProgress })
+        .getFeed({ source: 'all', signal: controller.signal, opening: startFeed(onProgress) }, context)
         .catch((error) => error);
       try {
         await vi.waitFor(() => expect(onProgress).toHaveBeenCalledTimes(1));
@@ -651,10 +653,12 @@ describe('bounded source preparation', () => {
           })
         );
         expect(await result).toBeInstanceOf(RequestCanceledError);
-        expect(onProgress).toHaveBeenCalledExactlyOnceWith({
-          items: [expect.objectContaining({ source: 'v2ex', id: '901' })],
-          errors: {}
-        });
+        expect(onProgress).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            items: [expect.objectContaining({ source: 'v2ex', id: '901' })],
+            errors: {}
+          })
+        );
         expect(fetcher).toHaveBeenCalledTimes(sent);
       } finally {
         controller.abort();
@@ -1703,7 +1707,7 @@ describe('read authentication failures through the production gateway', () => {
     expect(page.errors.linuxdo).toBeDefined();
     expect(requestAccountRecheck).toHaveBeenCalledTimes(1);
     const result = await gateway.getFeed(
-      { source: 'all', retained: retainFeedWindow([page], ['linuxdo']) },
+      { source: 'all', opening: retainFeedWindow([page], ['linuxdo']) },
       { plan, pageReads }
     );
     expect(result.errors.linuxdo).toEqual(page.errors.linuxdo);
@@ -1961,7 +1965,7 @@ describe('read authentication failures through the production gateway', () => {
     );
     const { gateway, requestAccountRecheck, onSessionExpired } = accountFailureFixture(fetcher);
     const result = await gateway.searchTopics({ source: 'linuxdo', query: 'AI' }).catch((error: unknown) => error);
-    expect.soft(result).toMatchObject({ items: [], errors: {} });
+    expect.soft(result).toMatchObject({ items: [], hasMore: false });
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(onSessionExpired).not.toHaveBeenCalled();
     expect(requestAccountRecheck).toHaveBeenCalledTimes(1);
@@ -2406,7 +2410,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
       // Replacing the other site must not backfill the retained window a second time.
       const retained = retainFeedWindow([page1, page2], ['linuxdo']);
       const retry = await gateway.getFeed(
-        { source: 'all', retained, limit: 4 },
+        { source: 'all', opening: retained, limit: 4 },
         aggregateFeedContext(gateway, gateway.sources)
       );
       await flushMicrotasks();

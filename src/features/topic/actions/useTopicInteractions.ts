@@ -3,8 +3,7 @@ import { authenticatedReadAt } from '@/domain/forum/readPlan';
 import type { TopicDetail } from '@/domain/forum/models';
 import {
   applyBookmarkToTopic,
-  applyInteractionToReplies,
-  applyInteractionToTopic,
+  applyNodeSeekInteraction,
   applyNodeSeekCollectionToTopic,
   type InteractionType,
   nodeSeekInteractionFields,
@@ -34,7 +33,7 @@ import type {
 } from './topicActionRuntime';
 import type { SiteActionRequests } from './useTopicSiteRequests';
 
-import { updateReplyWindows } from '../model/topicReplyViews';
+import { updatePostViews } from '../model/topicReplyViews';
 
 function updateBookmarkCache(
   queryClient: QueryClient,
@@ -174,16 +173,14 @@ export function useTopicInteractions({
           });
           return {
             receipt: checking ? 'checked' : 'confirmed',
-            applyResult: () => {
-              const patch = { commentId, type, ...confirmed };
-              projectQueryData<TopicDetail>(
+            applyResult: () =>
+              updatePostViews(
                 queryClient,
-                keys.detailKey,
-                (current) => applyInteractionToTopic(current, patch),
+                keys,
+                commentId,
+                (post) => applyNodeSeekInteraction(post, type, confirmed),
                 actionKey
-              );
-              updateReplyWindows(queryClient, keys, (replies) => applyInteractionToReplies(replies, patch), actionKey);
-            },
+              ),
             successMessage: checking
               ? '已核对原站状态'
               : type === 'upvote'

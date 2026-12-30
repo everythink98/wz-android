@@ -12,7 +12,7 @@ import { createReadGateway } from './readGateway';
 import { aggregateFeedContext, inactiveReadingDependencies } from '../../tests/helpers/reading';
 import { createSessionRuntimeSnapshot, confirmedSessionSnapshot } from '../../tests/helpers/accountSessions';
 import { sourceValues, sourceForForumHost } from '@/domain/forum/sourceCatalog';
-import { createFeedPageProjection } from './feedPages';
+import { createFeedPageProjection, previewFeed, startFeed } from './feedPages';
 import type { FeedResponse, Source } from '@/domain/forum/models';
 import { accessRequirementLevelValue } from '@/domain/forum/presentation';
 import type { Fetcher } from '@/platform/network/request';
@@ -27,7 +27,6 @@ type FeedOptions = Omit<FeedRequest, 'source'> & {
   sources?: readonly Source[];
   fetcher: Fetcher;
   signedIn?: readonly Source[];
-  onProgress?: (page: FeedResponse) => void;
   diagnosticTrace?: ReturnType<typeof beginDiagnosticTrace>;
 };
 
@@ -35,7 +34,6 @@ function readAggregate({
   sources = sourceValues,
   fetcher,
   signedIn = ['yaohuo'],
-  onProgress,
   diagnosticTrace,
   ...options
 }: FeedOptions) {
@@ -54,7 +52,7 @@ function readAggregate({
   });
   return gateway.getFeed(
     { source: 'all', ...options },
-    { ...aggregateFeedContext(gateway, sources), onProgress, trace: diagnosticTrace }
+    { ...aggregateFeedContext(gateway, sources), trace: diagnosticTrace }
   );
 }
 
@@ -168,7 +166,7 @@ describe('feed read', () => {
       sources: ['nodeseek', 'v2ex'],
       limit: 4,
       fetcher,
-      onProgress
+      opening: startFeed(onProgress)
     });
     expect(
       onProgress.mock.lastCall?.[0].items.filter((item) => item.source === 'nodeseek').map((item) => item.id)
@@ -197,7 +195,7 @@ describe('feed read', () => {
     );
     const options = { sources: ['v2ex'], limit: 1, fetcher } satisfies FeedOptions;
     const onProgress = vi.fn();
-    const first = await readAggregate({ ...options, onProgress });
+    const first = await readAggregate({ ...options, opening: startFeed(onProgress) });
     expect(first).toMatchObject({ items: [], errors: {}, hasMore: true, nextPage: 2 });
     expect(onProgress).not.toHaveBeenCalled();
     expect(sourceDiagnosticSummary(first)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
@@ -281,7 +279,7 @@ describe('feed read', () => {
         const result = await readAggregate({
           sources: ['v2ex'],
           fetcher: vi.fn(),
-          onProgress
+          opening: startFeed(onProgress)
         });
         expect(onProgress).not.toHaveBeenCalled();
         expect(result).toMatchObject({ items: [], validSources: [], errors: { v2ex: { kind: 'ordinary' } } });
@@ -370,7 +368,7 @@ describe('feed read', () => {
       sources: ['nodeseek', 'v2ex'],
       fetcher,
       signal: controller.signal,
-      onProgress: progress
+      opening: startFeed(progress)
     });
     try {
       await vi.advanceTimersByTimeAsync(0);
@@ -457,8 +455,7 @@ describe('feed read', () => {
     const request = readAggregate({
       sources: ['nodeseek', 'v2ex'],
       limit: 3,
-      visiblePrefix,
-      onProgress,
+      opening: startFeed(onProgress, previewFeed(visiblePrefix)),
       fetcher: async (url) =>
         url.includes('nodeseek.com') ? new Response(nodeSeekRow(2, '2026-10-01T00:00:00Z')) : pending.promise
     });
@@ -864,7 +861,7 @@ describe('feed read', () => {
       fetcher,
       signal: feedController.signal,
       sources: ['nodeseek', 'v2ex'],
-      onProgress
+      opening: startFeed(onProgress)
     }).then((result) => {
       feedResult = result;
     });
@@ -1037,7 +1034,7 @@ describe('feed read', () => {
   it('returns an empty feed without credentials or transport when no sources are enabled', async () => {
     const fetcher = vi.fn();
 
-    await expect(readAggregate({ fetcher, sources: [] })).resolves.toEqual({
+    await expect(readAggregate({ fetcher, sources: [] })).resolves.toMatchObject({
       errors: {},
       validSources: [],
       hasMore: false,
@@ -1127,8 +1124,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       )
     );
     const cursor = aggregateCursor(first);
-    expect(cursor.pinnedKeys).toContain('linuxdo:31');
-    expect(cursor.states[0].buffer.map((item) => item.id)).toEqual(['33']);
+    expect(first.items.map((item) => item.id)).toEqual(['32']);
     const pages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);

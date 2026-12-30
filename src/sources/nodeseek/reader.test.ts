@@ -515,7 +515,6 @@ describe('NodeSeek reader', () => {
     const result = await searchNodeSeek('topics', {
       authenticated: true,
       nodeSeekUserAgent: 'search-test',
-      limit: 30,
       fetcher: async () => new Response(`<ul class="post-list">${rows.join('')}</ul>`)
     });
     expect(result.items.map((item) => item.id)).toEqual(Array.from({ length: count }, (_, index) => String(index + 1)));

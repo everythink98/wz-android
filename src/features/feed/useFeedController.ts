@@ -1,13 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useReducer } from 'react';
-import {
-  focusManager,
-  hashKey,
-  skipToken,
-  useQuery,
-  useQueryClient,
-  type InfiniteData,
-  type Query
-} from '@tanstack/react-query';
+import { focusManager, hashKey, useQuery, useQueryClient, type InfiniteData, type Query } from '@tanstack/react-query';
 import { topicKey } from '@/domain/forum/entityKeys';
 import { applyFeedFilter, mergeCategories } from '@/domain/forum/feed';
 import {
@@ -17,13 +9,7 @@ import {
 } from '@/domain/forum/feedOptions';
 import { mapChanged } from '@/domain/forum/mapChanged';
 import { sourceLabel } from '@/domain/forum/presentation';
-import {
-  aggregateForumReadPlan,
-  authenticatedReadAt,
-  forumReadSites,
-  sameReadAccess,
-  type ForumReadPlan
-} from '@/domain/forum/readPlan';
+import { aggregateForumReadPlan, forumReadSites, sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { nextPagePosition, type PagePosition } from '@/domain/forum/pagination';
 import {
   isSessionSource,
@@ -62,14 +48,14 @@ import {
   samePageParam,
   type FirstPageInfiniteQueryOptions
 } from '@/platform/query/useFirstPageInfiniteQuery';
-import { createFeedPageReads, isOrdinaryHome, sameHomeAccess } from '@/sources/feedPageReads';
+import { createFeedPageReads, isOrdinaryHome } from '@/sources/feedPageReads';
 import {
   createFeedPageProjection,
-  feedPageCount,
+  carryFeed,
   feedSourceErrors,
   retainFeedWindow,
-  type FeedPage,
-  type RetainedFeedWindow
+  startFeed,
+  type FeedPage
 } from '@/sources/feedPages';
 import type { FeedReadGateway } from '@/sources/readGateway';
 import {
@@ -93,10 +79,7 @@ import type { FeedPageTiming } from './newTopicBatch';
 type Position = PagePosition<FeedCursor>;
 type Page = FeedPage & FeedPageTiming;
 type Pages = InfiniteData<Page, Position>;
-type Preview = InfiniteData<Page | RetainedFeedWindow, Position>;
-type FeedKey = ReturnType<typeof forumQueryKeys.feed>;
-type Access = readonly ForumReadPlan[];
-type Previous = { sites: Access; visit: number; entry: Query<Preview> };
+type Previous = { sites: readonly ForumReadPlan[]; visit: number; entry: Query<Pages> };
 
 export type FeedAccount = {
   sessions: Partial<Record<SessionSource, SiteSessionViewModel>>;
@@ -193,74 +176,13 @@ function validate(page: FeedResponse, source: FeedSource, next?: Position, first
   if (!usable) throw new RejectedFeedPage(page.errors, next, firstRead);
 }
 
-// Only a committed page can supply positions when an account is confirmed.
-// A progress preview or a different session can only supply visible rows.
-function sameSessionConfirmation(previous: Access, sites: Access) {
-  if (previous.length !== sites.length) return false;
-  return previous.every((prior) => {
-    const current = sites.find((site) => site.source === prior.source);
-    return current && (sameReadAccess(prior, current, 'all') || authenticatedReadAt(current, prior.sessionEpoch));
-  });
+function openingPage(data?: Pages) {
+  const head = data?.pages[0];
+  return head?.phase ? head : undefined;
 }
 
-function useFeedPreview(
-  key: FeedKey,
-  sites: Access,
-  visit: number,
-  data: Pages | undefined,
-  previousRef: React.RefObject<Previous | null>,
-  enabled: boolean
-) {
-  const client = useQueryClient();
-  const previewKey = useMemo(() => [...key, 'preview'] as const, [key]);
-  // A scope can disappear and recur before the cache's zero-delay cleanup runs.
-  // Only rows carried forward through every intermediate scope remain eligible.
-  useEffect(() => () => client.removeQueries({ queryKey: previewKey, exact: true }), [client, previewKey]);
-
-  const preview = useQuery<Preview>({
-    queryKey: previewKey,
-    subscribed: enabled || !!client.getQueryData(previewKey),
-    queryFn: skipToken,
-    gcTime: 0,
-    initialData: () => {
-      const last = previousRef.current;
-      if (data || !last || last.visit !== visit || key[1] !== 'all') return;
-      const carried = last.entry.state.data;
-      if (!carried) return;
-      const head = carried.pages[0];
-      // Another account can finish before this read settles. Carry only the
-      // previously committed sites, never the still pending additions.
-      const committed = head && 'retainedSources' in head ? head.retainedSources : undefined;
-      const retained = last.sites
-        .filter(
-          (site) =>
-            site.state === 'ready' &&
-            (!committed || committed.includes(site.source)) &&
-            sameHomeAccess(
-              site,
-              sites.find((other) => other.source === site.source)
-            )
-        )
-        .map((site) => site.source);
-      if ((committed || last.entry.queryKey.at(-1) !== 'preview') && sameSessionConfirmation(last.sites, sites)) {
-        const window = retainFeedWindow(carried.pages, retained);
-        return window.items.length ? { pages: [window], pageParams: [first] } : undefined;
-      }
-      const items = createFeedPageProjection()(carried.pages, 'all').items.filter((item) =>
-        retained.includes(item.source)
-      );
-      if (items.length) return { pages: [{ items, errors: {} }], pageParams: [first] };
-    }
-  });
-  const project = useMemo(() => createFeedPageProjection(), []);
-  const shown = data ?? preview.data;
-  const view = useMemo(() => project(shown?.pages ?? [], key[1]), [shown, project, key]);
-  useLayoutEffect(() => {
-    const entry = getQueryEntry<Preview>(client, data ? key : previewKey);
-    if (entry) previousRef.current = { sites, visit, entry };
-    if (data && preview.data) getQueryEntry(client, previewKey)?.setState({ data: undefined, status: 'pending' });
-  });
-  return view;
+function firstPage(page: Page): Pages {
+  return { pages: [page], pageParams: [first] };
 }
 
 function announce(errors: SourceErrors, notify: FeedOptions['notify'], rejected: boolean) {
@@ -414,46 +336,49 @@ export function useFeedController(options: FeedOptions) {
   const feed: FirstPageInfiniteQueryOptions<Page, Position> = {
     queryKey: key,
     initialPageParam: first,
+    initialData: () => {
+      const last = previous.current;
+      if (!all || !last || last.visit !== visit) return;
+      const pages = last.entry.state.data?.pages;
+      const opening = pages && carryFeed(pages, last.sites, sites);
+      if (opening) return firstPage(opening);
+    },
+    // Rows can be visible while the first read still needs to run or resume.
+    staleTime: ({ state }) => (openingPage(state.data) ? 0 : Infinity),
+    refetchOnMount: ({ state }) => !!openingPage(state.data),
     enabled: enabled && !awaitingAction && !onlyRestricted,
     subscribed: enabled || !!client.getQueryData(key),
     getNextPageParam: (page, _, position) => after(page, position),
     queryFn: async ({ signal, pageParam }) => {
-      const saved = client.getQueryData<Pages>(key);
+      const cached = client.getQueryData<Pages>(key);
+      const pending = openingPage(cached);
+      const saved = pending ? undefined : cached;
       const next = saved && samePageParam(pageParam, lastPosition(saved)) ? pageParam : undefined;
       const firstRead = !saved && !refresh.refreshing ? { access, network } : undefined;
-      const head = all && firstRead ? client.getQueryData<Preview>([...key, 'preview'])?.pages[0] : undefined;
-      const retained =
-        refresh.retrying && saved
-          ? retainFeedWindow(
-              saved.pages,
-              enabledSources.filter((site) => site !== refresh.retrying)
-            )
-          : head && 'retainedSources' in head
-            ? head
-            : undefined;
-      if (!next && !firstRead && !refresh.retrying) pageReads.reset();
+      let opening;
+      if (all && firstRead) {
+        opening = startFeed((page) => {
+          if (!signal.aborted) client.setQueryData(key, projectReadResult(client, key, firstPage(page)));
+        }, pending);
+      } else if (refresh.retrying && saved) {
+        opening = retainFeedWindow(
+          saved.pages,
+          enabledSources.filter((site) => site !== refresh.retrying)
+        );
+      } else if (!next && !firstRead) {
+        pageReads.reset();
+      }
       const trace = beginDiagnosticTrace('feed', next ? 'load-more' : saved ? 'refresh' : 'load', {
         source: feedSource,
         page: pageParam.page
       });
-      const onProgress =
-        all && firstRead && !retained
-          ? (page: FeedResponse) => {
-              const snapshot: Pages = { pages: [{ items: page.items, errors: {} }], pageParams: [first] };
-              const previewKey = [...key, 'preview'];
-              client.setQueryData(previewKey, projectReadResult(client, key, snapshot));
-              const entry = getQueryEntry<Preview>(client, previewKey);
-              if (entry) previous.current = { sites, visit, entry };
-            }
-          : undefined;
       try {
         const response = await readGateway.getFeed(
           {
             source: feedSource,
             ...pageParam,
             limit: 30,
-            retained,
-            visiblePrefix: onProgress && head?.items,
+            opening,
             previousPins:
               !next && feedSource === 'linuxdo' ? saved?.pages[0]?.items.filter((row) => row.pinned) : undefined,
             category,
@@ -465,7 +390,6 @@ export function useFeedController(options: FeedOptions) {
             plan,
             trace,
             pageReads,
-            onProgress,
             getSelectedFeedTopicIds: () =>
               new Set(
                 (saved?.pages ?? []).flatMap((page) =>
@@ -483,7 +407,7 @@ export function useFeedController(options: FeedOptions) {
         if (!signal.aborted) pageReads.finishPage();
         markDiagnosticStage(trace, 'apply', { itemCount: response.items.length });
         finishDiagnosticTrace(trace, Object.keys(response.errors).length ? 'partial' : 'success');
-        return { ...response, readStartedAt: trace.startedAt, throughPage: retained?.throughPage };
+        return { ...response, readStartedAt: trace.startedAt };
       } catch (error) {
         const canceled = signal.aborted || isCanceledRequest(error);
         finishDiagnosticTrace(trace, canceled ? 'canceled' : 'failure', {
@@ -496,8 +420,25 @@ export function useFeedController(options: FeedOptions) {
     }
   };
   const [query, reload] = useFirstPageInfiniteQuery(feed);
-  const data = enabledSources.length ? query.data : undefined;
-  const { items: rows, errors: pageErrors } = useFeedPreview(key, sites, visit, data, previous, enabled);
+  useLayoutEffect(() => {
+    const entry = getQueryEntry<Pages>(client, key);
+    if (entry) previous.current = { sites, visit, entry };
+  });
+  // A scope may recur immediately. Only rows carried across every intervening
+  // change in access may be shown while waiting for the new result.
+  useEffect(
+    () => () => {
+      if (openingPage(client.getQueryData<Pages>(key))) client.removeQueries({ queryKey: key, exact: true });
+    },
+    [client, key]
+  );
+  const shown = enabledSources.length ? query.data : undefined;
+  const data = openingPage(shown) ? undefined : shown;
+  const project = useMemo(() => createFeedPageProjection(), []);
+  const { items: rows, errors: pageErrors } = useMemo(
+    () => project(shown?.pages ?? [], feedSource),
+    [shown, project, feedSource]
+  );
   const items = useMemo(() => {
     const labels = new Map(feedCategories.filter((c) => c.source === 'yaohuo').map((c) => [c.id, c.name]));
     return mapChanged(rows, (item) => {
@@ -667,7 +608,8 @@ export function useFeedController(options: FeedOptions) {
     if (!access.isCurrent() || !focusManager.isFocused() || accountSurfaceActive || blocked) return;
     if (hasData || refresh.refreshing) return;
     const state = getQueryEntry<Pages>(client, key)?.state;
-    if (state?.error === failure && state.fetchStatus === 'idle' && !state.data) void reload();
+    if (state?.error === failure && state.fetchStatus === 'idle' && (!state.data || openingPage(state.data)))
+      void reload();
   });
   useEffect(() => {
     recoverFirstRead();
@@ -771,6 +713,7 @@ export function useFeedController(options: FeedOptions) {
   const failedFeedSources = sourcesInCatalogOrder(
     enabledSources.filter((site) => errors[site] || blocked?.source === site)
   );
+  const page = last?.aggregatePage ?? data?.pages.length ?? 1;
   const feedRefreshFailed =
     !!data &&
     !!error &&
@@ -785,7 +728,7 @@ export function useFeedController(options: FeedOptions) {
       nextCursor: next?.cursor,
       manualContinuation: !!last?.manualContinuation,
       loadingMore,
-      page: data ? feedPageCount(data.pages) : 1,
+      page,
       loadMoreFailureSignal: query.isFetchNextPageError ? query.errorUpdatedAt : 0,
       loadMoreErrorMessage: query.isFetchNextPageError ? error?.message : undefined,
       refreshing: refresh.refreshing
@@ -810,10 +753,7 @@ export function useFeedController(options: FeedOptions) {
     newTopics,
     readingFilter,
     refreshFeed: () => refreshFeed(),
-    retrySource:
-      all && data && feedPageCount(data.pages) === 1 && !failure
-        ? (site: Source) => refreshFeed({ retry: site })
-        : undefined,
+    retrySource: all && data && page === 1 && !failure ? (site: Source) => refreshFeed({ retry: site }) : undefined,
     setCategoryFilter: (value: string) => {
       if (target.isCurrent()) selection.selectCategory(value);
     },

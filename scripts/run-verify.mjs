@@ -10,38 +10,12 @@ import { fileURLToPath } from 'node:url';
 const defaultRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PARALLEL_LINT_MAX_WORKERS = 6;
 
-function verifyWave(name, ...names) {
-  const steps = names.map((script) => {
-    if (script === 'check-version') {
-      const command = 'node scripts/check-version.mjs';
-      return Object.freeze({ name: script, command });
-    }
-    return Object.freeze({
-      name: script,
-      script,
-      stream: script === 'test:ui'
-    });
-  });
-  return Object.freeze({ name, steps: Object.freeze(steps) });
-}
-
-export const VERIFY_WAVES = Object.freeze([
-  verifyWave('prepare', 'build:composer'),
-  verifyWave(
-    'static-and-unit',
-    'lint',
-    'format:check',
-    'check:architecture',
-    'test:scripts',
-    'check:docs',
-    'typecheck',
-    'check-version',
-    'test'
-  ),
-  verifyWave('ui-tests', 'test:ui')
-]);
-
-export const VERIFY_CHECKS = Object.freeze(VERIFY_WAVES.flatMap(({ steps }) => steps.map((step) => step.name)));
+const defaultWaves = [
+  ['build:composer'],
+  ['lint', 'format:check', 'check:architecture', 'test:scripts', 'check:docs', 'typecheck', 'check-version', 'test'],
+  ['test:ui']
+];
+export const VERIFY_CHECKS = Object.freeze(defaultWaves.flat());
 
 export function buildVerifyChildEnv(rootDir, baseEnv = process.env) {
   const env = { ...baseEnv };
@@ -55,25 +29,15 @@ export function buildVerifyChildEnv(rootDir, baseEnv = process.env) {
   return env;
 }
 
-export function resolveStepCommand(
-  step,
-  packageScripts,
-  { parallel = false, parallelism = os.availableParallelism() } = {}
-) {
-  let command;
-  if (step.script) {
-    command = packageScripts?.[step.script];
-    if (typeof command !== 'string' || !command.trim()) {
-      throw new Error(`package.json is missing required verify script "${step.script}"`);
-    }
-  } else if (typeof step.command === 'string' && step.command.trim()) {
-    command = step.command;
-  } else {
-    throw new Error(`Verify step "${step.name}" has no executable command`);
+function resolveStepCommand(name, scripts, parallel, parallelism) {
+  if (name === 'check-version') return 'node scripts/check-version.mjs';
+  const command = scripts[name];
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error(`package.json is missing required verify script "${name}"`);
   }
   // Cap ESLint worker fan-out on >12-thread CPUs when sharing Wave 2 with Vitest/tsc to avoid per-worker ExportMap duplication.
-  if (parallel && step.name === 'lint' && parallelism >> 1 > PARALLEL_LINT_MAX_WORKERS) {
-    command = command.replace(/--concurrency=auto\b/, `--concurrency=${PARALLEL_LINT_MAX_WORKERS}`);
+  if (parallel && name === 'lint' && parallelism >> 1 > PARALLEL_LINT_MAX_WORKERS) {
+    return command.replace(/--concurrency=auto\b/, `--concurrency=${PARALLEL_LINT_MAX_WORKERS}`);
   }
   return command;
 }
@@ -156,7 +120,7 @@ function spawnStep({ command, args, cwd, env, stream }) {
 
 export async function runVerify({
   rootDir = defaultRootDir,
-  waves = VERIFY_WAVES,
+  waves = defaultWaves,
   sequential = false,
   parallelism = os.availableParallelism(),
   packageScripts,
@@ -164,30 +128,26 @@ export async function runVerify({
   writeStdout = (text) => process.stdout.write(text),
   writeStderr = (text) => process.stderr.write(text)
 } = {}) {
-  if (!waves.length || waves.some((wave) => !wave.steps.length)) throw new Error('verify NO_TESTS: empty wave');
+  if (!waves.length || waves.some((group) => !group.length)) throw new Error('verify NO_TESTS: empty wave');
   const scripts = packageScripts ?? JSON.parse(readFileSync(path.join(rootDir, 'package.json'), 'utf8')).scripts ?? {};
   const env = buildVerifyChildEnv(rootDir);
   const startedAt = performance.now();
   const results = [];
   let failed = false;
 
-  const executionWaves = sequential
-    ? waves.flatMap((wave) => wave.steps.map((step) => ({ name: step.name, steps: [step] })))
-    : waves;
-
-  for (const wave of executionWaves) {
-    const parallel = !sequential && wave.steps.length > 1;
-    const runOne = async (step) => {
-      const command = resolveStepCommand(step, scripts, { parallel, parallelism });
-      const stream = Boolean(step.stream || sequential);
+  const checks = waves.flat();
+  for (const group of sequential ? checks.map((name) => [name]) : waves) {
+    const runOne = async (name) => {
+      const command = resolveStepCommand(name, scripts, group.length > 1, parallelism);
+      const stream = sequential || name === 'test:ui';
       if (stream) {
-        writeStdout(`\n[verify] >>> ${step.name}: ${command}\n`);
+        writeStdout(`\n[verify] >>> ${name}: ${command}\n`);
       }
-      const outcome = await executeStep({ name: step.name, command, cwd: rootDir, env, stream });
-      const record = { name: step.name, command, ...outcome };
+      const outcome = await executeStep({ name, command, cwd: rootDir, env, stream });
+      const record = { name, command, ...outcome };
       if (!stream) {
         const statusLabel = record.exitCode === 0 ? 'PASS' : `FAIL (exit ${record.exitCode})`;
-        writeStdout(`[verify] ${statusLabel} ${step.name} (${(record.durationMs / 1000).toFixed(2)}s)\n`);
+        writeStdout(`[verify] ${statusLabel} ${name} (${(record.durationMs / 1000).toFixed(2)}s)\n`);
         if (record.exitCode !== 0) {
           if (record.stdout.trim()) writeStdout(`${record.stdout.trimEnd()}\n`);
           if (record.stderr.trim()) writeStderr(`${record.stderr.trimEnd()}\n`);
@@ -196,7 +156,7 @@ export async function runVerify({
       return record;
     };
 
-    const waveResults = parallel ? await Promise.all(wave.steps.map(runOne)) : [await runOne(wave.steps[0])];
+    const waveResults = await Promise.all(group.map(runOne));
     results.push(...waveResults);
     if (waveResults.some((record) => record.exitCode !== 0)) {
       failed = true;
@@ -211,10 +171,7 @@ export async function runVerify({
     writeStdout(`  ${status}  ${record.name.padEnd(20)} ${(record.durationMs / 1000).toFixed(2)}s\n`);
   }
   writeStdout(`  TOTAL ${''.padEnd(19)} ${(totalMs / 1000).toFixed(2)}s\n`);
-  const skipped = executionWaves
-    .flatMap((wave) => wave.steps)
-    .slice(results.length)
-    .map((step) => step.name);
+  const skipped = checks.slice(results.length);
   if (skipped.length) writeStdout(`[verify] SKIPPED ${skipped.join(', ')}\n`);
   writeStdout(`[verify] offline ${failed ? 'FAIL' : 'PASS'} executed=${results.length} skipped=${skipped.length}\n`);
   return { ok: !failed, totalMs, results, skipped };

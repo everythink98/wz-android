@@ -5,8 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { Reply, TopicDetail, TopicPoll } from './models';
 import {
   applyBookmarkToTopic,
-  applyInteractionToReplies,
-  applyInteractionToTopic,
+  applyNodeSeekInteraction,
   applyPollVoteToTopic,
   mergeNodeSeekPoll,
   topicActionStateKey
@@ -38,9 +37,6 @@ const reply: Reply = {
   likeCount: 3,
   liked: true
 };
-
-const addLike = { commentId: 101, type: 'like', active: true, count: 3 } as const;
-const likeReply = { ...addLike, commentId: 202 };
 
 function option(id: string, label: string, count?: number) {
   return count === undefined ? { id, label } : { id, label, count };
@@ -136,10 +132,7 @@ describe('topic action state patches', () => {
       ]
     };
     const opening = { ...topic, replies: [{ ...reply, polls: [poll] }] };
-    const liked = applyInteractionToTopic(opening, { ...likeReply, active: false, count: 2 });
-    expect(liked.replies[0]).toMatchObject({ liked: false, likeCount: 2 });
-    expect(liked.liked).toBe(opening.liked);
-    const voted = applyPollVoteToTopic(liked, { target: poll, optionIds: ['a'] });
+    const voted = applyPollVoteToTopic(opening, { target: poll, optionIds: ['a'] });
     expect(voted.replies[0]?.polls?.[0]).toMatchObject({
       voted: true,
       options: [
@@ -176,11 +169,12 @@ describe('topic action state patches', () => {
     { active: false, count: 0 },
     { active: true, count: undefined }
   ])('applies a repeated NodeSeek reply receipt with count $count exactly (WRITE-03)', ({ active, count }) => {
-    const patch = { ...likeReply, active, count };
-    const next = applyInteractionToReplies([reply], patch);
-    const repeated = applyInteractionToReplies(next, patch);
-    expect(next[0]).toMatchObject({ liked: active, likeCount: count });
-    expect(repeated[0]).toMatchObject({ liked: active, likeCount: count });
+    const next = applyNodeSeekInteraction(reply, 'like', { active, count });
+    expect(next).toMatchObject({ liked: active, likeCount: count });
+    expect(applyNodeSeekInteraction(next, 'like', { active, count })).toMatchObject({
+      liked: active,
+      likeCount: count
+    });
   });
 
   it('shares the post snapshot for boosts and likes without locking other posts or actions', () => {

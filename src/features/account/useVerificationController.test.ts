@@ -811,6 +811,44 @@ async function startChallengeRecovery(id: string, options: ControllerOptions = {
 }
 
 describe('bounded recovery sessions', () => {
+  it('resumes only the reopened page once after canceling the same request', async () => {
+    const { controller } = createController();
+    const first = pageRecovery('same-page');
+    const reopened = pageRecovery('same-page');
+    await controller.showLinuxDoVerification('first', first);
+    controller.closeLinuxDoPanel();
+    await controller.showLinuxDoVerification('retry', reopened);
+    await controller.checkLinuxDoCookie();
+    await controller.checkLinuxDoCookie();
+    expect(first.resume).not.toHaveBeenCalled();
+    expect(reopened.resume).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['leave', 'account', 'unmount'])('drops a page invalidated during cookie handoff on %s', async (exit) => {
+    const pending = Promise.withResolvers<void>();
+    let scope = recoveryScope('linuxdo:7');
+    let active = true;
+    const page = pageRecovery('held', { isCurrent: () => active });
+    const handoff = vi.fn(() => pending.promise);
+    const { controller } = createController({
+      awaitLinuxDoCookieHandoff: handoff,
+      handoffLinuxDoCookies: handoff,
+      getRecoveryScope: () => scope
+    });
+    await controller.showLinuxDoVerification('held', page);
+    const checking = controller.checkLinuxDoCookie();
+    try {
+      await vi.waitFor(() => expect(handoff).toHaveBeenCalled());
+      if (exit === 'leave') active = false;
+      if (exit === 'account') scope = recoveryScope('linuxdo:8');
+      if (exit === 'unmount') unmountControllers();
+    } finally {
+      pending.resolve();
+      await checking;
+    }
+    expect(page.resume).not.toHaveBeenCalled();
+  });
+
   it('keeps the prior outcome of a retired page when backgrounding interrupts another read', async () => {
     vi.useFakeTimers();
     const { controller, recoveryView } = createController();

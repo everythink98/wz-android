@@ -11,12 +11,11 @@ import {
 import type { WebView } from 'react-native-webview';
 import { type Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus, NetworkReads } from '@/platform/network/useNetworkProxyRuntime';
-import { forumQueryKeys } from '@/platform/query/serverState';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
 import { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 import { createReadGateway } from '@/sources/readGateway';
 import type { AccountCheckAction, SessionSite } from '@/domain/session/siteSessionState';
-import { sessionSources, sourceCatalog, sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
+import { sessionSources, sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
 import {
   accountSurfaceSource,
   advanceAuthSurfaceGeneration,
@@ -39,7 +38,6 @@ import type { AccountReconcileResult, CredentialSite, LinuxDoReadingRecovery } f
 import type { LinuxDoVerificationRequest, RequestReadVerification } from '@/forum/readRecovery';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import type { NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import { isSameSessionScope } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -144,13 +142,14 @@ export function useAccountRuntime({
   moreSectionActive: boolean;
   webViewBlockMessage: string;
 }): AccountRuntime {
-  const enabledSourceMembershipKey = sourcesInCatalogOrder(visibleContentSources).join(',');
-  const enabledSessionSources = useMemo(() => {
-    const sources = enabledSourceMembershipKey.split(',');
-    return sessionSources.filter((source) => sources.includes(source));
-  }, [enabledSourceMembershipKey]);
-  const enabledSourcesRef = useCommittedRef(visibleContentSources);
-  const getVisibleContentSources = useCallback(() => enabledSourcesRef.current, [enabledSourcesRef]);
+  const enabledSessionSources = useStableQueryValue(
+    sessionSources.filter((site) => visibleContentSources.includes(site))
+  );
+  const getVisibleContentSources = useLatestCallback(() => visibleContentSources);
+  const isSourceEnabled = useCallback(
+    (site: SessionSite) => getVisibleContentSources().includes(site),
+    [getVisibleContentSources]
+  );
   const webViewRef = useRef<WebView>(null);
   const yaohuoDocumentRef = useRef<WebView>(null);
   const linuxDoWebViewRef = useRef<WebView>(null);
@@ -195,10 +194,10 @@ export function useAccountRuntime({
     },
     [linuxDoCookies]
   );
-  const forumSessionEpochsRef = useRef<ForumSessionEpochs>(initialForumSessionEpochs);
   const accounts = useAccountOwner(client);
   const {
     readAccountSessionSnapshot,
+    readSessionEpoch,
     beginAccountIdentityCheck,
     applyAccountSessionEvent: handleSiteSessionEvent
   } = accounts.commands;
@@ -282,14 +281,14 @@ export function useAccountRuntime({
   } = useNodeSeekRecoveryIntent();
   const sessionScope = {
     readAccountSessionSnapshot,
-    getVisibleContentSources,
+    isSourceEnabled,
     enabledSessionSources,
     isLoggingOut,
     registry,
     isSourceIdentityReady,
     isSiteReady: accounts.commands.isSiteReady,
     isSiteRestoreFailed,
-    forumSessionEpochsRef
+    readSessionEpoch
   };
   const {
     readSessionRuntimeSnapshot,
@@ -303,7 +302,7 @@ export function useAccountRuntime({
     nodeSeekRecoveryResumeScope
   });
   const canPrepareCredentialFill = (site: CredentialSite) =>
-    enabledSourcesRef.current.includes(site) && !openSurfacePreparation(registry, site)?.error;
+    isSourceEnabled(site) && !openSurfacePreparation(registry, site)?.error;
   const credentials = useAccountCredentialController({ canPrepareCredentialFill, notify, webViewBlockMessage });
   const { clearCredentialLoginIntent, finishCredentialFillForLoginFailure, requestWebViewCredentialFill, cancelFill } =
     credentials;
@@ -311,8 +310,6 @@ export function useAccountRuntime({
     readAccountSessionSnapshot,
     getUserAgent,
     commitUserAgent,
-    getVisibleContentSources,
-    forumSessionEpochsRef,
     registry,
     authSurfaceLifetimeRef,
     clearCredentialLoginIntent,
@@ -330,20 +327,19 @@ export function useAccountRuntime({
     beginAuthSurfaceTicket
   } = preparation;
   const session = useSessionController({
-    client,
     refreshAnonymousUserAgent,
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
     defaultFetcher: fetcher,
     networkReads,
-    forumSessionEpochsRef,
+    readSessionEpoch,
     linuxDoBrowserWebViewRef,
     nodeSeekBrowserWebViewRef,
     nodeSeekRecoveryThreshold,
     notify,
     onSiteSessionEvent: handleSiteSessionEvent
   });
-  const { commitAccountStatusChange, cancelLinuxDoBrowserHandoff, clearManagedLoginState } = session;
+  const { cancelLinuxDoBrowserHandoff, clearManagedLoginState } = session;
   const linuxDoSourceEnabled = enabledSessionSources.includes('linuxdo');
   const cookieBarrier = useLinuxDoCookieBarrier({
     linuxDoSourceEnabled,
@@ -351,41 +347,13 @@ export function useAccountRuntime({
     releaseDocuments: releaseLinuxDoDocuments,
     registry,
     authSurfaceLifetimeRef,
-    getVisibleContentSources,
+    isSourceEnabled,
     linuxDoCookies,
     isLoggingOut,
     notifyRef,
     cancelLinuxDoBrowserHandoff
   });
-  const {
-    hasOpenLinuxDoSurface,
-    setLinuxDoBarrier,
-    notifyLinuxDoHandoffError,
-    handoffLinuxDoCookies,
-    prepareLinuxDoCookieResponseBarrier
-  } = cookieBarrier;
-  const handleAccountStatusChanged = useCallback(
-    (source: SessionSite) => {
-      commitAccountStatusChange(source);
-      if (source === 'linuxdo') {
-        cancelLinuxDoBrowserHandoff();
-        const nativeOwnsCookies = linuxDoCookies.cancelHandoff();
-        void setLinuxDoBarrier(
-          !enabledSourcesRef.current.includes('linuxdo') || (hasOpenLinuxDoSurface() && !nativeOwnsCookies),
-          'identity-change'
-        ).catch(notifyLinuxDoHandoffError);
-      }
-    },
-    [
-      notifyLinuxDoHandoffError,
-      commitAccountStatusChange,
-      cancelLinuxDoBrowserHandoff,
-      enabledSourcesRef,
-      hasOpenLinuxDoSurface,
-      linuxDoCookies,
-      setLinuxDoBarrier
-    ]
-  );
+  const { setLinuxDoBarrier, handoffLinuxDoCookies, prepareLinuxDoCookieResponseBarrier } = cookieBarrier;
   const accountActivity = (source: SessionSite) => {
     if (isSourceIdentityRetrying(source)) return 'restore-retrying';
     if (isSourceIdentityFailed(source)) return 'restore-failed';
@@ -400,15 +368,6 @@ export function useAccountRuntime({
       restoreNetwork,
       isSessionTransitionPending: (source) => readSessionRuntimeSnapshot(source).sessionTransitionPending,
       isSourceIdentityReady,
-      onNodeSeekHomepage: useCallback(
-        (overview: NodeSeekAccountOverview) => {
-          client.setQueryData(
-            forumQueryKeys.nodeSeekHomepage(overview.userId, forumSessionEpochsRef.current.nodeseek),
-            overview
-          );
-        },
-        [client]
-      ),
       enabledSources: enabledSessionSources,
       enabledSourcesReady: readerDataLoaded,
       initialIdentitiesReady: sessionIdentityReady,
@@ -416,7 +375,7 @@ export function useAccountRuntime({
       getLinuxDoUserAgent,
       getNodeSeekUserAgent,
       notify,
-      onAccountStatusChanged: handleAccountStatusChanged
+      onAccountStatusChanged: cookieBarrier.onAccountStatusChanged
     },
     accounts
   );
@@ -453,7 +412,6 @@ export function useAccountRuntime({
     scope: sessionScope,
     session,
     status,
-    preparation,
     cookieBarrier,
     getActiveLogin,
     linuxDoCookies,
@@ -585,7 +543,7 @@ export function useAccountRuntime({
   );
   const changeNodeSeekLoginPanel = useLatestCallback(
     (visible: boolean, closeReason: AuthSurfaceCloseReason = 'close-button') => {
-      if (visible && (!canOpenAuthSurface('nodeseek') || !enabledSessionSources.includes('nodeseek'))) return;
+      if (visible && !canOpenAuthSurface('nodeseek')) return;
       if (visible && getActiveLogin() === 'nodeseek') {
         closeCustomLoginForSurface('nodeseek-login', 'switch-surface');
       }
@@ -714,8 +672,7 @@ export function useAccountRuntime({
       !getActiveLogin() &&
       activeVerification() !== 'nodeseek' &&
       canOpenAuthSurface('linuxdo') &&
-      verificationAppActiveRef.current &&
-      enabledSourcesRef.current.includes('linuxdo'),
+      verificationAppActiveRef.current,
     changeNodeSeekLoginPanel,
     closeYaohuoLoginPanel,
     commitLinuxDoWebViewUserAgent,
@@ -917,12 +874,7 @@ export function useAccountRuntime({
     cancel: cancelVerificationPage
   } = useAccountVerification(
     (source, requestIsCurrent) => {
-      if (
-        !verificationAppActiveRef.current ||
-        !enabledSourcesRef.current.includes(source) ||
-        !canOpenAuthSurface(source) ||
-        status.isProbeRunning(source)
-      )
+      if (!verificationAppActiveRef.current || !canOpenAuthSurface(source) || status.isProbeRunning(source))
         return null;
       return beginVerificationDocument(source, {
         registry,
@@ -1102,7 +1054,7 @@ export function useAccountRuntime({
     commitLinuxDoWebViewUserAgent,
     commitNodeSeekWebViewUserAgent,
     credentialSummaries: credentials.credentialSummaries,
-    enabledSourcesRef,
+    isSourceEnabled,
     ensureNetworkProxyReady: ensureNetworkProxyReadyForAuth,
     fetcher,
     fillNativeForm: credentials.fillNativeForm,
@@ -1113,7 +1065,7 @@ export function useAccountRuntime({
     loginNavigation,
     nativeFillPendingSite: credentials.nativeFillPendingSite,
     notify,
-    onConfirmedReauthentication: commitAccountStatusChange,
+    onConfirmedReauthentication: status.onConfirmedReauthentication,
     onLinuxDoWebViewMountChange: handleCustomLoginLinuxDoMountChange,
     openBrowserUrl,
     prepareAuthSurfaceOpen: prepareCustomLoginSurfaceOpen,
@@ -1165,21 +1117,8 @@ export function useAccountRuntime({
     (site: SessionSite, purpose: 'account' | 'logout', origin?: () => boolean) => {
       if (!origin && !isAccountCenterFocused()) return false;
       const originIsCurrent = origin ?? captureVerificationOrigin();
-      const scope = readSessionRuntimeSnapshot(site);
-      const preparation = registry.preparations[site];
       const owner = authSurfaceLifetimeRef.current.signal;
-      const isCurrent = () => {
-        const active = readSessionRuntimeSnapshot(site);
-        return (
-          !owner.aborted &&
-          originIsCurrent() &&
-          active.sourceEnabled === true &&
-          isSameSessionScope(active, scope) &&
-          registry.preparations[site] === preparation &&
-          !isLoggingOut(site) &&
-          registry.visible === null
-        );
-      };
+      const isCurrent = () => !owner.aborted && originIsCurrent() && !isLoggingOut(site) && registry.visible === null;
       return openVerificationPage({
         purpose,
         target: site,
@@ -1187,7 +1126,7 @@ export function useAccountRuntime({
         subtitle: purpose === 'logout' ? '验证后只核对账号，退出需再次确认。' : '验证后核对当前账号',
         isCurrent,
         recheck: async () => {
-          if (!isCurrent() || !verificationAppActiveRef.current) return;
+          if (!verificationAppActiveRef.current) return;
           const result = await checkSiteAccount(site);
           if (result.status === 'stale' || !originIsCurrent()) return;
           if (result.status === 'unknown') {
@@ -1236,16 +1175,13 @@ export function useAccountRuntime({
         clearManagedLoginState,
         setLinuxDoBarrier,
         handoffLinuxDoCookies,
-        getVisibleContentSources,
         checkSiteAccount,
         offerAccountVerification: (source, purpose) =>
           isAccountCenterFocused() && offerAccountVerification(source, purpose, originIsCurrent)
       });
     },
     refresh: async (onSiteChecked) => {
-      const blocked = sessionSources.filter(
-        (source) => enabledSourcesRef.current.includes(source) && isSiteRestoreFailed(source)
-      );
+      const blocked = sessionSources.filter((source) => isSourceEnabled(source) && isSiteRestoreFailed(source));
       if (blocked.length) {
         retryStoredAccounts();
         await Promise.all(blocked.map(retrySiteRestore));
@@ -1271,8 +1207,7 @@ export function useAccountRuntime({
         verificationAppActiveRef.current &&
         !getActiveLogin() &&
         activeVerification() !== 'linuxdo' &&
-        canOpenAuthSurface(site) &&
-        enabledSourcesRef.current.includes(site);
+        canOpenAuthSurface(site);
       const result = requestNodeSeekRecovery(recovery, allowed);
       if (result === 'duplicate') return true;
       if (result === 'accepted') return showNodeSeekVerification(message);
@@ -1286,11 +1221,7 @@ export function useAccountRuntime({
   const checkNodeSeekLoginAndRetry = () =>
     checkNodeSeekRecovery({
       currentSurface: () => {
-        if (
-          !verificationAppActiveRef.current ||
-          !authSurfaceVisible('nodeseek-login') ||
-          !enabledSourcesRef.current.includes('nodeseek')
-        )
+        if (!verificationAppActiveRef.current || !authSurfaceVisible('nodeseek-login') || !isSourceEnabled('nodeseek'))
           return null;
         const surface = registry.active['nodeseek-login'];
         return surface?.phase === 'open' && surface.generation === nodeSeekPanelGeneration ? surface : null;
@@ -1375,7 +1306,7 @@ export function useAccountRuntime({
   return {
     read: {
       accountSessionViewModels: status.accountSessionViewModels,
-      forumSessionEpochs: session.forumSessionEpochs,
+      forumSessionEpochs: status.forumSessionEpochs,
       getLinuxDoUserAgent,
       getNodeSeekUserAgent,
       notificationFetcher: session.nodeSeekFetchWithWebViewFallback,

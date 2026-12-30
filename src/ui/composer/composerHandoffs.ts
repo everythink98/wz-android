@@ -5,30 +5,23 @@ import {
 } from './structuredComposerBridge';
 
 export type ComposerImageHandoff = Readonly<{ uploadId: string; epoch: number }>;
-type View = { image: ComposerImageHandoff | null; panelPending: boolean; submitting: boolean };
 type Answer = Extract<ComposerEditorMessage, { type: 'UPLOAD_COMMAND_RESULT' }>['payload'];
 type Command = Extract<Extract<ComposerHostMessage, { type: 'COMMAND' }>['payload'], { name: Answer['command'] }>;
 type Upload = { id: string; epoch: number };
-type Owner =
+export type ComposerHandoff =
+  | null
   | { kind: 'submit'; id: string }
   | { kind: 'panel'; request: object }
   | { kind: 'upload'; upload: Upload }
   | { kind: 'toolbar'; image: ComposerImageHandoff; phase: 'preparing' | 'picker' | 'invalid' };
 type CommandWaiter = { request: Command; finish: (accepted: boolean) => void };
 
-export function createComposerHandoffs() {
-  let owner: Owner | null = null;
+export function createComposerHandoffs(render: (next: ComposerHandoff) => void) {
+  let owner: ComposerHandoff = null;
   let pending: CommandWaiter | null = null;
-  let snapshot: View = { image: null, panelPending: false, submitting: false };
-  const watchers = new Set<() => void>();
-  function publish(next: Owner | null) {
+  function publish(next: ComposerHandoff) {
     owner = next;
-    snapshot = {
-      image: next?.kind === 'toolbar' ? next.image : null,
-      panelPending: next?.kind === 'panel',
-      submitting: next?.kind === 'submit'
-    };
-    watchers.forEach((notify) => notify());
+    render(next);
   }
   function cancelCommand() {
     pending?.finish(false);
@@ -36,20 +29,11 @@ export function createComposerHandoffs() {
   const ownsImage = (request: ComposerImageHandoff) =>
     owner?.kind === 'toolbar' && owner.image === request && owner.phase !== 'invalid';
   return {
-    get snapshot() {
-      return snapshot;
-    },
-    subscribe(notify: () => void) {
-      watchers.add(notify);
-      return () => {
-        watchers.delete(notify);
-      };
-    },
     get panel() {
       return owner?.kind === 'panel' ? owner.request : null;
     },
     get image() {
-      return snapshot.image;
+      return owner?.kind === 'toolbar' ? owner.image : null;
     },
     get imagePickerOpen() {
       return owner?.kind === 'toolbar' && owner.phase === 'picker';
@@ -80,15 +64,15 @@ export function createComposerHandoffs() {
     },
     ownsImage,
     openImagePicker(image: ComposerImageHandoff) {
-      if (owner?.kind === 'toolbar' && ownsImage(image)) owner.phase = 'picker';
+      if (owner?.kind === 'toolbar' && ownsImage(image)) publish({ ...owner, phase: 'picker' });
     },
     invalidateImage(reason: 'owner-changed' | 'background') {
       if (owner?.kind !== 'toolbar' || (owner.phase === 'picker' && reason === 'background')) return;
-      owner.phase = 'invalid';
+      publish({ ...owner, phase: 'invalid' });
       if (pending?.request.name === 'begin-image-upload') cancelCommand();
     },
     releaseImage(image: ComposerImageHandoff) {
-      if (snapshot.image === image) publish(null);
+      if (owner?.kind === 'toolbar' && owner.image === image) publish(null);
     },
     claimUpload(id: string, epoch: number) {
       if (owner) throw new Error('请等待当前上传完成');

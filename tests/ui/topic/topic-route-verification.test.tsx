@@ -1388,9 +1388,7 @@ it('closes reply reads and writes after the saved opening is denied, then restor
   await actAndWait(() => expect(oldActions.loadMoreReplies({ silent: true })).resolves.toBe('stale'));
   await actAndWait(() => expect(oldActions.loadPreviousReplies({ silent: true })).resolves.toBe('stale'));
   await actAndWait(() => expect(oldActions.refreshTopicReplies()).resolves.toBe('stale'));
-  await actAndWait(() =>
-    expect(oldActions.requestReplyLocation({ floor: 50 }, { silent: true })).resolves.toBe('stale')
-  );
+  await actAndWait(() => expect(oldActions.requestReplyLocation({ floor: 50 })).resolves.toBe('stale'));
   expect(denied.replyNextCursor).toBeUndefined();
   expect(denied.replyPreviousCursor).toBeUndefined();
   expect(denied.topicReplies).toEqual([]);

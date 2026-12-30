@@ -1556,57 +1556,71 @@ describe('Feed controller sessions', () => {
     }
   });
 
-  it('shows first source posts before the aggregate settles without enabling premature pagination or replacing a refresh', async () => {
-    const enabledSources: Source[] = ['linuxdo', 'v2ex'];
-    const readerData = readerDataWithEnabledSources(enabledSources);
-    const pending: ((response: Response) => void)[] = [];
-    let version = 1;
-    const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
-      const request = new URL(url);
-      if (request.hostname === 'linux.do') {
-        if (!request.searchParams.has('order')) return discourseList([]);
-        return new Promise<Response>((resolve, reject) => {
-          pending.push(resolve);
-          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
-            once: true
+  it.each(['before', 'after'])(
+    'keeps the fast site first, then interleaves on refresh %s the slow site finishes (FEED-01)',
+    async (when) => {
+      const enabledSources: Source[] = ['linuxdo', 'v2ex'];
+      const readerData = readerDataWithEnabledSources(enabledSources);
+      const pending: ((response: Response) => void)[] = [];
+      let version = 1;
+      const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
+        const request = new URL(url);
+        if (request.hostname === 'linux.do') {
+          if (!request.searchParams.has('order')) return discourseList([]);
+          return new Promise<Response>((resolve, reject) => {
+            pending.push(resolve);
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+              once: true
+            });
           });
+        }
+        return new Response(
+          v2exHtmlItem(version, 'Fast') + v2exHtmlItem(version + 10, 'Fast second', '2026-05-19 00:00:00 +08:00')
+        );
+      });
+      const gateway = createTestReadGateway({ fetcher, enabledSources });
+      const notify = jest.fn();
+      const session = await renderFeed(() => useDirectFeedController({ notify, readerData, readGateway: gateway }));
+      const linuxResponse = () => discourseList([discourseTopicRow(71), discourseTopicRow(72)]);
+      const opening = ['v2ex:1', 'v2ex:11', 'linuxdo:71', 'linuxdo:72'];
+      try {
+        await waitFor(() => expect(session.current.shownFeedItems.map(topicKey)).toEqual(opening.slice(0, 2)));
+        expect(session.current).toMatchObject({
+          feedBusy: false,
+          feedOutcomeKind: undefined,
+          activeFeedState: { hasMore: false }
         });
+        const finishFirst = pending.shift()!;
+        if (when === 'after') {
+          await act(async () => finishFirst(linuxResponse()));
+          await waitFor(() => expect(session.current.feedOutcomeKind).toBe('data'));
+          expect(session.current.shownFeedItems.map(topicKey)).toEqual(opening);
+        }
+        version = 2;
+        const { pending: refresh } = await actStart(() => session.current.refreshFeed());
+        await waitFor(() => expect(pending).toHaveLength(1));
+        if (when === 'before') await act(async () => finishFirst(discourseList([discourseTopicRow(99)])));
+        expect(session.current.shownFeedItems.map(topicKey)).toEqual(when === 'before' ? opening.slice(0, 2) : opening);
+        expect(session.current.activeFeedState.refreshing).toBe(true);
+        await act(async () => {
+          pending.shift()!(linuxResponse());
+          await refresh;
+        });
+        await waitFor(() =>
+          expect(session.current.shownFeedItems.map(topicKey)).toEqual([
+            'linuxdo:71',
+            'v2ex:2',
+            'linuxdo:72',
+            'v2ex:12'
+          ])
+        );
+        expect(session.current.activeFeedState.refreshing).toBe(false);
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        await session.unmount();
       }
-      return new Response(v2exHtmlItem(version, `Ready ${version}`));
-    });
-    const gateway = createTestReadGateway({ fetcher, enabledSources });
-    const notify = jest.fn();
-    const session = await renderFeed(() => useDirectFeedController({ notify, readerData, readGateway: gateway }));
-    const linuxResponse = () =>
-      discourseList([
-        { id: 71, title: 'Slow connection', slug: 'slow', created_at: '2026-05-20T00:00:00Z', posts_count: 1 }
-      ]);
-    try {
-      await waitFor(() => expect(session.current.shownFeedItems.map(topicKey)).toEqual(['v2ex:1']));
-      expect(session.current).toMatchObject({
-        feedBusy: false,
-        feedOutcomeKind: undefined,
-        activeFeedState: { hasMore: false }
-      });
-      await act(async () => pending.shift()!(linuxResponse()));
-      await waitFor(() => expect(session.current.feedOutcomeKind).toBe('data'));
-      expect(session.current.shownFeedItems.map(topicKey)).toEqual(['v2ex:1', 'linuxdo:71']);
-      version = 2;
-      const { pending: refresh } = await actStart(() => session.current.refreshFeed());
-      await waitFor(() => expect(pending).toHaveLength(1));
-      expect(session.current.shownFeedItems.map(topicKey)).toEqual(['v2ex:1', 'linuxdo:71']);
-      expect(session.current.activeFeedState.refreshing).toBe(true);
-      await act(async () => {
-        pending.shift()!(linuxResponse());
-        await refresh;
-      });
-      await waitFor(() => expect(session.current.shownFeedItems.map(topicKey)).toEqual(['linuxdo:71', 'v2ex:2']));
-      expect(session.current.activeFeedState.refreshing).toBe(false);
-      expect(notify).not.toHaveBeenCalled();
-    } finally {
-      await session.unmount();
     }
-  });
+  );
 
   afterEach(async () => {
     await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 0)));
@@ -3111,7 +3125,6 @@ describe('Feed controller sessions', () => {
       const position = (buffer: Topic[]) => ({
         kind: 'aggregate' as const,
         binding: 'same sources and access',
-        pinnedKeys: [],
         states: [{ source: 'linuxdo' as const, buffer, continuation: { page: 2 } }]
       });
       let blocked = scenario === 'after verification';

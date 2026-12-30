@@ -6,13 +6,6 @@ import { prepareReplyContent, prepareTopicContent } from './topicContentSplit';
 export type InteractionType = 'upvote' | 'like' | 'dislike';
 type TopicActionStateKind = InteractionType | 'boost' | 'collection' | 'bookmark';
 
-type InteractionPatch = {
-  commentId: number;
-  type: InteractionType;
-  active: boolean;
-  count: number | undefined;
-};
-
 export const nodeSeekInteractionFields = {
   upvote: ['upvoted', 'upvoteCount'],
   like: ['liked', 'likeCount'],
@@ -39,24 +32,14 @@ function nextCount(value: number | undefined, delta: number) {
   return Math.max(0, value + delta);
 }
 
-function applyInteractionFields<T extends TopicDetail | Reply>(item: T, patch: InteractionPatch): T {
-  if (item.commentId !== patch.commentId) {
-    return item;
-  }
-  const [activeField, countField] = nodeSeekInteractionFields[patch.type];
+export function applyNodeSeekInteraction<T extends TopicDetail | Reply>(
+  item: T,
+  type: InteractionType,
+  patch: { active: boolean; count: number | undefined }
+): T {
+  const [activeField, countField] = nodeSeekInteractionFields[type];
   if (item[activeField] === patch.active && item[countField] === patch.count) return item;
   return { ...item, [activeField]: patch.active, [countField]: patch.count };
-}
-
-export function applyInteractionToTopic<T extends TopicDetail | null>(topic: T, patch: InteractionPatch): T {
-  if (!topic) return topic;
-  const opening = applyInteractionFields(topic, patch);
-  const replies = applyInteractionToReplies(topic.replies, patch);
-  return (replies === topic.replies ? opening : { ...opening, replies }) as T;
-}
-
-export function applyInteractionToReplies(replies: Reply[], patch: InteractionPatch) {
-  return mapChanged(replies, (reply) => applyInteractionFields(reply, patch));
 }
 
 export function applyBookmarkToTopic<T extends TopicDetail | null>(

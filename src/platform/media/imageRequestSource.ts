@@ -219,16 +219,35 @@ export function imageSourceFromUrl(url: string, options: ImageSourceOptions) {
   return { ...base, headers };
 }
 
-export async function forumMediaPlayerSourceFromUrl(
-  url: string,
-  options: ImageRequestOptions & { kind: 'audio' | 'video'; contentType?: 'hls'; runtimeGeneration: number }
+export type ForumContentMediaSource = {
+  contentType?: 'hls';
+  mediaContext: ForumMediaRequestContext;
+  nodeSeekMediaUserAgent?: string;
+  referrerPolicy?: MediaReferrerPolicy;
+  src: string;
+};
+
+export function playerRequestHeaders({
+  src,
+  mediaContext,
+  nodeSeekMediaUserAgent,
+  referrerPolicy
+}: ForumContentMediaSource) {
+  return imageRequestHeadersForUrl(src, { mediaContext, nodeSeekUserAgent: nodeSeekMediaUserAgent, referrerPolicy });
+}
+
+export async function forumMediaPlayerSource(
+  source: ForumContentMediaSource,
+  kind: 'audio' | 'video',
+  runtimeGeneration: number
 ) {
-  const accept = options.kind === 'audio' ? AUDIO_ACCEPT : VIDEO_ACCEPT;
+  const { src: url, contentType } = source;
+  const accept = kind === 'audio' ? AUDIO_ACCEPT : VIDEO_ACCEPT;
   const headers: Record<string, string> = {
-    ...(imageRequestHeadersForUrl(url, options) || {}),
-    Accept: options.contentType === 'hls' ? `${HLS_PLAYLIST_TYPES.join(',')},${accept}` : accept,
+    ...playerRequestHeaders(source),
+    Accept: contentType === 'hls' ? `${HLS_PLAYLIST_TYPES.join(',')},${accept}` : accept,
     [FORUM_MEDIA_KIND_HEADER]: 'video',
-    [READ_NETWORK_GENERATION_HEADER]: String(options.runtimeGeneration)
+    [READ_NETWORK_GENERATION_HEADER]: String(runtimeGeneration)
   };
   // Expo can serve a full disk hit before the transport sees it. Isolate previous entries
   // that may contain stale playlists or login pages, while retaining account isolation.
@@ -239,7 +258,7 @@ export async function forumMediaPlayerSourceFromUrl(
   }
   return {
     uri: url,
-    contentType: options.contentType ?? ('auto' as const),
+    contentType: contentType ?? ('auto' as const),
     useCaching: true,
     headers
   };

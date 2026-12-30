@@ -1,4 +1,6 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useState } from 'react';
+import { createTopicListItemStateIndex, createTopicListItemStateStore } from '@/domain/forum/topicListItemState';
+import { useDiscourseVisited } from '@/forum/useDiscourseVisited';
 import type { useReaderRuntime } from '../useReaderRuntime';
 import type { AccountRuntime as Account } from '@/features/account/accountCapabilities';
 import type { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
@@ -31,7 +33,6 @@ type ReadingInputs = {
   notifications: Pick<NotificationRouteRuntimeValue, 'identityKeys' | 'activeSources'>;
   onFeedInitialContentReady: FeedRouteRuntimeValue['onInitialContentReady'];
   notify: FeedRouteRuntimeValue['notify'];
-  topicStateIndex: FeedRouteRuntimeValue['topicStateIndex'];
 };
 
 function readingGateways({
@@ -86,10 +87,21 @@ export function useReadingRoutes({
   reader: { readerData, readerDataLoaded, readerDataRef, commitReaderData },
   notifications,
   onFeedInitialContentReady,
-  notify,
-  topicStateIndex
+  notify
 }: ReadingInputs) {
-  const { favorites, history, followedUsers } = readerData;
+  const {
+    favorites,
+    history,
+    followedUsers,
+    settings: { listDensity }
+  } = readerData;
+  const reading = useDiscourseVisited(readGateway.reading?.scope());
+  const cardIndex = useMemo(
+    () => createTopicListItemStateIndex({ favorites, history, settings: { listDensity }, reading }),
+    [favorites, history, listDensity, reading]
+  );
+  const [topicStateIndex] = useState(() => createTopicListItemStateStore(cardIndex));
+  useLayoutEffect(() => topicStateIndex.setIndex(cardIndex), [cardIndex, topicStateIndex]);
   const userMembership = useMemo(() => ({ followedUsers }), [followedUsers]);
   const feedMembership = useMemo(() => ({ favorites, history }), [favorites, history]);
   const messagingIdentity = notifications.identityKeys.nodeseek;

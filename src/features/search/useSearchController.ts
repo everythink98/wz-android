@@ -7,6 +7,7 @@ import {
   type ExternalForumSearchSource
 } from '@/domain/forum/externalSearch';
 import type { Category, FeedSource, Source, SourceErrorInfo } from '@/domain/forum/models';
+import type { PagePosition } from '@/domain/forum/pagination';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
 import { isSessionSource, type SessionSource, type DiscourseSource } from '@/domain/forum/sourceCatalog';
@@ -21,17 +22,14 @@ import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { AccountReconcileResult, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type { ReadRecovery, RequestReadVerification } from '@/forum/readRecovery';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import {
   mergeSearchPages,
   retainedSearchHits,
-  searchPageNumber,
   timedOutHits,
   type SearchPage,
-  type SearchPages,
-  type SearchPageParam
+  type SearchPages
 } from '@/forum/searchPages';
 import { useFirstPageInfiniteQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import type { SearchReadGateway } from '@/sources/readGateway';
@@ -70,32 +68,33 @@ type Options = {
   readGateway: SearchReadGateway;
 };
 
-type Search = SearchRunOptions & {
-  submitted: SubmittedSearch | null;
-  // Switching tabs can only use sites continuously enabled since the last submission.
-  eligibleSources: readonly Source[];
+type SearchRun = {
+  target: SubmittedSearch;
+  sites: readonly Source[];
   yaohuoEpoch?: number;
-  restartCached?: boolean;
+  restartCached: boolean;
 };
+type Search = SearchRunOptions & { run: SearchRun | null };
 
+// Only explicit submission grants access to the text. A source change can only shrink this set.
 function restrict(search: Search, enabled: readonly Source[], yaohuo?: ForumReadPlan): Search {
-  if (search.source !== 'all' && !enabled.includes(search.source))
+  const { source, run } = search;
+  if (source !== 'all' && !enabled.includes(source)) {
     return {
       ...search,
       source: 'all',
-      filters: { ...search.filters, [search.source]: DEFAULT_SEARCH_FILTERS[search.source] },
-      submitted: null,
-      eligibleSources: []
+      filters: { ...search.filters, [source]: DEFAULT_SEARCH_FILTERS[source] },
+      run: null
     };
-  // Login does not grant permission to submit an earlier search to a new account.
-  // Retain the draft and other sites' results until the user submits again.
-  const eligibleSources = search.eligibleSources.filter(
-    (source) =>
-      enabled.includes(source) &&
-      (source !== 'yaohuo' || yaohuo?.state !== 'ready' || yaohuo.sessionEpoch === search.yaohuoEpoch)
+  }
+  if (!run) return search;
+  const sites = run.sites.filter(
+    (site) =>
+      enabled.includes(site) &&
+      (site !== 'yaohuo' || yaohuo?.state !== 'ready' || yaohuo.sessionEpoch === run.yaohuoEpoch)
   );
-  if (eligibleSources.length === search.eligibleSources.length) return search;
-  return { ...search, eligibleSources, submitted: eligibleSources.length ? search.submitted : null };
+  if (sites.length === run.sites.length) return search;
+  return { ...search, run: sites.length ? { ...run, sites } : null };
 }
 
 function isPublic(plan: ForumReadPlan) {
@@ -105,7 +104,7 @@ function isPublic(plan: ForumReadPlan) {
 class SearchFailure extends Error {
   constructor(
     readonly info: SourceErrorInfo,
-    readonly param: SearchPageParam
+    readonly param: PagePosition
   ) {
     super(info.message);
   }
@@ -150,7 +149,7 @@ function showResult(
   error: unknown,
   loading: boolean,
   loadingMore = false,
-  param: SearchPageParam = 1
+  param: PagePosition = { page: 1 }
 ): SearchGroup {
   const issue = error instanceof SearchFailure ? error : undefined;
   const info = issue?.info;
@@ -169,8 +168,7 @@ function showResult(
     error: info?.message ?? (retained?.timedOut ? '搜索超时，请重试' : undefined),
     errorKind,
     authNotice: info ? (authNoticeForSourceError(info) ?? undefined) : undefined,
-    retryPage:
-      issue && retryable ? searchPageNumber(issue.param) : retained?.timedOut ? searchPageNumber(param) : undefined,
+    retryPage: issue && retryable ? issue.param.page : retained?.timedOut ? param.page : undefined,
     loading,
     loadingMore,
     settled: !!page || !loading
@@ -206,8 +204,6 @@ function useRelated(options: Options, request: SearchRequest | null, normal?: Se
               { source: 'linuxdo', query, signal },
               { plan, trace }
             );
-            if (result.errors.linuxdo) throw result.errors.linuxdo;
-            if (sourceDiagnosticSummary(result)?.isParseEmpty) throw new Error('无法解析 AI 搜索结果，请重试');
             return filterSearchResponseItems(result.items, filter, expression).items;
           })
       : skipToken
@@ -276,8 +272,7 @@ export function useSearchController(options: Options) {
     query: '',
     source: 'all',
     filters: DEFAULT_SEARCH_FILTERS,
-    submitted: null,
-    eligibleSources: []
+    run: null
   });
   const plans = enabled.map((site) => readGateway.getReadPlan(site, 'search'));
   const yaohuo = plans.find((plan) => plan.source === 'yaohuo');
@@ -285,16 +280,20 @@ export function useSearchController(options: Options) {
   const canRead = (plan: ForumReadPlan) => !isPublic(plan) && !(plan.source === 'yaohuo' && blocked);
   const draft = restrict(input, enabled, yaohuo);
   if (input !== draft) setInput(draft);
-  const { query, source, filters, eligibleSources } = draft;
+  const { query, source, filters, run } = draft;
   const current = useCommittedRef(draft);
   const selected = (site: Source) => plans.find((p) => p.source === site)!;
   const externalSearchSources = plans.filter(isPublic).map((p) => p.source as ExternalForumSearchSource);
-  const audience = enabled.filter((site) => (source === 'all' || source === site) && eligibleSources.includes(site));
-  const submitted = audience.length ? draft.submitted : null;
-  const inScope = (site: Source) =>
-    !!selected(site) && sameReadAccess(selected(site), readGateway.getReadPlan(site, 'search'));
+  const audience = plans.filter(
+    (plan) => (source === 'all' || source === plan.source) && run?.sites.includes(plan.source)
+  );
+  const submitted = run && audience.length ? run.target : null;
+  const inScope = (site: Source) => {
+    const plan = selected(site);
+    return !!plan && sameReadAccess(plan, readGateway.getReadPlan(site, 'search'));
+  };
   const visit = useScopedVisit(hashKey([query, source, filters, plans]));
-  const searchReadScope = hashKey([submitted, audience.map(selected)]);
+  const searchReadScope = hashKey([submitted, audience]);
   const reading = useScopedVisit(active && submitted ? searchReadScope : null);
   // One prompt per failed request. A new submit or retry invalidates the previous
   // prompt immediately, even when its query key and read permissions are unchanged.
@@ -305,11 +304,7 @@ export function useSearchController(options: Options) {
   }, []);
   useLayoutEffect(() => dismissVerification, [active, submitted, dismissVerification]);
 
-  function receivedPage(
-    { input, lane, queryKey }: SearchRequest,
-    param: SearchPageParam,
-    page: SearchPage
-  ): SearchPage {
+  function receivedPage({ input, lane, queryKey }: SearchRequest, param: PagePosition, page: SearchPage): SearchPage {
     if (input.source !== 'v2ex') return page;
     const items =
       lane === 'pages'
@@ -319,26 +314,13 @@ export function useSearchController(options: Options) {
     return items || page.earlierHits ? { ...page, earlierHits: items && { items, sort: input.sort } } : page;
   }
 
-  const read = async (request: SearchRequest, param: SearchPageParam, signal: AbortSignal): Promise<SearchPage> => {
+  const read = async (request: SearchRequest, param: PagePosition, signal: AbortSignal): Promise<SearchPage> => {
     const { plan, input } = request;
     const site = input.source;
-    const page = searchPageNumber(param);
     try {
-      const { errors, ...result } = await tracked('searchTopics', site, signal, async (trace) => {
-        const response = await readGateway.searchTopics(
-          {
-            ...input,
-            limit: site === 'linuxdo' ? undefined : 30,
-            ...(typeof param === 'object' ? param : { page }),
-            categories,
-            signal
-          },
-          { trace, plan }
-        );
-        if (sourceDiagnosticSummary(response)?.isParseEmpty) throw new Error('无法解析搜索结果，请重试');
-        return response;
-      });
-      if (errors[site]) throw errors[site];
+      const result = await tracked('searchTopics', site, signal, (trace) =>
+        readGateway.searchTopics({ ...input, ...param, categories, signal }, { trace, plan })
+      );
       return receivedPage(request, param, result);
     } catch (error) {
       if (signal.aborted) throw error;
@@ -356,25 +338,27 @@ export function useSearchController(options: Options) {
   };
 
   const previews =
-    submitted?.source === 'all'
-      ? audience
-          .filter((site) => canRead(selected(site)))
-          .map((site) => searchPreview(selected(site), submitted.query, read))
-      : [];
-  const cards = useQueries({
-    queries: previews.map((preview) => ({ ...preview.options, enabled: active, refetchOnMount: true }))
+    submitted?.source === 'all' ? audience.filter(canRead).map((plan) => searchPreview(plan, submitted.query)) : [];
+  const results = useQueries({
+    queries: previews.map((request) => ({
+      queryKey: request.queryKey,
+      queryFn: ({ signal }: { signal: AbortSignal }) => read(request, { page: 1 }, signal),
+      enabled: active,
+      refetchOnMount: true
+    }))
   });
-  const direct = submitted && submitted.source !== 'all' ? searchRequest(selected(submitted.source), submitted) : null;
+  const cards = new Map(previews.map((request, index) => [request.input.source, { request, result: results[index] }]));
+  const direct = submitted && submitted.source !== 'all' ? searchRequest(audience[0], submitted) : null;
   const directEnabled = direct !== null && canRead(direct.plan);
   const pages = {
     ...searchPagesQuery(direct, read),
     enabled: active && directEnabled,
     refetchOnMount: false
   };
-  const [result, reload] = useFirstPageInfiniteQuery<SearchPage, SearchPageParam>(pages);
+  const [result, reload] = useFirstPageInfiniteQuery<SearchPage, PagePosition>(pages);
   const restartCached = useLatestCallback(() => {
     if (
-      draft.restartCached &&
+      run?.restartCached &&
       directEnabled &&
       client.getQueryData(direct.queryKey) &&
       client.getQueryState(direct.queryKey)?.fetchStatus === 'idle'
@@ -383,12 +367,12 @@ export function useSearchController(options: Options) {
   });
   useLayoutEffect(() => {
     restartCached();
-  }, [submitted, draft.restartCached, restartCached]);
+  }, [submitted, run?.restartCached, restartCached]);
   const [project] = useState(() => createTopicPageProjection(true));
   const merged = useMemo(() => result.data && mergeSearchPages(result.data.pages, project), [project, result.data]);
-  const cardIndex = (site: Source) => previews.findIndex((p) => p.request.input.source === site);
   const waiting = directEnabled && !result.data && !result.error;
-  const groups = (waiting ? [] : audience).map((site): SearchGroup => {
+  const groups = (waiting ? [] : audience).map((plan): SearchGroup => {
+    const site = plan.source;
     if (site === 'yaohuo' && blocked) {
       if (blocked.reason === 'identity-pending') return { ...base(site), loading: true, settled: false };
       return {
@@ -398,7 +382,7 @@ export function useSearchController(options: Options) {
         authNotice: authNoticeForSourceError(blocked) ?? undefined
       };
     }
-    if (isExternalForumSearchSource(site) && isPublic(selected(site)))
+    if (isExternalForumSearchSource(site) && isPublic(plan))
       return {
         ...base(site),
         externalSearchUrl: buildExternalForumSearchUrl(site, submitted!.query),
@@ -413,7 +397,7 @@ export function useSearchController(options: Options) {
         result.isFetchingNextPage,
         result.data?.pageParams.at(-1)
       );
-    const preview = cards[cardIndex(site)];
+    const preview = cards.get(site)!.result;
     return showResult(
       site,
       preview.data && mergeSearchPages([preview.data], project),
@@ -425,7 +409,7 @@ export function useSearchController(options: Options) {
   if (ai.items && groups[0] && ai.items !== groups[0].items) groups[0] = { ...groups[0], items: ai.items };
   const searchBusy = result.isFetching || groups.some((group) => group.loading || group.loadingMore);
 
-  const searchKeys = useStableQueryValue([...previews.map((p) => p.request.queryKey), direct?.queryKey]);
+  const searchKeys = useStableQueryValue([...previews.map((p) => p.queryKey), direct?.queryKey]);
   useLayoutEffect(() => {
     if (active) return;
     for (const queryKey of searchKeys) {
@@ -453,7 +437,7 @@ export function useSearchController(options: Options) {
         const outcome = await resumeInfiniteQueryPage(
           client,
           pages,
-          searchPageNumber(issue.param) === 1 ? { kind: 'first' } : { kind: 'next', pageParam: issue.param },
+          issue.param.page === 1 ? { kind: 'first' } : { kind: 'next', pageParam: issue.param },
           owns,
           signal
         );
@@ -474,42 +458,44 @@ export function useSearchController(options: Options) {
     observeDirect();
   }, [active, directKey, result.error, observeDirect]);
 
-  function select(next: SearchRunOptions, reason: 'submit' | 'switch-source' | 'filter') {
-    const selection = searchSubmission(next);
+  function select(next: SearchRunOptions, intent: 'submit' | SearchRun) {
+    const target = searchSubmission(next);
     dismissVerification();
     ai.reset();
-    if (selection.source !== 'all' && canRead(selected(selection.source))) {
-      const target = searchRequest(selected(selection.source), selection);
-      const preview = previews[cardIndex(selection.source)];
-      const card = cards[cardIndex(selection.source)];
-      const cached = client.getQueryState(target.queryKey);
-      if (
-        reason === 'switch-source' &&
-        preview &&
-        canPromotePreview(preview.request, target) &&
-        card?.isSuccess &&
-        !card.isFetching &&
-        !card.data.timedOut &&
-        (!cached || (cached.fetchStatus === 'idle' && card.dataUpdatedAt > cached.dataUpdatedAt))
-      ) {
-        // A refreshed first page also replaces its continuation. Never append pages from an older search.
-        client.setQueryData<SearchPages>(
-          target.queryKey,
-          { pages: [receivedPage(target, 1, card.data)], pageParams: [1] },
-          { updatedAt: card.dataUpdatedAt }
-        );
+    if (intent !== 'submit' && target.source !== 'all') {
+      const preview = cards.get(target.source);
+      const pages = searchRequest(selected(target.source), target);
+      if (preview && canPromotePreview(preview.request, pages)) {
+        const { result: card } = preview;
+        const cached = client.getQueryState(pages.queryKey);
+        if (
+          card.isSuccess &&
+          !card.isFetching &&
+          !card.data.timedOut &&
+          (!cached || (cached.fetchStatus === 'idle' && card.dataUpdatedAt > cached.dataUpdatedAt))
+        ) {
+          // The new first page replaces the old continuation too.
+          const first = { page: 1 };
+          client.setQueryData<SearchPages>(
+            pages.queryKey,
+            { pages: [receivedPage(pages, first, card.data)], pageParams: [first] },
+            { updatedAt: card.dataUpdatedAt }
+          );
+        }
       }
     }
-    const nextInput = {
-      ...next,
-      submitted: selection,
-      eligibleSources: reason === 'submit' ? [...enabled] : eligibleSources,
-      yaohuoEpoch:
-        reason !== 'submit' ? draft.yaohuoEpoch : yaohuo?.state === 'ready' ? yaohuo.sessionEpoch : undefined,
-      restartCached: reason === 'submit' && !sameSearch(submitted, selection)
-    };
-    setInput(nextInput);
-    return nextInput;
+    const run =
+      intent !== 'submit'
+        ? { ...intent, target, restartCached: false }
+        : {
+            target,
+            sites: [...enabled],
+            yaohuoEpoch: yaohuo?.state === 'ready' ? yaohuo.sessionEpoch : undefined,
+            restartCached: !sameSearch(submitted, target)
+          };
+    const entry = { ...next, run };
+    setInput(entry);
+    return entry;
   }
 
   const runSearch = async (overrides: Partial<SearchRunOptions> = {}): Promise<ReadResumeOutcome> => {
@@ -531,7 +517,7 @@ export function useSearchController(options: Options) {
       await onOpenExternalSearch?.(buildExternalForumSearchUrl(next.source, next.query));
       return 'completed';
     }
-    if (directEnabled && sameSearch(submitted, entry.submitted)) {
+    if (directEnabled && !entry.run.restartCached) {
       if (client.getQueryState(direct.queryKey)?.fetchStatus === 'fetching') {
         void client.cancelQueries({ queryKey: direct.queryKey, exact: true }).then(() => {
           if (
@@ -543,14 +529,14 @@ export function useSearchController(options: Options) {
         });
       } else void reload();
       if (ai.visible) void ai.reload();
-    } else if (entry.submitted.source === 'all') {
+    } else if (entry.run.target.source === 'all') {
       for (const site of sites) {
-        const card = cards[cardIndex(site)];
-        if (card && sameSearch(submitted, entry.submitted)) {
+        const card = cards.get(site)?.result;
+        if (card && !entry.run.restartCached) {
           void card.refetch();
           continue;
         }
-        const { queryKey } = searchPreview(selected(site), next.query, read).request;
+        const { queryKey } = searchPreview(selected(site), next.query);
         void client.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
       }
     }
@@ -575,7 +561,7 @@ export function useSearchController(options: Options) {
     const next = !cached
       ? (groups[0]?.retryPage ?? groups[0]?.nextPage)
       : last?.timedOut
-        ? searchPageNumber(cached.pageParams.at(-1)!)
+        ? cached.pageParams.at(-1)?.page
         : last?.nextPage;
     if (next !== page) return 'stale';
     if (explicitRetry) dismissVerification();
@@ -584,13 +570,13 @@ export function useSearchController(options: Options) {
   };
 
   const retrySearchSource = (site: Source) => {
-    if (!reading.isCurrent() || !audience.includes(site) || !inScope(site)) return;
-    const plan = selected(site);
+    const plan = audience.find((p) => p.source === site);
+    if (!reading.isCurrent() || !plan || !inScope(site)) return;
     const issue = groups.find((group) => group.source === site);
     if (site === 'yaohuo' && (issue?.errorKind === 'login-required' || issue?.errorKind === 'login-expired')) {
       // A server rejection can precede the local session change. Closing the
       // login page must not reattach that failed query, even on the same epoch.
-      if (draft.yaohuoEpoch !== undefined) setInput({ ...draft, yaohuoEpoch: undefined });
+      if (run?.yaohuoEpoch !== undefined) setInput({ ...draft, run: { ...run, yaohuoEpoch: undefined } });
       options.showYaohuoLogin(issue.error);
       return;
     }
@@ -603,30 +589,26 @@ export function useSearchController(options: Options) {
       dismissVerification();
       void reload();
     } else {
-      const card = cards[cardIndex(site)];
+      const card = cards.get(site)?.result;
       if (card) void card.refetch({ cancelRefetch: false });
     }
   };
 
   const setSearchSource = (site: FeedSource) => {
     if (!active || site === source || (site !== 'all' && !enabled.includes(site))) return;
-    if (draft.submitted) select({ source: site, query: draft.submitted.query, filters }, 'switch-source');
+    if (run) select({ source: site, query: run.target.query, filters }, run);
     else setInput((prev) => ({ ...prev, source: site }));
   };
   const applySearchFilter = (site: Source, filter: SourceSearchFilter) => {
     if (!active || !enabled.includes(site) || filter.source !== site || hashKey([filters[site]]) === hashKey([filter]))
       return;
     const updated = { ...filters, [site]: filter };
-    if (submitted && source === site) select({ source: site, query: submitted.query, filters: updated }, 'filter');
+    if (run && submitted && source === site) select({ source: site, query: submitted.query, filters: updated }, run);
     else setInput((prev) => ({ ...prev, filters: updated }));
   };
   const setSearchQuery = (query: string) => {
     if (!active) return;
-    setInput((prev) =>
-      query.trim() === prev.submitted?.query
-        ? { ...prev, query }
-        : { ...prev, query, submitted: null, eligibleSources: [] }
-    );
+    setInput((prev) => (query.trim() === prev.run?.target.query ? { ...prev, query } : { ...prev, query, run: null }));
   };
   const openExternalResult = (url: string) => {
     const group = groups.find((g) => g.externalSearchUrl === url);

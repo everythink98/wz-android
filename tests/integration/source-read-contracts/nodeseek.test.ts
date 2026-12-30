@@ -2023,9 +2023,8 @@ describe('Android local sources', () => {
         ['/api/account/getInfo/7', jsonResponse({ success: true, detail: { member_id: 7, member_name: 'member' } })],
         [endpoint, () => jsonResponse(replies ? { comments: rows } : { discussions: rows })]
       ]);
-      const broken = await readActivity(fetcher, '2');
-      expect(broken).toMatchObject({ items: [], nextCursor: null });
-      expect(sourceDiagnosticSummary(broken)?.isParseEmpty).toBe(true);
+      await expect(readActivity(fetcher, '2')).rejects.toMatchObject({ reason: 'parse_empty' });
+      expect(fetcher.mock.calls.filter(([url]) => String(url).includes(endpoint))).toHaveLength(1);
       rows[0] = { post_id: 44, title: 'Readable' };
       const mixed = await readActivity(fetcher, '2');
       expect(mixed).toMatchObject({
@@ -2295,7 +2294,6 @@ describe('Android local sources', () => {
     );
     await expect(searchNodeSeek('retry', fetcher, { page: 2 })).resolves.toMatchObject({
       items: [],
-      errors: {},
       hasMore: false,
       nextPage: null
     });
@@ -2314,8 +2312,13 @@ describe('Android local sources', () => {
   ])('preserves a confirmed empty NodeSeek search response: %j', async (body) => {
     const search = await searchNodeSeek('missing', htmlFetcher(body));
 
-    expect(search).toMatchObject({ items: [], errors: {}, hasMore: false, nextPage: null });
+    expect(search).toMatchObject({ items: [], hasMore: false, nextPage: null });
     expect(sourceDiagnosticSummary(search)).toMatchObject({ isExpectedEmpty: true, isParseEmpty: false });
+  });
+
+  it('rejects a NodeSeek search page with only unreadable rows', async () => {
+    const broken = postListHtml('<li class="post-list-item"><div class="post-title"></div></li>');
+    await expect(searchNodeSeek('test', htmlFetcher(broken))).rejects.toMatchObject({ reason: 'parse_empty' });
   });
 
   it('surfaces NodeSeek site search failures instead of filtering the latest feed', async () => {
@@ -2345,8 +2348,8 @@ describe('Android local sources', () => {
       ]
     ]);
 
-    const first = await searchNodeSeek('GPT', fetcher, { limit: 1 });
-    const second = await searchNodeSeek('GPT', fetcher, { page: first.nextPage ?? 2, limit: 1 });
+    const first = await searchNodeSeek('GPT', fetcher);
+    const second = await searchNodeSeek('GPT', fetcher, { page: first.nextPage ?? 2 });
 
     expect(first.items.map((item) => item.id)).toEqual(['202']);
     expect(first.hasMore).toBe(true);

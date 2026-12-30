@@ -1,7 +1,7 @@
 import type { ReplyWriteReceipt } from '@/domain/forum/replyReceipt';
 import { normalizeDiagnosticReason, type DiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
-import type { Fetcher, RequestDispatchState } from '@/platform/network/request';
+import { withRequestBeforeSend, type Fetcher, type RequestDispatchState } from '@/platform/network/request';
 import { explicitWriteRejection, writeFailureOutcome, type WriteFailureReceipt } from '@/platform/network/writeOutcome';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { forumSessionFailure } from '@/sources/sessionFailure';
@@ -41,13 +41,21 @@ export function mutationFailure(error: unknown, outcome: HandledMutationError['o
     explicitWriteRejection(error)
   );
 }
-export function observeWriteDelivery(fetcher: Fetcher, delivery?: TopicWriteDelivery): Fetcher {
-  if (!delivery) return fetcher;
-  return async (input, init) => {
-    const response = await fetcher(input, init);
-    delivery.status = response.status;
-    return response;
-  };
+export function writeFetcher(
+  fetcher: Fetcher,
+  beforeSend: () => void,
+  delivery?: TopicWriteDelivery | RequestDispatchState
+): Fetcher {
+  if (!delivery || !('dispatchState' in delivery)) return withRequestBeforeSend(fetcher, beforeSend, delivery);
+  return withRequestBeforeSend(
+    async (input, init) => {
+      const response = await fetcher(input, init);
+      delivery.status = response.status;
+      return response;
+    },
+    beforeSend,
+    delivery.dispatchState
+  );
 }
 
 export function writeFailureEvidence(error: unknown) {

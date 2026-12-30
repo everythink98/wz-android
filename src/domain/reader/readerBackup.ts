@@ -1,5 +1,4 @@
-import { isRecord } from '@/domain/shared/record';
-import { readReaderBackupContent, readerCollections, readerDataVersion, sanitizeReaderData } from './readerData';
+import { readReaderBackupContent, sanitizeReaderData } from './readerData';
 
 export const MAX_BACKUP_JSON_BYTES = 5 * 1024 * 1024;
 export class ReaderBackupCanceledError extends Error {
@@ -32,12 +31,7 @@ export function exportReaderBackupJson(value: unknown) {
 export function parseReaderBackupJson(json: string) {
   assertBackupJsonSize(json);
   try {
-    const value: unknown = JSON.parse(json);
-    if (!isRecord(value) || value.version !== readerDataVersion) throw new Error();
-    const sections = [...readerCollections, 'settings', 'deletedRecords'].filter((key) => key in value);
-    if (!sections.length || sections.some((key) => !isRecord(value[key]))) throw new Error();
-    const kind = sections.length === 1 && sections[0] === 'settings' ? 'settings' : 'records';
-    return { ...readReaderBackupContent(value), kind } as const;
+    return readReaderBackupContent(JSON.parse(json));
   } catch {
     throw new Error('备份格式不兼容，请使用当前 Android 版本导出的 JSON。');
   }

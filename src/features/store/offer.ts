@@ -14,25 +14,27 @@ export function maximum(product: StoreProduct, quote?: StoreQuote) {
   return Math.min(product.maxQuantity ?? STORE_MAX_QUANTITY, quote?.remainingQuantity ?? STORE_MAX_QUANTITY);
 }
 
-export function terms({ quote, selection }: Offer): StoreOrderIntent {
-  const usable = quote.coupons.filter(isUsableStoreCoupon);
-  const coupon = selection.coupon === undefined ? usable[0] : usable.find((item) => item.claimId === selection.coupon);
-  return {
+export function terms({ quote, selection }: Offer) {
+  const coupon = quote.coupons.find(
+    (item) => isUsableStoreCoupon(item) && (selection.coupon === undefined || item.claimId === selection.coupon)
+  );
+  const intent: StoreOrderIntent = {
     productId: quote.productId,
     quantity: quote.quantity,
     expectedAmount: coupon?.payableAmount ?? quote.productSubtotal,
     ...(coupon && { couponClaimId: coupon.claimId })
   };
+  return { intent, coupon };
 }
 
-export function offerChange(a: Offer, b: Offer) {
+export function confirmOffer(a: Offer, b: Offer): StoreOrderIntent | string {
   const old = a.product,
     current = b.product;
   // 有效期等兑换条件只写在商品说明中，金额和券相同也需重新确认。
   if (old.description !== current.description) return current.description ? '商品说明已更新' : '商品说明已移除';
+  const { intent } = terms(b);
   const unchanged =
-    sameStoreOrderIntent(terms(a), terms(b)) &&
-    b.quote.quantity <= maximum(current, b.quote) &&
+    sameStoreOrderIntent(terms(a).intent, intent) &&
     a.quote.productSubtotal === b.quote.productSubtotal &&
     a.quote.originalPrice === b.quote.originalPrice &&
     old.id === current.id &&
@@ -45,5 +47,5 @@ export function offerChange(a: Offer, b: Offer) {
     old.sharedCdkEnabled === current.sharedCdkEnabled &&
     old.price === current.price &&
     old.finalPrice === current.finalPrice;
-  if (!unchanged) return '商品或优惠已变化';
+  return unchanged ? intent : '商品或优惠已变化';
 }
