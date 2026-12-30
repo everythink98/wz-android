@@ -354,6 +354,7 @@
 | 12　导航与界面 | — | `@react-navigation/bottom-tabs`、`react-native-screens`、`expo-blur`、`@react-native-masked-view/masked-view` | 反复切页、返回和中断转场，检查首帧、位置及模糊暂停。另验输入焦点、大字号和占位组件类型。 |
 | 13　网络与更新 | `certificate-trust-proof`、`webview-gateway-proof`、`diagnostics-proof`、`app-update-proof` | `expo-file-system` | 更新和图片保存分别核对范围错位、截断、任务取消和进度归属。保留 200、206、416 的不同处理。 |
 | 14　共用运行时 | — | `react-native`、`react-native-reanimated`、`react-native-worklets` | 按改动块核对 Hermes 构建、网络取消、图片回收、滚动、行内布局及输入。动画另验空闲调度、重入、旧属性和事件回收。 |
+| Android 工程生成 | — | `@expo/config-plugins` | [Windows 路径问题](https://github.com/expo/expo/issues/53888)修复后，在项目根目录有、无目录链接两种情况下运行预构建。确认能结束，且 debug 和 release 源码的包名、目录均已更新后撤除。 |
 
 升级时用同一锁文件、同一组输入和构建条件，在隔离副本中只撤目标改动块，逐一比较原包、现用补丁和候选版本。涉及原生代码时用[原生用例计划](../scripts/native-test-plan.mjs)确认编译任务及用例。排版、手势、选区和输入法还须补同条件设备证据。
 

@@ -1,0 +1,12 @@
+diff --git a/node_modules/@expo/config-plugins/build/android/Package.js b/node_modules/@expo/config-plugins/build/android/Package.js
+--- a/node_modules/@expo/config-plugins/build/android/Package.js
++++ b/node_modules/@expo/config-plugins/build/android/Package.js
+@@ -119,7 +119,7 @@ function getCurrentPackageName(projectRoot, packageRoot) {
+     return packagePathParts.join('.');
+ }
+ function getCurrentPackageForProjectFile(projectRoot, packageRoot, fileName, type) {
+-    const filePath = (0, _tinyglobby().globSync)(_path().default.join(projectRoot, `android/app/src/${type}/java/**/${fileName}.@(java|kt)`)).sort().reverse()[0];
++    const filePath = (0, _tinyglobby().globSync)(`**/${fileName}.@(java|kt)`, { cwd: packageRoot, absolute: true, followSymbolicLinks: false }).sort().reverse()[0];
+     if (!filePath) {
+         return null;
+     }

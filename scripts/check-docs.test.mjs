@@ -42,6 +42,7 @@ test('allows documented build output paths before generated files exist', async 
       'Smoke APK: `android/app/build/outputs/apk/release/app-x86_64-smoke-dev.apk`.',
       'Persistent smoke APK: `dist/android/smoke/app-x86_64-smoke-dev.apk`.',
       'ARM smoke APK: `dist/android/smoke/app-arm64-v8a-smoke-dev.apk`.',
+      'Preview cache and output: `.build-cache/android-dev`, `dist/android/dev`.',
       'Generated media: `android/app/build/generated/res/react/release/raw`.',
       'Module APK: `modules/forum-content-selection/android/build/outputs/apk/androidTest/debug/forum-content-selection-debug-androidTest.apk`.',
       'Generated composer: `src/ui/composer/generated/editorDocument.js`.',
@@ -50,6 +51,7 @@ test('allows documented build output paths before generated files exist', async 
     ].join('\n')
   );
   await mkdir(path.join(rootDir, 'modules'));
+  await mkdir(path.join(rootDir, '.build-cache'));
   await mkdir(path.join(rootDir, 'dist'));
   await mkdir(path.join(rootDir, 'node_modules'));
 
