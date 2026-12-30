@@ -210,6 +210,7 @@ function createController(options: ControllerOptions = {}) {
     canRecheckPreviousAccount: () => false,
     awaitLinuxDoWebViewUnmount: async () => undefined,
     isRecoveryRouteFocused: () => true,
+    getReadingRouteKey: () => undefined,
     onBeforeLinuxDoSurfaceOpened: () => undefined,
     onQueuedLinuxDoLoginCanceled: () => undefined,
     prepareLinuxDoCookieResponseBarrier: async () => undefined,

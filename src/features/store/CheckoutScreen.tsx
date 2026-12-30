@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ScrollView, Text, View } from 'react-native';
-import { TouchableRipple } from 'react-native-paper';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { ChevronRight, Minus, Plus, Store, Ticket } from 'lucide-react-native';
 import { storeProductPrice } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
@@ -153,7 +152,7 @@ function CheckoutView({ productId }: { productId: string }) {
                   disabled={busy || quantity <= 1 || limit < 1}
                   onPress={() => setQuantity(Math.min(quantity - 1, limit))}
                 />
-                <TouchableRipple
+                <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`修改数量，当前 ${quantity} 件`}
                   style={styles.stepValue}
@@ -161,7 +160,7 @@ function CheckoutView({ productId }: { productId: string }) {
                   onPress={() => setSheet('quantity')}
                 >
                   <Text style={styles.quantity}>{quantity}</Text>
-                </TouchableRipple>
+                </Pressable>
                 <IconButton
                   label="增加数量"
                   icon={Plus}
@@ -184,7 +183,7 @@ function CheckoutView({ productId }: { productId: string }) {
           <>
             {quote.coupons.length ? (
               <View style={styles.coupons}>
-                <TouchableRipple
+                <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="选择优惠券"
                   disabled={busy}
@@ -198,7 +197,7 @@ function CheckoutView({ productId }: { productId: string }) {
                     </Text>
                     <ChevronRight size={18} color={theme.muted} accessible={false} />
                   </View>
-                </TouchableRipple>
+                </Pressable>
               </View>
             ) : (
               <View style={[styles.coupons, styles.couponPicker]}>

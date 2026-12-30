@@ -584,7 +584,7 @@ describe('notification runtime', () => {
         openUser: async () => undefined,
         readerDataLoaded: true,
         hasCommittedSourceSettings: true,
-        moreSectionActive: false,
+        isMoreSectionActive: () => false,
         webViewBlockMessage: ''
       });
       React.useLayoutEffect(() => {

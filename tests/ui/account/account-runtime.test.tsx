@@ -49,7 +49,7 @@ import { prepareForumReplySubmission } from '@/forum/forumReplySubmission';
 import type { ReadRecovery } from '../../../src/forum/readRecovery';
 import { resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
-import { discourseReadingQueryKey } from '../../../src/sources/discourseReadingRuntime';
+import { discourseReadingQueryKey } from '@/platform/query/discourseReading';
 import { createAccountSessionSnapshot, type SessionSite } from '@/domain/session/siteSessionState';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { readManagedCookieHeader, setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
@@ -270,7 +270,7 @@ async function renderRuntime(fetcher: Fetcher, visibleContentSources: readonly S
           visibleContentSources,
           fetcher,
           notify,
-          moreSectionActive: false
+          isMoreSectionActive: () => false
         }),
       { initialProps: { visibleContentSources }, wrapper: QueryTestWrapper }
     );
@@ -367,7 +367,7 @@ describe('LDC website authorization', () => {
         fetcher,
         notify,
         recoveryNavigation: options.recoveryNavigation ?? accountDefaults.recoveryNavigation,
-        moreSectionActive: screen === 'more',
+        isMoreSectionActive: () => screen === 'more',
         webViewBlockMessage: blockedMessage
       });
       const user = runtime.read.accountSessionViewModels.linuxdo.currentUser;
@@ -1394,7 +1394,7 @@ describe('local login identity restoration', () => {
           fetcher,
           notify,
           readerDataLoaded: settingsReady,
-          moreSectionActive: false
+          isMoreSectionActive: () => false
         }),
       { initialProps: { settingsReady: ready }, wrapper: QueryTestWrapper }
     );
@@ -1544,7 +1544,7 @@ describe('local login identity restoration', () => {
         visibleContentSources: ['linuxdo'],
         fetcher,
         notify,
-        moreSectionActive: false
+        isMoreSectionActive: () => false
       });
       return null;
     }
@@ -2011,7 +2011,7 @@ describe('local login identity restoration', () => {
         visibleContentSources: sources,
         fetcher,
         notify,
-        moreSectionActive: false
+        isMoreSectionActive: () => false
       });
       useLayoutEffect(() => {
         if (!sources.includes('nodeseek') && legacyRequest?.enabledSources.includes('nodeseek')) {
@@ -2084,7 +2084,7 @@ function createSiteHost(
       notify: notifyCallback,
       readerDataLoaded: ready,
       hasCommittedSourceSettings: ready,
-      moreSectionActive: screen === 'more'
+      isMoreSectionActive: () => screen === 'more'
     });
     return current.hosts.element;
   }
@@ -2688,7 +2688,7 @@ async function renderCheckInPanel(boards: () => Promise<Response>, posts: () => 
       fetcher,
       notify,
       appActive,
-      moreSectionActive: active,
+      isMoreSectionActive: () => active,
       isAccountCenterFocused: () => active
     });
     const { read, center, hosts } = current;
@@ -2854,7 +2854,7 @@ async function renderStrictSiteRuntime(source: 'nodeseek' | 'linuxdo') {
       visibleContentSources: [source],
       fetcher: async () => Response.json({}),
       notify: notifyCallback,
-      moreSectionActive: false
+      isMoreSectionActive: () => false
     });
     useLayoutEffect(() => {
       effectRuns += 1;
@@ -5123,7 +5123,7 @@ it('keeps a dedicated read verification on its originating tab with the measured
       notify: () => undefined,
       isAccountCenterFocused: () => false,
       recoveryNavigation: { getPublishedRoute, getRoute, hasRoute, subscribe, tabBarHeight: 68 },
-      moreSectionActive: false
+      isMoreSectionActive: () => false
     });
     useAppBackHandler({
       routesReady: runtime.read.sessionsReady,
@@ -5227,7 +5227,7 @@ function readingOptions() {
     ...accountDefaults,
     visibleContentSources: ['linuxdo'] as Source[],
     notify: jest.fn(),
-    moreSectionActive: false
+    isMoreSectionActive: () => false
   };
 }
 function startReading(reading: NonNullable<AccountRuntime['read']['readGateway']['reading']>) {
@@ -7527,7 +7527,7 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
         visibleContentSources: ['nodeseek'],
         fetcher,
         notify,
-        moreSectionActive: true,
+        isMoreSectionActive: () => true,
         webViewBlockMessage: blockedMessage
       });
       return blockLinuxDo

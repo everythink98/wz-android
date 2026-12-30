@@ -6,7 +6,7 @@ import { checkAndroidArtifact, checkoutIdentity } from './android-artifact.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { feedGestures } from './feed-gesture-plan.mjs';
 import { composerPinyinInput, selectComposerCases, composerImeStressLimits } from './run-composer-device-proof.mjs';
-import { visualFrames, visualRounds, loadApprovedVisualBaseline, baselineDirectory } from './run-visual-device.mjs';
+import { visualFrames, visualRounds, loadApprovedVisualBaseline, baselineDirectory } from './visual-frames.mjs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { projectRootFromScript } from './adb-runtime.mjs';
@@ -26,7 +26,7 @@ const inputs = {
     '主模拟器 WZ_Pixel_API_35 上的独立离线包。预览传 --serial 和 --apk，执行用 check <apk> --serial <serial>，首次安装需单独授权',
   'test:coverage': '可选诊断。在相同产品源码和环境下查看各运行器的覆盖变化，按行为和反例复核减少的命中',
   'test:device:logged-out': '独立的 WZ_ANDROID_LOGGED_OUT_DEVICE，不能使用主设备',
-  'test:visual:device': '视觉画廊 APK、指定模拟器及已批准的基线。主题、字号、环境或基线变化后重跑',
+  'test:visual:device': '离线独立包、主模拟器及已批准的基线。主题、字号、环境或基线变化后重跑',
   'test:composer:device':
     '指定模拟器和隔离的编辑器验收包，提供 --serial、--output 和 --build 或 --apk。输入法、布局或构建变化后重跑',
   'test:native:forum-selection': 'Android prebuild、JDK、SDK。选择模块或原生依赖变化后重跑',
@@ -43,7 +43,7 @@ function prerequisites(task, options, tasks) {
   const { name, blockers } = task;
   const proof = {
     'test:composer:device': 'dev/composer-proof/index.tsx',
-    'test:visual:device': 'dev/visual-gallery/index.ts',
+    'test:visual:device': offlineEntry,
     'test:offline-device': offlineEntry
   }[name];
   const guest = name === 'test:device:logged-out' || task.needsGuest;

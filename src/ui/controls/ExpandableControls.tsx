@@ -1,7 +1,6 @@
 import { useSyncExternalStore, type ReactNode } from 'react';
-import { Dimensions, PixelRatio, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, Dimensions, PixelRatio, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { BusyIndicator } from './BusyIndicator';
-import { List } from 'react-native-paper';
 import { ChevronDown, ChevronRight, type LucideIcon } from 'lucide-react-native';
 import Animated, {
   Easing,
@@ -109,36 +108,36 @@ export function MenuButton({
   const elementColor = active ? styles.active.color : theme.muted;
   const isDisabled = disabled || busy;
   return (
-    <List.Item
+    <Pressable
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: isDisabled, expanded, busy }}
       disabled={isDisabled}
       style={[styles.menuButton, isDisabled && styles.disabled]}
-      containerStyle={[styles.row, quiet && styles.quietRow]}
-      contentStyle={[styles.content, quiet && inlineValue && styles.quietTitle]}
-      title={label}
-      titleStyle={[prominent ? styles.panelTitle : styles.menuLabel, active && { color: elementColor }]}
-      titleNumberOfLines={0}
-      description={inlineValue ? undefined : value || undefined}
-      descriptionStyle={styles.meta}
-      descriptionNumberOfLines={valueBelow ? 0 : 2}
-      left={
-        !Icon
-          ? undefined
-          : () => (
-              <View style={[styles.menuIcon, quiet && styles.quietMenuIcon]}>
-                <Icon
-                  size={quiet ? 20 : 19}
-                  color={quiet ? elementColor : theme.primary}
-                  strokeWidth={1.8}
-                  accessible={false}
-                />
-              </View>
-            )
-      }
-      right={() => (
+      onPress={onPress}
+    >
+      <View style={[styles.row, quiet && styles.quietRow]}>
+        {Icon ? (
+          <View style={[styles.menuIcon, quiet && styles.quietMenuIcon]}>
+            <Icon
+              size={quiet ? 20 : 19}
+              color={quiet ? elementColor : theme.primary}
+              strokeWidth={1.8}
+              accessible={false}
+            />
+          </View>
+        ) : null}
+        <View style={[styles.content, quiet && inlineValue && styles.quietTitle]}>
+          <Text style={[prominent ? styles.panelTitle : styles.menuLabel, active && { color: elementColor }]}>
+            {label}
+          </Text>
+          {!inlineValue && value ? (
+            <Text style={styles.meta} numberOfLines={valueBelow ? 0 : 2}>
+              {value}
+            </Text>
+          ) : null}
+        </View>
         <View style={[styles.trailing, quiet && styles.quietTrailing]}>
           {inlineValue ? (
             <Text numberOfLines={2} style={[styles.meta, styles.trailingValue]}>
@@ -155,9 +154,8 @@ export function MenuButton({
             )}
           </View>
         </View>
-      )}
-      onPress={onPress}
-    />
+      </View>
+    </Pressable>
   );
 }
 

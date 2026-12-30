@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
-import { FlatList, ScrollView, Text, useWindowDimensions, View } from 'react-native';
-import { Chip, List, Searchbar } from 'react-native-paper';
-import { CheckCircle2, CheckSquare2, Circle, Plus, Search, Square, X } from 'lucide-react-native';
+import { FlatList, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { BusyIndicator } from '@/ui/controls/BusyIndicator';
+import { SearchField } from '@/ui/controls/InputControls';
+import { CheckCircle2, CheckSquare2, Circle, Plus, Square, X } from 'lucide-react-native';
 import { requiredTagGroupMessage, sameTopicTag, type TopicDraft, type TopicTag } from '@/domain/forum/topicComposer';
-import { AppButton } from '@/ui/controls/ButtonControls';
+import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { useTopicComposerController } from './useTopicComposerController';
 import type { useTopicTagSearch } from './useTopicTagSearch';
@@ -97,42 +98,62 @@ export function TopicSelectionPanel({
     tagRulesCurrent && tagResult?.requiredGroup ? requiredTagGroupMessage(tagResult.requiredGroup) : '';
   const showRequiredGroup = requiredGroupHint && ![hint, error].includes(requiredGroupHint);
   const searchLabel = mode === 'categories' ? '搜索版块' : '搜索标签';
-  const CheckedIcon = mode === 'categories' ? CheckCircle2 : CheckSquare2;
-  const EmptyIcon = mode === 'categories' ? Circle : Square;
-  function optionProps(selected: boolean, disabled: boolean) {
-    const Icon = selected ? CheckedIcon : EmptyIcon;
-    return {
-      descriptionStyle: styles.muted,
-      titleNumberOfLines: 2,
-      titleStyle: [styles.text, selected && styles.selectedText, disabled && styles.disabledText],
-      accessibilityState: { checked: selected, disabled },
-      disabled,
-      style: [styles.row, selected && styles.selected],
-      containerStyle: styles.rowContainer,
-      right: () => (
-        <View style={styles.check}>
-          <Icon size={22} color={selected ? theme.primary : theme.muted} />
+  function option(
+    title: string,
+    description: string | undefined,
+    selected: boolean,
+    disabled: boolean,
+    onPress: () => void
+  ) {
+    const category = mode === 'categories';
+    const Icon = category ? (selected ? CheckCircle2 : Circle) : selected ? CheckSquare2 : Square;
+    return (
+      <Pressable
+        accessibilityRole={category ? 'radio' : 'checkbox'}
+        accessibilityLabel={`${category ? '选择版块' : '标签'} ${title}`}
+        accessibilityState={{ checked: selected, disabled }}
+        disabled={disabled}
+        style={[styles.row, selected && styles.selected]}
+        onPress={onPress}
+      >
+        <View style={styles.optionCopy}>
+          <Text
+            numberOfLines={2}
+            style={[styles.text, selected && styles.selectedText, disabled && styles.disabledText]}
+          >
+            {title}
+          </Text>
+          {description ? (
+            <Text numberOfLines={2} style={styles.muted}>
+              {description}
+            </Text>
+          ) : null}
         </View>
-      )
-    };
+        <Icon size={22} accessible={false} color={selected ? theme.primary : theme.muted} />
+      </Pressable>
+    );
   }
   return (
     <View style={[styles.root, { height: height * 0.62 }]}>
-      <Searchbar
+      <SearchField
+        testID="topic-selection-search"
         accessibilityLabel={searchLabel}
         placeholder={searchLabel}
-        searchAccessibilityLabel="搜索"
-        clearAccessibilityLabel="清空搜索"
-        icon={({ size, color }) => <Search size={size} color={color} />}
-        clearIcon={({ size, color }) => <X size={size} color={color} />}
+        focusLabel="搜索"
         value={query}
         onChangeText={onQueryChange}
         editable={!c.busy}
-        loading={loading}
-        elevation={0}
         style={styles.search}
         inputStyle={styles.input}
-      />
+      >
+        {loading ? (
+          <View style={styles.searchBusy}>
+            <BusyIndicator size={22} color={theme.primary} />
+          </View>
+        ) : query ? (
+          <IconButton iconOnly label="清空搜索" icon={X} disabled={c.busy} onPress={() => onQueryChange('')} />
+        ) : null}
+      </SearchField>
       {error ? (
         <Text accessibilityRole="alert" style={styles.error}>
           {error}
@@ -162,19 +183,10 @@ export function TopicSelectionPanel({
             ]
               .filter(Boolean)
               .join(' · ');
-            return (
-              <List.Item
-                {...optionProps(selected, disabled)}
-                title={item.name}
-                description={description || undefined}
-                accessibilityRole="radio"
-                accessibilityLabel={`选择版块 ${item.name}`}
-                onPress={() => {
-                  onChangeCategory(item.id);
-                  onClose();
-                }}
-              />
-            );
+            return option(item.name, description, selected, disabled, () => {
+              onChangeCategory(item.id);
+              onClose();
+            });
           }}
         />
       ) : (
@@ -192,23 +204,17 @@ export function TopicSelectionPanel({
               keyboardShouldPersistTaps="handled"
             >
               {tags.map((tag) => (
-                <Chip
+                <Pressable
                   key={tag.name}
+                  accessibilityRole="button"
                   accessibilityLabel={`移除标签 ${tag.name}`}
                   disabled={c.busy}
                   onPress={() => changeTag(tag)}
-                  onClose={() => changeTag(tag)}
-                  closeIconAccessibilityLabel={`移除已选标签 ${tag.name}`}
-                  closeIcon={({ size, color }) => (
-                    <View style={styles.chipClose}>
-                      <X size={size} color={color} />
-                    </View>
-                  )}
                   style={styles.chip}
-                  textStyle={[styles.text, styles.chipText]}
                 >
-                  {tag.name}
-                </Chip>
+                  <Text style={styles.text}>{tag.name}</Text>
+                  <X size={18} color={theme.ink} accessible={false} />
+                </Pressable>
               ))}
             </ScrollView>
           ) : null}
@@ -245,17 +251,8 @@ export function TopicSelectionPanel({
             renderItem={({ item }) => {
               const selected = tags.some((tag) => sameTopicTag(tag, item));
               const disabled = c.busy || (!selected && (item.disabled === true || tags.length >= maxTags));
-              return (
-                <List.Item
-                  {...optionProps(selected, disabled)}
-                  title={item.name}
-                  description={item.disabledReason}
-                  accessibilityRole="checkbox"
-                  accessibilityLabel={`标签 ${item.name}`}
-                  onPress={() => {
-                    if (!disabled) changeTag({ id: item.id, name: item.name });
-                  }}
-                />
+              return option(item.name, item.disabledReason, selected, disabled, () =>
+                changeTag({ id: item.id, name: item.name })
               );
             }}
             ListFooterComponent={

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorMessage } from '@/platform/network/errors';
 import { sameReadAccess, type ForumReadPlan } from '@/domain/forum/readPlan';
@@ -9,7 +9,7 @@ import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { AccountReconcileResult, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/forum/readRecovery';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useImmediateState } from '@/ui/hooks/useImmediateState';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 type LinuxDoLevelRequest = { plan: ForumReadPlan } & (
@@ -33,7 +33,6 @@ export function useLinuxDoLevel({
   subscribeNavigation,
   notify,
   linuxDoLevelPlan,
-  moreSectionActive,
   forumVerificationActive,
   showLinuxDoVerification,
   showConnectVerification,
@@ -44,7 +43,6 @@ export function useLinuxDoLevel({
   subscribeNavigation: (listener: () => void) => () => void;
   notify: (message: string) => void;
   linuxDoLevelPlan: ForumReadPlan;
-  moreSectionActive: boolean;
   forumVerificationActive: boolean;
   showConnectVerification: (recovery: ReadRecovery, onHandoffFailure: () => void) => boolean;
   reconcileAccount: () => Promise<AccountReconcileResult>;
@@ -52,14 +50,9 @@ export function useLinuxDoLevel({
   readGateway: Pick<ReadGateway, 'getLinuxDoLevelProfile' | 'getReadPlan'>;
 }) {
   const queryClient = useQueryClient();
-  const [linuxDoLevelRequest, updateRequest] = useState<LinuxDoLevelRequest | null>(null);
-  const linuxDoLevelRequestRef = useRef<LinuxDoLevelRequest | null>(null);
+  const [linuxDoLevelRequest, linuxDoLevelRequestRef, setLinuxDoLevelRequest] =
+    useImmediateState<LinuxDoLevelRequest | null>(null);
   const reconcile = useLatestCallback(reconcileAccount);
-  const setLinuxDoLevelRequest = useCallback((request: LinuxDoLevelRequest | null) => {
-    linuxDoLevelRequestRef.current = request;
-    updateRequest(request);
-  }, []);
-  const moreSectionActiveRef = useCommittedRef(moreSectionActive);
 
   const levelAllowed = linuxDoLevelPlan.state === 'ready';
   const pendingVerification =
@@ -80,7 +73,6 @@ export function useLinuxDoLevel({
     ...levelQueryOptions,
     enabled:
       levelAllowed &&
-      moreSectionActive &&
       linuxDoLevelRequest?.kind === 'command' &&
       sameReadAccess(linuxDoLevelRequest.plan, linuxDoLevelPlan),
     retryOnMount: false
@@ -91,29 +83,36 @@ export function useLinuxDoLevel({
     setLinuxDoLevelRequest(null);
     if (request?.kind === 'command') request.resolve(false);
     void queryClient.cancelQueries({ queryKey: forumQueryKeys.levelProfilePrefix('linuxdo') });
-  }, [setLinuxDoLevelRequest, queryClient]);
+  }, [linuxDoLevelRequestRef, setLinuxDoLevelRequest, queryClient]);
 
   useEffect(() => () => cancelLinuxDoLevelRequest(), [cancelLinuxDoLevelRequest]);
 
-  // More also owns screens such as Network Settings. Observe every departure,
-  // including a return to the same tab key before the next render.
+  // A command is live immediately. Leaving and returning before React renders it
+  // must end that visit too, including a trip to a nested More screen.
   useLayoutEffect(
     () =>
       subscribeNavigation(() => {
         if (linuxDoLevelRequestRef.current && !isAccountCenterFocused()) cancelLinuxDoLevelRequest();
       }),
-    [cancelLinuxDoLevelRequest, isAccountCenterFocused, subscribeNavigation]
+    [cancelLinuxDoLevelRequest, linuxDoLevelRequestRef, isAccountCenterFocused, subscribeNavigation]
   );
 
   useEffect(() => {
     const request = linuxDoLevelRequestRef.current;
     if (
       request &&
-      (!moreSectionActive || (!sameReadAccess(request.plan, linuxDoLevelPlan) && request !== pendingVerification))
+      (!isAccountCenterFocused() ||
+        (!sameReadAccess(request.plan, linuxDoLevelPlan) && request !== pendingVerification))
     ) {
       cancelLinuxDoLevelRequest();
     }
-  }, [cancelLinuxDoLevelRequest, linuxDoLevelPlan, moreSectionActive, pendingVerification]);
+  }, [
+    cancelLinuxDoLevelRequest,
+    linuxDoLevelPlan,
+    isAccountCenterFocused,
+    linuxDoLevelRequestRef,
+    pendingVerification
+  ]);
 
   useEffect(() => {
     if (levelAllowed || pendingVerification) return;
@@ -134,7 +133,7 @@ export function useLinuxDoLevel({
     ) {
       return;
     }
-    if (!moreSectionActiveRef.current || !sameReadAccess(command.plan, readGateway.getReadPlan('linuxdo', 'level'))) {
+    if (!isAccountCenterFocused() || !sameReadAccess(command.plan, readGateway.getReadPlan('linuxdo', 'level'))) {
       cancelLinuxDoLevelRequest();
       return;
     }
@@ -162,7 +161,6 @@ export function useLinuxDoLevel({
       const plan = readGateway.getReadPlan('linuxdo', 'level');
       return (
         ownsRecovery() &&
-        moreSectionActiveRef.current &&
         isAccountCenterFocused() &&
         (sameReadAccess(command.plan, plan) || (allowPending && waitingForIdentity(command.plan, plan)))
       );
@@ -236,6 +234,7 @@ export function useLinuxDoLevel({
     );
   }, [
     cancelLinuxDoLevelRequest,
+    linuxDoLevelRequestRef,
     setLinuxDoLevelRequest,
     forumVerificationActive,
     isAccountCenterFocused,
@@ -246,7 +245,6 @@ export function useLinuxDoLevel({
     linuxDoLevelQuery.status,
     linuxDoLevelQueryKey,
     linuxDoLevelRequest,
-    moreSectionActiveRef,
     notify,
     queryClient,
     readGateway,
@@ -258,7 +256,6 @@ export function useLinuxDoLevel({
     const current = () =>
       levelAllowed &&
       sameReadAccess(linuxDoLevelPlan, readGateway.getReadPlan('linuxdo', 'level')) &&
-      moreSectionActiveRef.current &&
       isAccountCenterFocused();
     const previous = linuxDoLevelRequestRef.current;
     if (!current() || (previous && previous.kind !== 'handoff-failed')) return false;
@@ -290,12 +287,12 @@ export function useLinuxDoLevel({
       });
     });
   }, [
+    linuxDoLevelRequestRef,
     setLinuxDoLevelRequest,
     isAccountCenterFocused,
     levelAllowed,
     linuxDoLevelPlan,
     linuxDoLevelQueryKey,
-    moreSectionActiveRef,
     queryClient,
     reconcile,
     readGateway

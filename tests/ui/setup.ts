@@ -12,6 +12,19 @@ jest.mock('react-native-safe-area-context', () => {
   const actual = jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
   return {
     ...actual,
+    // Native layout never emits the first safe-area measurement in Jest.
+    SafeAreaProvider: (props: import('react-native-safe-area-context').SafeAreaProviderProps) => {
+      const parent = React.useContext(actual.SafeAreaInsetsContext);
+      const initialMetrics =
+        props.initialMetrics ??
+        (parent
+          ? undefined
+          : {
+              frame: { x: 0, y: 0, width: 390, height: 844 },
+              insets: { top: 0, bottom: 0, left: 0, right: 0 }
+            });
+      return React.createElement(actual.SafeAreaProvider, { ...props, initialMetrics });
+    },
     useSafeAreaInsets: () => React.useContext(actual.SafeAreaInsetsContext) ?? { top: 0, bottom: 0, left: 0, right: 0 }
   };
 });

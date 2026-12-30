@@ -690,7 +690,7 @@ async function mountAccountComposer(source: TopicCreationSource, id: string, fet
       openUser: async () => {},
       readerDataLoaded: true,
       hasCommittedSourceSettings: true,
-      moreSectionActive: false,
+      isMoreSectionActive: () => false,
       webViewBlockMessage: ''
     });
     const runtime: TopicComposerRouteRuntimeValue = {

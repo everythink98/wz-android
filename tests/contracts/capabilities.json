@@ -155,6 +155,7 @@
         "src/sources/readGateway.ts",
         "src/sources/readingDelivery.ts",
         "src/sources/discourseReadingRuntime.ts",
+        "src/platform/query/discourseReading.ts",
         "src/features/topic/TopicRoute.tsx",
         "src/app/routes/useTopicRoutes.ts"
       ],
@@ -1027,6 +1028,7 @@
         "scripts/replay-selection.mjs",
         "scripts/test-plan.mjs",
         "scripts/run-visual-device.mjs",
+        "scripts/visual-frames.mjs",
         "src/app/useAppStartupRuntime.ts",
         "src/app/useInitialForegroundRuntime.ts",
         "scripts/android-artifact.mjs"

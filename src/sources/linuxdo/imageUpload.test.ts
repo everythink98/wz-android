@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { composerResponses, currentSession } from '../../../tests/helpers/linuxDoComposerFallback';
-import { appQueryClient } from '@/platform/query/serverState';
+import { createAppQueryClient } from '@/platform/query/serverState';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { htmlResponse, settingsResponse, withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';
 import { runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
@@ -12,7 +12,7 @@ import { loadLinuxDoTopicCreationContext } from './topicCreation';
 import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('expo-file-system', () => ({ File: class {} }));
-beforeEach(() => appQueryClient.clear());
+beforeEach(() => reader.queryClient.clear());
 afterEach(() => {
   setDiagnosticWriter(null);
   vi.useRealTimers();
@@ -22,7 +22,12 @@ const imageRules = { authorized_extensions: 'jpg|png', max_image_size_kb: 4096 }
 const siteRules = { ...imageRules, poll_maximum_options: 10 };
 const updatedRules = { ...imageRules, max_image_size_kb: 2048 };
 const alternateRules = { ...imageRules, max_image_size_kb: 8192, poll_maximum_options: 99 };
-const reader = { userAgent: 'fixture', expectedIdentityKey: 'linuxdo:reader', sessionEpoch: 0 };
+const reader = {
+  queryClient: createAppQueryClient(),
+  userAgent: 'fixture',
+  expectedIdentityKey: 'linuxdo:reader',
+  sessionEpoch: 0
+};
 const session = currentSession({ username: 'reader' });
 
 function readUploadRules(transport: Fetcher) {
@@ -108,6 +113,19 @@ it('applies verified /latest overrides and caches them only for the same account
       fetcher: siteRuleFetcher(imageRules)
     })
   ).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
+});
+
+it('keeps upload policy local to its reader even for the same account and epoch', async () => {
+  await expect(readUploadRules(siteRuleFetcher(imageRules))).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
+  const other = createAppQueryClient();
+  try {
+    await expect(
+      loadLinuxDoUploadRules({ ...reader, queryClient: other, fetcher: siteRuleFetcher(updatedRules) })
+    ).resolves.toMatchObject({ maxImageBytes: 2048 * 1024 });
+    await expect(readUploadRules(siteRuleFetcher(updatedRules))).resolves.toMatchObject({ maxImageBytes: 4096 * 1024 });
+  } finally {
+    other.clear();
+  }
 });
 
 it('reuses upload rules for five minutes, then observes a changed site limit', async () => {

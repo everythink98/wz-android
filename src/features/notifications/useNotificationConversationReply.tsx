@@ -31,7 +31,7 @@ import type { ForumWrites } from '@/forum/forumWrites';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
-import { discourseEmojiQuery } from '@/sources/emojiCatalog';
+import { discourseEmojiQuery } from '@/forum/emojiCatalog';
 import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
@@ -461,6 +461,7 @@ export function useNotificationConversationReply({
             return receipt
               .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
                 const result = await gateway.uploadReplyImage(item.source, {
+                  queryClient,
                   expectedIdentityKey: identityKey,
                   expectedSessionEpoch: replySessionEpoch,
                   ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
@@ -521,6 +522,7 @@ export function useNotificationConversationReply({
       reply,
       writes,
       pendingUploadedImage,
+      queryClient,
       replyTargetKey,
       ownsEditor,
       navigation,

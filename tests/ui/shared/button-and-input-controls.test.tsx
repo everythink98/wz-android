@@ -2,7 +2,6 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { useState } from 'react';
 import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
-import { TouchableRipple } from 'react-native-paper';
 import { act, fireEvent, render } from '../render';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AppSwitch, AppTextInput } from '@/ui/controls/InputControls';
@@ -47,21 +46,15 @@ describe('Shared action and form controls', () => {
 
   it('allows a named action without an Android ripple and blocks it when disabled', async () => {
     const onPress = jest.fn();
-    // Jest has no Android API level, so Paper otherwise takes its fallback path.
-    const ripple = jest.replaceProperty(TouchableRipple, 'supported', true);
-    try {
-      const view = await render(<AppButton label="重试" accessibilityLabel="重新加载内容" onPress={onPress} />);
-      const button = view.getByRole('button', { name: '重新加载内容' });
-      expect(button.props.nativeForegroundAndroid?.type).not.toBe('RippleAndroid');
-      expect(button.props.nativeBackgroundAndroid?.type).not.toBe('RippleAndroid');
-      await fireEvent.press(button);
-      expect(onPress).toHaveBeenCalledTimes(1);
-      await view.rerender(<AppButton label="重试" accessibilityLabel="重新加载内容" disabled onPress={onPress} />);
-      await fireEvent.press(view.getByRole('button', { name: '重新加载内容' }));
-      expect(onPress).toHaveBeenCalledTimes(1);
-    } finally {
-      ripple.restore();
-    }
+    const view = await render(<AppButton label="重试" accessibilityLabel="重新加载内容" onPress={onPress} />);
+    const button = view.getByRole('button', { name: '重新加载内容' });
+    expect(button.props.nativeForegroundAndroid?.type).not.toBe('RippleAndroid');
+    expect(button.props.nativeBackgroundAndroid?.type).not.toBe('RippleAndroid');
+    await fireEvent.press(button);
+    expect(onPress).toHaveBeenCalledTimes(1);
+    await view.rerender(<AppButton label="重试" accessibilityLabel="重新加载内容" disabled onPress={onPress} />);
+    await fireEvent.press(view.getByRole('button', { name: '重新加载内容' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
   });
 
   it('lets action labels wrap and exposes busy feedback on the same action', async () => {
@@ -97,8 +90,16 @@ describe('Shared action and form controls', () => {
     await fireEvent.changeText(view.getByLabelText('筛选作者'), 'reader');
     expect(view.getByDisplayValue('reader')).toBeTruthy();
     expect(changed).toHaveBeenLastCalledWith('reader');
-    await view.rerender(<AppTextInput accessibilityLabel="筛选作者" value="reader" editable={false} />);
+    await view.rerender(
+      <AppTextInput
+        style={{ backgroundColor: 'ivory' }}
+        accessibilityLabel="筛选作者"
+        value="reader"
+        editable={false}
+      />
+    );
     expect(view.getByLabelText('筛选作者').props.editable).toBe(false);
+    expect(view.getByText('筛选作者')).toHaveStyle({ backgroundColor: 'ivory' });
   });
 
   it('updates input metrics when Android changes font scale in the same runtime', async () => {

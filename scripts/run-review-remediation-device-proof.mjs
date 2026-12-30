@@ -63,8 +63,8 @@ const sdk = coldRecovery || values['resume-restore'] ? readAndroidSdkVersion(val
 const checkpointDevice = proofDeviceForSerial(values.serial, sdk);
 const { adb, avd, package: pkg } = checkpointDevice;
 const before = checkpointDevice.identity();
-const checkpointDirectory = path.join(root, '.codex-tmp', 'review-remediation-checkpoints', avd);
 if (values['resume-restore']) {
+  const checkpointDirectory = path.join(root, '.codex-tmp', 'review-remediation-checkpoints', avd);
   const checkpoint = await resumeProofCheckpoint({ directory: checkpointDirectory, device: checkpointDevice });
   mkdirSync(path.dirname(output), { recursive: true });
   writeFileSync(output, JSON.stringify({ checkpoint, ...checkpointDevice.identity() }, null, 2));
@@ -248,7 +248,6 @@ if (values.acceptance) {
     );
   try {
     const outcome = await withProofCheckpoint({
-      directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
       run: async () => {
@@ -359,7 +358,6 @@ if (values.acceptance) {
 } else {
   try {
     const outcome = await withProofCheckpoint({
-      directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
       run: async () => {

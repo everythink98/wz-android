@@ -1,11 +1,13 @@
 import { prepareBoundedUploadImage } from '@/platform/media/boundedUploadImage';
 import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
-import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import type { QueryClient } from '@tanstack/react-query';
+import { forumQueryKeys } from '@/platform/query/serverState';
 import { RequestCanceledError } from '@/platform/network/request';
 import { linuxDoUploadByteLimit, linuxDoUploadExtensions, loadLinuxDoComposerRules } from './pollCapabilities';
 
 export async function loadLinuxDoUploadRules(
   options: Parameters<typeof loadLinuxDoComposerRules>[0] & {
+    queryClient: QueryClient;
     expectedIdentityKey: string;
     sessionEpoch: number;
     assertCurrent?: () => void;
@@ -17,7 +19,7 @@ export async function loadLinuxDoUploadRules(
   }
   assertCurrent();
   const key = forumQueryKeys.linuxDoUploadRules(options.expectedIdentityKey, options.sessionEpoch);
-  const cached = appQueryClient.getQueryState<{ allowedExtensions: string[]; maxImageBytes: number }>(key);
+  const cached = options.queryClient.getQueryState<{ allowedExtensions: string[]; maxImageBytes: number }>(key);
   if (cached?.data && Date.now() - cached.dataUpdatedAt < 5 * 60_000) return cached.data;
   const { settings } = await loadLinuxDoComposerRules(options, true);
   assertCurrent();
@@ -25,7 +27,7 @@ export async function loadLinuxDoUploadRules(
   const maxImageBytes = linuxDoUploadByteLimit(settings.max_image_size_kb);
   if (!allowedExtensions.length || !maxImageBytes) throw new Error('linux.do 未返回完整的图片上传规则');
   const rules = { allowedExtensions, maxImageBytes };
-  appQueryClient.setQueryData(key, rules);
+  options.queryClient.setQueryData(key, rules);
   return rules;
 }
 

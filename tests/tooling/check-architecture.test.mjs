@@ -840,7 +840,7 @@ test('enforces single QueryClient, single NavigationContainer, cookie-clear owne
   assert.deepEqual(ruleFiles(issues, 'no-secret-env-in-src'), ['features/feed/badSecret.ts']);
 });
 
-test('enforces webview-host, glass, storage, paper-primitive, theme-hex and untyped-domain rules', () => {
+test('enforces webview-host, glass, storage, theme-hex and untyped-domain rules', () => {
   const issues = architectureIssues({
     'ui/navigation/NavigationGlass.tsx': "import { BlurView } from 'expo-blur'; export const Glass = BlurView;",
     'ui/theme/tokens.ts': "export const primary = '#1677FF';",
@@ -850,16 +850,15 @@ test('enforces webview-host, glass, storage, paper-primitive, theme-hex and unty
       "import * as SQLite from 'expo-sqlite';",
       "import * as SecureStore from 'expo-secure-store';",
       "import AsyncStorage from '@react-native-async-storage/async-storage';",
-      "import { Button, ActivityIndicator } from 'react-native-paper';",
       "export const color = '#1677ff';",
-      'export const items = [WebView, BlurView, SQLite, SecureStore, AsyncStorage, Button, ActivityIndicator];'
+      'export const items = [WebView, BlurView, SQLite, SecureStore, AsyncStorage];'
     ].join('\n'),
     'domain/forum/models.ts': 'export type BadModel = { extra: Record<string, unknown> };'
   });
   assert.deepEqual(ruleFiles(issues, 'glass-owner'), ['features/feed/badOwners.tsx']);
   assert.deepEqual(ruleFiles(issues, 'no-theme-hex-literals'), ['features/feed/badOwners.tsx']);
   assert.equal(ruleIssues(issues, 'storage-owner-boundary').length, 3);
-  assertViolations(issues, 'webview-host-owner', 'paper-primitive-owner', 'no-untyped-domain-models');
+  assertViolations(issues, 'webview-host-owner', 'no-untyped-domain-models');
 });
 
 test('allows unit test files in src/ to instantiate test QueryClient and mock external packages', () => {
@@ -868,10 +867,9 @@ test('allows unit test files in src/ to instantiate test QueryClient and mock ex
     'sources/read.ts': 'export const read = (fn) => fn();',
     'features/feed/sample.test.ts': [
       "import * as SecureStore from 'expo-secure-store';",
-      "import { Button } from 'react-native-paper';",
       "export const color = '#1677FF';",
       'export const client = new QueryClient();',
-      'export const deps = [SecureStore, Button];'
+      'export const deps = [SecureStore];'
     ].join('\n')
   });
 
@@ -905,7 +903,7 @@ test('computes direct and transitive reverse impact via API and --impact CLI', (
   assert.deepEqual(JSON.parse(cli.stdout), impact);
 });
 
-test('blocks subpath, default/require, alias, template-chunk, icon/portal, and index-signature bypasses', () => {
+test('blocks subpath, alias, template-chunk, icon/portal, and index-signature bypasses', () => {
   const issues = architectureIssues({
     'domain/forum/models.ts':
       "import { Bell } from 'lucide-react-native'; import { Portal } from '@gorhom/portal'; export type Loose = { [k: string]: unknown }; export const ui = [Bell, Portal];",
@@ -917,11 +915,8 @@ test('blocks subpath, default/require, alias, template-chunk, icon/portal, and i
       "import SQLite from 'expo-sqlite/next';",
       "import SecureStore from 'expo-secure-store/build/SecureStore';",
       "import Storage from '@react-native-async-storage/async-storage/lib/index';",
-      "import Paper from 'react-native-paper';",
-      "import PaperBtn from 'react-native-paper/lib/commonjs/components/Button';",
       "import { QueryClient as QC } from '@tanstack/react-query';",
-      "const dyn = require('react-native-paper');",
-      'export const items = [WebView, Blur, SQLite, SecureStore, Storage, Paper, PaperBtn, new QC(), dyn];'
+      'export const items = [WebView, Blur, SQLite, SecureStore, Storage, new QC()];'
     ].join('\n'),
     'features/feed/aliasSecret.ts': 'export const alias = process.env.WZ_ANDROID_KEY_ALIAS;',
     'features/feed/templateSecret.ts': 'const dir = "root"; export const leak = `${dir}/.env.release.local`;'
@@ -934,7 +929,6 @@ test('blocks subpath, default/require, alias, template-chunk, icon/portal, and i
   assert.equal(count('webview-host-owner'), 1);
   assert.equal(count('glass-owner'), 1);
   assert.equal(count('storage-owner-boundary'), 3);
-  assert.equal(count('paper-primitive-owner'), 3);
   assert.equal(count('single-query-client'), 1);
   assert.deepEqual(ruleFiles(issues, 'no-secret-env-in-src'), [
     'features/feed/aliasSecret.ts',

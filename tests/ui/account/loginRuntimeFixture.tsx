@@ -21,7 +21,7 @@ type LoginOptions = Partial<
     | 'notify'
     | 'openUser'
     | 'readerDataLoaded'
-    | 'moreSectionActive'
+    | 'isMoreSectionActive'
     | 'loginNavigation'
     | 'nodeSeekRecoveryThreshold'
   >
@@ -126,7 +126,7 @@ export async function renderUnifiedRuntime(
       notify,
       beforeRequest: props.beforeRequest ?? systemProxy.beforeRequest,
       readCurrentNetworkProxyStatus: props.readCurrentNetworkProxyStatus ?? readLiveProxy,
-      moreSectionActive: true,
+      isMoreSectionActive: () => true,
       webViewBlockMessage: props.webViewBlockMessage ?? ''
     });
     if (!legacy) return runtime.hosts.element;

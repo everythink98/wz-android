@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { createHash } from 'node:crypto';
 import React, { type ComponentProps } from 'react';
 import { AccessibilityInfo, PixelRatio, Platform, StyleSheet } from 'react-native';
-import { TouchableRipple } from 'react-native-paper';
 import { RenderHTMLConfigProvider, TRenderEngineProvider } from 'react-native-render-html';
 import type { Image } from 'expo-image';
 import { TopicShareSheet } from '@/features/topic/components/TopicShareSheet';
@@ -1091,8 +1090,6 @@ describe('Topic body image sharing', () => {
     jest.replaceProperty(Platform, 'OS', 'android');
     jest.spyOn(Platform, 'Version', 'get').mockReturnValue(35);
     const announce = jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockClear();
-    // Paper computes this platform capability once at module evaluation.
-    jest.replaceProperty(TouchableRipple, 'supported', true);
     const saving = Promise.withResolvers<void>();
     mockCreateAsset.mockReturnValueOnce(saving.promise);
     const view = await renderShareSheet();

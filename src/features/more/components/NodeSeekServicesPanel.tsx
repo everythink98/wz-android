@@ -1,8 +1,9 @@
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { useEffect, useRef, useState } from 'react';
-import { Text, type TextInputInstance, View } from 'react-native';
+import { Text, type TextInputInstance, type ViewInstance, View } from 'react-native';
 import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-native';
-import { Menu } from 'react-native-paper';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { PopupMenu, PopupMenuItem, menuPlacement, type MenuAnchor } from '@/ui/controls/PopupMenu';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { AppTextInput } from '@/ui/controls/InputControls';
 import { useImmediateState } from '@/ui/hooks/useImmediateState';
@@ -12,7 +13,6 @@ import type { ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { MoreScreenStyles } from '../styles';
 import { createSettingsStyles } from '../settingsStyles';
-import { useCloseOnBack } from '../useCloseOnBack';
 import { SettingsAction, SiteSettingRow } from './SettingsControls';
 import { createAttendanceStyles } from '../accountStyles';
 
@@ -45,7 +45,11 @@ export function NodeSeekServicesPanel({
   const [manual, currentManual, setManual] = useImmediateState<'unopened' | 'collapsed' | { value: string }>(
     'unopened'
   );
-  const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  const thresholdMenuOpen = active && !!anchor;
+  const threshold = useRef<ViewInstance>(null);
+  const insets = useSafeAreaInsets();
+  const visit = useScopedVisit(active ? 'threshold' : null);
   const keyInput = useRef<TextInputInstance>(null);
   const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
   const expanded = expansion === 'expanded';
@@ -63,10 +67,12 @@ export function NodeSeekServicesPanel({
   const authorizeLabel = apiKeyAuthorized ? '重新授权' : apiKeySaved ? '恢复授权' : '获取授权';
   const openThresholdMenu = () => {
     keyInput.current?.blur();
-    setThresholdMenuOpen(true);
+    threshold.current?.measureInWindow((x, y, width, height) => {
+      if (visit.isCurrent() && width > 0 && height > 0) setAnchor({ x, y, width, height });
+    });
   };
   const thresholdValue = (
-    <View style={settingStyles.trailing}>
+    <View ref={threshold} collapsable={false} style={settingStyles.trailing}>
       <Text style={[settingStyles.value, settingStyles.actionValue]}>{recoveryThreshold} 次</Text>
       <DisclosureChevron
         expanded={thresholdMenuOpen}
@@ -76,15 +82,12 @@ export function NodeSeekServicesPanel({
     </View>
   );
 
-  // Paper's dismiss listener does not consume Android Back.
-  useCloseOnBack(active && thresholdMenuOpen, setThresholdMenuOpen);
-
   useEffect(() => {
     if (!active) {
       keyInput.current?.blur();
       setExpansion('unopened');
       setManual('unopened');
-      setThresholdMenuOpen(false);
+      setAnchor(null);
     }
   }, [active, setManual]);
 
@@ -97,39 +100,33 @@ export function NodeSeekServicesPanel({
         expanded={thresholdMenuOpen}
         onPress={openThresholdMenu}
       >
-        {thresholdMenuOpen ? (
-          <Menu
-            visible
-            onDismiss={() => setThresholdMenuOpen(false)}
-            anchorPosition="bottom"
-            statusBarHeight={0}
-            overlayAccessibilityLabel="关闭次数选择"
-            contentStyle={settingStyles.menu}
-            anchor={thresholdValue}
-          >
-            {[1, 2, 3, 4, 5].map((value) => (
-              <Menu.Item
-                key={value}
-                title={`${value} 次`}
-                accessibilityLabel={`${value} 次`}
-                accessibilityState={{ selected: value === recoveryThreshold }}
-                trailingIcon={
-                  value === recoveryThreshold ? () => <Check color={settingStyles.accent.color} size={18} /> : undefined
-                }
-                style={value === recoveryThreshold ? settingStyles.menuSelected : undefined}
-                titleStyle={[settingStyles.title, value === recoveryThreshold && settingStyles.accent]}
-                onPress={() => {
-                  recordUserInteraction();
-                  setThresholdMenuOpen(false);
-                  onRecoveryThresholdChange(value);
-                }}
-              />
-            ))}
-          </Menu>
-        ) : (
-          thresholdValue
-        )}
+        {thresholdValue}
       </SiteSettingRow>
+      {thresholdMenuOpen ? (
+        <PopupMenu
+          testID="threshold-menu"
+          accessibilityLabel="关闭次数选择"
+          placementStyle={menuPlacement(anchor, insets, 152, 250, 0)}
+          visible
+          scrollable
+          onRequestClose={() => setAnchor(null)}
+        >
+          {[1, 2, 3, 4, 5].map((value) => (
+            <PopupMenuItem
+              key={value}
+              label={`${value} 次`}
+              icon={value === recoveryThreshold ? Check : undefined}
+              selected={value === recoveryThreshold}
+              last={value === 5}
+              onPress={() => {
+                recordUserInteraction();
+                setAnchor(null);
+                onRecoveryThresholdChange(value);
+              }}
+            />
+          ))}
+        </PopupMenu>
+      ) : null}
       <SiteSettingRow
         label="NodeImage 授权"
         icon={Image}

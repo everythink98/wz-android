@@ -191,6 +191,7 @@ function mockMoreScreen({
       </Pressable>
       {mockMoreThreshold ? (
         <NodeSeekServicesPanel
+          active={account.active}
           apiKeyAuthorized={false}
           apiKeyBusy={false}
           apiKeySaved={false}
@@ -565,10 +566,10 @@ describe('content-source management navigation', () => {
         await fireEvent.press(view.getByLabelText(control === 'appearance' ? '展开外观' : '读取通道自愈阈值'));
         await waitFor(() => expect(isExpanded()).toBe(true));
 
-        await act(async () => {
-          openLinkedTopic();
-          expect(systemBack()).toBe(true);
-        });
+        await act(async () => openLinkedTopic());
+        expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        if (control === 'threshold') expect(isExpanded()).toBe(false);
+        await act(async () => expect(systemBack()).toBe(true));
         expect(navigationRef.getCurrentRoute()?.name).toBe('more');
         if (control === 'appearance') {
           expect(isExpanded()).toBe(true);
@@ -578,7 +579,8 @@ describe('content-source management navigation', () => {
           await waitFor(() => expect(isExpanded()).toBe(true));
         }
 
-        await act(async () => expect(systemBack()).toBe(true));
+        if (control === 'threshold') await fireEvent(view.getByTestId('threshold-menu'), 'requestClose');
+        else await act(async () => expect(systemBack()).toBe(true));
         expect(navigationRef.getCurrentRoute()?.name).toBe('more');
         await waitFor(() => expect(isExpanded()).toBe(false));
       } finally {

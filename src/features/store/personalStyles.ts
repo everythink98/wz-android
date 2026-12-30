@@ -48,6 +48,7 @@ export function createPersonalStyles(theme: ReaderTheme, settings: ReaderStyleSe
     offer: { ...ui.numericText(theme.accent, 22, 30, '600'), maxWidth: '100%' },
     meta: wrappedRow(8, 'space-between'),
     heading: wrappedRow(6),
+    agreement: { ...actionTarget, ...row(8), paddingHorizontal: 8 },
     actions: wrappedRow(10, 'flex-end'),
     action: { ...actionTarget, maxWidth: '100%' },
     termsPressed: { backgroundColor: theme.mist },

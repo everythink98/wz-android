@@ -73,8 +73,7 @@ describe('production startup Metro transform', () => {
   const fixture = 'src/ui/imports.ts';
   const imports = `
     import { Home as Start, House, type LucideProps } from 'lucide-react-native';
-    import { ActivityIndicator as Busy, List, DarkTheme, LightTheme as Day } from 'react-native-paper';
-    export const values = [Start, House, Busy, List.Item, DarkTheme, Day];`;
+    export const values = [Start, House];`;
   const compile = async (source: string) =>
     (await productionTransform([fixture], () => Buffer.from(source))).get(fixture)!;
 
@@ -85,37 +84,30 @@ describe('production startup Metro transform', () => {
     return modules[name];
   };
 
-  it('keeps icon aliases, Paper components and themes when narrowing Android imports', async () => {
+  it('keeps icon aliases when narrowing Android imports', async () => {
     const stubs: Record<string, ModuleExports> = {
-      'lucide-react-native/icons/house': { __esModule: true, default: 'house' },
-      'react-native-paper/lib/module/components/ActivityIndicator': { __esModule: true, default: 'busy' },
-      'react-native-paper/lib/module/components/List/List': { __esModule: true, Item: 'item' },
-      'react-native-paper/lib/module/theme/schemes/DarkTheme': { DarkTheme: 'dark' },
-      'react-native-paper/lib/module/theme/schemes/LightTheme': { LightTheme: 'light' }
+      'lucide-react-native/icons/house': { __esModule: true, default: 'house' }
     };
     const result = evaluate(await compile(imports), load(stubs));
-    expect(result.values).toEqual(['house', 'house', 'busy', 'item', 'dark', 'light']);
+    expect(result.values).toEqual(['house', 'house']);
 
-    const roots = ['lucide-react-native', 'react-native-paper'];
     for (const source of [
-      "import * as Icons from 'lucide-react-native'; import 'react-native-paper'; export { Icons };",
-      "import * as Paper from 'react-native-paper'; import 'lucide-react-native'; export { Paper };"
+      "import * as Icons from 'lucide-react-native'; export { Icons };",
+      "import 'lucide-react-native';"
     ]) {
       const { dependencies } = await compile(source);
-      expect(dependencies.map(({ name }) => name)).toEqual(expect.arrayContaining(roots));
+      expect(dependencies.map(({ name }) => name)).toContain('lucide-react-native');
     }
   });
 
   it('retains every binding when Android imports include an unmapped package export', async () => {
     const source = `
       import { Home as Start, Icon } from 'lucide-react-native';
-      import { List, isDynamicColorSupported } from 'react-native-paper';
-      export const values = [Start, Icon, List.Item, isDynamicColorSupported];`;
+      export const values = [Start, Icon];`;
     const roots = {
-      'lucide-react-native': { Home: 1, Icon: 2 },
-      'react-native-paper': { List: { Item: 3 }, isDynamicColorSupported: 4 }
+      'lucide-react-native': { Home: 1, Icon: 2 }
     };
-    expect(evaluate(await compile(source), load(roots)).values).toEqual([1, 2, 3, 4]);
+    expect(evaluate(await compile(source), load(roots)).values).toEqual([1, 2]);
   });
 
   it('keeps root package mocks in the Android Jest transform', () => {
@@ -126,12 +118,11 @@ describe('production startup Metro transform', () => {
     const run = { config: { cwd: root, rootDir: root }, configString: '{}', instrument: false };
     const { code } = nativeRequire(babel).createTransformer(options).process(imports, path.join(root, fixture), run);
     const mocks: Record<string, ModuleExports> = {
-      'lucide-react-native': { Home: 1, House: 2 },
-      'react-native-paper': { ActivityIndicator: 3, List: { Item: 4 }, DarkTheme: 5, LightTheme: 6 }
+      'lucide-react-native': { Home: 1, House: 2 }
     };
     const exports: ModuleExports = {};
     runInNewContext(code, { exports, require: load(mocks) });
-    expect(exports.values).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(exports.values).toEqual([1, 2]);
   });
 
   it('registers the background task immediately and runs worker dependencies only when invoked', async () => {

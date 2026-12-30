@@ -1,6 +1,5 @@
 import { Bell, ChevronRight, CircleUserRound, Heart, ReceiptText, Ticket } from 'lucide-react-native';
-import { ScrollView, Text, View } from 'react-native';
-import { TouchableRipple } from 'react-native-paper';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useStore } from './StoreContext';
@@ -62,12 +61,7 @@ export function PersonalScreen() {
         )}
       </View>
       {sections.map(({ kind, label, icon: Icon }) => (
-        <TouchableRipple
-          key={kind}
-          accessibilityRole="button"
-          accessibilityLabel={label}
-          onPress={() => open({ kind })}
-        >
+        <Pressable key={kind} accessibilityRole="button" accessibilityLabel={label} onPress={() => open({ kind })}>
           <View style={styles.menuRow}>
             <Icon size={21} color={theme.accent} strokeWidth={1.8} accessible={false} />
             <View style={styles.menuContent}>
@@ -75,7 +69,7 @@ export function PersonalScreen() {
               <ChevronRight size={18} color={theme.muted} accessible={false} />
             </View>
           </View>
-        </TouchableRipple>
+        </Pressable>
       ))}
     </ScrollView>
   );

@@ -6,7 +6,7 @@ import { createTestSiteSessionViewModel, testAccountUser } from '../../helpers/a
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import { pressLabels, act, fireEvent, render, waitFor } from '../render';
 import React, { type ComponentProps } from 'react';
-import { AppState, BackHandler, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
+import { AppState, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
@@ -39,11 +39,6 @@ afterEach(() => {
   AppState.currentState = initialAppState;
   jest.restoreAllMocks();
 });
-
-jest.mock('react-native-safe-area-context', () => ({
-  ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
-  useSafeAreaInsets: () => ({ bottom: 24, left: 0, right: 0, top: 52 })
-}));
 
 jest.mock('react-native-gesture-handler', () => {
   const ReactModule = require('react') as typeof React;
@@ -638,17 +633,6 @@ describe('Account site panels', () => {
 
   it('validates and routes the NodeImage key without opening a real login page', async () => {
     jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 240));
-    const backHandlers = new Set<Parameters<typeof BackHandler.addEventListener>[1]>();
-    jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, handler) => {
-      backHandlers.add(handler);
-      return {
-        remove: () => {
-          backHandlers.delete(handler);
-        }
-      };
-    });
-    const onScreenBack = jest.fn(() => true);
-    BackHandler.addEventListener('hardwareBackPress', onScreenBack);
     const onAuthorizeNodeImageApiKey = jest.fn();
     const onSaveNodeImageApiKey = jest.fn<(value: string) => Promise<boolean>>().mockResolvedValue(false);
     const onRecoveryThresholdChange = jest.fn();
@@ -674,7 +658,7 @@ describe('Account site panels', () => {
     expect(view.queryByLabelText('3 次')).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '读取通道自愈阈值' }));
     await waitFor(() => expect(view.getByLabelText('3 次')).toBeTruthy());
-    expect(StyleSheet.flatten(view.getByTestId('menu-view').props.style).top).toBe(440);
+    expect(StyleSheet.flatten(view.getByTestId('threshold-menu').props.style).top).toBe(440);
     await fireEvent.press(view.getByLabelText('3 次'));
     expect(onRecoveryThresholdChange).toHaveBeenCalledWith(3);
     await waitFor(() => expect(view.queryByLabelText('3 次')).toBeNull());
@@ -684,12 +668,7 @@ describe('Account site panels', () => {
     expect(onRecoveryThresholdChange).toHaveBeenCalledTimes(1);
     await fireEvent.press(view.getByRole('button', { name: '读取通道自愈阈值' }));
     await waitFor(() => expect(view.getByLabelText('5 次')).toBeTruthy());
-    await act(() => {
-      for (const handler of [...backHandlers].reverse()) {
-        if (handler({ type: 'hardwareBackPress', timeStamp: 0 })) break;
-      }
-    });
-    expect(onScreenBack).not.toHaveBeenCalled();
+    await fireEvent(view.getByTestId('threshold-menu'), 'requestClose');
     expect(view.queryByLabelText('5 次')).toBeNull();
     expect(onRecoveryThresholdChange).toHaveBeenCalledTimes(1);
 

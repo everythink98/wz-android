@@ -93,6 +93,24 @@ describe('emoji catalog retry resources', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('backs off after temporary failures and stops at 30 seconds until the catalog succeeds', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const read = vi.fn<() => Promise<DiscourseEmojiUrlMap>>().mockRejectedValue(new Error('offline'));
+    const result = retryEmojiCatalog(read, controller.signal);
+    for (const delay of [1, 2, 4, 8, 16, 30, 30]) {
+      const calls = read.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay * 1000 - 1);
+      expect(read).toHaveBeenCalledTimes(calls);
+      if (calls === 7) read.mockResolvedValue({});
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(calls + 1);
+    }
+    await expect(result).resolves.toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
   it('releases its abort listener after success', async () => {
     const controller = new AbortController();
     const urls = { heart: 'https://linux.do/heart.png' };

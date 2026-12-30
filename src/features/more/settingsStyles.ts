@@ -1,5 +1,5 @@
 import { StyleSheet } from 'react-native';
-import { actionTarget, flexBody, outlinedSurface, row, topDivider } from '@/ui/theme/layout';
+import { actionTarget, flexBody, row, topDivider } from '@/ui/theme/layout';
 import { type ReaderStyleSettings, type ReaderTheme, createUiTypography, readerRadii } from '@/ui/theme/tokens';
 
 export function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
@@ -39,8 +39,6 @@ export function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSe
     actionLabel: { ...ui.weightedText('500', theme.ink, 13, 19), flexShrink: 1, textAlign: 'center' },
     formActions: { ...topDivider(theme), paddingTop: 8 },
     section: { paddingLeft: 32, paddingBottom: 4 },
-    manualEntry: { gap: 6, paddingTop: 4, paddingBottom: 4 },
-    menuSelected: { backgroundColor: theme.primarySoft, borderRadius: readerRadii.content, overflow: 'hidden' },
-    menu: { padding: 4, ...outlinedSurface(theme, 'control') }
+    manualEntry: { gap: 6, paddingTop: 4, paddingBottom: 4 }
   });
 }

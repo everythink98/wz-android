@@ -59,6 +59,15 @@ private val mediaMetadataHeaders = listOf(
   FORUM_MEDIA_IDENTITY_HEADER, FORUM_MEDIA_REFERRER_POLICY_HEADER, FORUM_MEDIA_KIND_HEADER, FORUM_MEDIA_GENERATION_HEADER
 )
 
+// Android blocks cleartext. Upgrade ordinary image hosts once, leaving local
+// endpoints, IP literals, explicit credentials and custom ports untouched.
+private fun HttpUrl.imageTransportUrl(): HttpUrl {
+  if (isHttps || port != 80 || encodedUsername.isNotEmpty() || encodedPassword.isNotEmpty()) return this
+  val domain = host.removeSuffix(".")
+  if (isLocalDevHost(domain) || domain.substringAfterLast('.', "").firstOrNull()?.isLetter() != true) return this
+  return newBuilder().scheme("https").port(443).build()
+}
+
 internal class ForumMediaRequestInterceptor(
   private val sourceForUrl: (HttpUrl) -> String? = ::managedCookieSource,
   private val defaultUserAgent: () -> String = { NetworkProxyRuntime.readDefaultMediaUserAgent() },
@@ -78,6 +87,8 @@ internal class ForumMediaRequestInterceptor(
     ) throw java.io.InterruptedIOException("Forum media is paused during account verification")
     val policy = MediaRequestCookiePolicy(source.takeIf { it == firstTargetSource })
     val referrer = request.header("Referer")?.let { ForumMediaReferrer(it, request.header(FORUM_MEDIA_REFERRER_POLICY_HEADER)) }
+    // Determine cookie access from the declared URL before upgrading the transport.
+    if (kind == null && request.method == "GET") builder.url(request.url.imageTransportUrl())
     val sanitized = builder
       .removeHeader(FORUM_MEDIA_SOURCE_HEADER)
       .removeHeader("Referer")

@@ -227,6 +227,11 @@ function RecoveryProof({
           return originalLegacyRead.call(AsyncStorage, key);
         };
       } else {
+        // Ordinary recovery must not inherit arbitrary accounts or data volume from the last storage proof.
+        const local = createEmptyReaderData();
+        local.history['v2ex:917'] = { ...backup.favorites['v2ex:917'], visitCount: 1 };
+        await stageProofReader(local, token, false);
+        if (!active) return;
         await loadReaderState();
         if (!active) return;
         const baseline = await snapshot();

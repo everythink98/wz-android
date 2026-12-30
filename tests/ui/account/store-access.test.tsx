@@ -135,7 +135,7 @@ async function mount(
       appActive: active,
       ...(beforeRequest && { beforeRequest }),
       ...(readCurrentNetworkProxyStatus && { readCurrentNetworkProxyStatus }),
-      moreSectionActive: true,
+      isMoreSectionActive: () => true,
       isAccountCenterFocused: () => false,
       visibleContentSources: enabled ? ['linuxdo'] : [],
       fetcher,

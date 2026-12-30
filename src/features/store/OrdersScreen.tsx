@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { Text, View } from 'react-native';
-import { TouchableRipple } from 'react-native-paper';
+import { Pressable, Text, View } from 'react-native';
 import { ChevronRight, ReceiptText } from 'lucide-react-native';
 import { formatDateTime } from '@/domain/forum/presentation';
 import { storeOrderStatus, type StoreOrder } from '@/domain/store/commerce';
@@ -50,7 +49,7 @@ export function OrdersScreen() {
   }
   const renderItem = useCallback(
     ({ item }: { item: StoreOrder }) => (
-      <TouchableRipple
+      <Pressable
         accessibilityRole="button"
         accessibilityLabel={orderLabel(item)}
         onPress={() => open({ kind: 'order', orderNo: item.orderNo })}
@@ -74,7 +73,7 @@ export function OrdersScreen() {
             </View>
           </View>
         </View>
-      </TouchableRipple>
+      </Pressable>
     ),
     [open, styles, theme.muted]
   );
@@ -104,7 +103,7 @@ export function OrdersScreen() {
               <RecoverableEmptyState message="未能读取待核对订单" actionLabel="重试" onAction={refreshPending} />
             ) : null}
             {pending.data?.map((intent) => (
-              <TouchableRipple
+              <Pressable
                 key={intent.productId}
                 accessibilityRole="button"
                 accessibilityLabel={`核对商品 ${intent.productId} 的订单，${intent.quantity} 件，${formatStorePrice(intent.expectedAmount)} LDC`}
@@ -123,7 +122,7 @@ export function OrdersScreen() {
                     {intent.quantity} 件 · {formatStorePrice(intent.expectedAmount)} LDC
                   </Text>
                 </View>
-              </TouchableRipple>
+              </Pressable>
             ))}
           </View>
         }

@@ -60,6 +60,7 @@ export function createButtonControlsStyles(theme: ReaderTheme, settings: ReaderS
   const accent = theme.accent;
   return StyleSheet.create({
     floating: {
+      ...centered,
       width: 52,
       height: 52,
       margin: 0,
@@ -74,6 +75,7 @@ export function createButtonControlsStyles(theme: ReaderTheme, settings: ReaderS
       shadowRadius: 8
     },
     button: {
+      ...clipped,
       minWidth: 36,
       flexShrink: 1,
       borderRadius: readerRadii.control,
@@ -85,7 +87,7 @@ export function createButtonControlsStyles(theme: ReaderTheme, settings: ReaderS
     largeContent: { minHeight: 42, paddingHorizontal: 18 },
     compactContent: { minHeight: 32, paddingHorizontal: 13 },
     trailingIconContent: { flexDirection: 'row-reverse' },
-    iconOnly: { width: 48, height: 48, margin: 0, borderRadius: 0, backgroundColor: 'transparent' },
+    iconOnly: centeredSquare(48),
     tiny: { alignSelf: 'flex-start', backgroundColor: theme.mist, borderColor: 'transparent' },
     ghost: { backgroundColor: 'transparent', borderColor: 'transparent' },
     danger: { backgroundColor: alphaColor(theme.danger, theme.dark ? 0.16 : 0.09), borderColor: 'transparent' },
@@ -131,7 +133,7 @@ export function createSelectionControlsStyles(theme: ReaderTheme, settings: Read
       paddingHorizontal: 12,
       paddingVertical: 4
     },
-    touchTarget: centeredTarget,
+    touchTarget: { ...centeredTarget, ...clipped },
     subtabTarget: { paddingHorizontal: 10 },
     subtabScroll: { marginHorizontal: -10 },
     tabScroll: bottomDivider(theme),
@@ -243,8 +245,8 @@ export function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyle
     menuChevron: { ...centeredSquare(24), opacity: 0.6 },
     trailing: { ...row(6), maxWidth: '52%' },
     trailingValue: { flexShrink: 1, textAlign: 'right' },
-    row: { marginVertical: 0, alignItems: 'center', gap: 10 },
-    content: { paddingLeft: 0, paddingVertical: 0, minWidth: 0 },
+    row: { width: '100%', ...row(10) },
+    content: { flexGrow: 1, flexShrink: 1, minWidth: 0 },
     body: { gap: 10, paddingTop: 8 },
     meta: ui.text(theme.muted, 12, 17),
     panelTitle: ui.weightedText('600', theme.ink, 15, 20),
@@ -291,14 +293,12 @@ export function createPopupMenuStyles(theme: ReaderTheme, settings: ReaderStyleS
       borderWidth: StyleSheet.hairlineWidth,
       elevation: 4
     },
-    item: { ...actionTarget, ...bottomDivider(theme), paddingLeft: 12, paddingRight: 12, paddingVertical: 8 },
+    item: { ...actionTarget, ...row(9), ...bottomDivider(theme), paddingHorizontal: 12, paddingVertical: 8 },
     itemDisabled: { opacity: 0.5 },
     itemCompact: { minHeight: 44, paddingVertical: 6 },
-    row: { marginVertical: 0, alignItems: 'center', gap: 9 },
-    content: { paddingLeft: 0 },
     itemSelected: { backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.06) },
     itemLast: { borderBottomWidth: 0 },
-    text: ui.weightedText('500', theme.ink, 14, 20),
+    text: { flex: 1, ...ui.weightedText('500', theme.ink, 14, 20) },
     textCompact: { fontSize: ui.size(13), includeFontPadding: false, lineHeight: ui.size(18) },
     textSelected: { color: theme.primary }
   });
@@ -358,7 +358,6 @@ export function createInputControlsStyles(theme: ReaderTheme, settings: ReaderSt
     labelSlot: { position: 'absolute', top: 0, start: 12, end: 12, justifyContent: 'center', alignItems: 'flex-start' },
     label: {
       ...ui.text(theme.muted, 16),
-      backgroundColor: theme.surface,
       paddingHorizontal: 4,
       transformOrigin: I18nManager.isRTL ? 'right center' : 'left center'
     }

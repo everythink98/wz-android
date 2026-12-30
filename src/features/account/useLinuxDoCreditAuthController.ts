@@ -73,7 +73,8 @@ export function useLinuxDoCreditAuthController({
   prepareCookieBarrier,
   prepareSurfaceOpen,
   readRuntime,
-  screenActive,
+  isScreenActive,
+  subscribeNavigation,
   surfaceVisible
 }: {
   client: QueryClient;
@@ -87,7 +88,8 @@ export function useLinuxDoCreditAuthController({
   prepareCookieBarrier: () => Promise<void>;
   prepareSurfaceOpen: () => boolean | void;
   readRuntime: () => SessionRuntimeSnapshot;
-  screenActive: boolean;
+  isScreenActive: () => boolean;
+  subscribeNavigation: (listener: () => void) => () => void;
   surfaceVisible: boolean;
 }) {
   const [state, setState] = useState<CreditAuthorization>(idle);
@@ -101,7 +103,6 @@ export function useLinuxDoCreditAuthController({
     auth.current.state = next;
     setState(next);
   }, []);
-  const screenActiveRef = useCommittedRef(screenActive);
   const appActiveRef = useCommittedRef(appActive);
   useLayoutEffect(() => {
     if (forumLoginGeneration === undefined) return;
@@ -222,13 +223,13 @@ export function useLinuxDoCreditAuthController({
         if (originIsFocused?.() === false) return;
       }
       const runtime = readRuntime();
-      if (!screenActiveRef.current || !isConfirmedSession(runtime) || !isSameSessionScope(runtime, expected)) {
+      if (!isScreenActive() || !isConfirmedSession(runtime) || !isSameSessionScope(runtime, expected)) {
         notify('请先登录 linux.do，再连接 LDC。');
         return;
       }
       if (prepareSurfaceOpen() !== false) await start('manual', originIsFocused);
     },
-    [close, notify, prepareSurfaceOpen, readRuntime, screenActiveRef, start]
+    [close, notify, prepareSurfaceOpen, readRuntime, isScreenActive, start]
   );
   const connectSilently = useCallback((): Promise<void> => {
     const { state: current, attempted } = auth.current;
@@ -239,14 +240,14 @@ export function useLinuxDoCreditAuthController({
     const runtime = readRuntime();
     if (
       !appActiveRef.current ||
-      !screenActiveRef.current ||
+      !isScreenActive() ||
       !isConfirmedWritableSnapshot(runtime) ||
       !canStartSilent() ||
       (attempted && isSameSessionScope(attempted, runtime))
     )
       return Promise.resolve();
     return start('silent');
-  }, [appActiveRef, canStartSilent, readRuntime, screenActiveRef, start]);
+  }, [appActiveRef, canStartSilent, readRuntime, isScreenActive, start]);
 
   useLayoutEffect(
     () =>
@@ -255,11 +256,18 @@ export function useLinuxDoCreditAuthController({
       }),
     [close]
   );
+  const authorizing = !!opening(state);
+  useLayoutEffect(() => {
+    if (authorizing)
+      return subscribeNavigation(() => {
+        if (!isScreenActive()) void close('navigation-away');
+      });
+  }, [authorizing, close, isScreenActive, subscribeNavigation]);
   useLayoutEffect(() => {
     const runtime = readRuntime();
     const attempt = opening(auth.current.state);
     if (runtime.sourceEnabled !== true) void close('source-disabled');
-    else if (!screenActive) void close('navigation-away');
+    else if (!isScreenActive()) void close('navigation-away');
     else if (attempt && ((attempt.mode === 'silent' && !appActive) || !isSameSessionScope(runtime, attempt.ticket)))
       void close('cancel');
   });
@@ -298,7 +306,7 @@ export function useLinuxDoCreditAuthController({
         if (!attempt || document?.mode !== 'silent' || !ownsDocument()) return;
         const runtime = readRuntime();
         if (
-          !screenActiveRef.current ||
+          !isScreenActive() ||
           !appActiveRef.current ||
           runtime.sourceEnabled !== true ||
           !isSameSessionScope(runtime, attempt.ticket)
@@ -308,7 +316,7 @@ export function useLinuxDoCreditAuthController({
         if (outcome) void close(outcome === 'complete' ? 'success' : 'cancel');
       }
     };
-  }, [appActiveRef, close, prepareDocument, readRuntime, screenActiveRef, state, surfaceVisible]);
+  }, [appActiveRef, close, prepareDocument, readRuntime, isScreenActive, state, surfaceVisible]);
   const busy =
     state.phase !== 'idle' &&
     (state.attempt.mode === 'silent' || (state.phase === 'settling' && state.reason === 'success'));

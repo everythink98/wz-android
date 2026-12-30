@@ -1,3 +1,5 @@
+import { runProofCleanup } from './proof-cleanup.mjs';
+import { proofNotificationPermission } from './review-proof-notification-permission.mjs';
 import { proofActivity } from './isolated-proof-avd.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { readDeviceProofReceipt } from './device-proof-runtime.mjs';
@@ -285,11 +287,6 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
   );
   const device = proofDeviceForSerial(values.serial);
   const { adb, package: pkg } = device;
-  const permission = 'android.permission.POST_NOTIFICATIONS';
-  const grantedBefore = /android.permission.POST_NOTIFICATIONS: granted=(true|false)/u.exec(
-    adb('shell', 'dumpsys', 'package', pkg)
-  )?.[1];
-  if (!grantedBefore) throw new Error('Cannot establish notification permission baseline');
   const results = [];
   const timeline = [];
   const modes = values.mode ? [values.mode] : values.natural ? ['success'] : ['success', 'deadline'];
@@ -409,14 +406,14 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
   }
   try {
     const outcome = await withProofCheckpoint({
-      directory: path.resolve('.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
       run: async () => {
+        const permission = proofNotificationPermission(adb, pkg);
         let registered = false;
         const failures = [];
         try {
           const observationDeadline = Date.now() + limits.timeoutMs;
-          adb('shell', 'pm', 'grant', pkg, permission);
+          permission.grant();
           await initializeBackgroundProofEpoch({
             cleanup: () => open('cleanup', randomUUID().replaceAll('-', ''), 'cleaned'),
             snapshot: () => jobSnapshot('before-registration')
@@ -582,18 +579,12 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
           } catch (error) {
             failures.push(error);
           }
-          try {
-            device.stop();
-          } catch (error) {
-            failures.push(error);
-          }
-          try {
-            adb('shell', 'pm', grantedBefore === 'true' ? 'grant' : 'revoke', pkg, permission);
-          } catch (error) {
-            failures.push(error);
-          }
-          if (failures.length === 1) throw failures[0];
-          if (failures.length > 1) throw new AggregateError(failures, 'Background proof and cleanup failed');
+          runProofCleanup(
+            undefined,
+            'Background proof and cleanup failed',
+            [device.stop, permission.restore],
+            failures
+          );
         }
       }
     });

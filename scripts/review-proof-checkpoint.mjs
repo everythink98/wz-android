@@ -118,7 +118,7 @@ async function withCheckpointLease(directory, operation, leasePort = DEFAULT_LEA
   if (released.kind === 'failed') {
     const checkpoint =
       outcome.kind === 'passed'
-        ? outcome.value.checkpoint
+        ? outcome.value?.checkpoint
         : outcome.error instanceof Error
           ? outcome.error.checkpoint
           : undefined;
@@ -260,85 +260,94 @@ export async function resumeProofCheckpoint({ directory, device, leasePort = DEF
   return outcome.checkpoint;
 }
 
-export async function withProofCheckpoint({
-  directory,
-  device,
-  prepare = () => {},
-  run,
-  leasePort = DEFAULT_LEASE_PORT
-}) {
+// Storage may replace its own fixture. Other proofs must restore it before any writer can start.
+export function withProofStorage(
+  {
+    device,
+    directory = path.resolve(import.meta.dirname, '..', '.codex-tmp', 'review-remediation-checkpoints', device.avd),
+    leasePort
+  },
+  run
+) {
   return withCheckpointLease(
     directory,
-    async () => {
+    () => {
       if (existsSync(manifestPath(directory)) && readManifest(directory).phase !== 'restored') {
         throw new Error('Pending checkpoint blocks new acceptance; preserve it for inspection');
       }
-      const previousIdentity = device.identity();
-      assertIdentity(previousIdentity);
-      device.stop();
-      assertIdentity(device.identity(), previousIdentity);
-      const paths = PROOF_DATABASE_FILES;
-      const originals = readFiles(device, paths);
-      const baseline = hashes(originals);
-      const baselineModes = readModes(device, baseline);
-      const logicalHash = logicalSnapshot(directory, originals, paths);
-      const manifest = {
-        version: 5,
-        token: randomUUID(),
-        identity: previousIdentity,
-        phase: 'running',
-        baseline,
-        baselineModes,
-        logicalHash
-      };
-      for (const file of paths) {
-        if (originals[file] === null) continue;
-        const target = path.join(directory, 'baseline', file);
-        mkdirSync(path.dirname(target), { recursive: true });
-        writeFileSync(target, originals[file]);
-        if (hash(readFileSync(target)) !== manifest.baseline[file])
-          throw new Error('Checkpoint backup verification failed');
-      }
-      saveManifest(directory, manifest);
-      const business = await captureProofOutcome(async () => {
-        // An overlay install can start the app. Its writes belong to the proof, too.
-        const prepared = await prepare();
-        manifest.identity = { ...previousIdentity, apkSha256: prepared?.apkSha256 ?? previousIdentity.apkSha256 };
-        assertIdentity(device.identity(), manifest.identity);
-        saveManifest(directory, manifest);
-        device.stop();
-        assertIdentity(device.identity(), manifest.identity);
-        return run();
-      });
-      const restoration = await captureProofOutcome(() => {
-        assertIdentity(device.identity(), manifest.identity);
-        device.stop();
-        assertIdentity(device.identity(), manifest.identity);
-        manifest.restoreFrom = hashes(readFiles(device, paths));
-        manifest.restoreFromModes = readModes(device, manifest.restoreFrom);
-        manifest.phase = 'restoring';
-        saveManifest(directory, manifest);
-        return restore(directory, device, manifest);
-      });
-      if (business.kind === 'failed' || restoration.kind === 'failed') {
-        const error =
-          business.kind === 'failed' && restoration.kind === 'failed'
-            ? new AggregateError(
-                [business.error, restoration.error],
-                'Device proof and checkpoint restoration both failed'
-              )
-            : business.kind === 'failed'
-              ? business.error
-              : restoration.error;
-        throw checkpointFailure(error, restoration.kind === 'passed' ? restoration.value : { phase: manifest.phase });
-      }
-      return { result: business.value, checkpoint: restoration.value };
+      return run(directory);
     },
     leasePort
   );
 }
 
-// ADB transport is shared by storage acceptance and the deterministic Gallery runner.
+export function withProofCheckpoint({ prepare = () => {}, run, ...storage }) {
+  const { device } = storage;
+  return withProofStorage(storage, async (directory) => {
+    const previousIdentity = device.identity();
+    assertIdentity(previousIdentity);
+    device.stop();
+    assertIdentity(device.identity(), previousIdentity);
+    const paths = PROOF_DATABASE_FILES;
+    const originals = readFiles(device, paths);
+    const baseline = hashes(originals);
+    const baselineModes = readModes(device, baseline);
+    const logicalHash = logicalSnapshot(directory, originals, paths);
+    const manifest = {
+      version: 5,
+      token: randomUUID(),
+      identity: previousIdentity,
+      phase: 'running',
+      baseline,
+      baselineModes,
+      logicalHash
+    };
+    for (const file of paths) {
+      if (originals[file] === null) continue;
+      const target = path.join(directory, 'baseline', file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, originals[file]);
+      if (hash(readFileSync(target)) !== manifest.baseline[file])
+        throw new Error('Checkpoint backup verification failed');
+    }
+    saveManifest(directory, manifest);
+    const business = await captureProofOutcome(async () => {
+      // An overlay install can start the app. Its writes belong to the proof, too.
+      const prepared = await prepare();
+      manifest.identity = { ...previousIdentity, apkSha256: prepared?.apkSha256 ?? previousIdentity.apkSha256 };
+      assertIdentity(device.identity(), manifest.identity);
+      saveManifest(directory, manifest);
+      device.stop();
+      assertIdentity(device.identity(), manifest.identity);
+      return run();
+    });
+    const restoration = await captureProofOutcome(() => {
+      assertIdentity(device.identity(), manifest.identity);
+      device.stop();
+      assertIdentity(device.identity(), manifest.identity);
+      manifest.restoreFrom = hashes(readFiles(device, paths));
+      manifest.restoreFromModes = readModes(device, manifest.restoreFrom);
+      manifest.phase = 'restoring';
+      saveManifest(directory, manifest);
+      return restore(directory, device, manifest);
+    });
+    if (business.kind === 'failed' || restoration.kind === 'failed') {
+      const error =
+        business.kind === 'failed' && restoration.kind === 'failed'
+          ? new AggregateError(
+              [business.error, restoration.error],
+              'Device proof and checkpoint restoration both failed'
+            )
+          : business.kind === 'failed'
+            ? business.error
+            : restoration.error;
+      throw checkpointFailure(error, restoration.kind === 'passed' ? restoration.value : { phase: manifest.phase });
+    }
+    return { result: business.value, checkpoint: restoration.value };
+  });
+}
+
+// Only the shared storage, review and notification fixtures use this transport.
 export function proofDeviceForSerial(serial, api = 35) {
   const env = unsignedReleaseChildEnv(process.env, {});
   const adb = (...args) =>

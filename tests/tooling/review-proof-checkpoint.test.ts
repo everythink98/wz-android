@@ -1,15 +1,16 @@
 // @vitest-environment node
-import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createServer, Server } from 'node:net';
+import { Server } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import { expectCauses, thrownBy } from './proofErrors';
 import {
   proofDeviceForSerial,
   resumeProofCheckpoint,
+  withProofStorage,
   withProofCheckpoint
 } from '../../scripts/review-proof-checkpoint.mjs';
 import proofNamespace from '../../dev/reader-storage-proof/namespace.json';
@@ -21,23 +22,6 @@ vi.mock('node:child_process', async (importOriginal) => ({
 }));
 
 const directories: string[] = [];
-let testLeasePort = 0;
-
-beforeAll(async () => {
-  const probe = createServer();
-  await new Promise<void>((resolve, reject) => {
-    probe.once('error', reject);
-    probe.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
-      const address = probe.address();
-      if (!address || typeof address === 'string') {
-        reject(new Error('Failed to allocate ephemeral test lease port'));
-        return;
-      }
-      testLeasePort = address.port;
-      probe.close((error) => (error ? reject(error) : resolve()));
-    });
-  });
-});
 
 afterEach(() => {
   vi.mocked(execFileSync).mockReset();
@@ -155,7 +139,8 @@ function fixture() {
   };
   const directory = path.join(root, 'checkpoint');
   const manifest = path.join(directory, 'checkpoint.json');
-  const target = { directory, leasePort: testLeasePort, device };
+  // Bind at acquisition. A port released by an earlier probe can already belong to another test.
+  const target = { directory, leasePort: 0, device };
   return {
     ...target,
     remote,
@@ -541,6 +526,7 @@ describe('isolated device proof checkpoint', () => {
 
   it('rejects concurrent runners without disturbing the owner', async () => {
     const context = fixture();
+    const listen = vi.spyOn(Server.prototype, 'listen');
     const pending = Promise.withResolvers<void>();
     const run = vi.fn(async () => pending.promise);
     const first = context.run(run);
@@ -549,9 +535,12 @@ describe('isolated device proof checkpoint', () => {
       const second = vi.fn(async () => {
         throw new Error('must not run');
       });
-      await expect(context.run(second)).rejects.toThrow('locked');
+      const address = listen.mock.contexts.find((owner) => owner instanceof Server)?.address();
+      if (!address || typeof address === 'string') throw new Error('Missing active lease port');
+      await expect(withProofCheckpoint({ ...context, leasePort: address.port, run: second })).rejects.toThrow('locked');
       expect(second).not.toHaveBeenCalled();
     } finally {
+      listen.mockRestore();
       pending.resolve();
       await first;
     }
@@ -579,6 +568,9 @@ describe('isolated device proof checkpoint', () => {
         ]
       });
       await expect(context.run()).rejects.toThrow('Pending checkpoint');
+      const seed = vi.fn();
+      await expect(withProofStorage(context, seed)).rejects.toThrow('Pending checkpoint');
+      expect(seed).not.toHaveBeenCalled();
       context.device.write = write;
       if (conflict !== 'none') {
         if (conflict === 'bytes') context.write(storage, 'later manual data');
@@ -736,22 +728,26 @@ describe('isolated device proof checkpoint', () => {
       [
         '--input-type=module',
         '-e',
-        `import { createServer } from 'node:net'; const server = createServer(); server.listen({host:'127.0.0.1', port:${context.leasePort}, exclusive:true}, () => process.send('ready'));`
+        `import { createServer } from 'node:net'; const server = createServer(); server.listen({host:'127.0.0.1', port:0, exclusive:true}, () => process.send(server.address().port));`
       ],
       { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }
     );
     const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    let leasePort: number;
+    const run = () => withProofCheckpoint({ ...context, leasePort, run: async () => undefined });
     try {
-      await new Promise<void>((resolve, reject) => {
-        child.once('message', () => resolve());
+      leasePort = await new Promise<number>((resolve, reject) => {
+        child.once('message', (port) =>
+          typeof port === 'number' && port > 0 ? resolve(port) : reject(new Error('Invalid lease port'))
+        );
         child.once('error', reject);
         child.once('exit', (code) => reject(new Error(`Lease child exited before readiness: ${code}`)));
       });
-      await expect(context.run()).rejects.toThrow('locked');
+      await expect(run()).rejects.toThrow('locked');
     } finally {
       child.kill('SIGKILL');
       await closed;
     }
-    await context.run();
+    await run();
   });
 });

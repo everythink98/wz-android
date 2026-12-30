@@ -59,7 +59,7 @@ describe('account identity reconciliation pressure', () => {
           openUser: async () => undefined,
           readerDataLoaded: true,
           hasCommittedSourceSettings: true,
-          moreSectionActive: false,
+          isMoreSectionActive: () => false,
           webViewBlockMessage: ''
         }),
       { wrapper: QueryTestWrapper }

@@ -20,7 +20,7 @@ import {
   type SiteSessionViewModel
 } from '@/domain/session/siteSessionState';
 import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
-import { discourseEmojiQuery } from '@/sources/emojiCatalog';
+import { discourseEmojiQuery } from '@/forum/emojiCatalog';
 import type { ReadGateway } from '@/sources/readGateway';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';

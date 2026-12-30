@@ -16,7 +16,7 @@
 
 ## 先确定要做的事
 
-- [全项目架构清理与验收记录](architecture.md)汇总前 14 个阶段和本轮 12 项改动的用户行为、维护成本与回归范围。本轮完成本地选测及专项构建身份核对，设备、真站和发布证据仍须匹配具体构建。
+- [全项目架构清理与验收记录](architecture.md)记录前 14 个阶段、后续 12 项改动及最近六个阶段的决策与验收范围。最近一次选测包含引用加载、导航取消、控件替换、专项隔离和缓存归属。设备、真站和发布证据仍须匹配具体构建。
 - [领域契约](domain-contracts.md)记录当前行为。主题阅读由定位决策、列表确认和媒体生命周期各自负责。恢复读取必须检查原请求是否仍有效，写入结果不明时保留待核对状态。原生持久改动遵守 [AGENTS.md](../AGENTS.md) 的生成边界。
 - [未决清单](code-cleanup-map.md)是唯一的结案依据。先看所在分组和关闭条件。已有修复的条目先补证据，原症状重现后再定位。按日期命名的报告只描述当时的样本。
 - [千图往返复验](performance/refactoring-followup-2026-12-20.md#千图帖往返)后，用户接受主模拟器表现，允许偶发波动。保留四并发、原图质量和重试规则。首访快滑仍会等图，完整验收仍按 `REG-PERF-025` 判断。持续卡顿复现、资源持续增长、重复完整下载或需求改变时再开调查，先看[已证伪路线](performance/README.md)。
@@ -78,13 +78,13 @@ npm run test:offline-device -- check <apk> --serial <serial>
 
 在独立包首页打开「音轨切换」，用两段本机静音文件依次播放 A、B、A，再暂停。检查总时长分别为 30、45 秒、同一时刻只有一轨计时、切回 A 能续播，暂停后两轨计时都停止。
 
-额外指定 `--scenario frames` 复验同一独立包内的 14 帧能否稳定重复三轮。该结果不能批准视觉基线。发布清单单列现场、独立包和视觉基线结果。独立包不能替代日常版 Smoke 或真站回执。
+额外指定 `--scenario frames` 复验同一独立包内的 14 帧能否稳定重复三轮。`REPEATABLE_ONLY` 只说明画面稳定，不能用于批准基线。正式视觉验收复用同一采集流程，另行核对环境、安装身份、截图摘要与人工批准记录。发布清单单列现场、独立包和视觉基线结果。独立包不能替代日常版 Smoke 或真站回执。
 
 ### 专项构建的安装身份
 
 日常包继续用 `com.wz.reader`。由 [专项构建脚本](../scripts/device-proof-build.mjs) 生成的联网专项使用 `com.wz.reader.probe`，启动组件为 `com.wz.reader.probe/com.wz.reader.MainActivity`。原生测试宿主与测试包分别用 `com.wz.reader.probe.host` 和 `com.wz.reader.probe.host.test`。离线独立包仍用 `com.wz.reader.e2e`。包名决定数据和权限归属，启动类保留原命名空间。专项结束后无需重装日常包。
 
-先核对各脚本允许的模拟器和安装身份。仅在指定隔离模拟器上首次安装存储专项且已获准时，才可用以下命令准备普通样本。评审、视觉和通知专项若依赖该检查点，先核对同一设备上的专项包和数据库标记。日常包中的旧样本不能作为新检查点。
+先核对各脚本允许的模拟器和安装身份。仅在指定隔离模拟器上首次安装存储专项且已获准时，才可用以下命令准备普通样本。存储、评审与后台通知共用同一专项包和设备锁。评审自行准备阅读样本，评审和通知结束后恢复原有数据库。检查点尚未恢复时，先用评审脚本的 `--resume-restore` 恢复，禁止重新播种覆盖现场。日常包中的旧样本不能作为新检查点。视觉采集走离线独立包，无需准备存储样本。
 
 ```sh
 node scripts/run-reader-storage-device-proof.mjs --serial <serial> --output .codex-tmp/<new>.json --build --first-install --seed-only ordinary
@@ -97,5 +97,5 @@ node scripts/run-reader-storage-device-proof.mjs --serial <serial> --output .cod
 - `npm run build:android:test` 在已有 Android 工程构建独立的普通开发签名包，默认 x86_64，arm64 设备用 `-- --abi arm64-v8a`。构建完成后显式传入包路径。专项包有独立目录和入口。缺少构建记录时重新构建，不能从同版本号、当前 HEAD 或设备里已装的包反推来源。只有明确传 `--historical` 才允许已登记、相同应用版本的旧包作对照。早期正式包须有原交付清单，包名、版本、文件名和文件摘要均需匹配，缺失的源码与依赖指纹保留为未知。历史结果不能证明当前源码。
 - `npm run test:plan -- test:composer:device` 会列出实际场景和压力循环。可用 `--cases` 筛选。`npm run test:plan -- check-feed-gestures` 展开首页连续手势。计划只读本地输入，无法确认设备在线、登录、权限或人工验证。没有历史耗时样本时耗时未知。`BLOCKED_BY_ENV`、`NO_TESTS`、被跳过的检查都不能当成通过。
 - 最近一次离线报告保存在忽略目录 `.codex-tmp/verification/offline.json`。计划按本地源码、测试、其他工作区文件、执行环境与检查集合比对上次结果，只作提示。依赖安装状态、设备登录态和外部条件仍须另行确认。回放按所选文件、构建和设备记录，单条成功不代表整批通过。回放和编辑器会区分失败与未执行的场景。普通断言失败后继续独立场景，设备离线或会话冲突时停止依赖该环境的后续场景。
-- 视觉能力声明、离线渲染、设备采集、人工批准和正式比对各有独立证据。`npm run test:plan -- test:visual:device` 会校验本机批准记录及每帧摘要，缺失时无法正式比对。加 `--capture-baseline` 只预览三轮采集。默认设备矩阵含 6 个场景、14 帧，采集 42 次且稳定并恢复现场后为 `NEEDS_REVIEW`。须人工审查和明确授权才可批准，只有在匹配环境下与已批准基线比对成功才算正式通过。
+- `npm run test:plan -- test:visual:device` 只读校验本机批准记录及每帧摘要。加 `--capture-baseline` 预览三轮采集。正式比对用 `npm run test:visual:device -- --serial <serial> --apk <apk>`，指定主模拟器与离线包。首次安装须走已获授权的独立包安装流程。旧专项入口的基线不能沿用。采集候选时加 `--capture-baseline`，6 个场景共 14 帧，三轮 42 次截图稳定后才进入 `NEEDS_REVIEW`。人工审查并获明确授权后才能用 `--approve-baseline <候选目录>` 批准。匹配环境下通过已批准基线比对才算正式通过。
 - 登录验证后先看 `src/features/account/verificationRecovery.ts`。网站挑战返回原页，退出和账号核对只复核身份。原读取必须仍属于当前页面、账号和来源。NodeSeek 由登录页保留前台读取，linux.do 分别核对原查询和已授权的阅读记录，妖火和 Connect 等原生交接结束。已提交的业务写入不自动重放。

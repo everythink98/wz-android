@@ -9,9 +9,11 @@ import { runAgentDevice } from '../../scripts/agent-device-runtime.mjs';
 import {
   assertVisualEnvironment,
   compareVisualFrame,
+  captureVisualFrames,
+  visualReplayFiles,
   loadApprovedVisualBaseline,
   visualFrames
-} from '../../scripts/run-visual-device.mjs';
+} from '../../scripts/visual-frames.mjs';
 
 vi.mock('../../scripts/agent-device-runtime.mjs', () => ({
   runAgentDevice: vi.fn(),
@@ -43,7 +45,12 @@ function approvedFixture(directory: string, color = 255) {
     const hash = createHash('sha256').update(bytes).digest('hex');
     return { name: frame.name, captures: [hash, hash, hash] };
   });
-  const report = { stable: true, approvedAt: '2026-09-17', restoration: { phase: 'restored' }, frames };
+  const report = {
+    stable: true,
+    approvedAt: '2026-09-17',
+    inputs: { build: { entry: 'dev/e2e/index.tsx' }, installation: 'isolated' },
+    frames
+  };
   writeFileSync(path.join(directory, 'baseline.json'), JSON.stringify(report));
   return report;
 }
@@ -61,9 +68,13 @@ describe('device visual result contract', () => {
         mkdirSync(dir);
         return approvedFixture(dir, 210);
       });
-      const file = 'dev/visual-gallery/capture.ad';
-      const replay = createHash('sha256').update(readFileSync(file)).digest('hex');
-      const inputs = { replays: { [file]: fault === 'replay changed' ? '0'.repeat(64) : replay } };
+      const replays = Object.fromEntries(
+        visualReplayFiles.map((file) => [
+          file,
+          fault === 'replay changed' ? '0'.repeat(64) : createHash('sha256').update(readFileSync(file)).digest('hex')
+        ])
+      );
+      const inputs = { ...next.inputs, replays };
       writeFileSync(
         path.join(candidate, 'candidate.json'),
         JSON.stringify({ ...next, inputs, status: 'NEEDS_REVIEW' })
@@ -90,7 +101,7 @@ describe('device visual result contract', () => {
         };
       });
       try {
-        const { approveVisualBaseline } = await import('../../scripts/run-visual-device.mjs');
+        const { approveVisualBaseline } = await import('../../scripts/visual-frames.mjs');
         if (fault === 'success') {
           approveVisualBaseline(candidate, target);
           expect(loadApprovedVisualBaseline(target)).toMatchObject({ status: 'APPROVED', frames: next.frames });
@@ -127,6 +138,29 @@ describe('device visual result contract', () => {
     expect(visualFrames).toHaveLength(expected.length);
     expect(visualFrames).toEqual(expect.arrayContaining(expected));
   });
+  it('requires 42 captures and 28 comparisons for a stable offline candidate', () => {
+    const directory = temporaryDirectory('wz-visual-offline-');
+    const screenshots: string[] = [];
+    const image = new PNG({ width: 20, height: 20 });
+    const step = (command: string, file: string) => {
+      if (command !== 'screenshot') return;
+      screenshots.push(file);
+      image.data.fill(file.endsWith('-1.4.png') ? 230 : 255);
+      writeFileSync(file, PNG.sync.write(image));
+    };
+    const compare = vi
+      .mocked(runAgentDevice)
+      .mockReturnValue(JSON.stringify({ success: true, data: { differentPixels: 0, totalPixels: 400 } }));
+    const frames = captureVisualFrames(
+      { press: vi.fn(), wait: vi.fn(), step },
+      { directory, rounds: 3, baseline: undefined }
+    );
+    expect(new Set(screenshots).size).toBe(42);
+    expect(compare).toHaveBeenCalledTimes(28);
+    expect(frames.map((record) => record.name)).toEqual(visualFrames.map((frame) => frame.name));
+    expect(frames.every((record) => record.captures.length === 3)).toBe(true);
+  });
+
   it('compares the current PNG with the approved PNG and sends differences to the requested output', () => {
     const files = images();
     vi.mocked(runAgentDevice).mockImplementation((args) => {
@@ -185,7 +219,7 @@ describe('device visual result contract', () => {
     expect(() => loadApprovedVisualBaseline(directory)).toThrow(/three captures/);
     writeFileSync(
       path.join(directory, 'baseline.json'),
-      JSON.stringify({ ...report, restoration: { phase: 'failed' } })
+      JSON.stringify({ ...report, inputs: { ...report.inputs, build: { entry: 'dev/visual-gallery/index.ts' } } })
     );
     expect(() => loadApprovedVisualBaseline(directory)).toThrow(/approved visual baseline/);
     writeFileSync(path.join(directory, 'baseline.json'), JSON.stringify({ ...report, approvedAt: null }));

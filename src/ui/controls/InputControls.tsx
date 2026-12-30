@@ -3,6 +3,7 @@ import { recordUserInteraction } from '@/platform/activity/userPresence';
 import { IconButton } from './ButtonControls';
 import { useRef, useState, type RefObject, type ReactNode, type ComponentProps } from 'react';
 import {
+  StyleSheet,
   Switch,
   TextInput,
   View,
@@ -35,6 +36,7 @@ export function AppTextInput({
   const { styles, theme } = useReaderThemeStyles(createInputControlsStyles);
   const { fontScale } = useWindowDimensions();
   const [focused, setFocused] = useState(false);
+  const backgroundColor = StyleSheet.flatten(style)?.backgroundColor ?? styles.container.backgroundColor;
   const title = label ?? props.accessibilityLabel;
   const floating = focused || !!props.value;
   const accent = error ? theme.danger : focused ? theme.accent : undefined;
@@ -81,7 +83,7 @@ export function AppTextInput({
           <Animated.Text
             accessible={false}
             numberOfLines={1}
-            style={[styles.label, accent && { color: accent }, labelMotion]}
+            style={[styles.label, { backgroundColor }, accent && { color: accent }, labelMotion]}
           >
             {title}
           </Animated.Text>

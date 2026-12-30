@@ -55,7 +55,7 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
 import { createForumStickerContainerRenderers } from '@/ui/content/ForumStickerContent';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
-import { ReaderStyleScope, useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { ReaderStyleProvider, useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { readerContentInset } from '@/ui/theme/layout';
 
 import {
@@ -635,7 +635,7 @@ function TopicShareAttempt({
                 <View style={styles.card}>
                   <TopicShareHeader topic={topic} photo={avatar.photo} compact={compactAuthor} />
                   <ShareImagesContext.Provider value={images}>
-                    <ReaderStyleScope value={{ settings, theme: sharePaper }}>
+                    <ReaderStyleProvider value={{ settings, theme: sharePaper }}>
                       <TopicBodyEngine settings={settings} styles={htmlStyles}>
                         <TopicBodyConfig renderers={renderers} renderersProps={renderersProps}>
                           {document.rows.map((row) => (
@@ -649,7 +649,7 @@ function TopicShareAttempt({
                           ))}
                         </TopicBodyConfig>
                       </TopicBodyEngine>
-                    </ReaderStyleScope>
+                    </ReaderStyleProvider>
                   </ShareImagesContext.Provider>
                   <TopicShareMeta topic={topic} />
                 </View>

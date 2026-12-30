@@ -20,7 +20,8 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { createDiscourseReadingRuntime, discourseReadingQueryKey } from '../../../src/sources/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
+import { discourseReadingQueryKey } from '@/platform/query/discourseReading';
 import { readingResumeAnchor } from '@/domain/forum/discourseReading';
 import { createReadGateway, type FeedReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { watchLinuxDoNewTopics } from '@/sources/linuxdo/newTopics';
@@ -3790,6 +3791,7 @@ describe('Feed controller sessions', () => {
         return {
           getLinuxDoSurfaceGeneration: () => undefined,
           canOpenLinuxDoPanel: () => true,
+          getReadingRouteKey: () => undefined,
           canRecheckPreviousAccount: () => false,
           awaitLinuxDoWebViewUnmount: async () => undefined,
           isRecoveryRouteFocused,

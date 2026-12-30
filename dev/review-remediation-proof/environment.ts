@@ -1,55 +1,29 @@
-type ProofEnvironmentLease<T> =
-  | { phase: 'held'; originalFetch: typeof globalThis.fetch; snapshot: T }
-  | { phase: 'released'; restoration: Promise<void> };
+// The host restores the four shared databases, including notification settings.
+// The app owns only the process-wide network block and the current run's receipts.
+let running = false;
 
-let ownership: 'free' | 'owned' = 'free';
-
-export type ReviewProofFailure = { kind: 'none' } | { kind: 'failed'; error: unknown };
-
-export async function finishReviewProofEnvironment(
-  environment: { release: () => Promise<void> },
-  failure: ReviewProofFailure
-) {
-  try {
-    await environment.release();
-  } catch (error) {
-    if (failure.kind === 'failed')
-      throw new AggregateError([failure.error, error], 'Proof execution and environment restoration failed');
-    throw error;
-  }
-}
-
-export async function acquireReviewProofEnvironment<T>(
-  capture: () => Promise<T>,
-  restore: (snapshot: T) => Promise<void>
-) {
-  if (ownership !== 'free') throw new Error('Review proof environment already owned');
-  ownership = 'owned';
-  const originalFetch = globalThis.fetch;
+export async function withReviewProofEnvironment(run: () => Promise<void>, cleanup: () => void) {
+  if (running) throw new Error('Review proof environment already owned');
+  running = true;
+  const original = globalThis.fetch;
   globalThis.fetch = async () => {
     throw new Error('Uncontrolled network denied by isolated proof');
   };
-  let snapshot: T;
+  let failure: { error: unknown } | undefined;
   try {
-    snapshot = await capture();
+    await run();
   } catch (error) {
-    globalThis.fetch = originalFetch;
-    ownership = 'free';
+    failure = { error };
     throw error;
-  }
-  let lease: ProofEnvironmentLease<T> = { phase: 'held', originalFetch, snapshot };
-  return {
-    release: () => {
-      if (lease.phase === 'released') return lease.restoration;
-      const held = lease;
-      const restoration = Promise.resolve()
-        .then(() => restore(held.snapshot))
-        .finally(() => {
-          ownership = 'free';
-        });
-      lease = { phase: 'released', restoration };
-      globalThis.fetch = held.originalFetch;
-      return restoration;
+  } finally {
+    try {
+      cleanup();
+    } catch (error) {
+      if (failure) throw new AggregateError([failure.error, error], 'Proof execution and cleanup failed');
+      throw error;
+    } finally {
+      globalThis.fetch = original;
+      running = false;
     }
-  };
+  }
 }

@@ -3,7 +3,7 @@ import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import { useForumCatalogRuntime } from './useForumCatalogRuntime';
-import { titleEmojiQuery } from '@/sources/emojiCatalog';
+import { titleEmojiQuery } from '@/forum/emojiCatalog';
 import { TopicTitleEmojiQueryContext } from '@/ui/topic/TopicTitleEmoji';
 import type { useAppRuntime } from './useAppRuntime';
 

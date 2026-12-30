@@ -141,7 +141,8 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
       useLinuxDoCreditAuthController({
         client,
         appActive: true,
-        screenActive: true,
+        isScreenActive: () => true,
+        subscribeNavigation: () => () => {},
         surfaceVisible: true,
         beginSurface: () => ({ ...owner, generation: ++generation, surface: 'linuxdo-credit' }),
         canStartSilent: () => true,

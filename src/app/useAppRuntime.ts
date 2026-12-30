@@ -1,9 +1,9 @@
-import { useCallback, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useMemo } from 'react';
 import { topicMediaLanes } from '@/domain/forum/readPlan';
 import { useStableQueryValue } from '@/ui/hooks/useStableQueryValue';
 import type { Screen } from '@/ui/navigation/types';
 import type { ReadGateway } from '@/sources/readGateway';
-import { canReadTitleEmoji } from '@/sources/emojiCatalog';
+import { canReadTitleEmoji } from '@/forum/emojiCatalog';
 import type { ForumCatalogRuntimeOptions } from './useForumCatalogRuntime';
 import { useReaderRuntime } from './useReaderRuntime';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
@@ -29,6 +29,8 @@ type CatalogOptions = ForumCatalogRuntimeOptions & {
   titleEmojiActive: boolean;
   readGateway: Pick<ReadGateway, 'getEmojiUrls'>;
 };
+
+const currentRecoveryRoute = () => currentAppRoute().recoveryRoute;
 
 export function useAppRuntime() {
   const lifecycle = useAppLifecycleRuntime();
@@ -66,7 +68,7 @@ export function useAppRuntime() {
   const { hasCommittedSourceSettings, visibleContentSources, visibleSessionSources } = contentSources;
   useContentSourceQueryCleanup(visibleContentSources);
 
-  const moreSectionActive = useSyncExternalStore(subscribeNavigation, () => getCurrentScreen() === 'more');
+  const isMoreSectionActive = useCallback(() => getCurrentScreen() === 'more', [getCurrentScreen]);
   const accountRuntime = useAccountRuntime({
     appActive,
     beforeRequest: ensureNetworkProxyReady,
@@ -89,12 +91,12 @@ export function useAppRuntime() {
     readerDataLoaded,
     recoveryNavigation: {
       getPublishedRoute: lifecycle.getPublishedRecoveryRoute,
-      getRoute: () => currentAppRoute().recoveryRoute,
+      getRoute: currentRecoveryRoute,
       hasRoute: hasAppRoute,
       subscribe: subscribeNavigation,
       tabBarHeight: lifecycle.tabBarHeight
     },
-    moreSectionActive,
+    isMoreSectionActive,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   });
   const updateRuntime = useAppUpdateRuntime({

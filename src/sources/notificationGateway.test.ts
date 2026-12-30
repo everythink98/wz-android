@@ -19,7 +19,12 @@ import { expectNoCalls } from '../../tests/unit/checks';
 type GatewayOptions = Parameters<typeof createProductionNotificationGateway>[0];
 type TestGatewayOptions = Pick<GatewayOptions, 'readAccess'> & Partial<GatewayOptions>;
 function writeOptions(expectedSessionEpoch: number) {
-  return { expectedSessionEpoch, signal: new AbortController().signal, dispatchState: { mayHaveSent: false } };
+  return {
+    queryClient: appQueryClient,
+    expectedSessionEpoch,
+    signal: new AbortController().signal,
+    dispatchState: { mayHaveSent: false }
+  };
 }
 
 const EMPTY_PAGE = completeNotificationPage();

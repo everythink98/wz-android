@@ -1,3 +1,4 @@
+import type { LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
 import type { QueryClient } from '@tanstack/react-query';
 import { useState, useSyncExternalStore } from 'react';
 import type { startCloudflareEgressProbe } from './cloudflareEgressDiagnostics';
@@ -116,11 +117,11 @@ export function createLinuxDoOperation(client: QueryClient) {
   }
   let document = newDocument();
   const initial: BrowserState = { key: 0, phase: 'detached', error: '' };
-  let snapshot = { browser: initial, recoveryPanel: view() };
+  let snapshot = { browser: initial, recoveryPanel: view(), pendingReading: null as LinuxDoReadingRecovery | null };
   const listeners = new Set<() => void>();
 
-  function publish(browser?: BrowserState) {
-    snapshot = browser ? { ...snapshot, browser } : { ...snapshot, recoveryPanel: view() };
+  function publish(change: Partial<typeof snapshot> = { recoveryPanel: view() }) {
+    snapshot = { ...snapshot, ...change };
     listeners.forEach((notify) => notify());
   }
 
@@ -130,7 +131,7 @@ export function createLinuxDoOperation(client: QueryClient) {
     document = newDocument(reason === 'check' ? document : undefined);
     const key = snapshot.browser.key + 1;
     if (reason === 'check' && check) check.webViewSession = key;
-    publish({ key, phase: reason === 'open' ? 'preparing' : 'detached', error: '' });
+    publish({ browser: { key, phase: reason === 'open' ? 'preparing' : 'detached', error: '' } });
     return key;
   }
 
@@ -191,6 +192,10 @@ export function createLinuxDoOperation(client: QueryClient) {
       };
     },
     snapshot: () => snapshot,
+    setPendingReading(pendingReading: LinuxDoReadingRecovery | null) {
+      if (snapshot.pendingReading === pendingReading) return;
+      publish({ pendingReading });
+    },
     closing: createLinuxDoCloseHandoff(),
     trace: null as DiagnosticTrace | null,
     probeSequence: 0,
@@ -204,15 +209,16 @@ export function createLinuxDoOperation(client: QueryClient) {
     replaceDocument,
     prepared(key: number, error?: string) {
       if (key !== snapshot.browser.key || snapshot.browser.phase !== 'preparing') return;
-      publish({ key, phase: error ? 'detached' : 'loading', error: error ?? '' });
+      publish({ browser: { key, phase: error ? 'detached' : 'loading', error: error ?? '' } });
     },
     setLoading(loading: boolean) {
       const browser = snapshot.browser;
       if (browser.phase !== 'loading' && browser.phase !== 'ready') return;
-      if (loading !== (browser.phase === 'loading')) publish({ ...browser, phase: loading ? 'loading' : 'ready' });
+      if (loading !== (browser.phase === 'loading'))
+        publish({ browser: { ...browser, phase: loading ? 'loading' : 'ready' } });
     },
     setError(error: string) {
-      if (error !== snapshot.browser.error) publish({ ...snapshot.browser, error });
+      if (error !== snapshot.browser.error) publish({ browser: { ...snapshot.browser, error } });
     },
     reads,
     get panel() {
@@ -233,7 +239,11 @@ export function createLinuxDoOperation(client: QueryClient) {
     dispose() {
       replace({ purpose: 'closed' }, true);
       document = newDocument();
-      snapshot = { browser: { ...initial, key: snapshot.browser.key + 1 }, recoveryPanel: view() };
+      snapshot = {
+        browser: { ...initial, key: snapshot.browser.key + 1 },
+        recoveryPanel: view(),
+        pendingReading: null
+      };
     },
     startRecovery(
       target: RecoveryTarget,
@@ -304,6 +314,5 @@ export function createLinuxDoOperation(client: QueryClient) {
 
 export function useLinuxDoOperation(client: QueryClient) {
   const [operation] = useState(() => createLinuxDoOperation(client));
-  const { browser, recoveryPanel } = useSyncExternalStore(operation.subscribe, operation.snapshot);
-  return { operation, browser, recoveryPanel };
+  return { operation, ...useSyncExternalStore(operation.subscribe, operation.snapshot) };
 }

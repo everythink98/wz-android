@@ -58,7 +58,7 @@ type ReplyImageTarget =
 
 export async function uploadLinuxDoReplyImage(
   file: NormalizedReplyImageAsset,
-  access: LinuxDoTransport & { expectedIdentityKey: string; sessionEpoch: number; assertCurrent?: () => void },
+  access: LinuxDoTransport & Parameters<typeof loadLinuxDoUploadRules>[0],
   target: ReplyImageTarget
 ) {
   access.onProgress?.({ phase: 'preparing', indeterminate: true });

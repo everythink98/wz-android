@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { parseAndroidPackageInfo } from '../../scripts/adb-runtime.mjs';
+import { proofPackage } from '../../scripts/isolated-proof-avd.mjs';
 import { checkTabBar } from '../../scripts/check-tab-bar.mjs';
 
 import {
@@ -956,7 +957,7 @@ describe('Android release evidence guards', () => {
       .map((line) => line.trim())
       .filter((line) => line && !line.startsWith('#') && !line.startsWith('context '));
     const opens = commands.filter((line) => line.startsWith('open '));
-    expect(opens).toEqual(['open com.wz.reader']);
+    expect(opens).toEqual([`open ${proofPackage}`]);
     const openIndex = commands.indexOf(opens[0]);
     const screenshots = commands.flatMap((line, index) => (line.startsWith('screenshot ') ? [index] : []));
     expect(screenshots).toHaveLength(2);

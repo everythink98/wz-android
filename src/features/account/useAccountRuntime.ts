@@ -34,7 +34,7 @@ import {
   type AuthSurface,
   type AuthSurfaceCloseReason
 } from '@/domain/session/authSurfaceCoordinator';
-import type { AccountReconcileResult, CredentialSite, LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
+import type { AccountReconcileResult, CredentialSite } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRequest, RequestReadVerification } from '@/forum/readRecovery';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
@@ -111,6 +111,8 @@ function createLoginDocumentRef() {
   };
 }
 
+const noSubscription = () => () => {};
+
 export function useAccountRuntime({
   appActive,
   beforeRequest,
@@ -133,7 +135,7 @@ export function useAccountRuntime({
   readerDataLoaded,
   recoveryNavigation,
   hasCommittedSourceSettings,
-  moreSectionActive,
+  isMoreSectionActive,
   webViewBlockMessage
 }: {
   appActive: boolean;
@@ -160,7 +162,7 @@ export function useAccountRuntime({
   restoreNetwork?: string | null;
   readerDataLoaded: boolean;
   recoveryNavigation: LinuxDoRecoveryNavigation;
-  moreSectionActive: boolean;
+  isMoreSectionActive: () => boolean;
   webViewBlockMessage: string;
 }): AccountRuntime {
   const enabledSessionSources = useStableQueryValue(
@@ -206,7 +208,7 @@ export function useAccountRuntime({
   );
   const [loadingLoginPage, setLoadingLoginPage] = useState(true);
   const client = useQueryClient();
-  const { operation, recoveryPanel, browser } = useLinuxDoOperation(client);
+  const { operation, recoveryPanel, browser, pendingReading } = useLinuxDoOperation(client);
   const mountLinuxDoWebView = browser.phase === 'loading' || browser.phase === 'ready';
   const [linuxDoCookies] = useState(createLinuxDoCookieHandoff);
   useEffect(
@@ -247,10 +249,10 @@ export function useAccountRuntime({
   const showLinuxDoPanel = visibleAuthSurface === 'linuxdo-login';
   const linuxDoPanelOpen = showLinuxDoPanel || recoveryPanel.phase !== 'idle';
   const getPublishedRecoveryRoute = recoveryNavigation.getPublishedRoute;
-  const recoveryRoute = useSyncExternalStore(recoveryNavigation.subscribe, () => {
-    const route = getPublishedRecoveryRoute();
-    return recoveryPanel.routeKey || route?.reading ? route : undefined;
-  });
+  const watchingRoute = !!(recoveryPanel.routeKey || pendingReading);
+  const recoveryRoute = useSyncExternalStore(watchingRoute ? recoveryNavigation.subscribe : noSubscription, () =>
+    watchingRoute ? getPublishedRecoveryRoute() : undefined
+  );
   const tabBarHeight = recoveryNavigation.tabBarHeight;
   const inlineRecovery = recoveryPanel.routeKey
     ? {
@@ -448,21 +450,21 @@ export function useAccountRuntime({
     registry,
     handleSiteSessionEvent
   });
-  const requestReadingVerification = useLatestCallback(promptReadingVerification);
+  const getReadingOrigin = () => {
+    const visit = getPublishedRecoveryRoute();
+    const focused = recoveryNavigation.getRoute();
+    return visit?.reading && focused?.reading && visit.key === focused.key ? visit : null;
+  };
   const reading = useLinuxDoReadingRuntime({
     appActive,
     verificationVisible: linuxDoPanelVisible,
     fetcher: session.forumFetchWithWebViewFallback,
     snapshot: linuxDoReadingSnapshot,
-    getReadingOrigin: () => {
-      const visit = getPublishedRecoveryRoute();
-      const focused = recoveryNavigation.getRoute();
-      return visit?.reading && focused?.reading && visit.key === focused.key ? visit : null;
-    },
+    getReadingOrigin,
     userAgent: getLinuxDoUserAgent,
     onSessionExpired: linuxDoReadingExpired,
     requestAccountRecheck,
-    requestVerification: requestReadingVerification
+    requestVerification: operation.setPendingReading
   });
   const readGateway = useMemo(
     () =>
@@ -647,6 +649,7 @@ export function useAccountRuntime({
     getLinuxDoSurfaceGeneration,
     operation,
     getRecoveryScope: getLinuxDoRecoveryScope,
+    getReadingRouteKey: () => (linuxDoLogout ? undefined : getReadingOrigin()?.key),
     awaitLinuxDoWebViewUnmount: linuxDoCookies.awaitUnmount,
     awaitLinuxDoCookieHandoff: linuxDoCookies.settled,
     capturePausedVerification: reading.capturePausedVerification,
@@ -700,7 +703,6 @@ export function useAccountRuntime({
     updateNodeSeekSession: session.updateNodeSeekSession
   });
   const changeLinuxDoPanelRef = useCommittedRef(verification.changeLinuxDoPanel);
-  const moreSectionActiveRef = useCommittedRef(moreSectionActive);
   const finishLinuxDoCreditSurface = useCallback(
     (reason: AuthSurfaceCloseReason) => {
       const owner = authSurfaceLifetimeRef.current.signal;
@@ -713,7 +715,7 @@ export function useAccountRuntime({
             if (
               !manualSuccess ||
               owner.aborted ||
-              !moreSectionActiveRef.current ||
+              !isMoreSectionActive() ||
               !originIsCurrent() ||
               registry.visible !== null ||
               registry.generation !== ticket.generation ||
@@ -738,7 +740,7 @@ export function useAccountRuntime({
       captureVerificationOrigin,
       handoffLinuxDoCookies,
       readLinuxDoCreditRuntime,
-      moreSectionActiveRef
+      isMoreSectionActive
     ]
   );
   const linuxDoCredit = useLinuxDoCreditAuthController({
@@ -753,7 +755,8 @@ export function useAccountRuntime({
     prepareCookieBarrier: prepareLinuxDoCookieResponseBarrier,
     prepareSurfaceOpen: prepareLinuxDoCreditSurface,
     readRuntime: readLinuxDoCreditRuntime,
-    screenActive: moreSectionActive,
+    isScreenActive: isMoreSectionActive,
+    subscribeNavigation: recoveryNavigation.subscribe,
     surfaceVisible: showLinuxDoCreditPanel
   });
   const openCredit = linuxDoCredit.open;
@@ -798,41 +801,6 @@ export function useAccountRuntime({
     },
     [getPublishedRecoveryRoute, getRecoveryRoute, isAccountCenterFocused, openLinuxDoVerification]
   );
-
-  const deferredReadingRecovery = useRef<LinuxDoReadingRecovery | null>(null);
-  function promptReadingVerification(recovery: LinuxDoReadingRecovery): void {
-    if (!recovery.isCurrent()) return;
-    if (recovery.isExpired?.()) {
-      recovery.cancel();
-      return;
-    }
-    const route = getRecoveryRoute();
-    if (getActiveLogin() || activeVerification() === 'nodeseek' || !canOpenAuthSurface('linuxdo') || !route?.reading) {
-      deferredReadingRecovery.current = recovery;
-      return;
-    }
-    deferredReadingRecovery.current = null;
-    void openLinuxDoVerification('阅读记录同步需要完成 Cloudflare 验证', recovery, route?.key);
-  }
-  useEffect(() => {
-    const pending = deferredReadingRecovery.current;
-    if (!pending) return;
-    if (!pending.isCurrent()) deferredReadingRecovery.current = null;
-    else if (!linuxDoLogout && appActive && recoveryRoute?.reading) {
-      deferredReadingRecovery.current = null;
-      requestReadingVerification(pending);
-    }
-  }, [
-    appActive,
-    surfaces,
-    getRecoveryRoute,
-    recoveryRoute,
-    requestReadingVerification,
-    activeVerification,
-    canOpenAuthSurface,
-    openLinuxDoVerification,
-    linuxDoLogout
-  ]);
 
   const tryLinuxDoPostChallengeCheck = verification.tryLinuxDoPostChallengeCheck;
   useEffect(() => {
@@ -929,8 +897,8 @@ export function useAccountRuntime({
   }, [closeAuthSurface, enabledSessionSources]);
 
   function releaseLinuxDoDocuments(registry: ReturnType<typeof createAuthSurfaceRegistry>) {
-    const pending = deferredReadingRecovery.current;
-    deferredReadingRecovery.current = null;
+    const pending = operation.snapshot().pendingReading;
+    operation.setPendingReading(null);
     pending?.cancel();
     closeDisabledSourceSurfaces('linuxdo', closeAuthSurface);
     discardLinuxDoHandoffs(registry);
@@ -975,12 +943,12 @@ export function useAccountRuntime({
     linuxDoCookies.observeMount('account', mountedAccountDocument);
   }, [linuxDoCookies, mountedAccountDocument]);
   const nodeSeekPanelGeneration = showLoginPanel ? surfaces.active['nodeseek-login']?.generation : undefined;
+  const isLevelScreenFocused = useLatestCallback(() => isMoreSectionActive() && isAccountCenterFocused());
   const { level: linuxDoLevel, resetLinuxDoLevelState } = useLinuxDoLevel({
-    isAccountCenterFocused,
+    isAccountCenterFocused: isLevelScreenFocused,
     subscribeNavigation: recoveryNavigation.subscribe,
     notify,
     linuxDoLevelPlan: resolveForumReadPlan('linuxdo', 'level', linuxDoSourceEnabled, sessionForRender('linuxdo')),
-    moreSectionActive,
     forumVerificationActive: recoveryPanel.phase !== 'idle',
     showLinuxDoVerification: verification.showLinuxDoVerification,
     showConnectVerification,

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as waitFor } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -16,7 +16,7 @@ import {
 } from './device-apk-install.mjs';
 import { unsignedReleaseChildEnv } from './release-environment.mjs';
 import { withAndroidGestures } from './agent-device-runtime.mjs';
-import { visualFrames, assertVisualFontFrames, compareVisualFrame } from './run-visual-device.mjs';
+import { captureVisualFrames } from './visual-frames.mjs';
 
 const main = 'WZ_Pixel_API_35';
 const reader = 'com.wz.reader';
@@ -202,40 +202,46 @@ function pickSample({ serial, adb, run, press }) {
   }
 }
 
-// A repeatability check in the offline package cannot approve a visual baseline.
-function repeatFrames(step, wait, press) {
-  const directory = mkdtempSync(path.join(root, '.codex-tmp', 'offline-frames-'));
-  press('视觉画廊');
-  for (let round = 1; round <= 3; round++) {
-    const target = path.join(directory, String(round));
-    mkdirSync(target);
-    for (const frame of visualFrames) {
-      const image = path.join(target, frame.name);
-      const id = `visual-frame-${frame.scene}-${frame.theme}-${frame.font}`;
-      wait('id="visual-gallery-search"');
-      step('fill', 'id="visual-gallery-search"', frame.scene);
-      press(frame.theme === 'light' ? '浅色' : '深色');
-      press(frame.font === 1 ? '100%' : '140%');
-      press('标准');
-      press('全屏预览');
-      wait(`id="${id}-full"`);
-      wait('id="visual-gallery-ready"');
-      step('wait', '1000');
-      step('screenshot', image);
-      step('back');
-      wait(`id="${id}-controls"`);
-      if (round > 1) compareVisualFrame(path.join(directory, '1', frame.name), image, image + '.diff.png');
-      console.log('FRAME', round, frame.name);
-    }
-    assertVisualFontFrames(target);
-  }
+export function buildOfflineApk() {
+  return buildDeviceProof(root, { name: 'reader-e2e', entryFile: offlineEntry, scheme: '' }).apk;
 }
 
-async function replay(serial, adb, sha256, scenario) {
+export function offlineDevice(serial) {
+  const run = (command, ...args) =>
+    execFileSync(command, args, {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: unsignedReleaseChildEnv(process.env, {})
+    });
+  const adb = (...args) => run('adb', '-s', serial, ...args);
+
+  checkDevice(serial, adb);
+  return {
+    adb,
+    avd: main,
+    prepare(apk, sha256, action, firstInstall = false) {
+      return withCandidate(root, apk, sha256, (candidate) => {
+        const signer = findApkSignerJar();
+        if (!signer) throw new Error('找不到 Android 构建工具');
+        const aapt = aapt2FromApkSigner(signer);
+        assertOfflineApk(
+          run(aapt, 'dump', 'badging', candidate),
+          run(aapt, 'dump', 'xmltree', candidate, '--file', 'AndroidManifest.xml')
+        );
+        if (action === 'install')
+          return installOffline({ apk: { path: candidate, sha256 }, serial, firstInstall, adb });
+      });
+    }
+  };
+}
+
+export async function replayOffline({ serial, adb, sha256, scenario, visual }) {
+  let frames;
   const selected = offlineChecks(scenario);
   checkDevice(serial, adb);
   const daily = readInstalledDeviceApk(adb, reader);
   const isolated = readInstalledDeviceApk(adb, offlinePackage);
+  if (visual) assertSameInstalledApk(isolated, visual.installation, offlinePackage);
   if (isolated.uid === daily.uid || isolated.apkSha256 !== sha256)
     throw new Error('设备上的独立包与已核验的构建不一致');
   if (process.env.AGENT_DEVICE_SESSION?.trim()) throw new Error('此验收需要单独的手势会话');
@@ -373,7 +379,13 @@ async function replay(serial, adb, sha256, scenario) {
           press('收起回复');
           wait(oneImage);
         } else if (name === 'frames') {
-          repeatFrames(step, wait, press);
+          frames = captureVisualFrames(
+            { step, wait, press },
+            visual ?? {
+              directory: mkdtempSync(path.join(root, '.codex-tmp', 'offline-frames-')),
+              rounds: 3
+            }
+          );
         } else if (name === 'gallery') {
           press('视觉画廊');
           press('深色');
@@ -508,7 +520,8 @@ async function replay(serial, adb, sha256, scenario) {
     assertSameInstalledApk(readInstalledDeviceApk(adb, reader), daily, reader);
     assertSameInstalledApk(readInstalledDeviceApk(adb, offlinePackage), isolated, offlinePackage);
   }
-  for (const name of selected) console.log(name === 'frames' ? 'REPEATABLE_ONLY' : 'PASS', name);
+  if (!visual) for (const name of selected) console.log(name === 'frames' ? 'REPEATABLE_ONLY' : 'PASS', name);
+  return frames;
 }
 
 if (import.meta.main) {
@@ -517,8 +530,7 @@ if (import.meta.main) {
     allowPositionals: true
   });
   if (positionals.length === 1 && positionals[0] === 'build' && !Object.keys(values).length) {
-    const { apk } = buildDeviceProof(root, { name: 'reader-e2e', entryFile: offlineEntry, scheme: '' });
-    console.log(apk);
+    console.log(buildOfflineApk());
   } else {
     const [action, file] = positionals;
     const serial = values.serial;
@@ -534,29 +546,9 @@ if (import.meta.main) {
       );
     const apk = path.resolve(file);
     const { sha256 } = checkAndroidArtifact(root, apk, { entry: offlineEntry });
-    const run = (command, ...args) =>
-      execFileSync(command, args, {
-        encoding: 'utf8',
-        windowsHide: true,
-        env: unsignedReleaseChildEnv(process.env, {})
-      });
-    const signer = findApkSignerJar();
-    if (!signer) throw new Error('找不到 Android 构建工具');
-    const aapt = aapt2FromApkSigner(signer);
-    const verify = (file) =>
-      assertOfflineApk(
-        run(aapt, 'dump', 'badging', file),
-        run(aapt, 'dump', 'xmltree', file, '--file', 'AndroidManifest.xml')
-      );
-    const adb = (...args) => run('adb', '-s', serial, ...args);
-    if (action === 'check') {
-      withCandidate(root, apk, sha256, verify);
-      await replay(serial, adb, sha256, values.scenario);
-    } else
-      withCandidate(root, apk, sha256, (candidate) => {
-        verify(candidate);
-        installOffline({ apk: { path: candidate, sha256 }, serial, firstInstall: !!values['first-install'], adb });
-        console.log('独立测试包已安装，日常版身份与安装包摘要未变');
-      });
+    const { adb, prepare } = offlineDevice(serial);
+    prepare(apk, sha256, action, !!values['first-install']);
+    if (action === 'check') await replayOffline({ serial, adb, sha256, scenario: values.scenario });
+    else console.log('独立测试包已安装，日常版身份与安装包摘要未变');
   }
 }

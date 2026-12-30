@@ -1,9 +1,8 @@
 import { invisible } from '@/ui/theme/layout';
 import { recordUserInteraction } from '@/platform/activity/userPresence';
 import type { ReactNode } from 'react';
-import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { BusyIndicator } from './BusyIndicator';
-import { IconButton as PaperIconButton, TouchableRipple } from 'react-native-paper';
 import type { LucideIcon } from 'lucide-react-native';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { COMPACT_BUTTON_HIT_SLOP, TOUCH_HIT_SLOP } from './touchTarget';
@@ -25,20 +24,20 @@ export function FloatingIconButton({
   const { styles, theme } = useReaderThemeStyles(createButtonControlsStyles);
   const color = backdrop ? theme.accent : theme.onPrimary;
   const button = (
-    <PaperIconButton
+    <Pressable
+      accessibilityRole="button"
       collapsableChildren={false}
       accessibilityLabel={label}
       accessibilityState={{ disabled }}
       disabled={disabled}
-      icon={({ size, color }) => <Icon size={size} color={color} strokeWidth={1.8} accessible={false} />}
-      iconColor={color}
-      size={22}
       style={[styles.floating, backdrop ? styles.transparent : undefined]}
       onPress={() => {
         recordUserInteraction();
         onPress();
       }}
-    />
+    >
+      <Icon size={22} color={color} strokeWidth={1.8} accessible={false} />
+    </Pressable>
   );
   return backdrop ? (
     <View style={styles.floatingBackdrop}>
@@ -83,24 +82,24 @@ export function IconButton({
     onPress();
   };
   const state = { disabled: disabled || loading, selected: active, busy: loading };
-  const icon = () => (
-    <Icon size={size} color={color} fill={active ? color : 'none'} strokeWidth={1.8} accessible={false} />
-  );
   if (iconOnly)
     return (
-      <PaperIconButton
+      <Pressable
+        accessibilityRole="button"
         testID={testID}
         collapsableChildren={false}
         accessibilityLabel={label}
         accessibilityState={state}
         disabled={state.disabled}
-        loading={loading}
-        icon={icon}
-        iconColor={color}
-        size={size}
         style={[styles.iconOnly, disabled && styles.disabled]}
         onPress={press}
-      />
+      >
+        {loading ? (
+          <BusyIndicator accessible={false} size={size} color={color} />
+        ) : (
+          <Icon size={size} color={color} fill={active ? color : 'none'} strokeWidth={1.8} accessible={false} />
+        )}
+      </Pressable>
     );
   return (
     <TextButton
@@ -180,7 +179,7 @@ function TextButton({
   const glyphSize = iconSize ?? (compact || tiny ? 14 : size === 'lg' ? 17 : 15);
   const glyphColor = selected && activeColor && !mutedDisabled ? activeColor : color;
   const button = (
-    <TouchableRipple
+    <Pressable
       testID={testID}
       collapsableChildren={false}
       accessibilityRole="button"
@@ -250,7 +249,7 @@ function TextButton({
           </View>
         ) : null}
       </View>
-    </TouchableRipple>
+    </Pressable>
   );
   return backdrop ? (
     <View>

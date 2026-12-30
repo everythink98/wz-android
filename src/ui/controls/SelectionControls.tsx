@@ -1,7 +1,6 @@
 import { useEffect, useRef, type ComponentRef } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { LucideIcon } from 'lucide-react-native';
-import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { TOUCH_HIT_SLOP } from './touchTarget';
@@ -54,7 +53,7 @@ export function PillRail({
       selected && styles.pillTextActive
     ];
     return (
-      <TouchableRipple
+      <Pressable
         testID={testIDPrefix ? `${testIDPrefix}-${item.value}` : undefined}
         hitSlop={TOUCH_HIT_SLOP}
         key={index}
@@ -76,7 +75,7 @@ export function PillRail({
           ) : null}
           <Text style={textStyle}>{item.label}</Text>
         </View>
-      </TouchableRipple>
+      </Pressable>
     );
   });
   if (isSegments)

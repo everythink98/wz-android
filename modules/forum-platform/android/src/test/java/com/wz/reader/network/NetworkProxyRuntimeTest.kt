@@ -1172,6 +1172,39 @@ class NetworkProxyRuntimeTest {
   }
 
   @Test
+  fun forumImageUpgradesTransportWithoutGrantingCredentialsOrChangingTheResource() {
+    val cookies = ReadOnlyWebViewCookieHandler { "session=fixture" }
+    val client = OkHttpClient.Builder()
+      .addInterceptor(ForumMediaRequestInterceptor(defaultUserAgent = { "provider-user-agent" }))
+      .addInterceptor(ForumMediaReferrerInterceptor)
+      .addInterceptor { chain ->
+        val sent = chain.request()
+        assertNull(sent.header("Referer"))
+        assertNull(sent.header("Cookie"))
+        assertTrue(cookies.get(sent.url.toUri(), emptyMap()).isEmpty())
+        responseFor(sent)
+      }
+      .build()
+    fun target(url: String, player: Boolean = false): String {
+      val request = Request.Builder().url(url)
+        .header(FORUM_MEDIA_SOURCE_HEADER, "yaohuo")
+        .header(FORUM_MEDIA_REFERRER_POLICY_HEADER, "no-referrer")
+        .apply { if (player) header(FORUM_MEDIA_KIND_HEADER, "video") }
+        .build()
+      return client.newCall(request).execute().use { it.request.url.toString() }
+    }
+
+    val path = "/uploads/a%2Fb.png?w=4&v=1%2B2&v=3"
+    assertEquals("https://cdn.example.org$path", target("http://cdn.example.org$path"))
+    assertEquals("https://www.yaohuo.me/photo", target("http://www.yaohuo.me:80/photo"))
+    for (url in listOf("https://cdn.example.org:8443/a", "http://cdn.example.org:8080/a",
+      "http://127.0.0.1/a", "http://[::1]/a", "http://cdn.localhost/a", "http://user@cdn.example.org/a")) {
+      assertEquals(url, target(url))
+    }
+    assertEquals("http://cdn.example.org/movie", target("http://cdn.example.org/movie", player = true))
+  }
+
+  @Test
   fun regTopic029CrossForumAnonymousAndInvalidMediaStillProceedWithoutCookies() {
     for (source in listOf("linuxdo", "anonymous", "invalid-source")) {
       var proceeded = false

@@ -63,7 +63,6 @@ const ASYNC_STORAGE_ALLOWED_FILES = new Set([
   'platform/storage/linuxDoLevelSnapshot.ts',
   'platform/storage/composerPreferences.ts'
 ]);
-const FORBIDDEN_PAPER_PRIMITIVES = new Set(['Button', 'IconButton', 'TextInput', 'Switch']);
 const THEME_PALETTE_HEX_PATTERN =
   /#(?:1677ff|0958d9|5b9cff|18191b|f9f9fb|111113|1c2024|edeef0|60646c|b0b4ba|e8e8ec|2e3135|ce2c31|ff9592)\b/i;
 const STRICT_DOMAIN_MODEL_FILES = new Set(['domain/forum/models.ts', 'domain/notifications/models.ts']);
@@ -472,37 +471,6 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
     const clause = statement.importClause;
     if (clause?.isTypeOnly) continue;
 
-    if (fromFile.startsWith('features/') && matchesPackage(specifier, 'react-native-paper')) {
-      if (specifier !== 'react-native-paper') {
-        issues.push(violation('paper-primitive-owner', `${fromFile} 不得通过子路径导入绕过共用控件限制：${specifier}`));
-      } else {
-        if (clause?.name) {
-          issues.push(
-            violation('paper-primitive-owner', `${fromFile} 不得通过默认导入绕过共用控件限制：react-native-paper`)
-          );
-        }
-        const bindings = clause?.namedBindings;
-        if (bindings && ts.isNamespaceImport(bindings)) {
-          issues.push(
-            violation('paper-primitive-owner', `${fromFile} 不得通过命名空间导入绕过共用控件限制：react-native-paper`)
-          );
-        } else if (bindings && ts.isNamedImports(bindings)) {
-          for (const element of bindings.elements) {
-            if (element.isTypeOnly) continue;
-            const importedName = element.propertyName?.text || element.name.text;
-            if (FORBIDDEN_PAPER_PRIMITIVES.has(importedName)) {
-              issues.push(
-                violation(
-                  'paper-primitive-owner',
-                  `${fromFile} 不得直接导入 react-native-paper ${importedName}，请复用 @/ui/controls`
-                )
-              );
-            }
-          }
-        }
-      }
-    }
-
     if (fromFile !== 'platform/query/serverState.ts' && matchesPackage(specifier, '@tanstack/react-query')) {
       const bindings = clause?.namedBindings;
       if (bindings && ts.isNamedImports(bindings)) {
@@ -520,7 +488,6 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
   let reportedNavContainer = false;
   let reportedSecretEnv = false;
   let reportedUntypedModel = false;
-  let reportedPaperDynamic = false;
   let reportedPasswordOwner = false;
   let reportedPasswordKeyOrJson = false;
   const reportedHexes = new Set();
@@ -599,21 +566,6 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, chec
           'proxy-credential-boundary',
           `${fromFile} 不得将 .password 写入 JSX key 或 JSON.stringify，请使用 @/domain/network/proxyScope`
         )
-      );
-    }
-    if (
-      fromFile.startsWith('features/') &&
-      !reportedPaperDynamic &&
-      ts.isCallExpression(node) &&
-      node.arguments.length > 0 &&
-      ts.isStringLiteralLike(node.arguments[0]) &&
-      matchesPackage(node.arguments[0].text, 'react-native-paper') &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
-    ) {
-      reportedPaperDynamic = true;
-      issues.push(
-        violation('paper-primitive-owner', `${fromFile} 不得通过动态导入绕过共用控件限制：${node.arguments[0].text}`)
       );
     }
     if (

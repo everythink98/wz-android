@@ -206,7 +206,7 @@ async function mount(
       openUser: async () => undefined,
       readerDataLoaded: true,
       hasCommittedSourceSettings: true,
-      moreSectionActive: false,
+      isMoreSectionActive: () => false,
       webViewBlockMessage: ''
     });
     latestAccount = account;

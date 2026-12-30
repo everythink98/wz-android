@@ -1,12 +1,8 @@
 import { createDiscourseReadingClock } from '../../tests/helpers/discourseReadingClock';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
-import {
-  createDiscourseReadingRuntime,
-  discourseReadingQueryKey,
-  discourseVisitedQueryOptions,
-  type ReadingBatch
-} from './discourseReadingRuntime';
+import { createDiscourseReadingRuntime, type ReadingBatch } from './discourseReadingRuntime';
+import { discourseReadingQueryKey, discourseVisitedQueryOptions } from '@/platform/query/discourseReading';
 import { readingResumeAnchor, type DiscourseReadingState } from '@/domain/forum/discourseReading';
 import type { LinuxDoReadingRecovery } from '@/domain/session/sessionContracts';
 import type { ReadingAnchor } from '@/domain/forum/models';

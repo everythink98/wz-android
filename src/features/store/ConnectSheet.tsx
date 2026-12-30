@@ -1,7 +1,7 @@
 import * as WebBrowser from 'expo-web-browser';
 import { useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
-import { Checkbox } from 'react-native-paper';
+import { CheckSquare2, Square } from 'lucide-react-native';
 import { STORE_ORIGIN } from '@/domain/store/store';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
@@ -16,6 +16,7 @@ export function ConnectSheet({ page }: { page: string }) {
   const { confirmed, dismissPrompt, confirm, checkAccount } = useStoreOwner();
   const [agreed, setAgreed] = useState(false);
   const { styles, theme } = useReaderThemeStyles(createPersonalStyles);
+  const AgreementIcon = agreed ? CheckSquare2 : Square;
   const busy = session.isVerifying || session.loggingOut || session.status === 'authorizing';
   const cancel = () => dismissPrompt('cancel');
   return (
@@ -30,14 +31,16 @@ export function ConnectSheet({ page }: { page: string }) {
               收银台处理。
             </Text>
             <View style={styles.heading}>
-              <Checkbox.Item
-                label="我已阅读并同意"
-                position="leading"
-                status={agreed ? 'checked' : 'unchecked'}
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: agreed }}
+                accessibilityLabel="我已阅读并同意"
                 onPress={() => setAgreed(!agreed)}
-                labelStyle={styles.body}
-                color={theme.accent}
-              />
+                style={styles.agreement}
+              >
+                <AgreementIcon accessible={false} color={agreed ? theme.accent : theme.muted} size={22} />
+                <Text style={styles.body}>我已阅读并同意</Text>
+              </Pressable>
               <Pressable
                 accessibilityRole="link"
                 style={({ pressed }) => [styles.action, pressed && styles.termsPressed]}

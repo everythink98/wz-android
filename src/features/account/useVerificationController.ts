@@ -82,6 +82,7 @@ type VerificationInputs = {
   awaitLinuxDoWebViewUnmount: () => Promise<void>;
   handoffLinuxDoCookies: (parentTraceId?: string) => Promise<void>;
   getRecoveryScope: () => LinuxDoRecoveryScope;
+  getReadingRouteKey: () => string | undefined;
   operation: ReturnType<typeof createLinuxDoOperation>;
   changeNodeSeekLoginPanel: (visible: boolean, closeReason?: AuthSurfaceCloseReason) => void;
   closeYaohuoLoginPanel: (reason?: AuthSurfaceCloseReason) => void;
@@ -577,7 +578,23 @@ function createController(operation: VerificationInputs['operation'], ports: () 
       });
     }
   };
+  // Reconsider a blocked timing report on the same commits as the current panel.
+  // Keep it separate from interactive reads until its original visit can present it.
   function checkScope() {
+    const pending = operation.snapshot().pendingReading;
+    if (pending) {
+      if (!pending.isCurrent()) operation.setPendingReading(null);
+      else if (pending.isExpired?.()) {
+        operation.setPendingReading(null);
+        pending.cancel();
+      } else {
+        const key = ports().getReadingRouteKey();
+        if (key && ports().canOpenLinuxDoPanel()) {
+          operation.setPendingReading(null);
+          void showLinuxDoVerification('阅读记录同步需要完成 Cloudflare 验证', pending, key);
+        }
+      }
+    }
     const session = operation.panel.recovery;
     if (!session) return;
     const scope = ports().getRecoveryScope();

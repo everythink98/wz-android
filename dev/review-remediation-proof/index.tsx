@@ -64,7 +64,7 @@ import {
   verifyContentChain
 } from './contentChainProof';
 import { verifyPendingPollMaterialization } from './pendingPollProof';
-import { acquireReviewProofEnvironment, finishReviewProofEnvironment, type ReviewProofFailure } from './environment';
+import { withReviewProofEnvironment } from './environment';
 import { deferred, runReviewProofCheck, type ReviewProofCheck, type ReviewProofCheckResult } from './check';
 import { readingEntryProofModes, verifyReadingEntryProof, type ReadingProofAction } from './readingEntryProof';
 import { verifyEditorReceiptReview } from './editorReceiptReview';
@@ -168,14 +168,6 @@ function BrowserProbe({
 async function execute(token: string, mount: (node: ReactNode) => void, status: (text: string) => void) {
   assertProofStorageBindings(token);
   check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Refusing unowned device storage');
-  const environment = await acquireReviewProofEnvironment(
-    () => AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY),
-    async (snapshot) => {
-      if (snapshot === null) await AsyncStorage.removeItem(NOTIFICATION_STORAGE_KEY);
-      else await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, snapshot);
-    }
-  );
-  let proofFailure: ReviewProofFailure = { kind: 'none' };
   const results: ReviewProofCheckResult[] = [];
   let readingAction: ReadingProofAction | undefined;
   const write = (checkpoint: 'running' | 'grant-notifications' | 'passed' | 'failed') => {
@@ -220,7 +212,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
       return current;
     };
   }
-  try {
+  async function runChecks() {
     for (const source of ['nodeseek', 'linuxdo'] as const) {
       const deadlineMs = source === 'nodeseek' ? 15_000 : 8_000;
       const deadlineMetrics: Record<string, unknown> = { deadlineMs };
@@ -1419,35 +1411,18 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
     }
     for (const quality of ['partial', 'invalid', 'legacy'] as const)
       await run(`notification-quality-${quality}`, () => verifyNotificationQuality(quality));
-  } catch (error) {
-    proofFailure = { kind: 'failed', error };
-    throw error;
-  } finally {
+  }
+  await withReviewProofEnvironment(runChecks, () => {
     try {
-      await finishReviewProofEnvironment(
-        {
-          release: async () => {
-            const released = await Promise.allSettled([
-              environment.release(),
-              Promise.resolve().then(() => {
-                for (const suffix of ['', '.tmp']) {
-                  const actionAck = new File(Paths.cache, `reading-proof-action-${token}.json${suffix}`);
-                  if (actionAck.exists) actionAck.delete();
-                }
-              })
-            ]);
-            const failures = released.filter((result) => result.status === 'rejected').map((result) => result.reason);
-            if (failures.length)
-              throw new AggregateError(failures, 'Proof environment or reading action cleanup failed');
-          }
-        },
-        proofFailure
-      );
+      for (const suffix of ['', '.tmp']) {
+        const actionAck = new File(Paths.cache, `reading-proof-action-${token}.json${suffix}`);
+        if (actionAck.exists) actionAck.delete();
+      }
     } finally {
       mount(null);
       appQueryClient.clear();
     }
-  }
+  });
   write(results.every((result) => result.passed) ? 'passed' : 'failed');
 }
 

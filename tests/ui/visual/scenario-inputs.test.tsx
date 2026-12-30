@@ -2,7 +2,7 @@ import { AppNavigator } from '@/app/AppNavigator';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { NotificationDetailScreen } from '@/features/notifications/NotificationDetailScreen';
 import { UserScreen } from '@/features/user/UserScreen';
-import { ReaderStyleScope } from '@/ui/theme/ReaderStyleProvider';
+import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme, fontFamilyValue, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { render } from '../render';
 import { navVisualScenarios } from './scenarios/nav/manifest';
@@ -38,7 +38,9 @@ describe('visual scene inputs', () => {
       });
       const palette = createTheme(settings);
       await render(
-        <ReaderStyleScope value={{ settings, theme: palette }}>{scene('nav.bottom-tabs.default')}</ReaderStyleScope>
+        <ReaderStyleProvider value={{ settings, theme: palette }}>
+          {scene('nav.bottom-tabs.default')}
+        </ReaderStyleProvider>
       );
       const { navigationTheme } = jest.mocked(AppNavigator).mock.calls.at(-1)![0];
       expect(navigationTheme.dark).toBe(palette.dark);

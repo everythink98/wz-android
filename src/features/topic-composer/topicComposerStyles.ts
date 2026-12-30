@@ -158,8 +158,11 @@ export function createTopicSelectionPanelStyles(theme: ReaderTheme, settings: Re
   const ui = createUiTypography(settings);
   return StyleSheet.create({
     root: { flexShrink: 1, gap: 8 },
-    search: { backgroundColor: theme.surface2, borderRadius: readerRadii.control },
+    search: { ...row(0), backgroundColor: theme.surface2, borderRadius: readerRadii.control },
+    searchBusy: centeredSquare(48),
     input: {
+      flex: 1,
+      color: theme.ink,
       minHeight: 48,
       ...textSizeStyle(14 * settings.uiFontScale),
       fontFamily: ui.fontFamily,
@@ -169,17 +172,27 @@ export function createTopicSelectionPanelStyles(theme: ReaderTheme, settings: Re
     muted: ui.text(theme.muted, 12, 18),
     error: { color: theme.danger, ...textSizeStyle(13 * settings.uiFontScale), fontFamily: ui.fontFamily },
     list: fillSpace,
-    row: { paddingVertical: 0, paddingRight: 16, marginBottom: 4, borderRadius: readerRadii.control },
-    rowContainer: { minHeight: 48, marginVertical: 0, paddingVertical: 8, alignItems: 'center' },
+    row: {
+      ...row(0),
+      ...actionTarget,
+      paddingVertical: 8,
+      paddingHorizontal: 16,
+      marginBottom: 4,
+      borderRadius: readerRadii.control
+    },
+    optionCopy: fillSpace,
     selected: { backgroundColor: theme.primarySoft },
     selectedText: { color: theme.primary, fontWeight: '600' },
     disabledText: { color: theme.muted },
-    check: { width: 24, alignItems: 'center', alignSelf: 'center' },
     chips: { flexGrow: 0, flexShrink: 0 },
     chipRow: row(6),
-    chip: { ...actionTarget, backgroundColor: theme.primarySoft, borderRadius: readerRadii.control },
-    chipText: { marginRight: 56 },
-    chipClose: centeredSquare(48),
+    chip: {
+      ...actionTarget,
+      ...row(12),
+      paddingHorizontal: 14,
+      backgroundColor: theme.primarySoft,
+      borderRadius: readerRadii.control
+    },
     empty: { paddingVertical: 24, textAlign: 'center' },
     footer: { ...topDivider(theme), paddingTop: 12 }
   });

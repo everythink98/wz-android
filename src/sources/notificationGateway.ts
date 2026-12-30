@@ -1,3 +1,4 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { replyAccepted } from '@/domain/forum/replyReceipt';
 import { forumSessionFailure, linuxDoRecheck, reportForumSessionFailure } from './sessionFailure';
 import {
@@ -575,6 +576,7 @@ export function createNotificationGateway({
     async uploadReplyImage(
       source: NotificationSource,
       options: NotificationWriteRequest & {
+        queryClient: QueryClient;
         file: NormalizedReplyImageAsset;
         nodeImageApiKey?: string;
         yaohuoBed?: YaohuoImageBed;
@@ -607,6 +609,7 @@ export function createNotificationGateway({
             options.file,
             {
               ...transport,
+              queryClient: options.queryClient,
               userAgent: access.userAgent,
               expectedIdentityKey: access.identityKey,
               sessionEpoch: options.expectedSessionEpoch,

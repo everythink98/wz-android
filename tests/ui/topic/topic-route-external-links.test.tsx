@@ -25,7 +25,7 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createReadGateway, type TopicReadGateway } from '@/sources/readGateway';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { ReaderStyleScope } from '@/ui/theme/ReaderStyleProvider';
+import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import {
   createLoggedInSession,
   projectTestAccountSessions,
@@ -141,7 +141,7 @@ function setup(opening: TopicDetail | null = detail, routeTopic: Topic = opening
     });
     const { readerStyleContext } = useAppTheme({ ...data.settings, fontScale }, runtime.contentWidth);
     return (
-      <ReaderStyleScope value={readerStyleContext}>
+      <ReaderStyleProvider value={readerStyleContext}>
         <ForumSessionEpochProvider
           readLanes={authenticatedMediaLanes}
           sessionEpochs={runtime.account.sessionEpochs}
@@ -159,7 +159,7 @@ function setup(opening: TopicDetail | null = detail, routeTopic: Topic = opening
             </NavigationContainer>
           </TopicRouteRuntimeProvider>
         </ForumSessionEpochProvider>
-      </ReaderStyleScope>
+      </ReaderStyleProvider>
     );
   }
   async function mount(

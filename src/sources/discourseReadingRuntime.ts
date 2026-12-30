@@ -1,12 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
-import {
-  discourseReadingBadge,
-  EMPTY_DISCOURSE_READING_STATE,
-  mergeDiscourseReading,
-  selectDiscourseVisited,
-  type DiscourseReadingState,
-  type DiscourseVisitedState
-} from '@/domain/forum/discourseReading';
+import { mergeDiscourseReading, type DiscourseReadingState } from '@/domain/forum/discourseReading';
+import { discourseReadingCache } from '@/platform/query/discourseReading';
 import type { DiscourseTopicReading, ReadingAnchor } from '@/domain/forum/models';
 import type { LinuxDoReadingRecovery, ReadResumeOutcome } from '@/domain/session/sessionContracts';
 
@@ -32,40 +26,6 @@ type Options = {
   now?: () => number;
   onVerificationRequired: (recovery: LinuxDoReadingRecovery) => void;
 };
-
-const badges = new WeakMap<DiscourseReadingState, DiscourseVisitedState>();
-export const discourseReadingQueryKey = (scope: string | null) => ['linuxdo-reading', scope] as const;
-export function discourseVisitedQueryOptions(scope: string | null) {
-  let previous: DiscourseVisitedState | undefined;
-  return {
-    queryKey: discourseReadingQueryKey(scope),
-    enabled: false,
-    gcTime: Infinity,
-    structuralSharing: false,
-    select(state: DiscourseReadingState): DiscourseVisitedState {
-      previous = badges.get(state) ?? selectDiscourseVisited(state, previous);
-      badges.set(state, previous);
-      return previous;
-    },
-    queryFn: async () => EMPTY_DISCOURSE_READING_STATE
-  };
-}
-
-// Only changed topics can invalidate the feed indicators. Other observers share the same immutable projection.
-function publish(client: QueryClient, identity: string, source: DiscourseReadingState, changes: Record<string, Entry>) {
-  const next = { ...source, ...changes };
-  const previous = badges.get(source);
-  if (previous) {
-    let updates: Record<string, DiscourseVisitedState[string]> | undefined;
-    for (const [id, row] of Object.entries(changes)) {
-      const badge = discourseReadingBadge(row);
-      if (previous[id]?.visited !== badge.visited || previous[id]?.hasNewReplies !== badge.hasNewReplies)
-        (updates ??= {})[id] = badge;
-    }
-    badges.set(next, updates ? { ...previous, ...updates } : previous);
-  }
-  client.setQueryData(discourseReadingQueryKey(identity), next);
-}
 
 const DWELL = 1000,
   CADENCE = 5000,
@@ -114,8 +74,8 @@ export function createDiscourseReadingRuntime({
     version = 0,
     id = 0;
   let identity = scope();
-  const state = () =>
-    queryClient.getQueryData<DiscourseReadingState>(discourseReadingQueryKey(scope())) ?? EMPTY_DISCOURSE_READING_STATE;
+  const cache = discourseReadingCache(queryClient);
+  const state = () => cache.read(scope());
   const startRequest = (): Evidence => ({ scope: scope(), sequence: ++sequence, localVersion: version });
   let disposed = false,
     visible = true,
@@ -139,7 +99,7 @@ export function createDiscourseReadingRuntime({
     const previous = state(),
       row = previous[topicId] ?? emptyEntry(topicId);
     const result = build(row);
-    if (row !== result) publish(queryClient, identity, previous, { [topicId]: { ...result, localVersion: ++version } });
+    if (row !== result) cache.publish(identity, previous, { [topicId]: { ...result, localVersion: ++version } });
   }
   function observe(snapshots: readonly DiscourseTopicReading[], request: Evidence) {
     if (!request.scope || request.scope !== scope() || disposed) return;
@@ -156,7 +116,7 @@ export function createDiscourseReadingRuntime({
       const row = mergeDiscourseReading(before, snapshot, request, pending.has(key));
       if (before !== row) changes[key] = row;
     }
-    if (Object.keys(changes).length) publish(queryClient, request.scope, previous, changes);
+    if (Object.keys(changes).length) cache.publish(request.scope, previous, changes);
   }
 
   function clearGate() {
@@ -499,7 +459,7 @@ export function createDiscourseReadingRuntime({
       if (next !== identity) {
         if (identity) {
           reset();
-          queryClient.removeQueries({ queryKey: discourseReadingQueryKey(identity), exact: true });
+          cache.remove(identity);
         }
         identity = next;
         resetClock();

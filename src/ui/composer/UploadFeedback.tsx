@@ -1,6 +1,6 @@
 import { Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { AppDialog } from '@/ui/controls/appDialog';
-import { ProgressBar } from 'react-native-paper';
+import { ProgressBar } from '@/ui/controls/BusyIndicator';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -40,8 +40,7 @@ export function UploadFeedback({
         </Text>
         <ProgressBar
           accessibilityLabel="上传进度"
-          progress={progress.fraction}
-          indeterminate={progress.indeterminate}
+          progress={progress.indeterminate ? undefined : progress.fraction}
           color={theme.primary}
         />
       </View>

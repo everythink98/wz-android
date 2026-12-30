@@ -2,15 +2,14 @@ import { NavigationContext } from '@react-navigation/native';
 import Slider from '@react-native-community/slider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle, type ViewInstance } from 'react-native';
-import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
-import { BusyIndicator } from '@/ui/controls/BusyIndicator';
-import { Divider, ProgressBar } from 'react-native-paper';
+import { StyleSheet, Pressable, ScrollView, Text, View, type ViewInstance } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BusyIndicator, ProgressBar } from '@/ui/controls/BusyIndicator';
 import { Check, FilePlus2, Minus, Moon, Plus, Sun } from 'lucide-react-native';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { SettingRail } from '@/ui/controls/SelectionControls';
 import { IconButton } from '@/ui/controls/ButtonControls';
-import { PopupMenu } from '@/ui/controls/PopupMenu';
+import { PopupMenu, menuPlacement, type MenuAnchor } from '@/ui/controls/PopupMenu';
 import type { MoreScreenStyles } from '../styles';
 import {
   FONT_SCALE_MAX,
@@ -61,7 +60,6 @@ type AppearanceSettings = Pick<
 type Option<Value extends string> = { value: Value; label: string };
 type FontOption = Option<ReaderFontFamily> & { edition?: string; download?: DownloadableReaderFont };
 type SelectFont = (target: ReaderFontTarget, option?: FontOption) => void;
-type FontAnchor = { x: number; y: number; width: number; height: number };
 type FontFailure = { family?: LocalReaderFontFamily; message: string };
 
 const themeOptions = [
@@ -129,7 +127,7 @@ export function AppearancePanel({
   theme: ReaderTheme;
   onUpdateSettings: UpdateSettings;
 }) {
-  const [menu, setMenu] = useState<{ target: ReaderFontTarget; anchor: FontAnchor } | null>(null);
+  const [menu, setMenu] = useState<{ target: ReaderFontTarget; anchor: MenuAnchor } | null>(null);
   const [selectionTarget, setSelectionTarget] = useState<ReaderFontTarget | null>(null);
   const [fontError, setFontError] = useState<{ target: ReaderFontTarget; message: string } | null>(null);
   const pending = useRef(false);
@@ -384,7 +382,7 @@ function FontDropdown({
   onOpen
 }: {
   active: boolean;
-  anchor?: FontAnchor;
+  anchor?: MenuAnchor;
   selecting: boolean;
   download?: { family: LocalReaderFontFamily; progress: ReaderFontDownloadProgress };
   downloadInFlight: boolean;
@@ -440,7 +438,7 @@ function FontDropdown({
           testID={`${testID}-menu-view`}
           accessibilityLabel={`关闭${title}选择`}
           onRequestClose={onClose}
-          placementStyle={[styles.appearanceDropdown, fontMenuPlacement(anchor, insets)]}
+          placementStyle={[styles.appearanceDropdown, menuPlacement(anchor, insets, 272, 400, 6)]}
         >
           <ScrollView
             testID={`${testID}-options`}
@@ -462,7 +460,7 @@ function FontDropdown({
                 onSelect={onSelect}
               />
             ))}
-            <Divider />
+            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: theme.line }} />
             <Pressable
               testID="menu-item"
               accessibilityRole="menuitem"
@@ -483,26 +481,6 @@ function FontDropdown({
       ) : null}
     </View>
   );
-}
-
-function fontMenuPlacement(anchor: FontAnchor, insets: EdgeInsets): ViewStyle {
-  const viewport = Dimensions.get('window');
-  const margin = 8;
-  const gap = 6;
-  const maxHeight = 400;
-  const start = insets.left + margin;
-  const end = viewport.width - insets.right - margin;
-  const width = Math.min(272, end - start);
-  const above = anchor.y - gap - insets.top - margin;
-  const below = viewport.height - insets.bottom - margin - anchor.y - anchor.height - gap;
-  const opensAbove = below < maxHeight && above > below;
-  return {
-    position: 'absolute',
-    left: Math.max(start, Math.min(anchor.x + anchor.width, end) - width),
-    width,
-    maxHeight: Math.min(maxHeight, opensAbove ? above : below),
-    ...(opensAbove ? { bottom: viewport.height - anchor.y + gap } : { top: anchor.y + anchor.height + gap })
-  };
 }
 
 function fontProgressLabel(progress: ReaderFontDownloadProgress) {

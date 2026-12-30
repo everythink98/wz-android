@@ -76,7 +76,6 @@ async function renderAccountController(overrides: ControllerOverrides = {}) {
     })),
     resetLinuxDoLevelState: jest.fn(),
     resetLinuxDoWebView: jest.fn(),
-    moreSectionActive: true,
     showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
     readGateway: {
       getLinuxDoLevelProfile: mockManagedLinuxDoLevelProfile,
@@ -120,10 +119,7 @@ function levelNavigation() {
   const route = jest.spyOn(navigationRef, 'getCurrentRoute').mockReturnValue(home);
   const options = {
     subscribeNavigation: subscribe,
-    isAccountCenterFocused,
-    get moreSectionActive() {
-      return currentAppRoute().screen === 'more';
-    }
+    isAccountCenterFocused
   };
   return {
     options,
@@ -133,7 +129,7 @@ function levelNavigation() {
         route.mockReturnValue(
           action === 'leaveMore' ? { key: 'feed', name: 'feed' } : { key: 'network-settings', name: 'NetworkSettings' }
         );
-        expect(options.moreSectionActive).toBe(action !== 'leaveMore');
+        expect(currentAppRoute().screen === 'more').toBe(action !== 'leaveMore');
         expect(isAccountCenterFocused()).toBe(false);
         notify();
         if (action === 'roundtrip') {
@@ -263,6 +259,24 @@ describe('account workflows with canonical identity reconciliation', () => {
     await waitFor(() => expect(hook.result.current.linuxDoLevelProfile).toEqual(profile));
   });
 
+  it('cancels a Level refresh if the account visit ends before its first render', async () => {
+    const navigation = levelNavigation();
+    const { getLevelProfile, showLinuxDoVerification, overrides } = levelChallenge();
+    try {
+      const { hook } = await renderAccountController({ ...navigation.options, ...overrides });
+      let refresh!: Promise<boolean>;
+      await act(async () => {
+        refresh = hook.result.current.refreshLinuxDoLevel();
+        await navigation.navigate('roundtrip');
+      });
+      expect(getLevelProfile).not.toHaveBeenCalled();
+      await expect(refresh).resolves.toBe(false);
+      expect(showLinuxDoVerification).not.toHaveBeenCalled();
+    } finally {
+      navigation.restore();
+    }
+  });
+
   describe.each(['forum', 'connect', 'handoff'] as const)('Level %s challenge', (stage) => {
     it.each(['stay', 'away', 'roundtrip', 'leaveMore'] as const)(
       'belongs to one account visit (%s)',
@@ -298,7 +312,6 @@ describe('account workflows with canonical identity reconciliation', () => {
             forum.mockClear();
           }
           await navigation.navigate(action);
-          overrides.moreSectionActive = navigation.options.moreSectionActive;
           overrides.forumVerificationActive = false;
           await hook.rerender({});
           if (stage !== 'handoff') {
@@ -327,7 +340,6 @@ describe('account workflows with canonical identity reconciliation', () => {
         signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
       });
     });
-    overrides.moreSectionActive = true;
     const { hook } = await renderAccountController(overrides);
     await act(async () => {
       void hook.result.current.refreshLinuxDoLevel();
@@ -343,7 +355,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
     await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(2));
 
-    overrides.moreSectionActive = false;
+    overrides.isAccountCenterFocused = () => false;
     await hook.rerender({});
 
     await waitFor(() => expect(recoverySignal?.aborted).toBe(true));

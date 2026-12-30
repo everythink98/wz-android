@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { ScrollView, Text, View } from 'react-native';
-import { TouchableRipple } from 'react-native-paper';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Circle, CircleCheck } from 'lucide-react-native';
 import { isUsableStoreCoupon, type StoreQuote } from '@/domain/store/commerce';
 import { formatStorePrice } from '@/domain/store/store';
@@ -79,7 +78,7 @@ export function CheckoutCouponSheet({
             ? `券后应付 ${formatStorePrice(coupon.payableAmount)} LDC`
             : coupon.reason || '本单不可用';
           return (
-            <TouchableRipple
+            <Pressable
               key={coupon.claimId}
               accessibilityRole="radio"
               accessibilityLabel={`${coupon.name}，${subtitle}`}
@@ -94,11 +93,11 @@ export function CheckoutCouponSheet({
                 </View>
                 {eligible ? <Icon size={22} color={checked ? theme.accent : theme.muted} accessible={false} /> : null}
               </View>
-            </TouchableRipple>
+            </Pressable>
           );
         })}
       </ScrollView>
-      <TouchableRipple
+      <Pressable
         accessibilityRole="radio"
         accessibilityLabel="不使用优惠券"
         accessibilityState={{ checked: !selected }}
@@ -115,7 +114,7 @@ export function CheckoutCouponSheet({
             <CircleCheck size={22} color={theme.accent} accessible={false} />
           )}
         </View>
-      </TouchableRipple>
+      </Pressable>
     </ModalSheetFrame>
   );
 }

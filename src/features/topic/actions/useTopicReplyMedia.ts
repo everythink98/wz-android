@@ -348,6 +348,7 @@ export function useTopicReplyMedia(
                         imageUrl = await uploadLinuxDoReplyImage(
                           file,
                           {
+                            queryClient,
                             fetcher: withRequestBeforeSend(
                               withDiagnosticFetcher(trace, reject401Fetcher),
                               assertUploadOwner

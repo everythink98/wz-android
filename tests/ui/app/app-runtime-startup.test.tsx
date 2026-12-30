@@ -33,7 +33,8 @@ import { defaultScheduler, notifyManager } from '@tanstack/react-query';
 import type { Category, Topic } from '@/domain/forum/models';
 import type { DiscourseReadingState } from '@/domain/forum/discourseReading';
 import { selectTopicListItemState } from '@/domain/forum/topicListItemState';
-import { createDiscourseReadingRuntime, discourseReadingQueryKey } from '../../../src/sources/discourseReadingRuntime';
+import { createDiscourseReadingRuntime } from '@/sources/discourseReadingRuntime';
+import { discourseReadingQueryKey } from '@/platform/query/discourseReading';
 import { TopicListCard } from '@/ui/topic/TopicCard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
@@ -91,6 +92,7 @@ let mockSessionsReady = true;
 let mockInitialForegroundReady = false;
 let mockFeedContentReady = false;
 let mockScreen = 'feed';
+let mockPublishedRoute: { key: string; reading: boolean; tab: boolean } | undefined;
 const mockScreenListeners = new Set<() => void>();
 let mockDiscourseReading: ReadGateway['reading'] | undefined;
 const mockReadGateway = {
@@ -125,7 +127,7 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
       appActive: true,
       initialAuthDeepLinkSettled: true,
       getCurrentScreen: jest.fn(() => mockScreen),
-      getPublishedRecoveryRoute: jest.fn(),
+      getPublishedRecoveryRoute: () => mockPublishedRoute,
       height: 800,
       initialForegroundReady: mockInitialForegroundReady,
       feedContentReady: mockFeedContentReady,
@@ -367,6 +369,7 @@ describe('app runtime startup', () => {
     mockInitialForegroundReady = false;
     mockFeedContentReady = false;
     mockScreen = 'feed';
+    mockPublishedRoute = undefined;
     mockDiscourseReading = undefined;
     mockOnFeedInitialContentReady.mockClear();
     mockHandleNavigationReady.mockClear();
@@ -485,21 +488,34 @@ describe('app runtime startup', () => {
     return renderHook((_props: { revision: number }) => useAppRuntime(), { initialProps: { revision: 0 } });
   }
 
-  it('keeps route changes local unless the account center becomes active or leaves', async () => {
-    const hook = await renderAppWithRevision();
-    const go = (screen: string) =>
+  it('keeps navigation local when there is no verification or authorization to deliver (NAV-01)', async () => {
+    mockActualAccount = true;
+    mockActualReader = true;
+    mockActualNotifications = true;
+    mockStableBoundaries = true;
+    mockNetworkReady = true;
+    mockInitialForegroundReady = true;
+    mockFeedContentReady = true;
+    mockLoadReader.mockResolvedValue(createEmptyReaderState());
+    const hook = await renderHook(() => useAppRuntime());
+    const go = (screen: string, key = screen) =>
       act(async () => {
         mockScreen = screen;
+        mockPublishedRoute = {
+          key,
+          tab: ['feed', 'more', 'search'].includes(screen),
+          reading: key.startsWith('linuxdo-')
+        };
         for (const listener of [...mockScreenListeners]) listener();
       });
     try {
+      await waitFor(() => expect(hook.result.current.routes).not.toBeNull());
       mockUseAccountRuntime.mockClear();
-      for (const screen of ['topic', 'user', 'search', 'library', 'feed']) await go(screen);
+      for (const screen of ['topic', 'user', 'search', 'library']) await go(screen);
+      await go('topic', 'linuxdo-a');
+      await go('topic', 'linuxdo-b');
+      for (const screen of ['feed', 'more', 'feed']) await go(screen);
       expect(mockUseAccountRuntime).not.toHaveBeenCalled();
-      await go('more');
-      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: true }));
-      await go('feed');
-      expect(mockUseAccountRuntime).toHaveBeenLastCalledWith(expect.objectContaining({ moreSectionActive: false }));
     } finally {
       await hook.unmount();
     }
